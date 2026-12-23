@@ -1249,7 +1249,8 @@ fn account_new_claim_and_save() {
     assert!(main(&mut h).claim.is_none(), "saved");
     let s = &mut main(&mut h).session;
     let c = s.db.select_one::<cd_model::Claim>(claim_num).unwrap().unwrap();
-    assert_eq!((c.claim_status.as_str(), c.claim_type.as_str()), ("W", "P"));
+    // This patient's primary plan is capitation, so the claim is a capitation claim.
+    assert_eq!((c.claim_status.as_str(), c.claim_type.as_str()), ("W", "Cap"));
     let log = s.db.select::<cd_model::SecurityLog>("WHERE FKey = ? AND LogText LIKE 'New claim created%'", (claim_num,)).unwrap();
     assert_eq!(log.len(), 1, "one entry, from Save");
     // Remove the claims made (and the procedure).
