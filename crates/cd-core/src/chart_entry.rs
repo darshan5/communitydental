@@ -26,6 +26,14 @@ pub struct EnterTx {
     pub surf: String,
 }
 
+/// What a typed code charted: procedures done, and those 24.3 opens the Edit Procedure window for (in order, each
+/// charted only when the one before it is done).
+#[derive(Clone, Debug, Default)]
+pub struct EnterResult {
+    pub added: Vec<i64>,
+    pub pending: Vec<Procedure>,
+}
+
 /// Tooth.ToInt: permanent teeth by number, primary teeth by the permanent tooth they sit over.
 pub fn tooth_to_int(t: &str) -> i64 {
     if let Ok(n) = t.parse::<i64>() {
@@ -104,7 +112,7 @@ pub fn surf_to_db(surf: &str, tooth: &str) -> String {
 impl Session {
     /// EnterTypedCode: the checks, then one procedure per selected tooth (or one for the mouth, quadrant or arch).
     /// Returns the procedures charted.
-    pub fn enter_typed_code(&mut self, pat_num: i64, code_text: &str, tx: &EnterTx) -> Result<Vec<i64>> {
+    pub fn enter_typed_code(&mut self, pat_num: i64, code_text: &str, tx: &EnterTx) -> Result<EnterResult> {
         let date_tp = if tx.date.trim().is_empty() { self.today() } else { crate::format::parse_short_date(&tx.date).unwrap_or(self.today()) };
         let mut text = code_text.trim().to_string();
         if tx.status == ProcStat::C {
@@ -144,6 +152,8 @@ impl Session {
             }
         }
         let mut added = vec![];
+        let mut pending = vec![];
+        let none = tx.teeth.is_empty();
         let n_loops = tx.teeth.len().max(1);
         for n in 0..n_loops {
             let area = code.treat_area;
@@ -151,8 +161,18 @@ impl Session {
                 continue;
             }
             let mut p = Procedure { proc_status: ProcStat::D, code_num: code.code_num, ..Default::default() };
+            if code.area_also_tooth_range {
+                if none {
+                    pending.push(p);
+                    continue;
+                }
+                return not_built("Charting a quadrant or arch code that also takes a tooth range");
+            }
             match area {
                 TreatmentArea::Quad => {
+                    if none {
+                        pending.push(p.clone());
+                    }
                     for q in quads_for_teeth(&tx.teeth) {
                         let mut c = p.clone();
                         c.surf = q;
@@ -160,44 +180,122 @@ impl Session {
                     }
                 }
                 TreatmentArea::Surf => {
-                    p.tooth_num = tx.teeth[n].clone();
-                    p.surf = surf_to_db(&tx.surf, &p.tooth_num);
-                    added.extend(self.add_quick(pat_num, p, tx, date_tp)?);
+                    let mut valid = true;
+                    if none {
+                        valid = false;
+                    } else {
+                        p.tooth_num = tx.teeth[n].clone();
+                    }
+                    if tx.surf.is_empty() {
+                        valid = false;
+                    } else {
+                        p.surf = surf_to_db(&tx.surf, &p.tooth_num);
+                    }
+                    if valid {
+                        added.extend(self.add_quick(pat_num, p, tx, date_tp)?);
+                    } else {
+                        pending.push(p);
+                    }
                 }
                 TreatmentArea::Tooth => {
-                    p.tooth_num = tx.teeth[n].clone();
-                    added.extend(self.add_quick(pat_num, p, tx, date_tp)?);
+                    if none {
+                        pending.push(p);
+                    } else {
+                        p.tooth_num = tx.teeth[n].clone();
+                        added.extend(self.add_quick(pat_num, p, tx, date_tp)?);
+                    }
                 }
                 TreatmentArea::ToothRange => {
-                    p.tooth_range = tx.teeth.join(",");
-                    added.extend(self.add_quick(pat_num, p, tx, date_tp)?);
+                    if none {
+                        pending.push(p);
+                    } else {
+                        p.tooth_range = tx.teeth.join(",");
+                        added.extend(self.add_quick(pat_num, p, tx, date_tp)?);
+                    }
                 }
                 TreatmentArea::Arch => {
+                    if none {
+                        return not_built("Charting an arch code without teeth (the arch it suggests)");
+                    }
                     for a in arches_for_teeth(&tx.teeth) {
                         let mut c = p.clone();
                         c.surf = a;
                         added.extend(self.add_quick(pat_num, c, tx, date_tp)?);
                     }
                 }
+                TreatmentArea::Sextant => pending.push(p),
                 _ => added.extend(self.add_quick(pat_num, p, tx, date_tp)?),
             }
         }
-        Ok(added)
+        Ok(EnterResult { added, pending })
+    }
+
+    /// AddProcedure up to the window: the procedure charted (hidden as deleted while the window is open, unless it
+    /// already has what it needs), for the Edit Procedure window to open as a new one with `tx.status`.
+    pub fn chart_pending(&mut self, pat_num: i64, mut p: Procedure, tx: &EnterTx) -> Result<i64> {
+        let code = self.db.select_one::<ProcedureCode>(p.code_num)?.unwrap_or_default();
+        if self.db.select_one::<Def>(code.proc_cat)?.is_some_and(|d| d.is_hidden) {
+            return fail(format!("Cannot add procedure because it is in a hidden category: {}", code.proc_code));
+        }
+        p.date_tp = if tx.date.trim().is_empty() { self.today() } else { crate::format::parse_short_date(&tx.date).unwrap_or(self.today()) };
+        if tx.status == ProcStat::C && p.date_tp > self.today() && self.db.pref("FutureTransDatesAllowed")?.as_deref() != Some("1") {
+            return fail("Completed procedures cannot be set for future dates.");
+        }
+        let valid = match code.treat_area {
+            TreatmentArea::None | TreatmentArea::Mouth => true,
+            TreatmentArea::Surf => !(p.surf.is_empty() || p.tooth_num.is_empty()),
+            TreatmentArea::Tooth => !p.tooth_num.is_empty(),
+            TreatmentArea::Quad | TreatmentArea::Sextant | TreatmentArea::Arch => !p.surf.is_empty(),
+            TreatmentArea::ToothRange => !p.tooth_range.is_empty(),
+            _ => false,
+        };
+        let status = if valid || !matches!(tx.status, ProcStat::TP | ProcStat::C) { tx.status } else { ProcStat::D };
+        let mut probe = p.clone();
+        probe.pat_num = pat_num;
+        let mandibular = !p.tooth_range.is_empty() && p.tooth_range.split(',').any(|t| !is_maxillary(t));
+        if self.recommended_code_num(&probe, &code, mandibular, false)? != p.code_num {
+            return not_built("The auto code suggestion (a different code fits this tooth and surfaces)");
+        }
+        let as_tx = EnterTx { status, ..tx.clone() };
+        self.add_proc_helper(pat_num, &mut p, &code, &as_tx)?;
+        Ok(p.proc_num)
+    }
+
+    /// AddProcedure after the window's Save: the treatment plan, the set-complete helper and the completed entry.
+    pub fn chart_pending_saved(&mut self, proc_num: i64, tx: &EnterTx) -> Result<()> {
+        let Some(mut p) = self.db.select_one::<Procedure>(proc_num)? else { return Ok(()) };
+        if matches!(p.proc_status, ProcStat::TP | ProcStat::TPi) {
+            self.attach_proc_to_tps(&mut p, tx.priority)?;
+        }
+        if p.proc_status == ProcStat::C {
+            let system = self.db.pref("CQMDefaultEncounterCodeSystem")?.unwrap_or_default();
+            let value = self.db.pref("CQMDefaultEncounterCodeValue")?.unwrap_or_default();
+            if !system.is_empty() && value != "none" {
+                let exists = !self.db.select::<Encounter>("WHERE PatNum = ? AND DateEncounter = ? AND ProvNum = ?", (p.pat_num, p.proc_date.format("%Y-%m-%d").to_string(), p.prov_num))?.is_empty();
+                if !exists {
+                    self.db.insert(&mut Encounter { pat_num: p.pat_num, prov_num: p.prov_num, date_encounter: p.proc_date, code_system: system, code_value: value, ..Default::default() })?;
+                }
+            }
+        }
+        if matches!(p.proc_status, ProcStat::C | ProcStat::EC | ProcStat::EO) {
+            self.recall_synch(p.pat_num)?;
+        }
+        if tx.status == ProcStat::C {
+            let code = self.db.select_one::<ProcedureCode>(p.code_num)?.unwrap_or_default();
+            let mut text = format!("{}, ", code.proc_code);
+            let teeth = tx.teeth.join(", ");
+            if !teeth.trim().is_empty() {
+                text += &format!("Teeth: {teeth}, ");
+            }
+            text += &format!("Fee: {:.2}, {}", p.proc_fee, code.descript);
+            let user = self.user.clone();
+            security_log::write(&mut self.db, &user, EnumPermType::ProcComplCreate, p.pat_num, &text, 0)?;
+        }
+        Ok(())
     }
 
     /// The cases where 24.3 would open the Edit Procedure window or another window, and data not ported.
     fn refuse_chart_entry(&mut self, pat_num: i64, code: &ProcedureCode, tx: &EnterTx) -> Result<()> {
-        let none = tx.teeth.is_empty();
-        let window = match code.treat_area {
-            _ if code.area_also_tooth_range => true,
-            TreatmentArea::Surf => none || tx.surf.trim().is_empty(),
-            TreatmentArea::Tooth | TreatmentArea::ToothRange | TreatmentArea::Quad | TreatmentArea::Arch => none,
-            TreatmentArea::Sextant => true,
-            _ => false,
-        };
-        if window {
-            return not_built("Charting this code without the teeth or surfaces it needs (the Edit Procedure window)");
-        }
         if code.paint_type == ToothPaintingType::Extraction && !self.db.select::<AutoCodeItem>("WHERE CodeNum = ?", (code.code_num,))?.is_empty() {
             return not_built("Charting an extraction code that has auto codes (Setup, Auto Codes)");
         }

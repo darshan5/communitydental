@@ -22,7 +22,7 @@ fn typed_codes_chart_like_the_original() {
     let mut made = vec![];
     let mut shape = vec![];
     for (code, teeth, surf) in [("T1356", vec![], ""), ("T6531", vec!["3", "14"], ""), ("T9999", vec!["3", "14", "19"], ""), ("N4115", vec!["3", "20"], ""), ("N4127", vec!["3", "4", "5"], ""), ("N4112", vec!["3", "8"], "mod")] {
-        let nums = s.enter_typed_code(9001, code, &tx(ProcStat::TP, &teeth, surf)).unwrap();
+        let nums = s.enter_typed_code(9001, code, &tx(ProcStat::TP, &teeth, surf)).unwrap().added;
         for n in nums {
             let p = s.db.select_one::<Procedure>(n).unwrap().unwrap();
             assert_eq!(p.proc_status, ProcStat::TP);
@@ -39,7 +39,9 @@ fn typed_codes_chart_like_the_original() {
     let refused = |s: &mut Session, code: &str, t: EnterTx| s.enter_typed_code(9001, code, &t).unwrap_err().0;
     assert_eq!(refused(&mut s, "XX99", tx(ProcStat::TP, &[], "")), "Invalid code.");
     assert_eq!(refused(&mut s, "N1255", tx(ProcStat::TP, &["3"], "m")), "Code is in a hidden category and cannot be added from here: N1255");
-    assert!(refused(&mut s, "T6531", tx(ProcStat::TP, &[], "")).contains("not built"));
+    // A tooth code with no tooth waits for the Edit Procedure window; nothing is written yet.
+    let r = s.enter_typed_code(9001, "T6531", &tx(ProcStat::TP, &[], "")).unwrap();
+    assert!(r.added.is_empty() && r.pending.len() == 1);
     for n in made {
         s.db.execute("DELETE FROM claimproc WHERE ProcNum = ?", (n,)).unwrap();
         s.db.execute("DELETE FROM treatplanattach WHERE ProcNum = ?", (n,)).unwrap();

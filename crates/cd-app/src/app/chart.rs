@@ -27,6 +27,9 @@ pub(super) struct Chart {
     pub entry: Entry,
     /// A procedure double-clicked, for the Edit Procedure window.
     pub open_proc: Option<i64>,
+    /// Procedures typed without what they need, each for the Edit Procedure window in turn, with the panel's choices.
+    pub pending: std::collections::VecDeque<cd_model::Procedure>,
+    pub pending_tx: Option<cd_core::chart_entry::EnterTx>,
 }
 
 /// The Enter Treatment panel.
@@ -97,6 +100,8 @@ impl Chart {
             patient,
             entry: Entry::default(),
             open_proc: None,
+            pending: Default::default(),
+            pending_tx: None,
         })
     }
     pub fn is_busy(&self) -> bool {
@@ -436,7 +441,9 @@ impl Chart {
             let tx = EnterTx { status: e.status, date: String::new(), priority: 0, dx: 0, prognosis: 0, teeth: e.teeth.clone(), surf: e.surf.clone() };
             session.db.ensure_connected().map_err(|x| x.to_string())?;
             match session.enter_typed_code(self.patient.pat_num, &e.code, &tx) {
-                Ok(_) => {
+                Ok(r) => {
+                    self.pending = r.pending.into_iter().collect();
+                    self.pending_tx = Some(tx.clone());
                     // ClearButtons, and the chart refills without the selection.
                     *e = Entry { status: e.status, ..Entry::default() };
                     self.lines = session.open_chart(self.patient.pat_num).map_err(|x| x.to_string())?;

@@ -495,7 +495,7 @@ fn new_treatment_plan_with_a_procedure() {
     click(&mut h, "OK");
     click(&mut h, "Tx Plan");
     h.run_steps(4);
-    let plans_before = main(&mut h).treat_plan.as_ref().unwrap().module.plans.len();
+    let plans_before: Vec<i64> = main(&mut h).treat_plan.as_ref().unwrap().module.plans.iter().map(|p| p.treat_plan_num).collect();
     click(&mut h, "New TP");
     h.run_steps(3);
     let first_available = {
@@ -517,8 +517,9 @@ fn new_treatment_plan_with_a_procedure() {
     let (num, status) = {
         let v = main(&mut h).treat_plan.as_ref().unwrap();
         assert!(v.edit.is_none(), "the window closed");
-        assert_eq!(v.module.plans.len(), plans_before + 1);
+        // Other tests may add plans for the family meanwhile; the one selected is the new one.
         let p = &v.module.plans[v.selected_plan];
+        assert!(!plans_before.contains(&p.treat_plan_num), "the new plan is selected");
         (p.treat_plan_num, p.tp_status)
     };
     assert_eq!(status, cd_model::TreatPlanStatus::Inactive);
@@ -988,7 +989,7 @@ fn edit_procedure_window_saves_and_deletes() {
     let plans_before: Vec<i64> = main(&mut h).session.db.select::<cd_model::TreatPlan>("WHERE PatNum = 9004", ()).unwrap().iter().map(|t| t.treat_plan_num).collect();
     main(&mut h).select_patient_num(9004).unwrap();
     let tx = cd_core::chart_entry::EnterTx { status: cd_model::ProcStat::TP, date: String::new(), priority: 0, dx: 0, prognosis: 0, teeth: vec!["14".into()], surf: String::new() };
-    let n = main(&mut h).session.enter_typed_code(9004, "T6531", &tx).unwrap()[0];
+    let n = main(&mut h).session.enter_typed_code(9004, "T6531", &tx).unwrap().added[0];
     main(&mut h).edit_procedure(n).unwrap();
     h.run_steps(3);
     assert!(h.query_by_label_contains("Edit Procedure").is_some(), "the window opens");
@@ -1018,6 +1019,57 @@ fn edit_procedure_window_saves_and_deletes() {
     s.db.execute("DELETE FROM procnote WHERE ProcNum = ?", (n,)).unwrap();
     s.db.execute("DELETE FROM procedurelog WHERE ProcNum = ?", (n,)).unwrap();
     for t in s.db.select::<cd_model::TreatPlan>("WHERE PatNum = 9004", ()).unwrap() {
+        if !plans_before.contains(&t.treat_plan_num) {
+            s.db.execute("DELETE FROM treatplan WHERE TreatPlanNum = ?", (t.treat_plan_num,)).unwrap();
+        }
+    }
+}
+
+#[test]
+fn chart_code_without_tooth_opens_edit_procedure() {
+    let mut h = started("cd-test-chartwindow");
+    let live = |h: &mut Ui| main(h).session.db.select::<cd_model::Procedure>("WHERE PatNum = 9003 AND ProcStatus != 6 AND CodeNum = (SELECT CodeNum FROM procedurecode WHERE ProcCode = 'T6531')", ()).unwrap();
+    let plans_before: Vec<i64> = main(&mut h).session.db.select::<cd_model::TreatPlan>("WHERE PatNum = 9003", ()).unwrap().iter().map(|t| t.treat_plan_num).collect();
+    let before = live(&mut h).len();
+    main(&mut h).select_patient_num(9003).unwrap();
+    click(&mut h, "Chart");
+    h.run_steps(4);
+    // Typed with no tooth: the window opens for the new procedure.
+    main(&mut h).chart.as_mut().unwrap().entry.code = "T6531".into();
+    h.query_all_by_label("OK").last().unwrap().click();
+    h.run_steps(8);
+    assert!(main(&mut h).proc_edit.as_ref().is_some_and(|w| w.view.is_new), "Edit Procedure opens for the new one");
+    {
+        let w = main(&mut h).proc_edit.as_mut().unwrap();
+        w.fields.tooth = "3".into();
+        w.fields.prosth = 1;
+    }
+    h.query_all_by_label("Save").next().unwrap().click();
+    h.run_steps(6);
+    assert!(main(&mut h).proc_edit.is_none());
+    let now = live(&mut h);
+    assert_eq!(now.len(), before + 1);
+    let n = now.iter().map(|p| p.proc_num).max().unwrap();
+    let p = now.iter().find(|p| p.proc_num == n).unwrap().clone();
+    assert_eq!((p.tooth_num.as_str(), p.proc_status), ("3", cd_model::ProcStat::TP));
+    assert_eq!(main(&mut h).session.db.select::<cd_model::TreatPlanAttach>("WHERE ProcNum = ?", (n,)).unwrap().len(), 1, "on the active plan");
+    // Again, cancelled: nothing stays.
+    main(&mut h).chart.as_mut().unwrap().entry.code = "T6531".into();
+    h.query_all_by_label("OK").last().unwrap().click();
+    h.run_steps(8);
+    assert!(main(&mut h).proc_edit.is_some());
+    h.query_all_by_label("Cancel").last().unwrap().click();
+    h.run_steps(6);
+    assert!(main(&mut h).proc_edit.is_none());
+    assert_eq!(live(&mut h).len(), before + 1, "the cancelled one is deleted");
+    let s = &mut main(&mut h).session;
+    for p in s.db.select::<cd_model::Procedure>("WHERE PatNum = 9003 AND ProcNum >= ?", (n,)).unwrap() {
+        s.db.execute("DELETE FROM claimproc WHERE ProcNum = ?", (p.proc_num,)).unwrap();
+        s.db.execute("DELETE FROM treatplanattach WHERE ProcNum = ?", (p.proc_num,)).unwrap();
+        s.db.execute("DELETE FROM procnote WHERE ProcNum = ?", (p.proc_num,)).unwrap();
+        s.db.execute("DELETE FROM procedurelog WHERE ProcNum = ?", (p.proc_num,)).unwrap();
+    }
+    for t in s.db.select::<cd_model::TreatPlan>("WHERE PatNum = 9003", ()).unwrap() {
         if !plans_before.contains(&t.treat_plan_num) {
             s.db.execute("DELETE FROM treatplan WHERE TreatPlanNum = ?", (t.treat_plan_num,)).unwrap();
         }

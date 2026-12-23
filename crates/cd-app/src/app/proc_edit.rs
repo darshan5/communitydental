@@ -16,6 +16,8 @@ pub(super) struct ProcEditWindow {
     pub confirm_delete: bool,
     pub message: Option<String>,
     pub error: Option<String>,
+    /// A new procedure from the Chart's Enter Treatment panel (AddProcedure), with the panel's choices.
+    pub new_from: Option<cd_core::chart_entry::EnterTx>,
 }
 
 pub(super) enum ProcEditDone {
@@ -28,7 +30,14 @@ impl ProcEditWindow {
         s.db.ensure_connected()?;
         let view = s.proc_edit_open(proc_num, false)?;
         let fields = s.proc_edit_fields(&view);
-        Ok(ProcEditWindow { view, fields, question: None, answered: vec![], from_set_complete: false, confirm_delete: false, message: None, error: None })
+        Ok(ProcEditWindow { view, fields, question: None, answered: vec![], from_set_complete: false, confirm_delete: false, message: None, error: None, new_from: None })
+    }
+
+    /// A procedure just charted from the Enter Treatment panel, opened as a new one.
+    pub fn open_new(s: &mut Session, proc_num: i64, tx: cd_core::chart_entry::EnterTx) -> cd_core::Result<ProcEditWindow> {
+        let view = s.proc_edit_open_as(proc_num, true, Some(tx.status))?;
+        let fields = s.proc_edit_fields(&view);
+        Ok(ProcEditWindow { view, fields, question: None, answered: vec![], from_set_complete: false, confirm_delete: false, message: None, error: None, new_from: Some(tx) })
     }
 
     fn save(&mut self, s: &mut Session) -> Result<bool, String> {
@@ -347,6 +356,10 @@ impl ProcEditWindow {
             }
         }
         if delete {
+            if self.view.is_new {
+                // Delete on a new procedure is Cancel (it is deleted as the window closes).
+                return Ok(ProcEditDone::Closed { changed: false });
+            }
             self.confirm_delete = true;
         }
         if set_complete {
@@ -388,7 +401,15 @@ impl Main {
         match w.show(ctx, &mut self.session)? {
             ProcEditDone::Open => {}
             ProcEditDone::Closed { changed } => {
-                self.proc_edit = None;
+                let w = self.proc_edit.take().unwrap();
+                if let Some(tx) = &w.new_from {
+                    // AddProcedure: the plan and completion steps after Save, or the procedure deleted on Cancel.
+                    let r = if changed { self.session.chart_pending_saved(w.view.proc.proc_num, tx) } else { self.session.proc_edit_cancel(&w.view) };
+                    if let Err(e) = r {
+                        self.info = Some(e.0);
+                    }
+                }
+                let changed = changed || w.new_from.is_some();
                 if changed {
                     // The modules showing procedures fill again.
                     if let (Some(c), Some(p)) = (&mut self.chart, &self.patient) {

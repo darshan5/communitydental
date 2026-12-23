@@ -18,8 +18,8 @@ fn save_and_delete_like_the_original() {
     let mut s = session();
     let plans: Vec<i64> = s.db.select::<TreatPlan>("WHERE PatNum = 9001", ()).unwrap().iter().map(|t| t.treat_plan_num).collect();
     let tx = EnterTx { status: ProcStat::TP, date: String::new(), priority: 0, dx: 0, prognosis: 0, teeth: vec!["3".into()], surf: String::new() };
-    let crown = s.enter_typed_code(9001, "T6531", &tx).unwrap()[0];
-    let quad = s.enter_typed_code(9001, "T9999", &tx).unwrap()[0];
+    let crown = s.enter_typed_code(9001, "T6531", &tx).unwrap().added[0];
+    let quad = s.enter_typed_code(9001, "T9999", &tx).unwrap().added[0];
     // A crown: the prosthesis question, then the fee, provider (estimates follow) and a note.
     let mut v = s.proc_edit_open(crown, false).unwrap();
     let mut f = s.proc_edit_fields(&v);

@@ -142,7 +142,15 @@ fn strip_prompts(note: &str) -> String {
 impl Session {
     /// FormProcEdit's load. `is_new` for a procedure charted a moment ago that the window fills in.
     pub fn proc_edit_open(&mut self, proc_num: i64, is_new: bool) -> Result<ProcEdit> {
-        let Some(proc) = self.db.select_one::<Procedure>(proc_num)? else { return fail("Procedure not found.") };
+        self.proc_edit_open_as(proc_num, is_new, None)
+    }
+
+    /// As `proc_edit_open`; a new procedure from the Chart opens with the status picked there (AddProcedure).
+    pub fn proc_edit_open_as(&mut self, proc_num: i64, is_new: bool, status: Option<ProcStat>) -> Result<ProcEdit> {
+        let Some(mut proc) = self.db.select_one::<Procedure>(proc_num)? else { return fail("Procedure not found.") };
+        if let Some(st) = status {
+            proc.proc_status = st;
+        }
         let code = self.db.select_one::<ProcedureCode>(proc.code_num)?.unwrap_or_default();
         let patient = self.db.select_one::<Patient>(proc.pat_num)?.unwrap_or_default();
         // What this window does not do yet.
