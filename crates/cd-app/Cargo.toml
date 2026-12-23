@@ -1,0 +1,26 @@
+[package]
+name = "cd-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "community-dental"
+path = "src/main.rs"
+
+[dependencies]
+cd-model.workspace = true
+cd-db.workspace = true
+cd-core.workspace = true
+chrono.workspace = true
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow"] }
+egui_extras = "0.38"
+cpal = "0.18"
+hound = "3.5"
+rfd = "0.18"
+
+[dev-dependencies]
+egui_kittest = "0.38"
+winit = "0.30"
+image = { version = "0.25", default-features = false, features = ["png"] }

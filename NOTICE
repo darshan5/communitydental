@@ -1,0 +1,16 @@
+Community Dental
+Copyright (C) 2026 and later years, Community Dental contributors.
+Licensed under the GNU Affero General Public License, version 3 or (at your option) any later version (LICENSE).
+
+This program is a port to Rust of parts of these works, and is derived from them:
+
+- Open PMS - Dental. Copyright (C) 2026 and later years, Open PMS - Dental contributors.
+  GNU Affero General Public License, version 3 or later.
+- Open Dental. Copyright (C) 2003 and later years, Jordan Sparks, D.M.D., Open Dental Software, Inc. and
+  contributors. GNU General Public License, version 2 or later (LICENSE-GPL-2.0.txt), conveyed here under
+  version 3 (LICENSE-GPL-3.0.txt), which its "any later version" allows.
+
+It is not a product of Open Dental Software, Inc., which does not endorse it. Names such as FreeDentalConfig.xml are
+kept only to work with an existing installation.
+
+There is no warranty of any kind, to the extent the law permits: see sections 15 and 16 of the license.

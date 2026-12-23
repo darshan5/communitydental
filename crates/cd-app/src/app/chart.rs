@@ -1,0 +1,330 @@
+//! The Chart module: progress notes, and new notes typed or written from a recorded visit.
+use super::{Outcome, FINISH_FIRST, RED};
+use crate::recorder::Recorder;
+use cd_core::chart::{status_name, Line, Source};
+use cd_core::format::short_date;
+use cd_core::wave::{self, Audio};
+use cd_core::Session;
+use cd_model::{Def, Patient};
+use eframe::egui::{self, Align, Button, Color32, ComboBox, Layout, ScrollArea, Sense, TextEdit};
+use egui_extras::{Column, TableBuilder};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
+use std::time::Duration;
+
+pub(super) struct Chart {
+    pub patient: Patient,
+    pub lines: Vec<Line>,
+    pub selected: Option<usize>,
+    pub comm_types: Vec<Def>,
+    pub comm_type: i64,
+    pub to_procedure: bool,
+    pub draft: String,
+    pub transcript: String,
+    pub visit: Visit,
+    pub unfinished: Option<PathBuf>,
+}
+
+pub(super) enum Visit {
+    Idle,
+    Recording(Recorder),
+    /// Audio to send, again if it failed. `owned`: recorded here, to be deleted once the note is saved.
+    Ready { audio: Audio, owned: bool },
+    Writing { audio: Audio, owned: bool, status: String, from: mpsc::Receiver<Progress>, _cancel: CancelOnDrop },
+}
+pub(super) enum Progress {
+    Status(String),
+    Done(cd_core::Result<wave::Note>),
+}
+
+/// Stops the work when its visit is gone.
+pub(super) struct CancelOnDrop(Arc<AtomicBool>);
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+fn note_text(l: &Line) -> String {
+    let note = l.note.trim_end();
+    if l.is_signed { format!("{note}\n(signed)") } else { note.to_string() }
+}
+
+pub(super) fn stop_recording(chart: &mut Chart) -> Result<(), String> {
+    if let Visit::Recording(r) = std::mem::replace(&mut chart.visit, Visit::Idle) {
+        let path = r.path.clone();
+        let result = r.stop();
+        chart.visit = Visit::Ready { audio: Audio::new(path), owned: true };
+        result?;
+    }
+    Ok(())
+}
+
+impl Chart {
+    pub fn open(session: &mut Session, patient: Patient) -> cd_core::Result<Chart> {
+        session.db.ensure_connected()?;
+        Ok(Chart {
+            lines: session.open_chart(patient.pat_num)?,
+            selected: None,
+            comm_types: session.comm_types(false)?,
+            comm_type: session.default_comm_type()?,
+            to_procedure: false,
+            draft: String::new(),
+            transcript: String::new(),
+            visit: Visit::Idle,
+            unfinished: cd_core::recordings::find_unfinished(&cd_core::recordings::folder(), session.user.user_num, patient.pat_num),
+            patient,
+        })
+    }
+    pub fn is_busy(&self) -> bool {
+        !self.draft.trim().is_empty() || !matches!(self.visit, Visit::Idle)
+    }
+    fn target(&self) -> Option<(i64, String)> {
+        let line = &self.lines[self.selected?];
+        match line.source {
+            Source::Procedure { proc_num, .. } => Some((proc_num, format!("{} {} ({})", line.code, line.description, short_date(line.date.date())))),
+            Source::Commlog => None,
+        }
+    }
+    /// Ends the visit. The recording is patient data, so it goes as soon as it is no longer needed.
+    pub fn end_visit(&mut self) {
+        match std::mem::replace(&mut self.visit, Visit::Idle) {
+            Visit::Idle => {}
+            Visit::Recording(r) => {
+                let path = r.path.clone();
+                let _ = r.stop();
+                let _ = std::fs::remove_file(path);
+            }
+            Visit::Ready { audio, owned } | Visit::Writing { audio, owned, .. } if owned => {
+                let _ = std::fs::remove_file(audio.path);
+            }
+            _ => {}
+        }
+        self.draft.clear();
+        self.transcript.clear();
+    }
+}
+
+impl Chart {
+    pub fn show(&mut self, ui: &mut egui::Ui, session: &mut Session, folder: &Path) -> Outcome<()> {
+        if !self.patient.med_urg_note.trim().is_empty() {
+            egui::Panel::top("urgent").show(ui, |ui| ui.colored_label(RED, format!("Medical: {}", self.patient.med_urg_note.trim())));
+        }
+        let result = egui::Panel::bottom("note").resizable(true).default_size(300.0).show(ui, |ui| self.show_note(ui, session, folder)).inner;
+        egui::CentralPanel::default().show(ui, |ui| self.show_lines(ui));
+        result
+    }
+
+    fn show_lines(&mut self, ui: &mut egui::Ui) {
+        const FIXED: [f32; 7] = [80.0, 50.0, 60.0, 230.0, 150.0, 80.0, 60.0];
+        let [day, tooth, code, description, status, user, fee] = FIXED;
+        let gaps = 7.0 * ui.spacing().item_spacing.x + ui.spacing().scroll.allocated_width();
+        let note = (ui.available_width() - FIXED.iter().sum::<f32>() - gaps).max(100.0);
+        // The table needs each row's height beforehand: that of its longest cell.
+        let font = egui::TextStyle::Body.resolve(ui.style());
+        let tall = |text: String, width: f32| ui.painter().layout(text, font.clone(), Color32::BLACK, width).size().y;
+        let heights: Vec<f32> = self.lines.iter().map(|l| tall(note_text(l), note).max(tall(l.description.clone(), description)) + 6.0).collect();
+        let table = TableBuilder::new(ui)
+            .striped(true)
+            .sense(Sense::click())
+            .cell_layout(Layout::left_to_right(Align::Min))
+            .column(Column::exact(day))
+            .column(Column::exact(tooth))
+            .column(Column::exact(code))
+            .column(Column::exact(description))
+            .column(Column::exact(status))
+            .column(Column::exact(note))
+            .column(Column::exact(user))
+            .column(Column::exact(fee));
+        table
+            .header(22.0, |mut h| {
+                for t in ["Date", "Tooth", "Code", "Description", "Status", "Note", "User", "Fee"] {
+                    h.col(|ui| {
+                        ui.strong(t);
+                    });
+                }
+            })
+            .body(|body| {
+                body.heterogeneous_rows(heights.into_iter(), |mut row| {
+                    let i = row.index();
+                    let l = &self.lines[i];
+                    row.set_selected(self.selected == Some(i));
+                    let status = match &l.source {
+                        Source::Procedure { status, .. } => status_name(*status),
+                        Source::Commlog => "",
+                    };
+                    let mut cell = |text: String| {
+                        row.col(|ui| {
+                            ui.add(egui::Label::new(text).wrap().selectable(false));
+                        });
+                    };
+                    cell(short_date(l.date.date()));
+                    cell(l.tooth.clone());
+                    cell(l.code.clone());
+                    cell(l.description.clone());
+                    cell(status.into());
+                    cell(note_text(l));
+                    cell(l.user.clone());
+                    cell(l.fee.map(|f| format!("{f:.2}")).unwrap_or_default());
+                    if row.response().clicked() {
+                        self.selected = Some(i);
+                        self.to_procedure = matches!(l.source, Source::Procedure { .. });
+                    }
+                });
+            });
+    }
+
+    fn show_note(&mut self, ui: &mut egui::Ui, session: &mut Session, folder: &Path) -> Outcome<()> {
+        ui.add_space(4.0);
+        let mut result = ui.horizontal_wrapped(|ui| self.show_visit(ui, session, folder)).inner;
+        let target = self.target();
+        let mut save = false;
+        ui.horizontal(|ui| {
+            ui.label("Save as");
+            ui.radio_value(&mut self.to_procedure, false, "Commlog");
+            if !self.to_procedure {
+                let name = self.comm_types.iter().find(|d| d.def_num == self.comm_type).map_or("", |d| &d.item_name);
+                ComboBox::from_id_salt("type").selected_text(name).show_ui(ui, |ui| {
+                    for d in &self.comm_types {
+                        ui.selectable_value(&mut self.comm_type, d.def_num, &d.item_name);
+                    }
+                });
+            }
+            ui.radio_value(&mut self.to_procedure, true, "Procedure note");
+            if self.to_procedure {
+                ui.label(target.as_ref().map_or("Click a procedure above.", |t| &t.1));
+            }
+        });
+        let writing = matches!(self.visit, Visit::Recording(_) | Visit::Writing { .. });
+        ui.horizontal(|ui| {
+            let ready = !writing && !self.draft.trim().is_empty() && (!self.to_procedure || target.is_some());
+            save = ui.add_enabled(ready, Button::new("Save note")).clicked();
+            if ui.add_enabled(self.is_busy(), Button::new("Discard")).clicked() {
+                self.end_visit();
+            }
+            if !self.transcript.is_empty() && ui.button("Add transcript").clicked() {
+                let transcript = std::mem::take(&mut self.transcript);
+                self.draft = format!("{}\n\nTranscript:\n{transcript}", self.draft.trim_end());
+            }
+        });
+        ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            let label = ui.label("Note");
+            ui.add_sized(ui.available_size(), TextEdit::multiline(&mut self.draft)).labelled_by(label.id);
+        });
+        if save {
+            let saved = self.save(session, target.map(|t| t.0)).map_err(|e| e.to_string());
+            result = result.and(saved);
+        }
+        result
+    }
+
+    fn save(&mut self, session: &mut Session, proc_num: Option<i64>) -> cd_core::Result<()> {
+        session.db.ensure_connected()?;
+        match proc_num.filter(|_| self.to_procedure) {
+            Some(p) => session.append_proc_note(p, self.draft.trim())?,
+            None => {
+                session.save_commlog(self.patient.pat_num, self.comm_type, self.draft.trim())?;
+            }
+        }
+        // Saved: from here on nothing may bring the draft back, or it could be saved twice.
+        self.end_visit();
+        self.selected = None;
+        self.to_procedure = false;
+        self.lines = session.progress_notes(self.patient.pat_num)?;
+        Ok(())
+    }
+
+    fn show_visit(&mut self, ui: &mut egui::Ui, session: &Session, folder: &Path) -> Outcome<()> {
+        let mut result = Ok(());
+        let mut send = false;
+        match &mut self.visit {
+            Visit::Idle => {
+                if !wave::is_configured() {
+                    ui.weak("To record visits, set WAVE_API_KEY on this computer.");
+                    return Ok(());
+                }
+                let can = self.draft.trim().is_empty();
+                if ui.add_enabled(can, Button::new("Record visit")).on_disabled_hover_text(FINISH_FIRST).clicked() {
+                    match Recorder::start(folder, session.user.user_num, self.patient.pat_num) {
+                        Ok(r) => self.visit = Visit::Recording(r),
+                        Err(e) => result = Err(e),
+                    }
+                } else if ui.add_enabled(can, Button::new("Use audio file...")).on_disabled_hover_text(FINISH_FIRST).clicked() {
+                    let filter = ["wav", "mp3", "m4a", "mp4", "aac", "flac", "ogg", "opus", "webm"];
+                    if let Some(path) = rfd::FileDialog::new().add_filter("Audio", &filter).pick_file() {
+                        self.visit = Visit::Ready { audio: Audio::new(path), owned: false };
+                        send = true;
+                    }
+                } else if let Some(path) = self.unfinished.clone().filter(|_| can) {
+                    ui.label("A recording for this patient was not finished.");
+                    if ui.button("Write its note").clicked() {
+                        self.unfinished = None;
+                        self.visit = Visit::Ready { audio: Audio::new(path), owned: true };
+                        send = true;
+                    } else if ui.button("Delete it").clicked() {
+                        self.unfinished = None;
+                        result = std::fs::remove_file(path).map_err(|e| format!("The recording could not be deleted: {e}"));
+                    }
+                }
+                ui.weak("The audio is sent to Wave. Use made-up visits only, until Wave has signed a BAA with the practice.");
+            }
+            Visit::Recording(r) => {
+                let s = r.elapsed().as_secs();
+                ui.colored_label(RED, format!("Recording {}:{:02}", s / 60, s % 60));
+                ui.add(egui::ProgressBar::new(r.take_level()).desired_width(120.0));
+                let error = r.error();
+                if ui.button("Stop and write note").clicked() || error.is_some() {
+                    send = error.is_none();
+                    result = stop_recording(self).and(error.map_or(Ok(()), Err));
+                }
+                ui.ctx().request_repaint_after(Duration::from_millis(100));
+            }
+            Visit::Ready { .. } => {
+                if self.draft.trim().is_empty() {
+                    ui.label("The recording is kept.");
+                    send = ui.button("Write note").clicked();
+                }
+            }
+            Visit::Writing { status, from, audio, owned, .. } => {
+                ui.spinner();
+                let mut done = None;
+                while let Ok(p) = from.try_recv() {
+                    match p {
+                        Progress::Status(s) => *status = s,
+                        Progress::Done(r) => done = Some(r),
+                    }
+                }
+                ui.label(status.as_str());
+                if let Some(r) = done {
+                    // Kept until the note is saved or discarded, in case the program is closed before that.
+                    self.visit = Visit::Ready { audio: audio.clone(), owned: *owned };
+                    match r {
+                        Ok(note) => (self.draft, self.transcript) = (note.summary, note.transcript),
+                        Err(e) => result = Err(e.to_string()),
+                    }
+                }
+            }
+        }
+        if send {
+            self.send(ui.ctx());
+        }
+        result
+    }
+
+    fn send(&mut self, ctx: &egui::Context) {
+        let Visit::Ready { audio, owned } = &self.visit else { return };
+        let (to, from) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (job, stop, ctx) = (audio.clone(), cancel.clone(), ctx.clone());
+        self.visit = Visit::Writing { audio: audio.clone(), owned: *owned, status: String::new(), from, _cancel: CancelOnDrop(cancel) };
+        std::thread::spawn(move || {
+            let tell = |p| {
+                let _ = to.send(p);
+                ctx.request_repaint();
+            };
+            tell(Progress::Done(wave::create_note(&job, |s| tell(Progress::Status(s.into())), &stop)));
+        });
+    }
+}
+

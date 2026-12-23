@@ -1,0 +1,586 @@
+//! The Edit Appointment window, laid out at the original's positions (FormApptEdit in 24.3: 1230 by 698).
+use super::widgets::{self, rgb};
+use cd_core::appt_edit::{ApptChanges, ApptEdit};
+use cd_core::grid::Grid;
+use cd_core::Session;
+use cd_model::{ApptStatus, EnumPermType, SecurityLog};
+use eframe::egui::{self, pos2, vec2, Align2, Button, Color32, ComboBox, FontId, Rect, RichText, Sense, Stroke, StrokeKind, TextEdit, Ui, UiBuilder};
+
+const WIDTH: f32 = 1230.0;
+const HEIGHT: f32 = 698.0;
+const NOT_BUILT: &str = "Not built yet in this program.";
+
+pub(super) struct ApptEditForm {
+    pub edit: ApptEdit,
+    pub changes: ApptChanges,
+    show_auto_comm: bool,
+    audit: Option<Vec<SecurityLog>>,
+    /// The Commlog window was asked for.
+    pub wants_commlog: bool,
+    /// An unscheduled appointment being scheduled at this operatory and time once saved.
+    pub schedule_into: Option<(i64, chrono::NaiveDateTime)>,
+    /// A new appointment Save already wrote but kept open (a procedure is required): Close takes it away again.
+    pub saved_new: Option<i64>,
+    /// One of the window's own message boxes, over it.
+    question: Option<Question>,
+    info: Option<String>,
+}
+
+/// The window's message boxes (MsgBox in 24.3), and what each leads to.
+#[derive(Clone, Copy, PartialEq)]
+enum Question {
+    /// "Delete appointment?" OK or Cancel.
+    ConfirmDelete,
+    /// "Save appointment note in CommLog?" Yes or No, then the delete.
+    KeepNote,
+    /// UnscheduledListNoRecalls: "Delete appointment instead?" Yes or No.
+    RecallDelete,
+}
+
+pub(super) enum Closed {
+    Saved(i64),
+    Cancelled,
+    Deleted,
+}
+
+impl ApptEditForm {
+    pub fn open(session: &mut Session, apt_num: i64) -> cd_core::Result<ApptEditForm> {
+        session.db.ensure_connected()?;
+        let edit = session.appt_edit(apt_num)?;
+        let changes = edit.changes();
+        Ok(ApptEditForm::with(edit, changes))
+    }
+
+    fn with(edit: ApptEdit, changes: ApptChanges) -> ApptEditForm {
+        ApptEditForm { edit, changes, show_auto_comm: true, audit: None, wants_commlog: false, schedule_into: None, saved_new: None, question: None, info: None }
+    }
+
+    fn is_new(&self) -> bool {
+        self.edit.is_new || self.saved_new.is_some()
+    }
+
+    /// Save (butSave_Click): the recall rule, the save, then the required procedure.
+    fn save(&mut self, session: &mut Session) -> Result<Option<Closed>, String> {
+        session.db.ensure_connected().map_err(|e| e.to_string())?;
+        let c = &self.changes;
+        if !self.edit.is_new && c.status == ApptStatus::UnschedList && self.edit.appt.apt_status != ApptStatus::UnschedList {
+            let attached: Vec<i64> = c.attached.iter().copied().collect();
+            if session.is_recall_appointment(&self.edit.appt, &attached).map_err(|e| e.to_string())? {
+                self.question = Some(Question::RecallDelete);
+                return Ok(None);
+            }
+        }
+        let num = session.save_appt(&self.edit, &self.changes).map_err(|e| e.to_string())?;
+        if session.needs_a_procedure(self.changes.status, self.changes.attached.len()).map_err(|e| e.to_string())? {
+            // 24.3 has saved by now and keeps the window open; a new one becomes the saved one.
+            if self.edit.is_new {
+                let changes = self.changes.clone();
+                self.edit = session.appt_edit(num).map_err(|e| e.to_string())?;
+                self.changes = ApptChanges { status: self.edit.appt.apt_status, ..changes };
+                self.saved_new = Some(num);
+            } else {
+                let changes = self.changes.clone();
+                self.edit = session.appt_edit(num).map_err(|e| e.to_string())?;
+                self.changes = changes;
+            }
+            self.info = Some("At least one procedure must be attached to the appointment.".into());
+            return Ok(None);
+        }
+        Ok(Some(Closed::Saved(num)))
+    }
+
+    /// Close (Cancel, FormClosing): an existing appointment without a required procedure stays open; a new one is
+    /// taken away again.
+    fn cancel(&mut self, session: &mut Session) -> Result<Option<Closed>, String> {
+        session.db.ensure_connected().map_err(|e| e.to_string())?;
+        if !self.is_new() && session.needs_a_procedure(self.edit.appt.apt_status, self.changes.attached.len()).map_err(|e| e.to_string())? {
+            self.info = Some("At least one procedure must be attached to the appointment.".into());
+            return Ok(None);
+        }
+        if self.is_new() {
+            session.cancel_new_appt(&self.edit, self.saved_new).map_err(|e| e.to_string())?;
+        }
+        Ok(Some(Closed::Cancelled))
+    }
+
+    /// Delete (OnDelete_Click), after its questions.
+    fn delete(&mut self, session: &mut Session, keep_note: bool) -> Result<Option<Closed>, String> {
+        session.db.ensure_connected().map_err(|e| e.to_string())?;
+        if self.edit.is_new {
+            let descript = self.edit.appt.proc_descript.clone();
+            session.delete_unsaved_appt(&self.edit, &self.changes.note, &descript, keep_note).map_err(|e| e.to_string())?;
+            return Ok(Some(Closed::Cancelled));
+        }
+        let num = self.edit.appt.apt_num;
+        if self.changes.note != self.edit.appt.note && keep_note {
+            // The note kept is the one in the window.
+            session.db.execute("UPDATE appointment SET Note = ? WHERE AptNum = ?", (self.changes.note.clone(), num)).map_err(|e| e.to_string())?;
+        }
+        session.delete_appt(num, keep_note).map_err(|e| e.to_string())?;
+        if self.saved_new.is_some() {
+            session.cancel_new_appt(&self.edit, None).map_err(|e| e.to_string())?;
+            return Ok(Some(Closed::Cancelled));
+        }
+        Ok(Some(Closed::Deleted))
+    }
+
+    /// Delete: the guard for completed appointments, then "Delete appointment?".
+    fn ask_delete(&mut self, session: &mut Session, confirm: bool) -> Result<(), String> {
+        let attached: Vec<i64> = self.changes.attached.iter().copied().collect();
+        if let Some(msg) = session.completed_appt_guard(&self.edit.appt, &attached, "delete the appointment").map_err(|e| e.to_string())? {
+            return Err(msg);
+        }
+        self.question = Some(if confirm { Question::ConfirmDelete } else if self.changes.note.is_empty() { return self.after_confirm(session) } else { Question::KeepNote });
+        Ok(())
+    }
+
+    fn after_confirm(&mut self, _session: &mut Session) -> Result<(), String> {
+        self.question = if self.changes.note.is_empty() { None } else { Some(Question::KeepNote) };
+        Ok(())
+    }
+
+    /// The window's message boxes. Returns how the window closed, when an answer closed it.
+    fn show_question(&mut self, ctx: &egui::Context, session: &mut Session) -> (Option<Closed>, Result<(), String>) {
+        if let Some(text) = &self.info {
+            let mut ok = false;
+            egui::Modal::new(egui::Id::unique("ae_info")).show(ctx, |ui| {
+                ui.set_width(380.0);
+                ui.label(text);
+                ui.add_space(8.0);
+                ok = ui.button("OK").clicked();
+            });
+            if ok {
+                self.info = None;
+            }
+            return (None, Ok(()));
+        }
+        let Some(q) = self.question else { return (None, Ok(())) };
+        let pt_note = matches!(self.edit.appt.apt_status, ApptStatus::PtNote | ApptStatus::PtNoteCompleted);
+        let (text, yes, no) = match q {
+            Question::ConfirmDelete => (if pt_note { "Delete Patient Note?".to_string() } else { "Delete appointment?".to_string() }, "OK", "Cancel"),
+            Question::KeepNote => (Session::delete_note_question(&self.changes.note, self.edit.appt.apt_status).replace("\r\n", "\n"), "Yes", "No"),
+            Question::RecallDelete => ("Recall appointments cannot be sent to the Unscheduled List.\nDelete appointment instead?".to_string(), "Yes", "No"),
+        };
+        let mut answer = None;
+        egui::Modal::new(egui::Id::unique("ae_question")).show(ctx, |ui| {
+            ui.set_width(380.0);
+            ui.label(&text);
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button(yes).clicked() {
+                    answer = Some(true);
+                }
+                if ui.button(no).clicked() {
+                    answer = Some(false);
+                }
+            });
+        });
+        let Some(answer) = answer else { return (None, Ok(())) };
+        self.question = None;
+        let done = |r: Result<Option<Closed>, String>| match r {
+            Ok(c) => (c, Ok(())),
+            Err(e) => (None, Err(e)),
+        };
+        match (q, answer) {
+            (Question::ConfirmDelete, true) => {
+                if self.changes.note.is_empty() {
+                    done(self.delete(session, false))
+                } else {
+                    self.question = Some(Question::KeepNote);
+                    (None, Ok(()))
+                }
+            }
+            (Question::ConfirmDelete, false) | (Question::RecallDelete, false) => (None, Ok(())),
+            (Question::KeepNote, keep) => done(self.delete(session, keep)),
+            // The delete without "Delete appointment?", as 24.3's isSkipDeletePrompt.
+            (Question::RecallDelete, true) => match self.ask_delete(session, false) {
+                Ok(()) if self.question.is_none() => done(self.delete(session, false)),
+                Ok(()) => (None, Ok(())),
+                Err(e) => (None, Err(e)),
+            },
+        }
+    }
+
+    /// A new appointment at an operatory and time, not saved until Save.
+    pub fn open_new(session: &mut Session, pat_num: i64, op_num: i64, at: chrono::NaiveDateTime) -> cd_core::Result<ApptEditForm> {
+        session.db.ensure_connected()?;
+        let edit = session.appt_edit_new(pat_num, op_num, at)?;
+        let changes = edit.changes();
+        Ok(ApptEditForm::with(edit, changes))
+    }
+
+    /// An unscheduled appointment, to be put at an operatory and time when saved. As in 24.3, its confirmation starts over.
+    pub fn open_unscheduled(session: &mut Session, apt_num: i64, op_num: i64, at: chrono::NaiveDateTime) -> cd_core::Result<ApptEditForm> {
+        let mut form = ApptEditForm::open(session, apt_num)?;
+        if form.edit.can_confirm {
+            if let Some(first) = form.edit.confirmed.first() {
+                form.changes.confirmed = first.def_num;
+            }
+        }
+        form.schedule_into = Some((op_num, at));
+        Ok(form)
+    }
+
+    /// Shows the window. Returns how it was closed, if it was.
+    pub fn show(&mut self, ctx: &egui::Context, session: &mut Session) -> (Option<Closed>, Result<(), String>) {
+        let mut closed = None;
+        let mut result = Ok(());
+        let screen = ctx.content_rect();
+        let modal = egui::Modal::new(egui::Id::unique("appt_edit")).show(ctx, |ui| {
+            ui.set_max_size(screen.size() - vec2(40.0, 40.0));
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(&self.edit.title).strong().size(15.0));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Close").on_hover_text("Close without saving").clicked() {
+                        match self.cancel(session) {
+                            Ok(c) => closed = c,
+                            Err(e) => result = Err(e),
+                        }
+                    }
+                });
+            });
+            ui.separator();
+            egui::ScrollArea::both().auto_shrink([true, true]).show(ui, |ui| {
+                let (canvas, _) = ui.allocate_exact_size(vec2(WIDTH, HEIGHT), Sense::hover());
+                let o = canvas.min;
+                let at = |x: f32, y: f32, w: f32, h: f32| Rect::from_min_size(o + vec2(x, y), vec2(w, h));
+                self.time_bar(ui, at(1.0, 0.0, 45.0, 693.0));
+                place(ui, at(48.0, 2.0, 252.0, 289.0), |ui| {
+                    widgets::grid(ui, "ae_patient", &self.edit.patient_grid, None);
+                });
+                place(ui, at(48.0, 293.0, 252.0, 403.0), |ui| {
+                    widgets::grid(ui, "ae_fields", &self.edit.fields_grid, None);
+                });
+                self.fields_panel(ui, o + vec2(302.0, 2.0));
+                // Quick add list.
+                place(ui, at(540.0, 6.0, 145.0, 39.0), |ui| {
+                    ui.add(egui::Label::new(RichText::new("Single click on items in the list below to add them to this appointment.").small()).wrap());
+                });
+                place(ui, at(539.0, 48.0, 150.0, 355.0), |ui| {
+                    egui::Frame::new().stroke(Stroke::new(1.0, widgets::BORDER)).fill(Color32::WHITE).inner_margin(2).show(ui, |ui| {
+                        ui.set_min_size(vec2(144.0, 349.0));
+                        egui::ScrollArea::vertical().id_salt("ae_quick").show(ui, |ui| {
+                            for d in &self.edit.quick_add {
+                                ui.add_enabled(false, egui::Label::new(&d.item_name)).on_disabled_hover_text(NOT_BUILT);
+                            }
+                        });
+                    });
+                });
+                // Procedures.
+                let can_edit = self.edit.can_edit;
+                for (x, label) in [(691.0, "Delete"), (767.0, "Add")] {
+                    ui.put(at(x, 2.0, 75.0, 24.0), Button::new(label)).on_hover_text(NOT_BUILT);
+                }
+                if ui.put(at(843.0, 2.0, 75.0, 24.0), Button::new("Attach All")).clicked() && can_edit {
+                    let free: Vec<i64> = self.edit.procs.iter().filter(|p| p.apt_num == 0 || p.apt_num == self.edit.appt.apt_num).map(|p| p.proc_num).collect();
+                    for n in free {
+                        if !self.changes.attached.contains(&n) {
+                            self.changes.attached.push(n);
+                        }
+                    }
+                }
+                place(ui, at(691.0, 28.0, 538.0, 375.0), |ui| {
+                    let mut grid = self.edit.proc_grid.clone();
+                    for row in &mut grid.rows {
+                        if self.changes.attached.contains(&row.key) {
+                            row.back_color = Some(0xC8D7F5);
+                            row.bold = true;
+                        }
+                    }
+                    let r = widgets::grid(ui, "ae_procs", &grid, None);
+                    // As in the original, a click selects or unselects a procedure: selected ones are attached on Save.
+                    if let Some(i) = r.clicked.or(r.double_clicked).filter(|_| can_edit) {
+                        let num = grid.rows[i].key;
+                        match self.changes.attached.iter().position(|n| *n == num) {
+                            Some(k) => {
+                                self.changes.attached.remove(k);
+                            }
+                            None => self.changes.attached.push(num),
+                        }
+                    }
+                });
+                // Commlogs.
+                let mut auto = self.show_auto_comm;
+                if ui.put(at(692.0, 406.0, 200.0, 17.0), egui::Checkbox::new(&mut auto, "Show Automated Commlogs")).changed() {
+                    self.show_auto_comm = auto;
+                    match session.appt_comm_grid(&self.edit.appt, auto) {
+                        Ok(g) => self.edit.comm_grid = g,
+                        Err(e) => result = Err(e.to_string()),
+                    }
+                }
+                place(ui, at(691.0, 425.0, 443.0, 271.0), |ui| {
+                    widgets::grid(ui, "ae_comm", &self.edit.comm_grid, None);
+                });
+                // Buttons down the right.
+                if ui.put(at(1137.0, 426.0, 92.0, 24.0), Button::new("Comm")).clicked() {
+                    self.wants_commlog = true;
+                }
+                ui.put(at(1137.0, 452.0, 92.0, 24.0), Button::new("Text")).on_hover_text(NOT_BUILT);
+                if ui.put(at(1137.0, 530.0, 92.0, 24.0), Button::new("Audit Trail")).clicked() {
+                    let num = self.edit.appt.apt_num;
+                    match session.db.select::<SecurityLog>("WHERE FKey = ? ORDER BY LogDateTime, SecurityLogNum", (num,)) {
+                        Ok(rows) => self.audit = Some(rows.into_iter().filter(|l| is_appt_perm(l.perm_type)).collect()),
+                        Err(e) => result = Err(e.to_string()),
+                    }
+                }
+                ui.put(at(1137.0, 556.0, 92.0, 24.0), Button::new("To Task List")).on_hover_text(NOT_BUILT);
+                ui.put(at(1137.0, 582.0, 92.0, 24.0), Button::new("Pinboard")).on_hover_text(NOT_BUILT);
+                let delete = ui.scope_builder(UiBuilder::new().max_rect(at(1137.0, 608.0, 92.0, 24.0)), |ui| {
+                    ui.add_enabled(self.edit.can_delete, Button::new("Delete").min_size(vec2(92.0, 24.0)))
+                });
+                if delete.inner.clicked() {
+                    if let Err(e) = self.ask_delete(session, true) {
+                        result = Err(e);
+                    }
+                }
+                let save = ui.put(at(1138.0, 662.0, 91.0, 24.0), egui::Button::new(RichText::new("Save").strong()).fill(widgets::ACCENT.gamma_multiply(0.25)));
+                if save.clicked() {
+                    match self.save(session) {
+                        Ok(c) => closed = c,
+                        Err(e) => result = Err(e),
+                    }
+                }
+                // Note.
+                ui.put(at(301.0, 568.0, 197.0, 16.0), egui::Label::new(&self.edit.note_label));
+                ui.put(at(302.0, 587.0, 387.0, 109.0), TextEdit::multiline(&mut self.changes.note).desired_rows(5));
+            });
+        });
+        // As in the original, the window closes only by its own buttons, never by a click beside it.
+        let _ = modal;
+        self.show_audit(ctx);
+        if closed.is_none() {
+            let (c, r) = self.show_question(ctx, session);
+            closed = c;
+            if r.is_err() {
+                result = r;
+            }
+        }
+        (closed, result)
+    }
+
+    /// The panel of fields (panel1), at its original positions.
+    fn fields_panel(&mut self, ui: &mut Ui, o: egui::Pos2) {
+        let at = |x: f32, y: f32, w: f32, h: f32| Rect::from_min_size(o + vec2(x, y), vec2(w, h));
+        let label = |ui: &mut Ui, x: f32, y: f32, w: f32, text: &str| {
+            ui.put(at(x, y, w, 16.0), egui::Label::new(RichText::new(text).small()).halign(egui::Align::Max));
+        };
+        let e = &self.edit;
+        let c = &mut self.changes;
+        let enabled = e.can_edit;
+        if !e.statuses.is_empty() {
+            label(ui, 17.0, 6.0, 86.0, "Status");
+            place(ui, at(105.0, 4.0, 126.0, 21.0), |ui| {
+                ui.add_enabled_ui(enabled && e.status_enabled, |ui| {
+                    let current = e.statuses.iter().find(|s| s.0 == c.status).map_or(c.status.name(), |s| s.1);
+                    ComboBox::from_id_salt("ae_status").width(120.0).selected_text(current).show_ui(ui, |ui| {
+                        for (s, name) in &e.statuses {
+                            ui.selectable_value(&mut c.status, *s, *name);
+                        }
+                    });
+                });
+            });
+        }
+        place(ui, at(-3.0, 27.0, 121.0, 16.0), |ui| {
+            ui.add_enabled(enabled, egui::Checkbox::new(&mut c.asap, "ASAP"));
+        });
+        label(ui, -3.0, 46.0, 106.0, "Unscheduled Status");
+        def_combo(ui, at(105.0, 44.0, 126.0, 21.0), "ae_unsched", &e.unsched, &mut c.unsched_status, true, enabled);
+        label(ui, -3.0, 67.0, 106.0, "Confirmed");
+        def_combo(ui, at(105.0, 65.0, 126.0, 21.0), "ae_confirmed", &e.confirmed, &mut c.confirmed, false, enabled && e.can_confirm);
+        place(ui, at(-3.0, 88.0, 121.0, 16.0), |ui| {
+            ui.add_enabled(enabled, egui::Checkbox::new(&mut c.is_new_patient, "New Patient"));
+        });
+        label(ui, -3.0, 128.0, 106.0, "Provider");
+        prov_combo(ui, at(105.0, 126.0, 106.0, 21.0), "ae_prov", e, &mut c.prov_num, false, enabled);
+        small_button(ui, at(213.0, 127.0, 18.0, 20.0), "...").on_hover_text(NOT_BUILT);
+        label(ui, -3.0, 149.0, 106.0, "Hygienist");
+        prov_combo(ui, at(105.0, 147.0, 106.0, 21.0), "ae_hyg", e, &mut c.prov_hyg, true, enabled);
+        small_button(ui, at(213.0, 148.0, 18.0, 20.0), "...").on_hover_text(NOT_BUILT);
+        place(ui, at(-3.0, 170.0, 121.0, 16.0), |ui| {
+            ui.add_enabled(enabled, egui::Checkbox::new(&mut c.is_hygiene, "Is Hygiene"));
+        });
+        ui.put(at(119.0, 170.0, 113.0, 16.0), egui::Label::new(RichText::new("(use hyg color)").small()));
+        label(ui, -3.0, 189.0, 106.0, "Assistant");
+        place(ui, at(105.0, 187.0, 126.0, 21.0), |ui| {
+            ui.add_enabled_ui(enabled, |ui| {
+                let current = e.employees.iter().find(|x| x.employee_num == c.assistant).map_or("none".to_string(), |x| x.f_name.clone());
+                ComboBox::from_id_salt("ae_assistant").width(120.0).selected_text(current).show_ui(ui, |ui| {
+                    ui.selectable_value(&mut c.assistant, 0, "none");
+                    for x in &e.employees {
+                        ui.selectable_value(&mut c.assistant, x.employee_num, &x.f_name);
+                    }
+                });
+            });
+        });
+        place(ui, at(-3.0, 210.0, 121.0, 16.0), |ui| {
+            ui.add_enabled(enabled, egui::Checkbox::new(&mut c.time_locked, "Time Locked"));
+        });
+        label(ui, -3.0, 229.0, 106.0, "Color");
+        let swatch = at(105.0, 227.0, 21.0, 19.0);
+        let color = cd_core::schedule::rgb(e.appt.color_override).filter(|_| e.appt.color_override != 0);
+        ui.painter().rect(swatch, 2.0, color.map_or(Color32::from_gray(240), rgb), Stroke::new(1.0, Color32::GRAY), StrokeKind::Inside);
+        small_button(ui, at(128.0, 226.0, 39.0, 20.0), "none").on_hover_text(NOT_BUILT);
+        label(ui, -3.0, 250.0, 106.0, "Appointment Type");
+        place(ui, at(105.0, 248.0, 126.0, 21.0), |ui| {
+            ui.add_enabled_ui(enabled, |ui| {
+                let current = e.appt_types.iter().find(|t| t.appointment_type_num == c.appt_type).map_or("none".to_string(), |t| t.appointment_type_name.clone());
+                ComboBox::from_id_salt("ae_type").width(120.0).selected_text(current).show_ui(ui, |ui| {
+                    ui.selectable_value(&mut c.appt_type, 0, "none");
+                    for t in &e.appt_types {
+                        ui.selectable_value(&mut c.appt_type, t.appointment_type_num, &t.appointment_type_name);
+                    }
+                });
+            });
+        });
+        for (y, text, field) in [
+            (271.0, "Time Ask To Arrive", &mut c.time_asked_to_arrive),
+            (291.0, "Time Arrived", &mut c.time_arrived),
+            (311.0, "Time Seated", &mut c.time_seated),
+            (331.0, "Time Dismissed", &mut c.time_dismissed),
+        ] {
+            label(ui, -3.0, y + 2.0, 106.0, text);
+            ui.put(at(105.0, y, 126.0, 20.0), TextEdit::singleline(field).interactive(enabled));
+        }
+        small_button(ui, at(6.0, 354.0, 46.0, 20.0), "Lab").on_hover_text(NOT_BUILT);
+        ui.put(at(54.0, 354.0, 177.0, 34.0), TextEdit::multiline(&mut e.lab.clone()).interactive(false));
+        label(ui, -3.0, 392.0, 55.0, "InsPlan 1");
+        ui.put(at(54.0, 390.0, 158.0, 20.0), TextEdit::singleline(&mut e.ins_plan1.clone()).interactive(false));
+        small_button(ui, at(213.0, 390.0, 18.0, 20.0), "...").on_hover_text(NOT_BUILT);
+        label(ui, -3.0, 413.0, 55.0, "InsPlan 2");
+        ui.put(at(54.0, 411.0, 158.0, 20.0), TextEdit::singleline(&mut e.ins_plan2.clone()).interactive(false));
+        small_button(ui, at(213.0, 411.0, 18.0, 20.0), "...").on_hover_text(NOT_BUILT);
+        if !e.hide_dental_schools {
+            small_button(ui, at(6.0, 432.0, 46.0, 20.0), "Req").on_hover_text(NOT_BUILT);
+        }
+        if e.show_ehr {
+            small_button(ui, at(6.0, 484.0, 46.0, 20.0), "Obs").on_hover_text(NOT_BUILT);
+        }
+    }
+
+    /// The appointment's length and provider time (ContrApptProvSlider): column 1 the provider, column 2 the secondary
+    /// provider. A click on a row switches it between provider time (X) and assistant time (/); dragging the bottom edge
+    /// changes the length.
+    fn time_bar(&mut self, ui: &mut Ui, area: Rect) {
+        let p = ui.painter_at(area);
+        p.text(area.min + vec2(6.0, 3.0), Align2::LEFT_TOP, "1", FontId::proportional(10.0), Color32::DARK_GRAY);
+        p.text(area.min + vec2(18.0, 3.0), Align2::LEFT_TOP, "2", FontId::proportional(10.0), Color32::DARK_GRAY);
+        let step = (self.edit.increment / 5).max(1) as usize;
+        let row = 14.0;
+        let top = area.top() + 16.0;
+        let rows = self.changes.pattern.len().div_ceil(step);
+        let prov = self.edit.providers.iter().find(|x| x.prov_num == if self.changes.is_hygiene && self.changes.prov_hyg != 0 { self.changes.prov_hyg } else { self.changes.prov_num });
+        let color = prov.and_then(|x| cd_core::schedule::rgb(x.prov_color)).map_or(Color32::WHITE, rgb);
+        let chars: Vec<char> = self.changes.pattern.chars().collect();
+        for r in 0..rows {
+            let cell = Rect::from_min_size(pos2(area.left() + 4.0, top + r as f32 * row), vec2(12.0, row));
+            let x = chars.get(r * step) == Some(&'X');
+            p.rect(cell, 0.0, if x { color } else { Color32::WHITE }, Stroke::new(1.0, Color32::GRAY), StrokeKind::Inside);
+            let second = Rect::from_min_size(pos2(area.left() + 17.0, top + r as f32 * row), vec2(12.0, row));
+            let sec: Vec<char> = self.edit.appt.pattern_secondary.chars().collect();
+            let x2 = sec.get(r * step) == Some(&'X');
+            p.rect(second, 0.0, if x2 { color } else { Color32::WHITE }, Stroke::new(1.0, Color32::from_gray(200)), StrokeKind::Inside);
+            let response = ui.interact(cell, ui.scope_id().with(("ae_slot", r)), Sense::click());
+            if response.clicked() && self.edit.can_edit {
+                let mut v: Vec<char> = self.changes.pattern.chars().collect();
+                let c = if x { '/' } else { 'X' };
+                for k in r * step..((r + 1) * step).min(v.len()) {
+                    v[k] = c;
+                }
+                self.changes.pattern = v.into_iter().collect();
+            }
+        }
+        // The handle under the last row.
+        let handle = Rect::from_min_size(pos2(area.left() + 2.0, top + rows as f32 * row), vec2(28.0, 8.0));
+        p.rect_filled(handle, 2.0, Color32::from_gray(150));
+        let drag = ui.interact(handle.expand(3.0), ui.scope_id().with("ae_len"), Sense::drag());
+        if drag.dragged() && self.edit.can_edit {
+            if let Some(pos) = drag.interact_pointer_pos() {
+                let wanted = (((pos.y - top) / row).round().max(1.0) as usize).min(((area.bottom() - top) / row) as usize);
+                let mut v: Vec<char> = self.changes.pattern.chars().collect();
+                let len = wanted * step;
+                while v.len() < len {
+                    v.push('/');
+                }
+                v.truncate(len);
+                self.changes.pattern = v.into_iter().collect();
+            }
+        }
+        let minutes = self.changes.pattern.len() * 5;
+        p.text(handle.left_bottom() + vec2(0.0, 4.0), Align2::LEFT_TOP, format!("{}:{:02}", minutes / 60, minutes % 60), FontId::proportional(10.0), Color32::DARK_GRAY);
+    }
+
+    fn show_audit(&mut self, ctx: &egui::Context) {
+        let Some(rows) = &self.audit else { return };
+        let mut grid = Grid::new("Audit Trail", &[("Date Time", 140.0), ("User", 90.0), ("Permission", 160.0), ("Log Text", 400.0)]);
+        for l in rows {
+            grid.add(cd_core::grid::cells([l.log_date_time.format("%-m/%-d/%Y %-I:%M %p").to_string(), l.user_num.to_string(), l.perm_type.name().to_string(), l.log_text.clone()]));
+        }
+        let modal = egui::Modal::new(egui::Id::unique("appt_audit")).show(ctx, |ui| {
+            ui.set_width(820.0);
+            ui.allocate_ui(vec2(820.0, 360.0), |ui| {
+                widgets::grid(ui, "ae_audit", &grid, None);
+            });
+            ui.button("Close").clicked()
+        });
+        if modal.inner || modal.should_close() {
+            self.audit = None;
+        }
+    }
+}
+
+fn is_appt_perm(p: EnumPermType) -> bool {
+    matches!(p.name(), "AppointmentCreate" | "AppointmentEdit" | "AppointmentMove" | "AppointmentCompleteEdit" | "AppointmentCompleteDelete" | "AppointmentDelete" | "ApptConfirmStatusEdit")
+}
+
+/// A button sized as the original's, with the little padding its small size allows.
+fn small_button(ui: &mut Ui, rect: Rect, text: &str) -> egui::Response {
+    let mut response = None;
+    place(ui, rect, |ui| {
+        ui.spacing_mut().button_padding = vec2(1.0, 0.0);
+        response = Some(ui.add_sized(rect.size(), Button::new(RichText::new(text).size(11.0))));
+    });
+    response.unwrap()
+}
+
+/// Puts any content in a rectangle of the window.
+fn place(ui: &mut Ui, rect: Rect, add: impl FnOnce(&mut Ui)) {
+    ui.scope_builder(UiBuilder::new().max_rect(rect), |ui| {
+        ui.set_clip_rect(rect.expand(2.0));
+        add(ui);
+    });
+}
+
+fn def_combo(ui: &mut Ui, rect: Rect, id: &str, defs: &[cd_model::Def], value: &mut i64, with_none: bool, enabled: bool) {
+    place(ui, rect, |ui| {
+        ui.add_enabled_ui(enabled, |ui| {
+            let current = defs.iter().find(|d| d.def_num == *value).map_or(if with_none { "none".to_string() } else { String::new() }, |d| d.item_name.clone());
+            ComboBox::from_id_salt(id).width(rect.width() - 6.0).selected_text(current).show_ui(ui, |ui| {
+                if with_none {
+                    ui.selectable_value(value, 0, "none");
+                }
+                for d in defs {
+                    ui.selectable_value(value, d.def_num, &d.item_name);
+                }
+            });
+        });
+    });
+}
+
+fn prov_combo(ui: &mut Ui, rect: Rect, id: &str, e: &ApptEdit, value: &mut i64, with_none: bool, enabled: bool) {
+    place(ui, rect, |ui| {
+        ui.add_enabled_ui(enabled, |ui| {
+            let current = e.providers.iter().find(|p| p.prov_num == *value).map_or(if with_none { "none".to_string() } else { String::new() }, |p| p.abbr.clone());
+            ComboBox::from_id_salt(id).width(rect.width() - 6.0).selected_text(current).show_ui(ui, |ui| {
+                if with_none {
+                    ui.selectable_value(value, 0, "none");
+                }
+                for p in &e.providers {
+                    ui.selectable_value(value, p.prov_num, &p.abbr);
+                }
+            });
+        });
+    });
+}
+
+#[allow(dead_code)]
+const _: ApptStatus = ApptStatus::Scheduled;

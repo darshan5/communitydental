@@ -1,0 +1,668 @@
+//! The main window: menu, patient toolbar, module bar, and the module shown (the main window of 24.3).
+use super::appts::Schedule;
+use super::chart::Chart;
+use super::widgets::{self, ACCENT, BORDER};
+use super::{entered, Outcome, FINISH_FIRST};
+use cd_core::chart::MAX_FOUND;
+use cd_core::family::FamilyModule;
+use cd_core::format::{age_string, patient_lf, short_date};
+use cd_core::grid::{cells, Grid};
+use cd_core::Session;
+use cd_db::Settings;
+use cd_model::table::MIN_DATE;
+use cd_model::{CommItemMode, CommSentOrReceived, Def, EnumPermType, Patient};
+use chrono::{Datelike, Local};
+use eframe::egui::{self, Align, Button, Color32, ComboBox, Id, Layout, RichText, TextEdit};
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Module {
+    Appointments,
+    Family,
+    Account,
+    TreatPlan,
+    Chart,
+    Images,
+    Manage,
+}
+
+impl Module {
+    pub const ALL: [Module; 7] = [Module::Appointments, Module::Family, Module::Account, Module::TreatPlan, Module::Chart, Module::Images, Module::Manage];
+    pub fn label(self) -> &'static str {
+        match self {
+            Module::Appointments => "Appts",
+            Module::Family => "Family",
+            Module::Account => "Account",
+            Module::TreatPlan => "Tx Plan",
+            Module::Chart => "Chart",
+            Module::Images => "Images",
+            Module::Manage => "Manage",
+        }
+    }
+    fn permission(self) -> EnumPermType {
+        match self {
+            Module::Appointments => EnumPermType::AppointmentsModule,
+            Module::Family => EnumPermType::FamilyModule,
+            Module::Account => EnumPermType::AccountModule,
+            Module::TreatPlan => EnumPermType::TPModule,
+            Module::Chart => EnumPermType::ChartModule,
+            Module::Images => EnumPermType::ImagingModule,
+            Module::Manage => EnumPermType::ManageModule,
+        }
+    }
+}
+
+pub(super) struct Main {
+    pub session: Session,
+    pub settings: Settings,
+    /// The patient every module shows, as the original's current patient.
+    pub patient: Option<Patient>,
+    pub module: Module,
+    pub find: Option<Find>,
+    pub schedule: Schedule,
+    pub chart: Option<Box<Chart>>,
+    pub family: Option<FamilyModule>,
+    pub commlog: Option<CommlogForm>,
+    pub appt_edit: Option<Box<super::appt_edit::ApptEditForm>>,
+    pub others: Option<Box<super::appts_other::OthersForm>>,
+    /// A slot double-clicked on the book, waiting for the patient to be chosen.
+    pub pending_slot: Option<(i64, chrono::NaiveDateTime)>,
+    pub ask: Option<Ask>,
+    /// A message to read and close, as the original's message boxes.
+    pub info: Option<String>,
+    pub about: bool,
+    pub log_off_after: Option<Duration>,
+    pub last_input: Instant,
+    title: String,
+    allowed: Vec<Module>,
+}
+
+#[derive(Default)]
+pub(super) struct Find {
+    pub text: String,
+    pub found: Vec<Patient>,
+    pub selected: Option<usize>,
+    pub is_new: bool,
+}
+
+/// A yes or no question, and what each answer does.
+pub(super) struct Ask {
+    pub text: String,
+    pub yes: AskAction,
+    pub no: AskAction,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum AskAction {
+    /// Schedule this unscheduled appointment at the slot.
+    UseUnscheduled(i64, i64, chrono::NaiveDateTime),
+    /// Make a new appointment for the patient at the slot.
+    MakeNew(i64, i64, chrono::NaiveDateTime),
+    Nothing,
+}
+
+pub(super) struct CommlogForm {
+    pub types: Vec<Def>,
+    pub comm_type: i64,
+    pub mode: CommItemMode,
+    pub sent: CommSentOrReceived,
+    pub note: String,
+}
+
+impl Main {
+    pub fn new(mut session: Session, settings: Settings, kept: Option<Box<Chart>>) -> Main {
+        let minutes = session.db.pref("SecurityLogOffAfterMinutes").ok().flatten().and_then(|x| x.parse().ok()).unwrap_or(0u64);
+        let allowed = Module::ALL.into_iter().filter(|m| session.has_permission(m.permission()).unwrap_or(false)).collect();
+        Main {
+            patient: kept.as_ref().map(|c| c.patient.clone()),
+            module: if kept.is_some() { Module::Chart } else { Module::Appointments },
+            chart: kept,
+            session,
+            settings,
+            find: None,
+            schedule: Schedule::new(),
+            family: None,
+            commlog: None,
+            appt_edit: None,
+            others: None,
+            pending_slot: None,
+            ask: None,
+            info: None,
+            about: false,
+            log_off_after: (minutes > 0).then(|| Duration::from_secs(minutes * 60)),
+            last_input: Instant::now(),
+            title: String::new(),
+            allowed,
+        }
+    }
+
+    pub fn busy(&self) -> bool {
+        self.chart.as_ref().is_some_and(|c| c.is_busy())
+    }
+
+    /// Makes `patient` the current patient. Refused while a note for another patient is unsaved.
+    pub fn select_patient(&mut self, patient: Patient) -> Outcome<()> {
+        if self.chart.as_ref().is_some_and(|c| c.is_busy() && c.patient.pat_num != patient.pat_num) {
+            return Err(FINISH_FIRST.into());
+        }
+        if self.chart.as_ref().is_some_and(|c| c.patient.pat_num != patient.pat_num) {
+            self.chart = None;
+        }
+        self.family = None;
+        self.patient = Some(patient);
+        Ok(())
+    }
+
+    pub fn select_patient_num(&mut self, pat_num: i64) -> Outcome<()> {
+        if self.patient.as_ref().is_some_and(|p| p.pat_num == pat_num) {
+            return Ok(());
+        }
+        self.session.db.ensure_connected().map_err(|e| e.to_string())?;
+        match self.session.db.select_one::<Patient>(pat_num).map_err(|e| e.to_string())? {
+            Some(p) => self.select_patient(p),
+            None => Err("The patient no longer exists.".into()),
+        }
+    }
+
+    pub fn switch_module(&mut self, module: Module) -> Outcome<()> {
+        if !self.allowed.contains(&module) {
+            return Err(format!("Not authorized.\nA user with the SecurityAdmin permission must grant you access for:\n{}", module.permission().name()));
+        }
+        self.module = module;
+        Ok(())
+    }
+
+    /// True to log off.
+    pub fn show(&mut self, ui: &mut egui::Ui, folder: &Path) -> Outcome<bool> {
+        let mut result = Ok(());
+        let log_off = self.show_menu(ui);
+        if let Err(e) = self.show_toolbar(ui) {
+            result = Err(e);
+        }
+        self.show_module_bar(ui, &mut result);
+        let shown = egui::CentralPanel::default().show(ui, |ui| self.show_module(ui, folder)).inner;
+        result = result.and(shown);
+        result = result.and(self.show_find(ui.ctx()));
+        result = result.and(self.show_others(ui.ctx()));
+        result = result.and(self.show_appt_edit(ui.ctx()));
+        result = result.and(self.show_commlog(ui.ctx()));
+        result = result.and(self.show_ask(ui.ctx()));
+        self.show_info(ui.ctx());
+        self.show_about(ui.ctx());
+        let title = match &self.patient {
+            Some(p) => format!("Community Dental - {} - {}", patient_lf(p), p.pat_num),
+            None => "Community Dental".into(),
+        };
+        if title != self.title {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+            self.title = title;
+        }
+        result.map(|_| log_off)
+    }
+
+    fn show_menu(&mut self, ui: &mut egui::Ui) -> bool {
+        let busy = self.busy();
+        let mut log_off = false;
+        egui::Panel::top("menu").show(ui, |ui| {
+            egui::MenuBar::new().ui(ui, |ui| {
+                log_off = ui.add_enabled(!busy, Button::new("Log Off")).on_disabled_hover_text(FINISH_FIRST).clicked();
+                ui.menu_button("File", |ui| {
+                    if ui.add_enabled(!busy, Button::new("Exit")).on_disabled_hover_text(FINISH_FIRST).clicked() {
+                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                });
+                ui.menu_button("Help", |ui| {
+                    if ui.button("About").clicked() {
+                        self.about = true;
+                    }
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.weak(format!("{} @ {}", self.session.user.user_name, self.settings.database));
+                });
+            });
+        });
+        log_off
+    }
+
+    fn show_toolbar(&mut self, ui: &mut egui::Ui) -> Outcome<()> {
+        let busy = self.busy();
+        egui::Panel::top("toolbar").show(ui, |ui| {
+            ui.add_space(2.0);
+            ui.horizontal(|ui| {
+                if ui.add_enabled(!busy, Button::new("Select Patient")).on_disabled_hover_text(FINISH_FIRST).clicked() {
+                    self.find = Some(Find { is_new: true, ..Default::default() });
+                }
+                let can_commlog = self.patient.is_some();
+                if ui.add_enabled(can_commlog, Button::new("Commlog")).on_hover_text("New Commlog Entry").clicked() {
+                    self.open_commlog();
+                }
+                ui.separator();
+                if let Some(p) = &self.patient {
+                    ui.label(RichText::new(patient_lf(p)).strong().size(16.0));
+                    if p.birthdate.year() > 1880 {
+                        ui.label(format!("{}  ({})", short_date(p.birthdate), age_string(p.birthdate, MIN_DATE, Local::now().date_naive())));
+                    }
+                    ui.weak(format!("#{}", p.pat_num));
+                    if !p.med_urg_note.trim().is_empty() {
+                        ui.colored_label(super::RED, format!("Med: {}", p.med_urg_note.trim()));
+                    }
+                } else {
+                    ui.weak("No patient selected");
+                }
+            });
+            ui.add_space(2.0);
+        });
+        Ok(())
+    }
+
+    fn show_module_bar(&mut self, ui: &mut egui::Ui, result: &mut Outcome<()>) {
+        egui::Panel::left("modules").resizable(false).exact_size(92.0).show(ui, |ui| {
+            ui.add_space(6.0);
+            for module in Module::ALL {
+                let selected = self.module == module;
+                let allowed = self.allowed.contains(&module);
+                let text = RichText::new(module.label()).size(14.0).color(if selected { Color32::WHITE } else { Color32::from_gray(50) });
+                let button = Button::new(text).min_size(egui::vec2(80.0, 44.0)).fill(if selected { ACCENT } else { Color32::TRANSPARENT }).stroke(egui::Stroke::NONE);
+                let response = ui.add_enabled(allowed, button).on_disabled_hover_text("Not authorized for this module.");
+                if response.clicked() {
+                    *result = self.switch_module(module);
+                }
+            }
+        });
+    }
+
+    fn show_module(&mut self, ui: &mut egui::Ui, folder: &Path) -> Outcome<()> {
+        match self.module {
+            Module::Appointments => self.show_schedule(ui),
+            Module::Family => self.show_family(ui),
+            Module::Chart => {
+                let Some(patient) = self.patient.clone() else {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(120.0);
+                        ui.label("Select a patient to see their chart.");
+                    });
+                    return Ok(());
+                };
+                if self.chart.as_ref().is_none_or(|c| c.patient.pat_num != patient.pat_num) {
+                    match Chart::open(&mut self.session, patient) {
+                        Ok(c) => self.chart = Some(Box::new(c)),
+                        Err(e) => {
+                            self.module = Module::Appointments;
+                            return Err(e.to_string());
+                        }
+                    }
+                }
+                let Some(chart) = &mut self.chart else { return Ok(()) };
+                chart.show(ui, &mut self.session, folder)
+            }
+            m => {
+                widgets::not_built(ui, match m {
+                    Module::Account => "Account",
+                    Module::TreatPlan => "Treatment Plan",
+                    Module::Images => "Images",
+                    _ => "Manage",
+                });
+                Ok(())
+            }
+        }
+    }
+
+    /// The Select Patient window.
+    fn show_find(&mut self, ctx: &egui::Context) -> Outcome<()> {
+        let Some(find) = &mut self.find else { return Ok(()) };
+        let mut search = find.is_new;
+        let mut chosen: Option<usize> = None;
+        let mut close = false;
+        let modal = egui::Modal::new(Id::unique("select_patient")).show(ctx, |ui| {
+            ui.set_width(720.0);
+            ui.heading("Select Patient");
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                let label = ui.label("Last name, first name or patient number");
+                let r = ui.add(TextEdit::singleline(&mut find.text).desired_width(300.0)).labelled_by(label.id);
+                if std::mem::take(&mut find.is_new) {
+                    r.request_focus();
+                }
+                search |= r.changed();
+                if entered(ui, &r) && !find.found.is_empty() {
+                    chosen = Some(find.selected.unwrap_or(0));
+                }
+            });
+            ui.weak(match find.found.len() {
+                0 => "No patients found.".into(),
+                MAX_FOUND => format!("The first {MAX_FOUND} are shown. Type more of the name."),
+                n => format!("{n} found"),
+            });
+            let mut grid = Grid::new("", &[("Last Name", 140.0), ("First Name", 120.0), ("Preferred", 90.0), ("Birthdate", 90.0), ("Status", 80.0), ("Hm Phone", 120.0)]);
+            for p in &find.found {
+                grid.add(cells([p.l_name.clone(), p.f_name.clone(), p.preferred.clone(), short_date(p.birthdate), p.pat_status.name().to_string(), p.hm_phone.clone()]));
+            }
+            ui.allocate_ui(egui::vec2(720.0, 360.0), |ui| {
+                let r = widgets::grid(ui, "found", &grid, find.selected);
+                if let Some(i) = r.double_clicked {
+                    chosen = Some(i);
+                } else if let Some(i) = r.clicked {
+                    find.selected = Some(i);
+                }
+            });
+            ui.horizontal(|ui| {
+                if ui.add_enabled(find.selected.is_some(), Button::new("OK")).clicked() {
+                    chosen = find.selected;
+                }
+                close = ui.button("Cancel").clicked();
+            });
+        });
+        if search {
+            self.session.db.ensure_connected().map_err(|e| e.to_string())?;
+            let text = find.text.clone();
+            find.found = self.session.find_patients(&text).map_err(|e| e.to_string())?;
+            find.selected = (!find.found.is_empty()).then_some(0);
+        }
+        if close || modal.should_close() {
+            self.find = None;
+            self.pending_slot = None;
+            return Ok(());
+        }
+        let Some(i) = chosen else { return Ok(()) };
+        let Some(patient) = find.found.get(i).cloned() else { return Ok(()) };
+        self.find = None;
+        let pat_num = patient.pat_num;
+        self.select_patient(patient)?;
+        match self.pending_slot.take() {
+            Some((op, at)) => self.continue_appointment(pat_num, op, at),
+            None => Ok(()),
+        }
+    }
+
+    /// The Commlog window (FrmCommItem), for a new entry.
+    fn show_commlog(&mut self, ctx: &egui::Context) -> Outcome<()> {
+        let (Some(form), Some(patient)) = (&mut self.commlog, &self.patient) else { return Ok(()) };
+        let mut save = false;
+        let mut close = false;
+        let modal = egui::Modal::new(Id::unique("commlog")).show(ctx, |ui| {
+            ui.set_width(560.0);
+            ui.heading("Communication Item");
+            ui.label(format!("{}    {}", patient_lf(patient), Local::now().format("%-m/%-d/%Y %-I:%M %p")));
+            ui.add_space(4.0);
+            egui::Grid::new("commlog_fields").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
+                ui.label("Type");
+                let name = form.types.iter().find(|d| d.def_num == form.comm_type).map_or("", |d| d.item_name.as_str()).to_string();
+                ComboBox::from_id_salt("commlog_type").width(220.0).selected_text(name).show_ui(ui, |ui| {
+                    for d in &form.types {
+                        ui.selectable_value(&mut form.comm_type, d.def_num, &d.item_name);
+                    }
+                });
+                ui.end_row();
+                ui.label("Mode");
+                ComboBox::from_id_salt("commlog_mode").width(220.0).selected_text(form.mode.name()).show_ui(ui, |ui| {
+                    for m in [CommItemMode::None, CommItemMode::Email, CommItemMode::Mail, CommItemMode::Phone, CommItemMode::InPerson, CommItemMode::Text, CommItemMode::EmailAndText, CommItemMode::PhoneAndText, CommItemMode::Fax] {
+                        ui.selectable_value(&mut form.mode, m, m.name());
+                    }
+                });
+                ui.end_row();
+                ui.label("Sent or Received");
+                ui.horizontal(|ui| {
+                    ui.radio_value(&mut form.sent, CommSentOrReceived::Neither, "Neither");
+                    ui.radio_value(&mut form.sent, CommSentOrReceived::Sent, "Sent");
+                    ui.radio_value(&mut form.sent, CommSentOrReceived::Received, "Received");
+                });
+                ui.end_row();
+            });
+            let label = ui.label("Note");
+            ui.add(TextEdit::multiline(&mut form.note).desired_rows(8).desired_width(f32::INFINITY)).labelled_by(label.id);
+            ui.horizontal(|ui| {
+                save = ui.add_enabled(!form.note.trim().is_empty(), Button::new("Save")).clicked();
+                close = ui.button("Cancel").clicked();
+            });
+        });
+        if save {
+            self.session.db.ensure_connected().map_err(|e| e.to_string())?;
+            let pat_num = patient.pat_num;
+            self.session.save_commlog_as(pat_num, form.comm_type, form.mode, form.sent, form.note.trim()).map_err(|e| e.to_string())?;
+            self.commlog = None;
+            if let Some(chart) = self.chart.as_mut().filter(|c| c.patient.pat_num == pat_num) {
+                chart.lines = self.session.progress_notes(pat_num).map_err(|e| e.to_string())?;
+            }
+            // An open Edit Appointment window lists the new commlog.
+            if let Some(form) = &mut self.appt_edit {
+                let appt = form.edit.appt.clone();
+                form.edit.comm_grid = self.session.appt_comm_grid(&appt, true).map_err(|e| e.to_string())?;
+            }
+            return Ok(());
+        }
+        // A note is not thrown away by a click beside the window, only by Cancel.
+        if close || (modal.should_close() && form.note.trim().is_empty()) {
+            self.commlog = None;
+        }
+        Ok(())
+    }
+
+    /// The Edit Appointment window, over the module.
+    fn show_appt_edit(&mut self, ctx: &egui::Context) -> Outcome<()> {
+        let Some(form) = &mut self.appt_edit else { return Ok(()) };
+        let (closed, result) = form.show(ctx, &mut self.session);
+        let wants_commlog = std::mem::take(&mut form.wants_commlog);
+        let placed = form.edit.is_new || form.schedule_into.is_some();
+        let into = form.schedule_into;
+        if wants_commlog && self.patient.is_some() {
+            self.open_commlog();
+        }
+        match closed {
+            Some(super::appt_edit::Closed::Saved(num)) => {
+                self.appt_edit = None;
+                if let Some((op, at)) = into {
+                    self.session.move_appt_to_slot(num, op, at).map_err(|e| e.to_string())?;
+                }
+                if placed {
+                    self.place_appointment(num)?;
+                }
+                if let Some(others) = &mut self.others {
+                    others.refresh(&mut self.session).map_err(|e| e.to_string())?;
+                }
+                self.after_change()?;
+            }
+            Some(super::appt_edit::Closed::Cancelled) => self.appt_edit = None,
+            Some(super::appt_edit::Closed::Deleted) => {
+                self.appt_edit = None;
+                if let Some(others) = &mut self.others {
+                    others.refresh(&mut self.session).map_err(|e| e.to_string())?;
+                }
+                self.after_change()?;
+            }
+            None => {}
+        }
+        result
+    }
+
+    /// A double click on an empty slot (ControlApptPanel.OnDoubleClick and ControlAppt's handler): permission, NS blockouts,
+    /// then Select Patient with the current patient chosen.
+    pub fn start_appointment_at(&mut self, op_num: i64, at: chrono::NaiveDateTime) -> Outcome<()> {
+        self.session.db.ensure_connected().map_err(|e| e.to_string())?;
+        self.session.require(EnumPermType::AppointmentCreate).map_err(|e| e.to_string())?;
+        if self.session.no_schedule_blockout(at, op_num, 5, 0).map_err(|e| e.to_string())? {
+            return Err("Appointment cannot be created on a blockout marked as 'Block appointment scheduling'".into());
+        }
+        self.pending_slot = Some((op_num, at));
+        let mut find = Find { is_new: true, ..Default::default() };
+        if let Some(p) = &self.patient {
+            find.found = vec![p.clone()];
+            find.selected = Some(0);
+        }
+        self.find = Some(find);
+        Ok(())
+    }
+
+    /// The patient is chosen: their other appointments first if they have outstanding ones, else straight to making it.
+    fn continue_appointment(&mut self, pat_num: i64, op_num: i64, at: chrono::NaiveDateTime) -> Outcome<()> {
+        if self.session.has_outstanding_appts(pat_num).map_err(|e| e.to_string())? {
+            let form = super::appts_other::OthersForm::open(&mut self.session, pat_num, Some((op_num, at))).map_err(|e| e.to_string())?;
+            if let Some(w) = &form.data.warning {
+                self.info = Some(w.clone());
+            }
+            self.others = Some(Box::new(form));
+            return Ok(());
+        }
+        self.make_appointment(pat_num, op_num, at)
+    }
+
+    /// FormApptsOther.MakeAppointment: offers an unscheduled appointment, else a new one.
+    fn make_appointment(&mut self, pat_num: i64, op_num: i64, at: chrono::NaiveDateTime) -> Outcome<()> {
+        let unsched = self.session.unsched_appts(pat_num).map_err(|e| e.to_string())?;
+        if !unsched.is_empty() {
+            let yes = if unsched.len() == 1 { AskAction::UseUnscheduled(unsched[0].apt_num, op_num, at) } else { AskAction::Nothing };
+            self.ask = Some(Ask {
+                text: "This patient has an unscheduled appointment, would you like to use an existing unscheduled appointment?".into(),
+                yes,
+                no: AskAction::MakeNew(pat_num, op_num, at),
+            });
+            return Ok(());
+        }
+        self.new_appointment(pat_num, op_num, at)
+    }
+
+    fn new_appointment(&mut self, pat_num: i64, op_num: i64, at: chrono::NaiveDateTime) -> Outcome<()> {
+        let form = super::appt_edit::ApptEditForm::open_new(&mut self.session, pat_num, op_num, at).map_err(|e| e.to_string())?;
+        if let Some(n) = &form.edit.notice {
+            self.info = Some(n.clone());
+        }
+        self.appt_edit = Some(Box::new(form));
+        Ok(())
+    }
+
+    /// ControlAppt's checks after an appointment is placed: a start inside another appointment sends it off the book;
+    /// one that runs into the next is shortened.
+    fn place_appointment(&mut self, apt_num: i64) -> Outcome<()> {
+        let a = self.session.db.select_one::<cd_model::Appointment>(apt_num).map_err(|e| e.to_string())?;
+        let Some(a) = a else { return Ok(()) };
+        self.schedule.selected_apt = apt_num;
+        if !self.session.appt_start_is_free(&a).map_err(|e| e.to_string())? {
+            self.session.send_to_unscheduled(apt_num).map_err(|e| e.to_string())?;
+            self.info = Some("Appointment start time would overlap another appointment.  Moving appointment to the unscheduled list (the pinboard is not built yet).".into());
+            return Ok(());
+        }
+        if self.session.fit_appt(apt_num).map_err(|e| e.to_string())? {
+            self.info = Some("Appointment is too long and would overlap another appointment or blockout.  Automatically shortened to fit.".into());
+        }
+        Ok(())
+    }
+
+    fn show_others(&mut self, ctx: &egui::Context) -> Outcome<()> {
+        if self.appt_edit.is_some() {
+            // The Edit Appointment window it opened is on top; this one waits under it.
+        }
+        let Some(form) = &mut self.others else { return Ok(()) };
+        let (action, result) = form.show(ctx, &mut self.session);
+        match action {
+            Some(super::appts_other::OthersAction::Close) => {
+                self.others = None;
+            }
+            Some(super::appts_other::OthersAction::MakeNew) => {
+                let (pat, slot) = (form.data.patient.pat_num, form.slot);
+                self.others = None;
+                if let Some((op, at)) = slot {
+                    self.session.require(EnumPermType::AppointmentCreate).map_err(|e| e.to_string())?;
+                    return result.and(self.make_appointment(pat, op, at));
+                }
+            }
+            Some(super::appts_other::OthersAction::GoTo(apt_num)) => {
+                self.others = None;
+                if let Some(a) = self.session.db.select_one::<cd_model::Appointment>(apt_num).map_err(|e| e.to_string())? {
+                    if a.apt_date_time.year() < 1880 {
+                        return Err("Unable to go to unscheduled appointment.".into());
+                    }
+                    self.schedule.date = a.apt_date_time.date();
+                    self.schedule.selected_apt = apt_num;
+                    self.module = Module::Appointments;
+                }
+            }
+            Some(super::appts_other::OthersAction::Edit(apt_num)) => {
+                let form = super::appt_edit::ApptEditForm::open(&mut self.session, apt_num).map_err(|e| e.to_string())?;
+                self.appt_edit = Some(Box::new(form));
+            }
+            None => {}
+        }
+        result
+    }
+
+    fn show_ask(&mut self, ctx: &egui::Context) -> Outcome<()> {
+        let Some(ask) = &self.ask else { return Ok(()) };
+        let mut answer = None;
+        egui::Modal::new(Id::unique("ask")).show(ctx, |ui| {
+            ui.set_width(440.0);
+            ui.label(&ask.text);
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button("Yes").clicked() {
+                    answer = Some(ask.yes);
+                }
+                if ui.button("No").clicked() {
+                    answer = Some(ask.no);
+                }
+            });
+        });
+        let Some(action) = answer else { return Ok(()) };
+        self.ask = None;
+        match action {
+            AskAction::UseUnscheduled(apt_num, op, at) => {
+                let form = super::appt_edit::ApptEditForm::open_unscheduled(&mut self.session, apt_num, op, at).map_err(|e| e.to_string())?;
+                self.appt_edit = Some(Box::new(form));
+                Ok(())
+            }
+            AskAction::MakeNew(pat, op, at) => self.new_appointment(pat, op, at),
+            AskAction::Nothing => Err("Choosing among several unscheduled appointments is not built yet in this program.".into()),
+        }
+    }
+
+    fn show_info(&mut self, ctx: &egui::Context) {
+        let Some(text) = &self.info else { return };
+        let mut ok = false;
+        egui::Modal::new(Id::unique("info")).show(ctx, |ui| {
+            ui.set_width(420.0);
+            ui.label(text);
+            ui.add_space(8.0);
+            ok = ui.button("OK").clicked();
+        });
+        if ok {
+            self.info = None;
+        }
+    }
+
+    /// After a save: the book, the family and the chart show it.
+    pub fn after_change(&mut self) -> Outcome<()> {
+        self.schedule.day = None;
+        self.family = None;
+        if let Some(chart) = &mut self.chart {
+            let pat = chart.patient.pat_num;
+            chart.lines = self.session.progress_notes(pat).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    pub fn open_commlog(&mut self) {
+        let types = self.session.comm_types(false).unwrap_or_default();
+        let comm_type = self.session.default_comm_type().unwrap_or(0);
+        self.commlog = Some(CommlogForm { types, comm_type, mode: CommItemMode::None, sent: CommSentOrReceived::Neither, note: String::new() });
+    }
+
+    fn show_about(&mut self, ctx: &egui::Context) {
+        if !self.about {
+            return;
+        }
+        let modal = egui::Modal::new(Id::unique("about")).show(ctx, |ui| {
+            ui.set_width(420.0);
+            ui.heading("Community Dental");
+            ui.label(format!("Version {}", env!("CARGO_PKG_VERSION")));
+            ui.add_space(6.0);
+            ui.label("Free software under the GNU Affero General Public License, version 3 or later. See the NOTICE file for the works it is based on and their authors.");
+            ui.add_space(6.0);
+            ui.button("Close").clicked()
+        });
+        if modal.inner || modal.should_close() {
+            self.about = false;
+        }
+    }
+}
+
+#[allow(dead_code)]
+const _: Color32 = BORDER;

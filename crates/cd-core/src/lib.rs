@@ -1,0 +1,73 @@
+//! The rules of the practice, on top of its tables. Where the code comes from: see NOTICE.
+pub mod appt_edit;
+pub mod appts_other;
+pub mod auth;
+pub mod chart;
+pub mod config;
+pub mod family;
+pub mod format;
+pub mod grid;
+pub mod notes;
+pub mod perm;
+pub mod recordings;
+pub mod schedule;
+pub mod security_log;
+pub mod wave;
+
+use cd_db::{Db, DbError, Settings};
+use cd_model::Userod;
+use std::fmt;
+
+/// A failure with a message that can be shown to the user as it is.
+#[derive(Debug)]
+pub struct Error(pub String);
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for Error {}
+impl From<DbError> for Error {
+    fn from(e: DbError) -> Self {
+        Error(e.to_string())
+    }
+}
+pub type Result<T> = std::result::Result<T, Error>;
+pub(crate) fn fail<T>(message: impl Into<String>) -> Result<T> {
+    Err(Error(message.into()))
+}
+
+/// The database and who is logged on to it.
+pub struct Session {
+    pub db: Db,
+    pub user: Userod,
+    pub groups: Vec<i64>,
+}
+
+const OLDEST: (u32, u32) = (24, 3);
+const NEWEST: (u32, u32) = (26, 2);
+
+/// Connects, and refuses a database this program could harm or misread.
+pub fn open(settings: &Settings) -> Result<Db> {
+    let mut db = Db::connect(settings)?;
+    if !db.has_table("preference") || !db.has_table("userod") {
+        return fail("This is not a dental practice database.");
+    }
+    let version = db.pref("DataBaseVersion")?.unwrap_or_default();
+    let mut parts = version.split('.').map(|x| x.parse::<u32>().unwrap_or(0));
+    let found = (parts.next().unwrap_or(0), parts.next().unwrap_or(0));
+    if found < OLDEST || found > NEWEST {
+        return fail(format!("The database is version {version}. This program works with 24.3 to 26.2."));
+    }
+    if db.pref("CorruptedDatabase")?.as_deref() == Some("1") {
+        return fail("The database is marked as corrupted, because an update failed. It has to be repaired with your main dental program first.");
+    }
+    if let Some(computer) = db.pref("UpdateInProgressOnComputerName")?.filter(|x| !x.is_empty()) {
+        return fail(format!("A database update is in progress on {computer}. Try again when it has finished."));
+    }
+    let ecw = db.select::<cd_model::Program>("WHERE ProgName = 'eClinicalWorks' AND Enabled = 1", ())?;
+    if !ecw.is_empty() {
+        return fail("This office logs on through eClinicalWorks, which this program does not support.");
+    }
+    Ok(db)
+}

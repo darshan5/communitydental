@@ -1,0 +1,1160 @@
+//! The Edit Appointment window's data and saving (FormApptEdit, ApptEdit.GetLoadData and Appointments.ApptSaveHelper in 24.3).
+use crate::format::*;
+use crate::grid::{cells, Grid, GridColumn, GridRow};
+use crate::schedule::rgb;
+use crate::{fail, security_log, Result, Session};
+use cd_model::*;
+use chrono::{Datelike, Local, NaiveDateTime, NaiveTime, Timelike};
+use std::cmp::Ordering;
+use std::collections::HashMap;
+
+pub struct ApptEdit {
+    pub appt: Appointment,
+    /// A new appointment, not in the database until Save.
+    pub is_new: bool,
+    /// Told to the user when the window opens (the time to ask the patient to arrive).
+    pub notice: Option<String>,
+    pub patient: Patient,
+    pub title: String,
+    pub note_label: String,
+    /// What the user may do here (AppointmentEdit or AppointmentCompleteEdit, AppointmentDelete, ApptConfirmStatusEdit).
+    pub can_edit: bool,
+    pub can_delete: bool,
+    pub can_confirm: bool,
+    pub statuses: Vec<(ApptStatus, &'static str)>,
+    pub status_enabled: bool,
+    pub unsched: Vec<Def>,
+    pub confirmed: Vec<Def>,
+    pub providers: Vec<Provider>,
+    pub employees: Vec<Employee>,
+    pub appt_types: Vec<AppointmentType>,
+    pub quick_add: Vec<Def>,
+    pub lab: String,
+    pub ins_plan1: String,
+    pub ins_plan2: String,
+    pub patient_grid: Grid,
+    pub fields_grid: Grid,
+    pub comm_grid: Grid,
+    pub procs: Vec<Procedure>,
+    pub proc_grid: Grid,
+    /// Procedures attached when the window opened.
+    pub attached_start: Vec<i64>,
+    pub increment: i64,
+    pub hide_dental_schools: bool,
+    pub show_ehr: bool,
+}
+
+/// What the window holds when Save is clicked.
+#[derive(Clone, Debug)]
+pub struct ApptChanges {
+    pub status: ApptStatus,
+    pub asap: bool,
+    pub unsched_status: i64,
+    pub confirmed: i64,
+    pub is_new_patient: bool,
+    pub prov_num: i64,
+    pub prov_hyg: i64,
+    pub is_hygiene: bool,
+    pub assistant: i64,
+    pub time_locked: bool,
+    pub appt_type: i64,
+    pub time_asked_to_arrive: String,
+    pub time_arrived: String,
+    pub time_seated: String,
+    pub time_dismissed: String,
+    pub note: String,
+    pub pattern: String,
+    /// The procedures selected (attached) in the grid.
+    pub attached: Vec<i64>,
+}
+
+impl ApptEdit {
+    pub fn changes(&self) -> ApptChanges {
+        let a = &self.appt;
+        let time = |d: NaiveDateTime| if d.time() > NaiveTime::MIN { short_time(d) } else { String::new() };
+        ApptChanges {
+            status: a.apt_status,
+            asap: a.priority == ApptPriority::ASAP,
+            unsched_status: a.unsched_status,
+            confirmed: a.confirmed,
+            is_new_patient: a.is_new_patient,
+            prov_num: a.prov_num,
+            prov_hyg: a.prov_hyg,
+            is_hygiene: a.is_hygiene,
+            assistant: a.assistant,
+            time_locked: a.time_locked,
+            appt_type: a.appointment_type_num,
+            time_asked_to_arrive: time(a.date_time_asked_to_arrive),
+            time_arrived: time(a.date_time_arrived),
+            time_seated: time(a.date_time_seated),
+            time_dismissed: time(a.date_time_dismissed),
+            note: a.note.clone(),
+            pattern: a.pattern.clone(),
+            attached: self.attached_start.clone(),
+        }
+    }
+}
+
+const STAT_ORDER: [ProcStat; 8] = [ProcStat::TPi, ProcStat::Cn, ProcStat::TP, ProcStat::R, ProcStat::EO, ProcStat::C, ProcStat::EC, ProcStat::D];
+
+/// Tooth.ToInt: primary teeth count as the permanent tooth under them; supernumeraries as the tooth they stand for.
+pub fn tooth_int(tooth: &str) -> i64 {
+    if tooth.is_empty() {
+        return -1;
+    }
+    let perm = if tooth.len() == 1 && ('A'..='T').contains(&tooth.chars().next().unwrap()) {
+        let i = tooth.as_bytes()[0] - b'A';
+        (if i < 10 { 4 + i as i64 } else { 10 + i as i64 }).to_string()
+    } else if let Ok(n) = tooth.parse::<i64>() {
+        if (51..=82).contains(&n) { (n - 50).to_string() } else { n.to_string() }
+    } else {
+        String::new()
+    };
+    perm.parse().unwrap_or(-1)
+}
+
+/// ProcedureLogic.CompareProcedures.
+fn compare_procs(x: &Procedure, y: &Procedure, priority_order: &HashMap<i64, i32>, codes: &HashMap<i64, ProcedureCode>) -> Ordering {
+    if x.proc_status != y.proc_status {
+        let idx = |s: ProcStat| STAT_ORDER.iter().position(|o| *o == s).map_or(-1, |i| i as i64);
+        return idx(x.proc_status).cmp(&idx(y.proc_status));
+    }
+    if x.priority != y.priority {
+        if x.priority == 0 {
+            return Ordering::Greater;
+        }
+        if y.priority == 0 {
+            return Ordering::Less;
+        }
+        return priority_order.get(&x.priority).cmp(&priority_order.get(&y.priority));
+    }
+    if x.tooth_range != y.tooth_range {
+        return x.tooth_range.cmp(&y.tooth_range);
+    }
+    if x.tooth_num != y.tooth_num {
+        return tooth_int(&x.tooth_num).cmp(&tooth_int(&y.tooth_num));
+    }
+    if x.code_num != y.code_num {
+        let code = |n: i64| codes.get(&n).map_or(String::new(), |c| c.proc_code.clone());
+        return code(x.code_num).cmp(&code(y.code_num));
+    }
+    x.proc_num.cmp(&y.proc_num)
+}
+
+/// The commlog types the original program makes itself (CommItemTypeAuto).
+const AUTO_TYPES: [&str; 8] = ["APPT", "FIN", "RECALL", "MISC", "TEXT", "ODHQ", "REACT", "FHIR"];
+
+impl Session {
+    pub fn appt_edit(&mut self, apt_num: i64) -> Result<ApptEdit> {
+        let Some(appt) = self.db.select_one::<Appointment>(apt_num)? else {
+            return fail("Appointment no longer exists.");
+        };
+        self.appt_edit_for(appt)
+    }
+
+    /// A new appointment at a time and operatory (AppointmentL.MakeNewAppointment with the book's settings), shown in the
+    /// window but not saved.
+    pub fn appt_edit_new(&mut self, pat_num: i64, op_num: i64, start: NaiveDateTime) -> Result<ApptEdit> {
+        self.require(EnumPermType::AppointmentCreate)?;
+        let Some(p) = self.db.select_one::<Patient>(pat_num)? else { return fail("Invalid patient passed in.  Please call support or try again.") };
+        if !self.db.select::<PatRestriction>("WHERE PatNum = ? AND PatRestrictType = ?", (pat_num, PatRestrict::ApptSchedule.0))?.is_empty() {
+            return fail("Not allowed due to patient restriction\nAppointment Scheduling");
+        }
+        if matches!(p.pat_status, PatientStatus::Archived | PatientStatus::Deceased) {
+            return fail(format!("Appointments cannot be scheduled for {} patients.", p.pat_status.name().to_lowercase()));
+        }
+        let any_complete = !self.db.select::<Procedure>("WHERE PatNum = ? AND ProcStatus = ? LIMIT 1", (pat_num, ProcStat::C.0))?.is_empty();
+        let default_prov: i64 = self.db.pref("PracticeDefaultProv")?.and_then(|v| v.parse().ok()).unwrap_or(0);
+        let mut a = Appointment {
+            pat_num,
+            is_new_patient: p.date_first_visit.year() < 1880 && !any_complete,
+            prov_num: if p.pri_prov == 0 { default_prov } else { p.pri_prov },
+            prov_hyg: p.sec_prov,
+            clinic_num: p.clinic_num,
+            apt_date_time: start,
+            op: op_num,
+            apt_status: ApptStatus::Scheduled,
+            time_locked: self.db.pref("AppointmentTimeIsLocked")?.as_deref() == Some("1"),
+            pattern: "/X/".into(),
+            ..Default::default()
+        };
+        let mut notice = None;
+        if p.ask_to_arrive_early > 0 {
+            a.date_time_asked_to_arrive = start - chrono::TimeDelta::minutes(p.ask_to_arrive_early as i64);
+            notice = Some(format!("Ask patient to arrive {} minutes early at {}.", p.ask_to_arrive_early, short_time(a.date_time_asked_to_arrive)));
+        }
+        self.assign_fields_for_operatory(&mut a)?;
+        // With no procedures attached, a new appointment gets the default length.
+        let minutes: i64 = self.db.pref("AppointmentWithoutProcsDefaultLength")?.and_then(|v| v.parse().ok()).unwrap_or(0);
+        a.pattern = if minutes > 0 { "/".repeat((minutes / 5) as usize) } else { "//////".into() };
+        let mut e = self.appt_edit_for(a)?;
+        e.is_new = true;
+        e.notice = notice;
+        e.can_edit = true;
+        e.attached_start.clear();
+        Ok(e)
+    }
+
+    /// Appointments.AssignFieldsForOperatory: the providers scheduled in the operatory at that time, hygiene from the operatory.
+    pub fn assign_fields_for_operatory(&mut self, a: &mut Appointment) -> Result<()> {
+        let Some(op) = self.db.select_one::<Operatory>(a.op)? else { return Ok(()) };
+        let dent = self.assigned_prov_for_spot(&op, false, a.apt_date_time)?;
+        let hyg = self.assigned_prov_for_spot(&op, true, a.apt_date_time)?;
+        if dent != 0 {
+            a.prov_num = dent;
+        }
+        if hyg != 0 || self.db.pref("ApptSecondaryProviderConsiderOpOnly")?.as_deref() == Some("1") {
+            a.prov_hyg = hyg;
+        }
+        if op.is_hygiene {
+            a.is_hygiene = true;
+        } else if dent == 0 {
+            if hyg != 0 {
+                a.is_hygiene = true;
+            }
+        } else {
+            if hyg == 0 {
+                a.is_hygiene = false;
+            }
+            if op.prov_dentist != 0 {
+                a.is_hygiene = false;
+            }
+        }
+        if op.clinic_num != 0 {
+            a.clinic_num = op.clinic_num;
+        }
+        Ok(())
+    }
+
+    /// Schedules.GetAssignedProvNumForSpot: a provider scheduled in this operatory at that time, else the operatory's own.
+    fn assigned_prov_for_spot(&mut self, op: &Operatory, secondary: bool, at: NaiveDateTime) -> Result<i64> {
+        let date = at.date().format("%Y-%m-%d").to_string();
+        let scheds = self.db.query::<Schedule>(
+            "SELECT schedule.* FROM schedule INNER JOIN scheduleop ON scheduleop.ScheduleNum = schedule.ScheduleNum \
+             WHERE schedule.SchedDate = ? AND schedule.SchedType = ? AND scheduleop.OperatoryNum = ? ORDER BY schedule.StartTime, schedule.ScheduleNum",
+            (date, ScheduleType::Provider.0, op.operatory_num),
+        )?;
+        let time = at.time() - NaiveTime::MIN;
+        for s in scheds {
+            let is_sec = self.db.select_one::<Provider>(s.prov_num)?.is_some_and(|p| p.is_secondary);
+            if is_sec != secondary || s.start_time > time || s.stop_time <= time {
+                continue;
+            }
+            return Ok(s.prov_num);
+        }
+        Ok(if secondary { op.prov_hygienist } else { op.prov_dentist })
+    }
+
+    /// Appointments.CheckTimeForBlockoutOverlap: a blockout marked "NS" (no scheduling) at this time in the operatory.
+    pub fn no_schedule_blockout(&mut self, at: NaiveDateTime, op_num: i64, minutes: i64, appt_type: i64) -> Result<bool> {
+        let date = at.date().format("%Y-%m-%d").to_string();
+        let blockouts = self.db.query::<Schedule>(
+            "SELECT schedule.* FROM schedule INNER JOIN scheduleop ON scheduleop.ScheduleNum = schedule.ScheduleNum \
+             WHERE schedule.SchedDate = ? AND schedule.SchedType = ? AND scheduleop.OperatoryNum = ?",
+            (date, ScheduleType::Blockout.0, op_num),
+        )?;
+        let start = at.time() - NaiveTime::MIN;
+        let end = start + chrono::TimeDelta::minutes(minutes);
+        let allowed: Vec<i64> = match self.db.select_one::<AppointmentType>(appt_type)? {
+            Some(t) if !t.blockout_types.is_empty() => t.blockout_types.split(',').filter_map(|x| x.trim().parse().ok()).collect(),
+            _ => vec![],
+        };
+        for b in blockouts {
+            if !(b.stop_time > start && b.start_time < end) {
+                continue;
+            }
+            let def = self.db.select_one::<Def>(b.blockout_type)?.unwrap_or_default();
+            if def.item_value.contains("NS") || (!allowed.is_empty() && !allowed.contains(&b.blockout_type)) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Appointments.TryAdjustAppointment_HasOverlap.
+    fn appt_overlaps(&mut self, a: &Appointment, end_check: bool, blockout_check: bool) -> Result<bool> {
+        let minutes = a.pattern.chars().count() as i64 * 5;
+        if blockout_check && self.no_schedule_blockout(a.apt_date_time, a.op, minutes, a.appointment_type_num)? {
+            return Ok(true);
+        }
+        if self.db.pref("ApptsAllowOverlap")?.as_deref() == Some("1") {
+            return Ok(false);
+        }
+        let day = a.apt_date_time.date();
+        let others = self.db.select::<Appointment>(
+            "WHERE Op > 0 AND Op = ? AND AptStatus <> ? AND AptDateTime >= ? AND AptDateTime <= ? AND AptNum <> ?",
+            (a.op, ApptStatus::UnschedList.0, day.format("%Y-%m-%d 00:00:00").to_string(), (day + chrono::TimeDelta::days(1)).format("%Y-%m-%d 00:00:00").to_string(), a.apt_num),
+        )?;
+        let (start, end) = (a.apt_date_time, a.apt_date_time + chrono::TimeDelta::minutes(minutes));
+        for o in others {
+            let (os, oe) = (o.apt_date_time, o.apt_date_time + chrono::TimeDelta::minutes(o.pattern.chars().count() as i64 * 5));
+            if start >= os && start < oe {
+                return Ok(true);
+            }
+            if end_check && !(end <= os || start >= oe) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// ControlAppt.HasValidStartTime: no other appointment already running at the start.
+    pub fn appt_start_is_free(&mut self, a: &Appointment) -> Result<bool> {
+        if self.db.pref("ApptsAllowOverlap")?.as_deref() == Some("1") {
+            return Ok(true);
+        }
+        Ok(!self.appt_overlaps(a, false, false)?)
+    }
+
+    /// ControlAppt.TryAdjustAppointmentPattern: shortens the appointment until it fits before the next one and any NS blockout.
+    /// True when the pattern was shortened.
+    pub fn shorten_to_fit(&mut self, a: &mut Appointment) -> Result<bool> {
+        if !self.appt_overlaps(a, true, true)? {
+            return Ok(false);
+        }
+        while a.pattern.chars().count() > 1 {
+            a.pattern.pop();
+            if !self.appt_overlaps(a, true, true)? {
+                break;
+            }
+        }
+        Ok(true)
+    }
+
+    fn appt_edit_for(&mut self, appt: Appointment) -> Result<ApptEdit> {
+        let apt_num = appt.apt_num;
+        let _ = apt_num;
+        let complete = appt.apt_status == ApptStatus::Complete;
+        let can_edit = self.has_permission(if complete { EnumPermType::AppointmentCompleteEdit } else { EnumPermType::AppointmentEdit })?;
+        let can_delete = self.has_permission(if complete { EnumPermType::AppointmentCompleteDelete } else { EnumPermType::AppointmentDelete })?;
+        let can_confirm = self.has_permission(EnumPermType::ApptConfirmStatusEdit)?;
+        let patient = self.db.select_one::<Patient>(appt.pat_num)?.unwrap_or_default();
+        let prefs: HashMap<String, String> = self.db.select::<Pref>("", ())?.into_iter().map(|p| (p.pref_name, p.value_string)).collect();
+        let pref = |n: &str| prefs.get(n).map_or("", |s| s.as_str()).to_string();
+        let day_name = appt.apt_date_time.format("%A");
+        let when = appt.apt_date_time.format("%-m/%-d/%Y %-I:%M:%S %p");
+        let (mut title, note_label, statuses): (String, String, Vec<(ApptStatus, &str)>) = match appt.apt_status {
+            ApptStatus::Planned => (format!("Edit Planned Appointment - {}", patient_fl(&patient)), "Appointment Note".into(), vec![]),
+            ApptStatus::PtNote => (
+                format!("Edit Patient Note - {} on {day_name}, {when}", patient_fl(&patient)),
+                "Patient NOTE:".into(),
+                vec![(ApptStatus::PtNote, "Patient Note"), (ApptStatus::PtNoteCompleted, "Completed Pt. Note")],
+            ),
+            ApptStatus::PtNoteCompleted => (
+                format!("Edit Completed Patient Note - {} on {day_name}, {when}", patient_fl(&patient)),
+                "Completed Patient NOTE:".into(),
+                vec![(ApptStatus::PtNote, "Patient Note"), (ApptStatus::PtNoteCompleted, "Completed Pt. Note")],
+            ),
+            _ => (
+                format!("Edit Appointment - {} on {day_name}, {when}", patient_fl(&patient)),
+                "Appointment Note".into(),
+                vec![(ApptStatus::Scheduled, "Scheduled"), (ApptStatus::Complete, "Complete"), (ApptStatus::UnschedList, "UnschedList"), (ApptStatus::Broken, "Broken")],
+            ),
+        };
+        if appt.op != 0 {
+            if let Some(op) = self.db.select_one::<Operatory>(appt.op)? {
+                title += &format!(" | {}", op.abbrev);
+            }
+        }
+        let short = |s: &mut Session, cat: DefCat| s.db.select::<Def>("WHERE Category = ? AND IsHidden = 0 ORDER BY ItemOrder", (cat.0,));
+        let unsched = short(self, DefCat::RecallUnschedStatus)?;
+        let confirmed = short(self, DefCat::ApptConfirmed)?;
+        let quick_add = short(self, DefCat::ApptProcsQuickAdd)?;
+        let providers = self.db.select::<Provider>("WHERE IsHidden = 0 ORDER BY ItemOrder", ())?;
+        let employees = self.db.select::<Employee>("WHERE IsHidden = 0 ORDER BY FName, LName", ())?;
+        let appt_types = self.db.select::<AppointmentType>("WHERE IsHidden = 0 OR AppointmentTypeNum = ? ORDER BY ItemOrder", (appt.appointment_type_num,))?;
+        // Insurance: as booked for finished visits, the patient's current plans for the others.
+        let plans = self.db.select::<PatPlan>("WHERE PatNum = ? ORDER BY Ordinal", (appt.pat_num,))?;
+        let carrier = |s: &mut Session, plan_num: i64| -> Result<String> {
+            let Some(plan) = s.db.select_one::<InsPlan>(plan_num)? else { return Ok(String::new()) };
+            Ok(s.db.select_one::<Carrier>(plan.carrier_num)?.map(|c| c.carrier_name).unwrap_or_default())
+        };
+        let mut appt = appt;
+        let (ins1, ins2) = if matches!(appt.apt_status, ApptStatus::Complete | ApptStatus::Broken | ApptStatus::PtNote | ApptStatus::PtNoteCompleted) {
+            (carrier(self, appt.ins_plan1)?, carrier(self, appt.ins_plan2)?)
+        } else {
+            let mut nums = vec![];
+            for p in plans.iter().take(2) {
+                nums.push(self.db.select_one::<InsSub>(p.ins_sub_num)?.map_or(0, |s| s.plan_num));
+            }
+            appt.ins_plan1 = nums.first().copied().unwrap_or(0);
+            appt.ins_plan2 = nums.get(1).copied().unwrap_or(0);
+            (carrier(self, appt.ins_plan1)?, carrier(self, appt.ins_plan2)?)
+        };
+        let (procs, proc_grid, attached_start) = self.appt_procs(&appt)?;
+        Ok(ApptEdit {
+            is_new: false,
+            notice: None,
+            patient_grid: self.appt_patient_grid(&appt, &patient, &pref("EasyHidePublicHealth"))?,
+            fields_grid: {
+                let mut g = Grid::new("Appt Fields", &[("", 100.0), ("", 100.0)]);
+                for f in self.db.select::<ApptField>("WHERE AptNum = ? ORDER BY ApptFieldNum", (appt.apt_num,))? {
+                    g.add(cells([f.field_name, f.field_value]));
+                }
+                g
+            },
+            comm_grid: self.appt_comm_grid(&appt, true)?,
+            lab: self.lab_descript(&appt)?,
+            status_enabled: appt.apt_status != ApptStatus::UnschedList,
+            title,
+            note_label,
+            can_edit,
+            can_delete,
+            can_confirm,
+            statuses,
+            unsched,
+            confirmed,
+            providers,
+            employees,
+            appt_types,
+            quick_add,
+            ins_plan1: ins1,
+            ins_plan2: ins2,
+            procs,
+            proc_grid,
+            attached_start,
+            increment: pref("AppointmentTimeIncrement").parse().unwrap_or(10),
+            hide_dental_schools: pref("EasyHideDentalSchools") == "1",
+            show_ehr: pref("ShowFeatureEhr") == "1",
+            patient,
+            appt,
+        })
+    }
+
+    /// Appointments.GetPatTable, without its first row (the name), and the fee of this visit.
+    fn appt_patient_grid(&mut self, appt: &Appointment, p: &Patient, hide_public_health: &str) -> Result<Grid> {
+        let mut g = Grid::new("", &[("", 120.0), ("", 120.0)]);
+        let billing = self.db.select_one::<Def>(p.billing_type)?.map(|d| d.item_name).unwrap_or_default();
+        let guarantor = self.db.select_one::<Patient>(p.guarantor)?.unwrap_or_default();
+        for (field, value) in [
+            ("First Name", p.f_name.clone()),
+            ("Last Name", p.l_name.clone()),
+            ("Middle Initial", p.middle_i.clone()),
+            ("Birthdate", if p.birthdate.year() < 1880 { "1/1/0001".into() } else { short_date(p.birthdate) }),
+            ("Home Phone", p.hm_phone.clone()),
+            ("Work Phone", p.wk_phone.clone()),
+            ("Wireless Phone", p.wireless_phone.clone()),
+            ("Credit Type", p.credit_type.clone()),
+            ("Billing Type", billing),
+            ("Total Balance", format!("{:.2}", p.est_balance)),
+            ("Address and Phone Notes", p.addr_note.clone()),
+            ("Family Balance", format!("{:.2}", guarantor.bal_total - guarantor.ins_est)),
+        ] {
+            g.add(cells([field.to_string(), value]));
+        }
+        if hide_public_health != "1" {
+            let site = self.db.select_one::<Site>(p.site_num)?.map(|s| s.description).unwrap_or_default();
+            g.add(cells(["Site".to_string(), site]));
+        }
+        // Est. Patient Portion needs the insurance estimates, which are not ported yet; it is left out rather than shown wrong.
+        let fee: f64 = self
+            .db
+            .select::<Procedure>("WHERE AptNum = ? AND ProcStatus <> ?", (appt.apt_num, ProcStat::D.0))?
+            .iter()
+            .map(|x| x.proc_fee * quantity(x))
+            .sum();
+        let _ = fee;
+        g.add(cells(["Fee This Appt".to_string(), String::new()]));
+        Ok(g)
+    }
+
+    /// Procedures.GetProcsForApptEdit and FormApptEdit.FillProcedures.
+    fn appt_procs(&mut self, appt: &Appointment) -> Result<(Vec<Procedure>, Grid, Vec<i64>)> {
+        let mut sql = format!("WHERE PatNum = {} AND (ProcStatus = {}", appt.pat_num, ProcStat::TP.0);
+        if appt.apt_num != 0 {
+            if appt.apt_status == ApptStatus::Planned {
+                sql += &format!(" OR PlannedAptNum = {}", appt.apt_num);
+            } else {
+                sql += &format!(" OR AptNum = {}", appt.apt_num);
+            }
+        }
+        if matches!(appt.apt_status, ApptStatus::Scheduled | ApptStatus::Complete | ApptStatus::Broken) {
+            sql += &format!(" OR (AptNum = 0 AND ProcStatus = {} AND DATE(ProcDate) = '{}')", ProcStat::C.0, appt.apt_date_time.format("%Y-%m-%d"));
+        }
+        sql += &format!(") AND ProcStatus <> {}", ProcStat::D.0);
+        let mut procs = self.db.select::<Procedure>(&sql, ())?;
+        let codes: HashMap<i64, ProcedureCode> = if procs.is_empty() {
+            HashMap::new()
+        } else {
+            let nums: Vec<String> = procs.iter().map(|p| p.code_num.to_string()).collect();
+            self.db.select::<ProcedureCode>(&format!("WHERE CodeNum IN ({})", nums.join(",")), ())?.into_iter().map(|c| (c.code_num, c)).collect()
+        };
+        let priorities: Vec<Def> = self.db.select::<Def>("WHERE Category = ? ORDER BY ItemOrder", (DefCat::TxPriorities.0,))?;
+        let priority_order: HashMap<i64, i32> = priorities.iter().map(|d| (d.def_num, d.item_order)).collect();
+        // Canadian lab fees sit under their procedure.
+        let labs: Vec<Procedure> = procs.iter().filter(|p| p.proc_num_lab != 0).cloned().collect();
+        procs.retain(|p| p.proc_num_lab == 0);
+        procs.sort_by(|x, y| compare_procs(x, y, &priority_order, &codes));
+        let mut sorted = vec![];
+        for p in procs {
+            let children: Vec<Procedure> = labs.iter().filter(|l| l.proc_num_lab == p.proc_num).cloned().collect();
+            sorted.push(p);
+            sorted.extend(children);
+        }
+        let fields = {
+            let rows = self.db.select::<DisplayField>(
+                "WHERE Category = ? ORDER BY ItemOrder",
+                (if appt.apt_status == ApptStatus::Planned { DisplayFieldCategory::PlannedAppointmentEdit } else { DisplayFieldCategory::AppointmentEdit }.0,),
+            )?;
+            if rows.is_empty() {
+                [("Stat", 35), ("Priority", 45), ("Tth", 25), ("Surf", 50), ("Code", 50), ("Description", 275), ("Fee", 60)]
+                    .into_iter()
+                    .map(|(n, w)| (n.to_string(), String::new(), w))
+                    .collect::<Vec<_>>()
+            } else {
+                rows.into_iter().map(|f| (f.internal_name, f.description, f.column_width)).collect()
+            }
+        };
+        let planned = appt.apt_status == ApptStatus::Planned;
+        let mut grid = Grid {
+            title: "Procedures on this Appointment".into(),
+            columns: fields.iter().map(|(n, d, w)| GridColumn { heading: if d.is_empty() { n.clone() } else { d.clone() }, width: *w as f32 }).collect(),
+            rows: vec![],
+        };
+        for p in &sorted {
+            let code = codes.get(&p.code_num).cloned().unwrap_or_default();
+            let mut row = GridRow { key: p.proc_num, tag: "Procedure".into(), ..Default::default() };
+            for (name, _, _) in &fields {
+                let text = match name.as_str() {
+                    "Stat" => p.proc_status.name().to_string(),
+                    "Priority" => priorities.iter().find(|d| d.def_num == p.priority).map(|d| d.item_name.clone()).unwrap_or_default(),
+                    "Code" => code.proc_code.clone(),
+                    "Tth" => p.tooth_num.clone(),
+                    "Surf" => p.surf.clone(),
+                    "Description" => {
+                        let mut d = String::new();
+                        if p.proc_num_lab != 0 {
+                            d += "^ ^ ";
+                        }
+                        if planned && p.planned_apt_num != 0 && p.planned_apt_num != appt.apt_num {
+                            d += "(other appt) ";
+                        } else if planned && p.apt_num != 0 && p.apt_num != appt.apt_num {
+                            d += "(scheduled appt) ";
+                        } else if !planned && p.planned_apt_num != 0 && p.planned_apt_num != appt.apt_num {
+                            d += "(planned appt) ";
+                        } else if !planned && p.apt_num != 0 && p.apt_num != appt.apt_num {
+                            d += "(other appt) ";
+                        }
+                        d += if code.layman_term.is_empty() { &code.descript } else { &code.layman_term };
+                        if !p.tooth_range.is_empty() {
+                            d += &format!(" #{}", p.tooth_range);
+                        }
+                        d
+                    }
+                    "Fee" => format!("{:.2}", p.proc_fee * quantity(p)),
+                    "Abbreviation" => code.abbr_desc.clone(),
+                    "Layman's Term" => code.layman_term.clone(),
+                    _ => String::new(),
+                };
+                row.cells.push(text.into());
+            }
+            grid.rows.push(row);
+        }
+        let attached: Vec<i64> = sorted.iter().filter(|p| if planned { p.planned_apt_num == appt.apt_num } else { p.apt_num == appt.apt_num }).map(|p| p.proc_num).collect();
+        Ok((sorted, grid, attached))
+    }
+
+    /// FormApptEdit.FillComm: the patient's commlogs, and e-mails of this appointment.
+    pub fn appt_comm_grid(&mut self, appt: &Appointment, show_automated: bool) -> Result<Grid> {
+        let mut g = Grid::new("Communications Log - Appointment Scheduling", &[("DateTime", 80.0), ("Description", 80.0)]);
+        let types: HashMap<i64, Def> = self.db.select::<Def>("WHERE Category = ?", (DefCat::CommLogTypes.0,))?.into_iter().map(|d| (d.def_num, d)).collect();
+        let appt_type = types.values().filter(|d| !d.is_hidden).find(|d| d.item_value == "APPT").map(|d| d.def_num);
+        let related = self.db.select::<Def>("WHERE Category = ? ORDER BY ItemOrder", (DefCat::MiscColors.0,))?.get(7).and_then(|d| rgb(d.item_color));
+        for c in self.db.select::<Commlog>("WHERE PatNum = ? ORDER BY CommDateTime", (appt.pat_num,))? {
+            let kind = types.get(&c.comm_type).map_or("", |d| d.item_value.as_str());
+            let automated = AUTO_TYPES.iter().any(|t| t.eq_ignore_ascii_case(kind)) && (c.comm_source != CommItemSource::User || kind.eq_ignore_ascii_case("FHIR"));
+            if !show_automated && automated {
+                continue;
+            }
+            let note = if automated { note_first_line(&c.note) } else { c.note.clone() };
+            let row = g.add(cells([short_date(c.comm_date_time.date()), note]));
+            row.key = c.commlog_num;
+            row.tag = "Commlog".into();
+            if Some(c.comm_type) == appt_type {
+                row.back_color = related;
+            }
+        }
+        if appt.apt_num != 0 {
+            for e in self.db.select::<EmailMessage>("WHERE PatNum = ? AND AptNum = ? ORDER BY MsgDateTime", (appt.pat_num, appt.apt_num))? {
+                if e.hide_in.0 & 8 != 0 {
+                    continue; // HideInFlags.ApptEdit
+                }
+                let row = g.add(cells([short_date(e.msg_date_time.date()), e.subject.clone()]));
+                row.key = e.email_message_num;
+                row.tag = "Email".into();
+            }
+        }
+        Ok(g)
+    }
+
+    /// FormApptEdit.GetLabCaseDescript.
+    fn lab_descript(&mut self, appt: &Appointment) -> Result<String> {
+        let column = if appt.apt_status == ApptStatus::Planned { "PlannedAptNum" } else { "AptNum" };
+        let Some(lab) = self.db.select::<LabCase>(&format!("WHERE {column} = ?"), (appt.apt_num,))?.pop() else { return Ok(String::new()) };
+        let name = self.db.select_one::<Laboratory>(lab.laboratory_num)?.map(|l| l.description).unwrap_or_default();
+        let mut s = name;
+        if lab.date_time_checked.year() > 1880 {
+            s += ", Quality Checked";
+        } else if lab.date_time_recd.year() > 1880 {
+            s += ", Received";
+        } else if lab.date_time_sent.year() > 1880 {
+            s += ", Sent";
+            if lab.date_time_due.year() > 1880 {
+                s += &format!(", Due: {} {}", lab.date_time_due.format("%a"), short_date(lab.date_time_due.date()));
+            }
+        } else {
+            s += ", Not Sent";
+            if lab.date_time_due.year() > 1880 {
+                s += &format!(", Due: {} {}", lab.date_time_due.format("%a"), short_date(lab.date_time_due.date()));
+            }
+        }
+        Ok(s)
+    }
+
+    /// Saves the window (UpdateListAndDB and Appointments.ApptSaveHelper). Changes whose 24.3 rules are not ported yet are refused,
+    /// never saved half right.
+    /// Returns the appointment's number (new for a new one).
+    pub fn save_appt(&mut self, edit: &ApptEdit, c: &ApptChanges) -> Result<i64> {
+        let old = if edit.is_new {
+            self.require(EnumPermType::AppointmentCreate)?;
+            edit.appt.clone()
+        } else {
+            self.db.select_one::<Appointment>(edit.appt.apt_num)?.ok_or_else(|| crate::Error("Appointment no longer exists.".into()))?
+        };
+        if !edit.can_edit {
+            return fail(format!("Not authorized.\nA user with the SecurityAdmin permission must grant you access for:\n{}", if old.apt_status == ApptStatus::Complete { "AppointmentCompleteEdit" } else { "AppointmentEdit" }));
+        }
+        if c.prov_num == 0 {
+            return fail("Please select a provider.");
+        }
+        let minutes = c.pattern.chars().count() as i64 * 5;
+        if (old.apt_date_time + chrono::TimeDelta::minutes(minutes)).date() != old.apt_date_time.date() {
+            return fail("You cannot have an appointment that starts and ends on different days.");
+        }
+        let status_changed = !edit.is_new && c.status != old.apt_status;
+        if status_changed {
+            self.check_status_change(&old, c)?;
+        }
+        if !edit.is_new && c.pattern.chars().count() != old.pattern.chars().count() && !self.has_permission(EnumPermType::AppointmentResize)? {
+            return fail(format!("Not authorized for AppointmentResize\nThe appointment length needs to be {}:{:02}", old.pattern.len() * 5 / 60, old.pattern.len() * 5 % 60));
+        }
+        if !edit.is_new && c.confirmed != old.confirmed && !edit.can_confirm {
+            return fail("Not authorized.\nA user with the SecurityAdmin permission must grant you access for:\nApptConfirmStatusEdit");
+        }
+        let date = old.apt_date_time.date();
+        let parse_time = |text: &str, label: &str| -> Result<NaiveDateTime> {
+            if text.trim().is_empty() {
+                return Ok(date.and_time(NaiveTime::MIN));
+            }
+            parse_short_time(text).map(|t| date.and_time(t)).ok_or_else(|| crate::Error(format!("{label} invalid.")))
+        };
+        let asked = if c.time_asked_to_arrive.trim().is_empty() { cd_model::table::MIN_DATETIME } else { parse_time(&c.time_asked_to_arrive, "Time Asked To Arrive")? };
+        let arrived = parse_time(&c.time_arrived, "Time Arrived")?;
+        let seated = parse_time(&c.time_seated, "Time Seated")?;
+        let dismissed = parse_time(&c.time_dismissed, "Time Dismissed")?;
+        // Procedures: attaching ones free or already here; moving one from another appointment is not ported yet.
+        for p in &edit.procs {
+            let attaching = c.attached.contains(&p.proc_num) && !edit.attached_start.contains(&p.proc_num);
+            if attaching && p.apt_num != 0 && p.apt_num != old.apt_num {
+                return fail("Moving a procedure from another appointment is not built yet in this program.");
+            }
+        }
+        let prov_changed = c.prov_num != old.prov_num || c.prov_hyg != old.prov_hyg;
+        if prov_changed && !c.attached.is_empty() && self.db.pref("ProcFeeUpdatePrompt")?.as_deref().unwrap_or("0") != "0" {
+            return fail("Changing the provider of an appointment with procedures, with fee updates turned on, is not built yet in this program.");
+        }
+        let mut appt = old.clone();
+        appt.pattern = c.pattern.clone();
+        appt.priority = if c.asap { ApptPriority::ASAP } else { ApptPriority::Normal };
+        appt.unsched_status = c.unsched_status;
+        appt.confirmed = c.confirmed;
+        appt.time_locked = c.time_locked;
+        appt.note = c.note.clone();
+        appt.prov_num = c.prov_num;
+        appt.prov_hyg = c.prov_hyg;
+        appt.is_hygiene = c.is_hygiene;
+        appt.assistant = c.assistant;
+        appt.is_new_patient = c.is_new_patient;
+        appt.date_time_asked_to_arrive = asked;
+        appt.date_time_arrived = arrived;
+        appt.date_time_seated = seated;
+        appt.date_time_dismissed = dismissed;
+        appt.appointment_type_num = c.appt_type;
+        if status_changed {
+            appt.apt_status = c.status;
+        }
+        appt.ins_plan1 = edit.appt.ins_plan1;
+        appt.ins_plan2 = edit.appt.ins_plan2;
+        // ProcDescript and ProcsColored from the procedures that will be attached.
+        let attached_procs: Vec<Procedure> = edit.procs.iter().filter(|p| c.attached.contains(&p.proc_num)).cloned().collect();
+        self.set_proc_descript(&mut appt, &attached_procs)?;
+        // NextAptNum: the newest planned appointment the attached procedures come from.
+        let planned_nums: Vec<i64> = attached_procs.iter().filter(|p| p.planned_apt_num != 0).map(|p| p.planned_apt_num).collect();
+        appt.next_apt_num = 0;
+        if !planned_nums.is_empty() {
+            let list: Vec<String> = planned_nums.iter().map(|n| n.to_string()).collect();
+            let planned = self.db.select::<Appointment>(&format!("WHERE AptNum IN ({}) ORDER BY AptDateTime DESC, SecDateTEntry DESC LIMIT 1", list.join(",")), ())?;
+            appt.next_apt_num = planned.first().map_or(0, |a| a.apt_num);
+        }
+        let previous = old.date_t_stamp;
+        if edit.is_new {
+            // Appointments.InsertIncludeAptNum: every appointment gets a confirmation state and a provider.
+            if appt.confirmed == 0 {
+                appt.confirmed = self.db.select::<Def>("WHERE Category = ? AND IsHidden = 0 ORDER BY ItemOrder LIMIT 1", (DefCat::ApptConfirmed.0,))?.first().map_or(0, |d| d.def_num);
+            }
+            if appt.prov_num == 0 {
+                appt.prov_num = self.db.select::<Provider>("WHERE IsHidden = 0 ORDER BY ItemOrder LIMIT 1", ())?.first().map_or(0, |p| p.prov_num);
+            }
+            appt.sec_user_num_entry = self.user.user_num;
+            self.db.insert(&mut appt)?;
+            self.history_entry(&appt, HistAppointmentAction::Created)?;
+        } else if self.db.update(&appt, &old)? {
+            self.history_entry(&appt, HistAppointmentAction::Changed)?;
+        }
+        // Procedures.ProcsAptNumHelper: attach and detach.
+        for p in &edit.procs {
+            let mut new = p.clone();
+            let attaching = c.attached.contains(&p.proc_num);
+            if !attaching && p.apt_num == appt.apt_num {
+                new.apt_num = 0;
+            } else if attaching && !edit.attached_start.contains(&p.proc_num) {
+                new.apt_num = appt.apt_num;
+            } else {
+                continue;
+            }
+            self.db.update(&new, p)?;
+        }
+        // Procedures.UpdateProcsInApptHelper: provider, clinic and date of the attached procedures (ChangeProcInAppointment).
+        for p in self.db.select::<Procedure>("WHERE AptNum = ? AND ProcStatus <> ?", (appt.apt_num, ProcStat::D.0))? {
+            if matches!(p.proc_status, ProcStat::C | ProcStat::EO | ProcStat::EC) {
+                continue; // needs ProcCompleteEdit, and the original leaves them as they are without it
+            }
+            let mut new = p.clone();
+            let code = self.db.select_one::<ProcedureCode>(p.code_num)?.unwrap_or_default();
+            new.prov_num = if code.prov_num_default != 0 {
+                code.prov_num_default
+            } else if appt.prov_hyg == 0 || !code.is_hygiene {
+                appt.prov_num
+            } else {
+                appt.prov_hyg
+            };
+            new.clinic_num = appt.clinic_num;
+            if p.proc_status == ProcStat::TP && appt.apt_date_time.year() > 1 {
+                new.proc_date = appt.apt_date_time.date();
+            }
+            self.db.update(&new, &p)?;
+        }
+        let user = self.user.clone();
+        if edit.is_new {
+            let text = format!("{}, {}", appt.apt_date_time.format("%-m/%-d/%Y %-I:%M:%S %p"), appt.proc_descript);
+            security_log::write_full(&mut self.db, &user, EnumPermType::AppointmentCreate, appt.pat_num, &text, appt.apt_num, previous)?;
+            return Ok(appt.apt_num);
+        }
+        if c.confirmed != old.confirmed {
+            let name = |s: &mut Session, n: i64| -> Result<String> { Ok(s.db.select_one::<Def>(n)?.map(|d| d.item_name).unwrap_or_default()) };
+            let text = format!("Appointment confirmation status changed from {} to {} from the appointment edit window.", name(self, old.confirmed)?, name(self, c.confirmed)?);
+            security_log::write_full(&mut self.db, &user, EnumPermType::ApptConfirmStatusEdit, appt.pat_num, &text, appt.apt_num, previous)?;
+        }
+        let perm = if old.apt_status == ApptStatus::Complete { EnumPermType::AppointmentCompleteEdit } else { EnumPermType::AppointmentEdit };
+        let text = format!("{}, {}", short_date(appt.apt_date_time.date()), appt.proc_descript);
+        security_log::write_full(&mut self.db, &user, perm, appt.pat_num, &text, appt.apt_num, previous)?;
+        // AppointmentL.BreakApptHelper, without a broken procedure to chart (refused above when one would be).
+        if appt.apt_status == ApptStatus::Broken && old.apt_status != ApptStatus::Broken {
+            self.history_entry(&appt, HistAppointmentAction::Changed)?;
+            let text = format!("{}, {}, Broken from the Appts module.", appt.proc_descript, appt.apt_date_time.format("%-m/%-d/%Y %-I:%M:%S %p"));
+            security_log::write_full(&mut self.db, &user, perm, appt.pat_num, &text, appt.apt_num, previous)?;
+        }
+        // Save's extra entry for an appointment sent to the unscheduled list.
+        if appt.apt_status == ApptStatus::UnschedList && old.apt_status != ApptStatus::UnschedList {
+            let perm = if old.apt_status == ApptStatus::Complete { EnumPermType::AppointmentCompleteEdit } else { EnumPermType::AppointmentMove };
+            let text = format!("{}, {}, Sent to Unscheduled List", appt.proc_descript, appt.apt_date_time.format("%-m/%-d/%Y %-I:%M:%S %p"));
+            security_log::write_full(&mut self.db, &user, perm, appt.pat_num, &text, appt.apt_num, previous)?;
+        }
+        Ok(appt.apt_num)
+    }
+
+    /// Appointments.SetProcDescript: "#12-MOD-Comp, Pro" and the same with each procedure's color.
+    fn set_proc_descript(&mut self, appt: &mut Appointment, procs: &[Procedure]) -> Result<()> {
+        appt.proc_descript.clear();
+        appt.procs_colored.clear();
+        // Newer databases keep an order for these; older ones list them as entered.
+        let order = if self.db.has_column("procapptcolor", "ItemOrder") { "ORDER BY ItemOrder" } else { "ORDER BY ProcApptColorNum" };
+        let colors = self.db.select::<ProcApptColor>(order, ())?;
+        for p in procs {
+            let code = self.db.select_one::<ProcedureCode>(p.code_num)?.unwrap_or_default();
+            if !appt.proc_descript.is_empty() {
+                appt.proc_descript += ", ";
+            }
+            let mut one = match code.treat_area {
+                TreatmentArea::Surf => format!("#{}-{}-", p.tooth_num, p.surf),
+                TreatmentArea::Tooth => format!("#{}-", p.tooth_num),
+                TreatmentArea::Quad | TreatmentArea::Arch => format!("{}-", p.surf),
+                TreatmentArea::Sextant => format!("S{}-", p.surf),
+                _ => String::new(),
+            };
+            one += &code.abbr_desc;
+            appt.proc_descript += &one;
+            let mut color: i32 = 0xFF00_0000u32 as i32;
+            let mut previous = String::new();
+            if let Some(m) = colors.iter().find(|pc| {
+                let (a, b) = pc.code_range.split_once('-').map_or((pc.code_range.trim(), pc.code_range.trim()), |(a, b)| (a.trim(), b.trim()));
+                code.proc_code.as_str() >= a && code.proc_code.as_str() <= b
+            }) {
+                color = m.color_text;
+                if m.show_previous_date {
+                    let d = self.recent_proc_date(appt, &m.code_range)?;
+                    if !d.is_empty() {
+                        previous = format!(" ({d})");
+                    }
+                }
+            }
+            appt.procs_colored += &format!("<span color=\"{color}\">{one}{previous}</span>");
+        }
+        Ok(())
+    }
+
+    /// Procedures.GetRecentProcDateString: the last time a procedure in the range was done before this visit, as M/yy.
+    fn recent_proc_date(&mut self, appt: &Appointment, range: &str) -> Result<String> {
+        let (a, b) = range.split_once('-').map_or((range.trim(), range.trim()), |(a, b)| (a.trim(), b.trim()));
+        let date = if appt.apt_date_time.year() < 1880 { Local::now().date_naive() } else { appt.apt_date_time.date() };
+        let rows = self.db.query::<Procedure>(
+            "SELECT procedurelog.* FROM procedurelog LEFT JOIN procedurecode ON procedurecode.CodeNum = procedurelog.CodeNum \
+             WHERE PatNum = ? AND ProcDate < ? AND ProcStatus IN (?, ?, ?) AND procedurecode.ProcCode >= ? AND procedurecode.ProcCode <= ? \
+             ORDER BY ProcDate DESC LIMIT 1",
+            (appt.pat_num, date.format("%Y-%m-%d").to_string(), ProcStat::C.0, ProcStat::EC.0, ProcStat::EO.0, a.to_string(), b.to_string()),
+        )?;
+        Ok(rows.first().filter(|p| p.proc_date.year() >= 1880).map_or(String::new(), |p| p.proc_date.format("%-m/%y").to_string()))
+    }
+
+    /// HistAppointments.CreateHistoryEntry: a copy of the appointment as it now is, with who changed it.
+    fn history_entry(&mut self, appt: &Appointment, action: HistAppointmentAction) -> Result<()> {
+        let mut h = HistAppointment::default();
+        // HistAppointment.SetAppt copies every field the two tables share.
+        for (i, col) in <HistAppointment as cd_model::table::Table>::COLS.iter().enumerate() {
+            if let Some(j) = <Appointment as cd_model::table::Table>::COLS.iter().position(|a| a.name == col.name) {
+                cd_model::table::Table::set(&mut h, i, &cd_model::table::Table::get(appt, j));
+            }
+        }
+        h.hist_user_num = self.user.user_num;
+        h.hist_appt_action = action;
+        // ApptSource is the user's eService type, which ordinary users do not have.
+        self.db.insert(&mut h)?;
+        Ok(())
+    }
+}
+
+/// Procedure.Quantity: base units plus unit quantity, at least one.
+pub fn quantity(p: &Procedure) -> f64 {
+    ((p.base_units + p.unit_qty) as f64).max(1.0)
+}
+
+/// Commlogs.GetNoteFirstLine: automated notes show their first line, at most 38 characters.
+fn note_first_line(note: &str) -> String {
+    if let Some(i) = note.find("\r\n") {
+        if i <= 38 {
+            return format!("{}(...)", &note[..i]);
+        }
+    }
+    if note.chars().count() > 38 {
+        return format!("{}(...)", note.chars().take(38).collect::<String>());
+    }
+    note.to_string()
+}
+
+/// DateTime.Parse of a time as users type it: "2:30 PM", "14:30", "2:30pm", "2pm".
+pub fn parse_short_time(text: &str) -> Option<NaiveTime> {
+    let t = text.trim().to_uppercase().replace('.', "");
+    let (body, pm, am) = if let Some(b) = t.strip_suffix("PM") {
+        (b.trim().to_string(), true, false)
+    } else if let Some(b) = t.strip_suffix("AM") {
+        (b.trim().to_string(), false, true)
+    } else {
+        (t.clone(), false, false)
+    };
+    let mut parts = body.split(':');
+    let h: u32 = parts.next()?.trim().parse().ok()?;
+    let m: u32 = parts.next().map_or(Some(0), |m| m.trim().parse().ok())?;
+    let s: u32 = parts.next().map_or(Some(0), |s| s.trim().parse().ok())?;
+    let h = match (pm, am) {
+        (true, _) if h < 12 => h + 12,
+        (_, true) if h == 12 => 0,
+        _ => h,
+    };
+    NaiveTime::from_hms_opt(h, m, s)
+}
+
+#[allow(dead_code)]
+fn _unused(t: NaiveDateTime) -> u32 {
+    t.hour()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn times() {
+        assert_eq!(parse_short_time("2:30 PM"), NaiveTime::from_hms_opt(14, 30, 0));
+        assert_eq!(parse_short_time("12:05 am"), NaiveTime::from_hms_opt(0, 5, 0));
+        assert_eq!(parse_short_time("9"), NaiveTime::from_hms_opt(9, 0, 0));
+        assert_eq!(parse_short_time("x"), None);
+    }
+    #[test]
+    fn teeth() {
+        assert_eq!((tooth_int("3"), tooth_int("A"), tooth_int("K"), tooth_int("53"), tooth_int("")), (3, 4, 20, 3, -1));
+    }
+    #[test]
+    fn first_line() {
+        assert_eq!(note_first_line("short"), "short");
+        assert_eq!(note_first_line("line one\r\nline two"), "line one(...)");
+    }
+}
+
+impl Session {
+    /// FormApptsOther.MakeAppointment, for an unscheduled appointment: puts it at the time and operatory clicked.
+    pub fn move_appt_to_slot(&mut self, apt_num: i64, op_num: i64, at: NaiveDateTime) -> Result<Appointment> {
+        let old = self.db.select_one::<Appointment>(apt_num)?.ok_or_else(|| crate::Error("Appointment no longer exists.".into()))?;
+        let mut a = old.clone();
+        a.apt_date_time = at;
+        a.op = op_num;
+        let patient = self.db.select_one::<Patient>(a.pat_num)?.unwrap_or_default();
+        if patient.ask_to_arrive_early > 0 {
+            a.date_time_asked_to_arrive = at - chrono::TimeDelta::minutes(patient.ask_to_arrive_early as i64);
+        }
+        self.assign_fields_for_operatory(&mut a)?;
+        a.apt_status = ApptStatus::Scheduled;
+        let user = self.user.clone();
+        let text = format!("{}, from {}, to {}", a.proc_descript, old.apt_date_time.format("%-m/%-d/%Y %-I:%M:%S %p"), a.apt_date_time.format("%-m/%-d/%Y %-I:%M:%S %p"));
+        security_log::write_full(&mut self.db, &user, EnumPermType::AppointmentMove, a.pat_num, &text, a.apt_num, old.date_t_stamp)?;
+        if self.db.update(&a, &old)? {
+            self.history_entry(&a, HistAppointmentAction::Changed)?;
+        }
+        Ok(a)
+    }
+
+    /// Appointments.SetAptStatus(UnschedList): off the book, out of its operatory.
+    pub fn send_to_unscheduled(&mut self, apt_num: i64) -> Result<()> {
+        let Some(old) = self.db.select_one::<Appointment>(apt_num)? else { return Ok(()) };
+        let mut a = old.clone();
+        a.apt_status = ApptStatus::UnschedList;
+        a.op = 0;
+        if self.db.update(&a, &old)? {
+            self.history_entry(&a, HistAppointmentAction::Changed)?;
+        }
+        Ok(())
+    }
+
+    /// After a new appointment is placed: shortened if it runs into the next one or an NS blockout (and saved). True when
+    /// shortened, which the user is told.
+    pub fn fit_appt(&mut self, apt_num: i64) -> Result<bool> {
+        let Some(old) = self.db.select_one::<Appointment>(apt_num)? else { return Ok(false) };
+        let mut a = old.clone();
+        if !self.shorten_to_fit(&mut a)? {
+            return Ok(false);
+        }
+        if self.db.update(&a, &old)? {
+            self.history_entry(&a, HistAppointmentAction::Changed)?;
+        }
+        Ok(true)
+    }
+}
+
+impl Session {
+    /// The status changes Save can make so far, with 24.3's checks; the rest say they are not built.
+    fn check_status_change(&mut self, old: &Appointment, c: &ApptChanges) -> Result<()> {
+        let not_built = |what: &str| fail(format!("{what} is not built yet in this program. Use the original program for that, or keep the status."));
+        if c.status == ApptStatus::Complete {
+            return not_built("Setting an appointment complete");
+        }
+        if old.apt_status == ApptStatus::Complete {
+            return not_built("Changing the status of a completed appointment");
+        }
+        if matches!(old.apt_status, ApptStatus::UnschedList | ApptStatus::Broken) && !matches!(c.status, ApptStatus::UnschedList | ApptStatus::Broken) {
+            // Un-breaking asks about changed insurance plans first.
+            let (p1, p2) = self.current_plans(old.pat_num)?;
+            if p1 != old.ins_plan1 || p2 != old.ins_plan2 {
+                return not_built("Un-breaking an appointment whose patient's insurance plans have changed");
+            }
+        }
+        if c.status == ApptStatus::UnschedList {
+            self.require(EnumPermType::AppointmentMove)?;
+            if self.db.select::<PatRestriction>("WHERE PatNum = ? AND PatRestrictType = ?", (old.pat_num, PatRestrict::ApptSchedule.0))?.first().is_some() {
+                return fail("Not allowed to send this appointment to the unscheduled list due to patient restriction Appointment Scheduling.");
+            }
+        }
+        if c.status == ApptStatus::Broken && !matches!(old.apt_status, ApptStatus::PtNote | ApptStatus::PtNoteCompleted) {
+            if self.db.pref("BrokenApptProcedure")?.and_then(|v| v.parse::<i64>().ok()).unwrap_or(0) > 0 {
+                return not_built("Breaking an appointment with a Missed or Cancelled procedure charted (Setup, Appointments, Broken appointment procedure)");
+            }
+            for (pref, what) in [("BrokenApptAdjustment", "an adjustment"), ("BrokenApptCommLog", "a commlog")] {
+                if self.db.pref(pref)?.as_deref() == Some("1") {
+                    return not_built(&format!("Breaking an appointment with {what} made for it"));
+                }
+            }
+        }
+        if self.db.pref("BrokenApptRequiredOnMove")?.as_deref() == Some("1") && old.apt_status == ApptStatus::Scheduled && c.status == ApptStatus::UnschedList {
+            return not_built("Sending to the unscheduled list when it must be broken first (Setup, Appointments)");
+        }
+        Ok(())
+    }
+
+    /// The patient's primary and secondary plans now (PatPlans ordinal 1 and 2).
+    fn current_plans(&mut self, pat_num: i64) -> Result<(i64, i64)> {
+        let patplans = self.db.select::<PatPlan>("WHERE PatNum = ? ORDER BY Ordinal", (pat_num,))?;
+        let mut plan = |ordinal: i64| -> Result<i64> {
+            let Some(pp) = patplans.iter().find(|p| p.ordinal as i64 == ordinal) else { return Ok(0) };
+            Ok(self.db.select_one::<InsSub>(pp.ins_sub_num)?.map_or(0, |s| s.plan_num))
+        };
+        Ok((plan(1)?, plan(2)?))
+    }
+
+    /// Save with ApptsRequireProc on: a scheduled or planned appointment needs a procedure. 24.3 saves first, then says
+    /// so and keeps the window open.
+    pub fn needs_a_procedure(&mut self, status: ApptStatus, attached: usize) -> Result<bool> {
+        Ok(self.db.pref("ApptsRequireProc")?.as_deref() == Some("1") && matches!(status, ApptStatus::Scheduled | ApptStatus::Planned) && attached == 0)
+    }
+
+    /// UnscheduledListNoRecalls: a recall appointment (on the recall's scheduled day, with one of its trigger procedures)
+    /// can't go to the unscheduled list; 24.3 offers to delete it instead.
+    pub fn is_recall_appointment(&mut self, appt: &Appointment, attached: &[i64]) -> Result<bool> {
+        if self.db.pref("UnscheduledListNoRecalls")?.as_deref() != Some("1") || attached.is_empty() {
+            return Ok(false);
+        }
+        let list: Vec<String> = attached.iter().map(|n| n.to_string()).collect();
+        let codes: Vec<i64> = self.db.select::<Procedure>(&format!("WHERE ProcNum IN ({})", list.join(",")), ())?.iter().map(|p| p.code_num).collect();
+        let mut recalls = self.db.select::<Recall>("WHERE PatNum = ?", (appt.pat_num,))?;
+        let showing: Vec<i64> = self.db.pref("RecallTypesShowingInList")?.unwrap_or_default().split(',').filter_map(|v| v.trim().parse().ok()).collect();
+        if !showing.is_empty() {
+            recalls.retain(|r| showing.contains(&r.recall_type_num));
+        }
+        for r in recalls.iter().filter(|r| !r.is_disabled) {
+            if r.date_scheduled != appt.apt_date_time.date() {
+                continue;
+            }
+            let triggers = self.db.select::<RecallTrigger>("WHERE RecallTypeNum = ?", (r.recall_type_num,))?;
+            if codes.iter().any(|c| triggers.iter().any(|t| t.code_num == *c)) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Commlogs.GetDeleteApptCommlogMessage: the question before a deleted appointment's note is kept as a commlog.
+    pub fn delete_note_question(note: &str, status: ApptStatus) -> String {
+        if note.is_empty() {
+            return String::new();
+        }
+        let mut text = if matches!(status, ApptStatus::PtNote | ApptStatus::PtNoteCompleted) { "Save patient note in CommLog?" } else { "Save appointment note in CommLog?" }.to_string();
+        text += "\r\n\r\n";
+        text += &note.chars().take(30).collect::<String>();
+        if note.chars().count() > 30 {
+            text += "...";
+        }
+        text
+    }
+
+    /// The Delete button (FormApptEdit.OnDelete_Click after its questions): the note kept as a commlog when asked,
+    /// Appointments.Delete, and the audit entry.
+    pub fn delete_appt(&mut self, apt_num: i64, keep_note: bool) -> Result<()> {
+        let Some(a) = self.db.select_one::<Appointment>(apt_num)? else { return Ok(()) };
+        let perm = if a.apt_status == ApptStatus::Complete { EnumPermType::AppointmentCompleteDelete } else { EnumPermType::AppointmentDelete };
+        self.require(perm)?;
+        if keep_note && !a.note.is_empty() {
+            let note = if matches!(a.apt_status, ApptStatus::PtNote | ApptStatus::PtNoteCompleted) {
+                format!("Deleted Pt NOTE from schedule, saved copy: {}", a.note)
+            } else if a.proc_descript.is_empty() {
+                format!("Deleted Appt. & saved note: {}", a.note)
+            } else {
+                format!("Deleted Appt. & saved note: {}: {}", a.proc_descript, a.note)
+            };
+            // A plain insert, as 24.3's: no Commlog window and no entry of its own.
+            let comm_type = self.comm_types(false)?.iter().find(|d| d.item_value == "APPT").map_or(0, |d| d.def_num);
+            let mut log = Commlog { pat_num: a.pat_num, comm_date_time: chrono::Local::now().naive_local(), comm_type, note, user_num: self.user.user_num, ..Default::default() };
+            self.db.insert(&mut log)?;
+        }
+        self.remove_appt(&a)?;
+        let user = self.user.clone();
+        let text = format!("Delete for date/time: {}", a.apt_date_time.format("%-m/%-d/%Y %-I:%M:%S %p"));
+        security_log::write_full(&mut self.db, &user, perm, a.pat_num, &text, a.apt_num, a.date_t_stamp)?;
+        Ok(())
+    }
+
+    /// Cancel on a new appointment: 24.3's entry, and the appointment taken away again if Save had already written it.
+    pub fn cancel_new_appt(&mut self, edit: &ApptEdit, saved: Option<i64>) -> Result<()> {
+        let user = self.user.clone();
+        let text = format!("Create cancel for date/time: {}", edit.appt.apt_date_time.format("%-m/%-d/%Y %-I:%M:%S %p"));
+        security_log::write_full(&mut self.db, &user, EnumPermType::AppointmentEdit, edit.appt.pat_num, &text, saved.unwrap_or(0), edit.appt.date_t_stamp)?;
+        if let Some(num) = saved {
+            if let Some(a) = self.db.select_one::<Appointment>(num)? {
+                self.remove_appt(&a)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Appointments.Delete.
+    fn remove_appt(&mut self, a: &Appointment) -> Result<()> {
+        let n = a.apt_num;
+        if a.is_new_patient {
+            // Procedures.SetDateFirstVisit, situation 3: cleared unless there are completed procedures.
+            let done: Vec<Procedure> = self.db.query(
+                "SELECT procedurelog.* FROM procedurelog INNER JOIN procedurecode ON procedurecode.CodeNum = procedurelog.CodeNum \
+                 AND procedurecode.ProcCode NOT IN ('D9986','D9987') WHERE PatNum = ? AND ProcStatus = 2 LIMIT 1",
+                (a.pat_num,),
+            )?;
+            if done.is_empty() {
+                self.db.execute("UPDATE patient SET DateFirstVisit = '0001-01-01' WHERE PatNum = ?", (a.pat_num,))?;
+            }
+        }
+        for col in ["PlannedAptNum", "AptNum"] {
+            self.db.execute(&format!("UPDATE procedurelog SET ProcDate = CURDATE() WHERE ProcDate < '1880-01-01' AND {col} = ? AND ProcStatus = ?"), (n, ProcStat::TP.0))?;
+        }
+        let planned = a.apt_status == ApptStatus::Planned;
+        let col = if planned { "PlannedAptNum" } else { "AptNum" };
+        self.db.execute(&format!("UPDATE procedurelog SET {col} = 0 WHERE {col} = ?"), (n,))?;
+        self.db.execute(&format!("UPDATE labcase SET {col} = 0 WHERE {col} = ?"), (n,))?;
+        if planned {
+            self.db.execute("UPDATE appointment SET NextAptNum = 0 WHERE NextAptNum = ?", (n,))?;
+        }
+        self.db.execute("DELETE FROM apptfield WHERE AptNum = ?", (n,))?;
+        self.history_entry(a, HistAppointmentAction::Deleted)?;
+        self.db.execute("DELETE FROM alertitem WHERE Type = ? AND FKey = ?", (AlertType::CallbackRequested.0, n))?;
+        // Appointments.ClearFkey: the audit entries keep their text but no longer point at the row.
+        self.db.execute("UPDATE securitylog SET FKey = 0 WHERE FKey = ? AND PermType IN (96,25,27,26,237,238)", (n,))?;
+        self.db.execute("DELETE FROM appointment WHERE AptNum = ?", (n,))?;
+        Ok(())
+    }
+}
+
+impl Session {
+    /// AppointmentL.DoPreventChangesToCompletedAppt: with ApptPreventChangesToCompleted on, a completed appointment with
+    /// completed procedures attached can't be deleted (or have its status changed). The message, when it is refused.
+    pub fn completed_appt_guard(&mut self, appt: &Appointment, attached: &[i64], action: &str) -> Result<Option<String>> {
+        if self.db.pref("ApptPreventChangesToCompleted")?.as_deref() != Some("1") || appt.apt_status != ApptStatus::Complete || attached.is_empty() {
+            return Ok(None);
+        }
+        let list: Vec<String> = attached.iter().map(|n| n.to_string()).collect();
+        let done = self.db.select::<Procedure>(&format!("WHERE ProcNum IN ({}) AND ProcStatus = ?", list.join(",")), (ProcStat::C.0,))?;
+        if done.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(format!(
+            "Not allowed to {action} when there are completed procedures attached to this appointment.\r\n\r\nChange the status of the completed procedures to Treatment Planned if they were not completed, or delete the procedures before trying again."
+        )))
+    }
+
+    /// Delete on a new appointment not yet saved: the note kept if asked, and the entries 24.3 writes for its
+    /// pre-inserted appointment (the delete, then the cancelled create).
+    pub fn delete_unsaved_appt(&mut self, edit: &ApptEdit, note: &str, proc_descript: &str, keep_note: bool) -> Result<()> {
+        let a = &edit.appt;
+        if keep_note && !note.is_empty() {
+            let text = if proc_descript.is_empty() { format!("Deleted Appt. & saved note: {note}") } else { format!("Deleted Appt. & saved note: {proc_descript}: {note}") };
+            let comm_type = self.comm_types(false)?.iter().find(|d| d.item_value == "APPT").map_or(0, |d| d.def_num);
+            let mut log = Commlog { pat_num: a.pat_num, comm_date_time: chrono::Local::now().naive_local(), comm_type, note: text, user_num: self.user.user_num, ..Default::default() };
+            self.db.insert(&mut log)?;
+        }
+        let user = self.user.clone();
+        let text = format!("Delete for date/time: {}", a.apt_date_time.format("%-m/%-d/%Y %-I:%M:%S %p"));
+        security_log::write_full(&mut self.db, &user, EnumPermType::AppointmentDelete, a.pat_num, &text, 0, a.date_t_stamp)?;
+        self.cancel_new_appt(edit, None)
+    }
+}

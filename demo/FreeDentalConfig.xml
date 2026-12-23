@@ -1,0 +1,9 @@
+<?xml version="1.0"?>
+<ConnectionSettings>
+	<DatabaseConnection>
+		<ComputerName>127.0.0.1</ComputerName>
+		<Database>cdtest</Database>
+		<User>root</User>
+		<Password></Password>
+	</DatabaseConnection>
+</ConnectionSettings>

@@ -1,0 +1,24 @@
+[workspace]
+resolver = "2"
+members = ["crates/cd-model", "crates/cd-db", "crates/cd-core", "crates/cd-app"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-or-later"
+publish = false
+
+[workspace.dependencies]
+cd-model = { path = "crates/cd-model" }
+cd-db = { path = "crates/cd-db" }
+cd-core = { path = "crates/cd-core" }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+mysql = { version = "28", default-features = false, features = ["minimal-rust"] }
+
+[profile.dev]
+debug = "line-tables-only"
+[profile.dev.package."*"]
+opt-level = 1
+[profile.release]
+lto = "thin"
+strip = true
