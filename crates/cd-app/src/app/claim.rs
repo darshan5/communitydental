@@ -49,8 +49,13 @@ impl Main {
     }
 
     pub(super) fn edit_claim(&mut self, claim_num: i64) -> Outcome<()> {
+        self.open_claim_window(claim_num, false)
+    }
+
+    /// The Edit Claim window for a claim; `is_new` for one just made (Cancel deletes it).
+    pub(super) fn open_claim_window(&mut self, claim_num: i64, is_new: bool) -> Outcome<()> {
         self.session.db.ensure_connected().map_err(|e| e.to_string())?;
-        let view = self.session.claim_open(claim_num, false).map_err(|e| e.0)?;
+        let view = self.session.claim_open(claim_num, is_new).map_err(|e| e.0)?;
         let fields = self.session.claim_fields(&view);
         self.claim = Some(Box::new(ClaimWindow { view, fields, question: None, answered: vec![], confirm: None, error: None, chosen: vec![], pay: None, pay_question: None, mark_all_question: false, payment_entered: false, secondary_prompt: false, check: None, check_question: None, batch_cancel_question: false, stamp: Default::default(), total_input: None, pay_total: false, pay_supp: false, picked: vec![] }));
         Ok(())
@@ -177,7 +182,40 @@ impl Main {
         if w.pay.is_some() {
             let mut save = false;
             let mut cancel = false;
-            if let Some((lines, _)) = &mut w.pay {
+            let preauth = w.view.claim.claim_type == "PreAuth";
+            if let (true, Some((lines, _))) = (preauth, &mut w.pay) {
+                // FormClaimPayPreAuth: the estimate and remarks of each line.
+                egui::Modal::new(egui::Id::unique("claim_pay_preauth")).show(ctx, |ui| {
+                    ui.set_min_width(640.0);
+                    ui.label(RichText::new("Enter Estimate").strong().size(15.0));
+                    egui::Grid::new("preauth_lines").num_columns(6).striped(true).spacing([6.0, 4.0]).show(ui, |ui| {
+                        for h in ["Code", "Tth", "Description", "Fee", "Estimate", "Remarks"] {
+                            ui.strong(h);
+                        }
+                        ui.end_row();
+                        for l in lines.iter_mut() {
+                            ui.label(&l.code);
+                            ui.label(&l.tooth);
+                            ui.label(&l.descript);
+                            ui.label(format!("{:.2}", l.fee_total));
+                            ui.add(TextEdit::singleline(&mut l.ins_pay).desired_width(60.0));
+                            ui.add(TextEdit::singleline(&mut l.remarks).desired_width(170.0));
+                            ui.end_row();
+                        }
+                    });
+                    let total: f64 = lines.iter().map(|l| l.ins_pay.trim().parse::<f64>().unwrap_or(0.0)).sum();
+                    ui.label(format!("Total  {total:.2}"));
+                    if let Some(e) = &w.error {
+                        ui.colored_label(Color32::DARK_RED, e);
+                    }
+                    ui.horizontal(|ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            cancel = ui.add(Button::new("Cancel").min_size(vec2(75.0, 24.0))).clicked();
+                            save = ui.add(Button::new(RichText::new("Save").strong()).min_size(vec2(75.0, 24.0))).clicked();
+                        });
+                    });
+                });
+            } else if let Some((lines, _)) = &mut w.pay {
                 egui::Modal::new(egui::Id::unique("claim_pay_total")).show(ctx, |ui| {
                     ui.set_min_width(900.0);
                     ui.set_max_width(900.0);
@@ -284,7 +322,7 @@ impl Main {
                 Some(true) => {
                     w.confirm = None;
                     s.db.ensure_connected().map_err(|e| e.to_string())?;
-                    let r = if text == "Delete Claim?" { s.claim_delete(&mut w.view, &w.fields) } else { s.claim_cancel_new(&w.view) };
+                    let r = if text != "Changes will be lost.  Continue anyway?" { s.claim_delete(&mut w.view, &w.fields) } else { s.claim_cancel_new(&w.view) };
                     match r {
                         Ok(()) => closed = true,
                         Err(e) => w.error = Some(e.0),
@@ -293,17 +331,21 @@ impl Main {
             }
         } else {
             let (mut save, mut delete, mut cancel, mut by_proc, mut finalize, mut by_total, mut supp, mut split) = (false, false, false, false, false, false, false, false);
+            let mut status_refused = false;
             let v = &w.view;
             let f = &mut w.fields;
             egui::Modal::new(egui::Id::unique("claim_edit")).show(ctx, |ui| {
                 ui.set_min_width(980.0);
                 ui.set_max_width(980.0);
                 let name = cd_core::format::name_lf(&v.patient.l_name, &v.patient.f_name, &v.patient.preferred, &v.patient.middle_i);
-                ui.label(RichText::new(format!("Edit Claim - {name}")).strong().size(15.0));
+                let preauth = v.claim.claim_type == "PreAuth";
+                let title = if preauth { "Edit Preauthorization" } else { "Edit Claim" };
+                ui.label(RichText::new(format!("{title} - {name}")).strong().size(15.0));
                 ui.horizontal_top(|ui| {
                     egui::Grid::new("claim_left").num_columns(2).spacing([8.0, 5.0]).show(ui, |ui| {
                         ui.label("Claim Status");
                         let name = CLAIM_STATUSES.iter().find(|(c, _)| *c == f.status).map_or("", |(_, n)| *n);
+                        let before = f.status.clone();
                         ComboBox::from_id_salt("claim_status").width(180.0).selected_text(name).show_ui(ui, |ui| {
                             for (c, n) in CLAIM_STATUSES {
                                 if c == "I" && v.old.claim_status != "I" {
@@ -312,8 +354,16 @@ impl Main {
                                 ui.selectable_value(&mut f.status, c.to_string(), n);
                             }
                         });
+                        if preauth && f.status == "R" && before != "R" {
+                            // comboClaimStatus_SelectionChangeCommitted on a preauthorization.
+                            f.status = before;
+                            status_refused = true;
+                        }
                         ui.end_row();
                         for (label, value) in [("Date of Service", &mut f.date_service), ("Date Sent", &mut f.date_sent), ("Date Received", &mut f.date_received)] {
+                            if preauth && label == "Date of Service" {
+                                continue;
+                            }
                             ui.label(label);
                             ui.add(TextEdit::singleline(value).desired_width(100.0));
                             ui.end_row();
@@ -390,16 +440,21 @@ impl Main {
                         v.claim.claim_fee, v.claim.ins_pay_est, v.claim.ded_applied, v.claim.ins_pay_amt, v.claim.write_off
                     ));
                 });
-                ui.label("Claim Note");
+                ui.label(if preauth { "Preauth Note (this will show on the preauth when submitted)" } else { "Claim Note" });
                 ui.add(TextEdit::multiline(&mut f.note).desired_width(960.0).desired_rows(3));
                 ui.horizontal(|ui| {
-                    by_proc = ui.add(Button::new("By Procedure").min_size(vec2(95.0, 22.0))).on_hover_text("Receive the payment line by line").clicked();
-                    by_total = ui.add(Button::new("By Total").min_size(vec2(95.0, 22.0))).on_hover_text("Receive one amount, spread over the procedures").clicked();
-                    split = ui.add(Button::new("Split Claim").min_size(vec2(95.0, 22.0))).on_hover_text("Move the selected procedures to a new claim").clicked();
-                    supp = ui.add(Button::new("Supplemental").min_size(vec2(95.0, 22.0))).on_hover_text("An additional payment on the selected received procedures").clicked();
-                    ui.separator();
-                    finalize = ui.add(Button::new("Finalize Payment - This Claim Only")).clicked();
-                    ui.add_enabled(false, Button::new("Batch")).on_disabled_hover_text("Batch insurance is not built yet in this program.");
+                    // groupEnterPayment is off on a new claim.
+                    ui.label(if preauth { "Enter Estimate" } else { "Enter Payment" });
+                    let hover = if preauth { "Enter the estimate line by line" } else { "Receive the payment line by line" };
+                    by_proc = ui.add_enabled(!v.is_new, Button::new("By Procedure").min_size(vec2(95.0, 22.0))).on_hover_text(hover).on_disabled_hover_text("Save the claim first.").clicked();
+                    if !preauth {
+                        by_total = ui.add_enabled(!v.is_new, Button::new("By Total").min_size(vec2(95.0, 22.0))).on_hover_text("Receive one amount, spread over the procedures").clicked();
+                        split = ui.add(Button::new("Split Claim").min_size(vec2(95.0, 22.0))).on_hover_text("Move the selected procedures to a new claim").clicked();
+                        supp = ui.add_enabled(!v.is_new, Button::new("Supplemental").min_size(vec2(95.0, 22.0))).on_hover_text("An additional payment on the selected received procedures").clicked();
+                        ui.separator();
+                        finalize = ui.add(Button::new("Finalize Payment - This Claim Only")).clicked();
+                        ui.add_enabled(false, Button::new("Batch")).on_disabled_hover_text("Batch insurance is not built yet in this program.");
+                    }
                 });
                 ui.weak("Batch insurance, sending, printing, attachments and the other tabs are not built yet. Electronic claim data checks are not run.");
                 if let Some(e) = &w.error {
@@ -424,6 +479,9 @@ impl Main {
                     }
                     Err(e) => w.error = Some(e.0),
                 }
+            }
+            if status_refused {
+                w.error = Some("Claim Status can only be marked as 'Received' by using the 'By Procedure' button.".into());
             }
             if split {
                 w.error = None;
@@ -465,7 +523,13 @@ impl Main {
                 }
             }
             if delete {
-                w.confirm = Some(if w.view.is_new { "Changes will be lost.  Continue anyway?" } else { "Delete Claim?" });
+                w.confirm = Some(if w.view.is_new {
+                    "Changes will be lost.  Continue anyway?"
+                } else if w.view.claim.claim_type == "PreAuth" {
+                    "Delete PreAuthorization?"
+                } else {
+                    "Delete Claim?"
+                });
             }
             if cancel {
                 if w.view.is_new {
@@ -502,13 +566,15 @@ impl Main {
         }
         if closed {
             let w = self.claim.take().unwrap();
-            if saved_new {
+            if saved_new && w.view.claim.claim_type != "PreAuth" {
                 // The secondary and tertiary claims follow the primary's Save.
                 if let Err(e) = self.session.claims_create_rest(w.view.claim.pat_num, &w.chosen) {
                     self.info = Some(e.0);
                 }
             }
             self.account = None;
+            // ModuleSelected: the Treatment Plan module reloads (its preauthorizations and estimates).
+            self.treat_plan = None;
         }
         Ok(())
     }
@@ -520,6 +586,24 @@ impl ClaimWindow {
         let Some((mut lines, ok)) = self.pay.take() else { return };
         if s.db.ensure_connected().is_err() {
             self.pay = Some((lines, ok));
+            return;
+        }
+        if self.view.claim.claim_type == "PreAuth" {
+            match s.claim_pay_preauth_save(&mut self.view, &mut lines) {
+                Ok(()) => {
+                    self.payment_entered = true;
+                    self.picked.clear();
+                    self.fields.status = "R".into();
+                    if self.fields.date_received.trim().is_empty() {
+                        self.fields.date_received = cd_core::format::short_date(s.today());
+                    }
+                    self.mark_all_question = self.view.claim_procs.iter().any(|c| c.status == cd_model::ClaimProcStatus::NotReceived && !c.is_overpay);
+                }
+                Err(e) => {
+                    self.error = Some(e.0);
+                    self.pay = Some((lines, ok));
+                }
+            }
             return;
         }
         let r = if self.pay_supp {

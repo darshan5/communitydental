@@ -30,6 +30,17 @@ pub(super) struct TreatPlanView {
     pub save_as: Option<String>,
     /// The plan edit window, when open.
     pub edit: Option<Box<EditWindow>>,
+    /// The preauthorizations grid: claim number, date sent, carrier, status.
+    pub preauths: Vec<(i64, String, String, String)>,
+    /// PreAuth with more than one plan: the choices (FormInsPlanSelectFam), the procedures, the picked row and relationship.
+    pub preauth_pick: Option<PreauthPick>,
+}
+
+pub(super) struct PreauthPick {
+    pub choices: Vec<(cd_model::InsSub, String, String, String, String)>,
+    pub procs: Vec<i64>,
+    pub row: Option<usize>,
+    pub relat: Option<i64>,
 }
 
 /// The plan edit window (FormTreatPlanCurEdit) and what is typed in it.
@@ -46,6 +57,9 @@ enum EditClosed {
     Saved(i64),
     Deleted,
 }
+
+/// Relat in 24.3's order.
+const RELATS: [&str; 9] = ["Self", "Spouse", "Child", "Employee", "HandicapDep", "SignifOther", "InjuredPlaintiff", "LifePartner", "Dependent"];
 
 /// Hover text for what this program doesn't do yet.
 const NOT_BUILT: &str = "Not built yet in this program.";
@@ -77,7 +91,10 @@ impl TreatPlanView {
             party_names,
             save_as: None,
             edit: None,
+            preauths: vec![],
+            preauth_pick: None,
         };
+        v.preauths = s.preauth_list(pat_num)?;
         v.fill(s)?;
         Ok(v)
     }
@@ -310,6 +327,8 @@ impl Main {
         let mut info: Option<String> = None;
         let mut open_proc: Option<i64> = None;
         let mut save_clicked = false;
+        let mut preauth_clicked = false;
+        let mut open_claim: Option<(i64, bool)> = None;
         let mut new_clicked = false;
         let mut edit_plan: Option<TreatPlan> = None;
         let has_plans = !v.module.plans.is_empty();
@@ -318,7 +337,11 @@ impl Main {
         ui.horizontal(|ui| {
             for name in ["PreAuth", "Discount", "Update Fees", "Save TP", "Print TP", "Email TP", "Sign TP"] {
                 let r = ui.add_enabled(has_plans, egui::Button::new(name).small());
-                if name == "Save TP" {
+                if name == "PreAuth" {
+                    if r.on_hover_text("Make a preauthorization for the selected procedures").clicked() {
+                        preauth_clicked = true;
+                    }
+                } else if name == "Save TP" {
                     if r.on_hover_text("Save the selected procedures, or all of them, as a dated plan").clicked() {
                         save_clicked = true;
                     }
@@ -398,8 +421,15 @@ impl Main {
             // Preauthorizations.
             ui.allocate_ui(vec2(ui.available_width().min(299.0), top), |ui| {
                 let mut g = cd_core::grid::Grid::new("Pre Authorizations", &[("Date Sent", 70.0), ("Carrier", 100.0), ("Status", 53.0)]);
-                g.rows.clear();
-                grid(ui, "tp_preauth", &g, None);
+                for (_, d, c, st) in &v.preauths {
+                    g.add(cd_core::grid::cells(vec![d.clone(), c.clone(), st.clone()]));
+                }
+                let r = grid(ui, "tp_preauth", &g, None);
+                if let Some(i) = r.double_clicked {
+                    if let Some(p) = v.preauths.get(i) {
+                        open_claim = Some((p.0, false));
+                    }
+                }
             });
         });
         ui.add_space(4.0);
@@ -518,6 +548,70 @@ impl Main {
             Ok(None) => {}
             Err(e) => result = Err(e.to_string()),
         }
+        if preauth_clicked {
+            let procs: Vec<i64> = v.selected_rows.iter().filter_map(|i| v.rows.get(*i)).filter(|r| r.proc_num != 0).map(|r| r.proc_num).collect();
+            let status = v.plan().map_or(TreatPlanStatus::Saved, |p| p.tp_status);
+            match session.preauth_create(v.pat_num, status, &procs, None) {
+                Ok(Some(n)) => open_claim = Some((n, true)),
+                Ok(None) => match session.preauth_plan_choices(v.pat_num) {
+                    Ok(choices) => v.preauth_pick = Some(PreauthPick { choices, procs, row: None, relat: None }),
+                    Err(e) => info = Some(e.0),
+                },
+                Err(e) => info = Some(e.0),
+            }
+        }
+        // FormInsPlanSelectFam: the plan and relationship for the preauthorization.
+        if let Some(pick) = &mut v.preauth_pick {
+            let (mut ok, mut cancel) = (false, false);
+            egui::Modal::new(egui::Id::unique("tp_preauth_plan")).show(ui.ctx(), |ui| {
+                ui.set_width(560.0);
+                ui.heading("Select Insurance Plan");
+                let mut g = cd_core::grid::Grid::new("Insurance Plans", &[("Subscriber", 140.0), ("Ins Carrier", 100.0), ("Date Effect.", 90.0), ("Date Term.", 90.0)]);
+                for (_, who, car, eff, term) in &pick.choices {
+                    g.add(cd_core::grid::cells(vec![who.clone(), car.clone(), eff.clone(), term.clone()]));
+                }
+                let (rect, _) = ui.allocate_exact_size(vec2(540.0, 140.0), egui::Sense::hover());
+                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::top_down(egui::Align::Min)));
+                let r = grid(&mut child, "tp_preauth_plans", &g, pick.row);
+                if let Some(i) = r.clicked {
+                    pick.row = Some(i);
+                }
+                if let Some(i) = r.double_clicked {
+                    pick.row = Some(i);
+                    ok = true;
+                }
+                ui.label("Relationship");
+                egui::ComboBox::from_id_salt("tp_preauth_relat").selected_text(pick.relat.map_or("", |r| RELATS.get(r as usize).copied().unwrap_or(""))).show_ui(ui, |ui| {
+                    for (i, name) in RELATS.iter().enumerate() {
+                        ui.selectable_value(&mut pick.relat, Some(i as i64), *name);
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ok |= ui.button("OK").clicked();
+                    cancel = ui.button("Cancel").clicked();
+                });
+            });
+            if cancel {
+                v.preauth_pick = None;
+            } else if ok {
+                if pick.row.is_none() {
+                    info = Some("Please select a plan first.".into());
+                } else if pick.relat.is_none() {
+                    info = Some("Please select a relationship first.".into());
+                } else {
+                    let sub = pick.choices[pick.row.unwrap()].0.ins_sub_num;
+                    let relat = cd_model::Relat(pick.relat.unwrap());
+                    let procs = pick.procs.clone();
+                    v.preauth_pick = None;
+                    let status = v.plan().map_or(TreatPlanStatus::Saved, |p| p.tp_status);
+                    match session.preauth_create(v.pat_num, status, &procs, Some((sub, relat))) {
+                        Ok(Some(n)) => open_claim = Some((n, true)),
+                        Ok(None) => {}
+                        Err(e) => info = Some(e.0),
+                    }
+                }
+            }
+        }
         if save_clicked {
             if let Err(e) = v.start_save(session) {
                 info = Some(e.to_string());
@@ -564,6 +658,9 @@ impl Main {
         }
         if let Some(n) = open_proc {
             result = result.and(self.edit_procedure(n));
+        }
+        if let Some((n, is_new)) = open_claim {
+            result = result.and(self.open_claim_window(n, is_new));
         }
         result
     }

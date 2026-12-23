@@ -10,6 +10,11 @@ pub fn short_date(d: NaiveDate) -> String {
     d.format("%-m/%-d/%Y").to_string()
 }
 
+/// DateTime.ToShortDateString() as it is, so the empty date shows as 1/1/0001 (in log entries).
+pub fn short_date_raw(d: NaiveDate) -> String {
+    d.format("%-m/%-d/%Y").to_string()
+}
+
 /// Reads a short date as typed: 12/23/2026, 12-23-2026 or 12/23/26.
 pub fn parse_short_date(text: &str) -> Option<NaiveDate> {
     let t = text.trim().replace('-', "/");

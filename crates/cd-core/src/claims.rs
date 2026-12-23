@@ -609,9 +609,6 @@ impl Session {
     pub fn claim_open(&mut self, claim_num: i64, is_new: bool) -> Result<ClaimView> {
         self.require(EnumPermType::ClaimView)?;
         let Some(claim) = self.db.select_one::<Claim>(claim_num)? else { return fail("This claim has been deleted.") };
-        if claim.claim_type == "PreAuth" {
-            return not_built("Preauthorizations");
-        }
         if claim.med_type.0 != 0 {
             return not_built("Medical and institutional claims");
         }
@@ -662,8 +659,15 @@ impl Session {
         let ds = parse(&f.date_service)?;
         let dsent = parse(&f.date_sent)?;
         let drec = parse(&f.date_received)?;
-        if ds.is_none() {
+        let preauth = v.claim.claim_type == "PreAuth";
+        if ds.is_none() && !preauth {
             return fail("Please enter a date of service");
+        }
+        if preauth && f.status == "R" && v.old.claim_status != "R" && !payment_entered {
+            return fail("Claim Status can only be marked as 'Received' by using the 'By Procedure' button.");
+        }
+        if preauth {
+            self.preauth_lines_back(v)?;
         }
         let sent_or_rec = f.status == "S" || f.status == "R";
         if sent_or_rec && dsent.is_none() {
@@ -706,7 +710,7 @@ impl Session {
                 v.claim_procs = self.db.select::<ClaimProc>("WHERE ClaimNum = ? ORDER BY LineNumber", (v.claim.claim_num,))?;
             }
             let paid = !self.db.select::<ClaimPayment>("WHERE ClaimPaymentNum IN (SELECT ClaimPaymentNum FROM claimproc WHERE ClaimNum = ? AND ClaimPaymentNum != 0)", (v.claim.claim_num,))?.is_empty();
-            if self.db.pref("ClaimFinalizeWarning")?.as_deref() == Some("1") && !paid && !answered.contains(&ClaimQuestion::NotFinalized) {
+            if self.db.pref("ClaimFinalizeWarning")?.as_deref() == Some("1") && !preauth && !paid && !answered.contains(&ClaimQuestion::NotFinalized) {
                 return Ok(ClaimSave::Ask(ClaimQuestion::NotFinalized));
             }
             if drec.is_none() {
@@ -719,7 +723,7 @@ impl Session {
         let stamp = v.claim.sec_date_t_edit;
         let mut c = self.db.select_one::<Claim>(v.claim.claim_num)?.unwrap_or_else(|| v.claim.clone());
         let before = c.clone();
-        c.date_service = ds.unwrap();
+        c.date_service = ds.unwrap_or(cd_model::table::MIN_DATE);
         c.date_sent = dsent.unwrap_or(cd_model::table::MIN_DATE);
         c.claim_status = f.status.clone();
         if sent_or_rec && chrono::Datelike::year(&c.date_sent_orig) < 1880 {
@@ -753,7 +757,7 @@ impl Session {
         let user = self.user.clone();
         let pat = v.patient.clone();
         if sent_or_rec {
-            let text = format!("{}, Date of service: {}", crate::format::name_lf(&pat.l_name, &pat.f_name, &pat.preferred, &pat.middle_i), crate::format::short_date(c.date_service));
+            let text = format!("{}, Date of service: {}", crate::format::name_lf(&pat.l_name, &pat.f_name, &pat.preferred, &pat.middle_i), crate::format::short_date_raw(c.date_service));
             security_log::write(&mut self.db, &user, EnumPermType::ClaimEdit, c.pat_num, &text, 0)?;
         }
         if v.claim_procs.iter().any(|x| x.clinic_num != c.clinic_num) {
@@ -775,7 +779,7 @@ impl Session {
 
     /// Delete (butDelete_Click), for a claim that is not new.
     pub fn claim_delete(&mut self, v: &mut ClaimView, f: &ClaimFields) -> Result<()> {
-        if f.date_service.trim().is_empty() {
+        if f.date_service.trim().is_empty() && v.claim.claim_type != "PreAuth" {
             return fail("Please enter a date of service");
         }
         let stamp = v.claim.sec_date_t_edit;
@@ -797,8 +801,8 @@ impl Session {
         let text = format!(
             "{}, Date Entry: {}, Date of Service: {}",
             crate::format::name_lf(&pat.l_name, &pat.f_name, &pat.preferred, &pat.middle_i),
-            crate::format::short_date(v.claim.sec_date_entry),
-            crate::format::short_date(v.claim.date_service)
+            crate::format::short_date_raw(v.claim.sec_date_entry),
+            crate::format::short_date_raw(v.claim.date_service)
         );
         let user = self.user.clone();
         security_log::write_full(&mut self.db, &user, EnumPermType::ClaimDelete, v.claim.pat_num, &text, v.claim.claim_num, stamp)
@@ -1121,7 +1125,9 @@ pub enum PaySave {
 impl Session {
     /// By Procedure (butPayProc_Click): the lines to receive, each set received with its estimate as the payment.
     pub fn claim_pay_by_proc(&mut self, v: &ClaimView, selected: &[usize]) -> Result<Vec<PayLine>> {
-        self.require(EnumPermType::InsPayCreate)?;
+        if v.claim.claim_type != "PreAuth" {
+            self.require(EnumPermType::InsPayCreate)?;
+        }
         if v.claim.claim_status == "I" {
             return fail("Cannot receive a claim with a status of 'Hold for In Process'.");
         }
@@ -1156,7 +1162,9 @@ impl Session {
         for (k, i) in sel.iter().enumerate() {
             let old = cps[*i].clone();
             let mut c = old.clone();
-            if v.claim.claim_type != "Cap" {
+            if v.claim.claim_type == "PreAuth" {
+                c.status = ClaimProcStatus::Preauth;
+            } else if v.claim.claim_type != "Cap" {
                 c.status = ClaimProcStatus::Received;
                 c.date_entry = now.date();
                 c.ins_pay_amt = c.ins_pay_est;
@@ -1174,10 +1182,10 @@ impl Session {
             out.push(PayLine {
                 ded: format!("{:.2}", c.ded_applied),
                 allowed: if c.allowed_override == -1.0 { String::new() } else { format!("{:.2}", c.allowed_override) },
-                ins_pay: format!("{:.2}", c.ins_pay_amt),
+                ins_pay: format!("{:.2}", if v.claim.claim_type == "PreAuth" { c.ins_pay_est } else { c.ins_pay_amt }),
                 write_off: format!("{:.2}", c.write_off),
                 remarks: c.remarks.clone(),
-                fee_total: p.proc_fee * (p.base_units + p.unit_qty).max(1) as f64,
+                fee_total: if v.claim.claim_type == "PreAuth" { c.fee_billed } else { p.proc_fee * (p.base_units + p.unit_qty).max(1) as f64 },
                 code: code.proc_code.clone(),
                 tooth: p.tooth_num.clone(),
                 descript: code.descript.clone(),
@@ -1318,6 +1326,33 @@ impl Session {
         for l in lines {
             self.db.execute("DELETE FROM claimproc WHERE ClaimProcNum = ?", (l.cp.claim_proc_num,))?;
         }
+        v.claim_procs = self.db.select::<ClaimProc>("WHERE ClaimNum = ? ORDER BY LineNumber", (v.claim.claim_num,))?;
+        self.refresh_claim_rows(v)
+    }
+
+    /// By Procedure on a preauthorization (FormClaimPayPreAuth's Save): each line's estimate and remarks saved, and
+    /// the estimate carried to the procedure's estimate for this plan (ClaimProcs.SetInsEstTotalOverride).
+    /// PayLine.ins_pay holds the estimate here.
+    pub fn claim_pay_preauth_save(&mut self, v: &mut ClaimView, lines: &mut [PayLine]) -> Result<()> {
+        for l in lines.iter() {
+            if !l.ins_pay.trim().is_empty() && l.ins_pay.trim().parse::<f64>().is_err() {
+                return fail(format!("Amount not valid: {}", l.ins_pay));
+            }
+        }
+        let all = self.db.select::<ClaimProc>("WHERE PatNum = ?", (v.claim.pat_num,))?;
+        for l in lines.iter_mut() {
+            l.cp.ins_pay_est = l.ins_pay.trim().parse().unwrap_or(0.0);
+            l.cp.remarks = l.remarks.clone();
+            let db_old = self.db.select_one::<ClaimProc>(l.cp.claim_proc_num)?.unwrap_or_else(|| l.old.clone());
+            self.cp_update(&mut l.cp, &db_old, false)?;
+            for e in all.iter().filter(|c| c.proc_num == l.cp.proc_num && c.plan_num == l.cp.plan_num && c.ins_sub_num == l.cp.ins_sub_num && c.status == ClaimProcStatus::Estimate) {
+                let mut n = self.db.select_one::<ClaimProc>(e.claim_proc_num)?.unwrap_or_else(|| e.clone());
+                let o = n.clone();
+                n.ins_est_total_override = l.cp.ins_pay_est;
+                self.cp_update(&mut n, &o, false)?;
+            }
+        }
+        self.db.execute("DELETE FROM claimproc WHERE ClaimNum = ? AND IsTransfer != 0", (v.claim.claim_num,))?;
         v.claim_procs = self.db.select::<ClaimProc>("WHERE ClaimNum = ? ORDER BY LineNumber", (v.claim.claim_num,))?;
         self.refresh_claim_rows(v)
     }
@@ -1783,7 +1818,7 @@ impl Session {
         }
         self.db.update(&p, &db)?;
         let user = self.user.clone();
-        let text = format!("Carrier Name: {}, Total Amount: {}, Check Date: {}, ClaimPaymentNum: {}", p.carrier_name, crate::format::currency(p.check_amt), crate::format::short_date(p.check_date), p.claim_payment_num);
+        let text = format!("Carrier Name: {}, Total Amount: {}, Check Date: {}, ClaimPaymentNum: {}", p.carrier_name, crate::format::currency(p.check_amt), crate::format::short_date_raw(p.check_date), p.claim_payment_num);
         security_log::write(&mut self.db, &user, EnumPermType::InsPayCreate, 0, &text, 0)?;
         self.db.execute("UPDATE claimproc SET DateCP = ? WHERE ClaimPaymentNum = ? AND IsTransfer = 0", (p.check_date.format("%Y-%m-%d").to_string(), p.claim_payment_num))?;
         c.payment = p;
@@ -1925,6 +1960,231 @@ impl Session {
         Ok(n.claim_num)
     }
 
+    /// ClaimIsValid for a preauthorization: lines not in preauth status are set back, and Save stops.
+    fn preauth_lines_back(&mut self, v: &mut ClaimView) -> Result<()> {
+        let cps = self.db.select::<ClaimProc>("WHERE ClaimNum = ? ORDER BY LineNumber", (v.claim.claim_num,))?;
+        let mut changed = false;
+        for c in cps {
+            if c.status != ClaimProcStatus::Preauth {
+                let mut n = c.clone();
+                n.status = ClaimProcStatus::Preauth;
+                self.cp_update(&mut n, &c, false)?;
+                changed = true;
+            }
+        }
+        if changed {
+            v.claim_procs = self.db.select::<ClaimProc>("WHERE ClaimNum = ? ORDER BY LineNumber", (v.claim.claim_num,))?;
+            self.refresh_claim_rows(v)?;
+            return fail("Status of procedures was changed back to preauth to match status of claim.");
+        }
+        Ok(())
+    }
+
+    /// The family's plans for the patient (FormInsPlanSelectFam): sub, subscriber, carrier, effective, term.
+    pub fn preauth_plan_choices(&mut self, pat_num: i64) -> Result<Vec<(InsSub, String, String, String, String)>> {
+        let pat = self.db.select_one::<Patient>(pat_num)?.unwrap_or_default();
+        let fam = self.db.select::<Patient>("WHERE Guarantor = ?", (pat.guarantor,))?;
+        let pps = self.db.select::<PatPlan>("WHERE PatNum = ? ORDER BY Ordinal", (pat_num,))?;
+        let mut out = vec![];
+        let subs = self.db.select::<InsSub>(&format!("WHERE Subscriber IN ({})", fam.iter().map(|p| p.pat_num.to_string()).collect::<Vec<_>>().join(",")), ())?;
+        for sub in subs {
+            if !pps.iter().any(|pp| pp.ins_sub_num == sub.ins_sub_num) {
+                continue;
+            }
+            let who = fam.iter().find(|p| p.pat_num == sub.subscriber).map(|p| crate::format::name_lf(&p.l_name, &p.f_name, &p.preferred, &p.middle_i)).unwrap_or_default();
+            let plan = self.db.select_one::<InsPlan>(sub.plan_num)?.unwrap_or_default();
+            let carrier = self.db.select_one::<Carrier>(plan.carrier_num)?.map(|c| c.carrier_name).unwrap_or_default();
+            let d = |x: chrono::NaiveDate| if chrono::Datelike::year(&x) < 1880 { String::new() } else { crate::format::short_date(x) };
+            out.push((sub.clone(), who, carrier, d(sub.date_effective), d(sub.date_term)));
+        }
+        Ok(out)
+    }
+
+    /// The Treatment Plan module's preauthorizations (FillPreAuth): claim number, date sent, carrier, status.
+    pub fn preauth_list(&mut self, pat_num: i64) -> Result<Vec<(i64, String, String, String)>> {
+        let mut claims = self.db.select::<Claim>("WHERE PatNum = ? AND ClaimType = 'PreAuth' ORDER BY DateService, ClaimNum", (pat_num,))?;
+        claims.sort_by(|a, b| a.date_sent.cmp(&b.date_sent));
+        let mut out = vec![];
+        for c in claims {
+            let carrier = match self.db.select_one::<InsPlan>(c.plan_num)? {
+                Some(p) => self.db.select_one::<Carrier>(p.carrier_num)?.map(|c| c.carrier_name).unwrap_or_default(),
+                None => "Unknown".into(),
+            };
+            out.push((c.claim_num, crate::format::short_date(c.date_sent), carrier, c.claim_status.clone()));
+        }
+        Ok(out)
+    }
+
+    /// PreAuth in the Treatment Plan module (ToolBarMainPreAuth_Click) for the selected procedures. `choice`: the
+    /// plan and relationship picked when the patient has more than one plan (`preauth_plan_choices`); Ok(None)
+    /// asks for it. Returns the new preauthorization's claim number; its window opens as new.
+    pub fn preauth_create(&mut self, pat_num: i64, tp_status: TreatPlanStatus, procs_selected: &[i64], choice: Option<(i64, Relat)>) -> Result<Option<i64>> {
+        self.require(EnumPermType::ClaimView)?;
+        if self.db.pref("ClearinghouseDefaultDent")?.and_then(|v| v.parse::<i64>().ok()).unwrap_or(0) == 0 {
+            return fail("No default dental clearinghouse defined.");
+        }
+        if self.db.pref("ShowFeatureMedicalInsurance")?.as_deref() == Some("1") && self.db.pref("ClearinghouseDefaultMed")?.and_then(|v| v.parse::<i64>().ok()).unwrap_or(0) == 0 {
+            return fail("No default medical clearinghouse defined.");
+        }
+        if !matches!(tp_status, TreatPlanStatus::Active | TreatPlanStatus::Inactive) {
+            return fail("You can only send a preauth from a current TP, not a saved TP.");
+        }
+        if procs_selected.is_empty() {
+            return fail("Please select procedures first.");
+        }
+        let pps = self.db.select::<PatPlan>("WHERE PatNum = ? ORDER BY Ordinal", (pat_num,))?;
+        let (sub_num, relat) = match choice {
+            Some(c) => c,
+            None if pps.len() == 1 => (pps[0].ins_sub_num, pps[0].relationship),
+            None => return Ok(None),
+        };
+        let Some(sub) = self.db.select_one::<InsSub>(sub_num)? else { return fail("Please select a plan first.") };
+        let Some(plan) = self.db.select_one::<InsPlan>(sub.plan_num)? else { return fail("Please select a plan first.") };
+        if plan.is_medical {
+            return not_built("Preauthorizations for medical insurance");
+        }
+        let pat = self.db.select_one::<Patient>(pat_num)?.unwrap_or_default();
+        let all_cps = self.db.select::<ClaimProc>("WHERE PatNum = ?", (pat_num,))?;
+        let codes: HashMap<i64, ProcedureCode> = self.db.select::<ProcedureCode>("", ())?.into_iter().map(|c| (c.code_num, c)).collect();
+        let provs: HashMap<i64, Provider> = self.db.select::<Provider>("", ())?.into_iter().map(|p| (p.prov_num, p)).collect();
+        let is_sec = |n: i64| provs.get(&n).is_some_and(|p| p.is_secondary);
+        let mut claim = Claim { pat_num, claim_status: "W".into(), date_sent: self.today(), plan_num: plan.plan_num, ins_sub_num: sub.ins_sub_num, claim_form: plan.claim_form_num, ..Default::default() };
+        let mut list: Vec<Procedure> = vec![];
+        for n in procs_selected {
+            let Some(p) = self.db.select_one::<Procedure>(*n)? else { continue };
+            // Procedures.NoBillIns: the procedure's estimate for this plan.
+            if all_cps.iter().any(|c| c.proc_num == p.proc_num && c.plan_num == plan.plan_num && c.no_bill_ins && matches!(c.status, ClaimProcStatus::Estimate | ClaimProcStatus::CapEstimate)) {
+                return fail("Not allowed to send procedures to insurance that are marked 'Do not bill to ins'.");
+            }
+            if p.proc_num_lab != 0 {
+                continue;
+            }
+            if claim.prov_treat == 0 {
+                claim.prov_treat = p.prov_num;
+            }
+            if !is_sec(p.prov_num) {
+                claim.prov_treat = p.prov_num;
+            }
+            if self.db.pref("OrthoClaimMarkAsOrtho")?.as_deref() == Some("1") {
+                return not_built("Marking ortho claims automatically");
+            }
+            list.push(p);
+        }
+        let clinics_on = self.db.pref("EasyNoClinics")?.as_deref() == Some("0");
+        let hide_public = self.db.pref("EasyHidePublicHealth")?.as_deref() == Some("1");
+        let mut clinic = -1;
+        let mut place = PlaceOfService::Office;
+        for (i, p) in list.iter().enumerate() {
+            if i == 0 {
+                clinic = p.clinic_num;
+                place = p.place_service;
+                continue;
+            }
+            if clinics_on && clinic != p.clinic_num {
+                return fail("All procedures do not have the same clinic.");
+            }
+            if !hide_public && p.place_service != place {
+                return fail("All procedures do not have the same place of service.");
+            }
+        }
+        match self.db.pref("ClaimZeroDollarProcBehavior")?.and_then(|v| v.parse::<i64>().ok()).unwrap_or(0) {
+            1 if list.iter().any(|p| p.proc_fee == 0.0) => return not_built("The $0 procedure warning when making a claim"),
+            2 if list.iter().any(|p| p.proc_fee == 0.0) => return fail("You can't make a claim for a $0 procedure."),
+            _ => {}
+        }
+        claim.clinic_num = if clinic > -1 { clinic } else { pat.clinic_num };
+        if is_sec(claim.prov_treat) {
+            claim.prov_treat = pat.pri_prov;
+        }
+        let default_prov: i64 = self.db.pref("PracticeDefaultProv")?.and_then(|v| v.parse().ok()).unwrap_or(0);
+        claim.prov_bill = if claim.clinic_num == 0 || !clinics_on {
+            match self.db.pref("InsBillingProv")?.and_then(|v| v.parse::<i64>().ok()).unwrap_or(0) {
+                0 => default_prov,
+                -1 => claim.prov_treat,
+                n => n,
+            }
+        } else {
+            match self.db.select_one::<Clinic>(claim.clinic_num)?.map_or(0, |c| c.ins_billing_prov) {
+                0 => default_prov,
+                -1 => claim.prov_treat,
+                n => n,
+            }
+        };
+        if let Some(p) = provs.get(&claim.prov_treat) {
+            if p.prov_num_billing_override != 0 {
+                claim.prov_bill = p.prov_num_billing_override;
+            }
+        }
+        claim.employ_related = YN::No;
+        claim.claim_type = "PreAuth".into();
+        claim.attached_flags = "Mail".into();
+        claim.pat_relat = relat;
+        claim.place_service = place;
+        claim.sec_user_num_entry = self.user.user_num;
+        self.db.insert(&mut claim)?;
+        let mut claim = self.db.select_one::<Claim>(claim.claim_num)?.unwrap_or(claim);
+        let before = claim.clone();
+        let mut lines: Vec<ClaimProc> = vec![];
+        let mut noted: Vec<i64> = vec![];
+        for p in &list {
+            let existing = all_cps.iter().find(|c| c.proc_num == p.proc_num && c.plan_num == plan.plan_num && c.ins_sub_num == sub.ins_sub_num && matches!(c.status, ClaimProcStatus::Estimate | ClaimProcStatus::CapEstimate));
+            let code = codes.get(&p.code_num).cloned().unwrap_or_default();
+            // ClaimProcs.CreateEst for a preauth (no insert yet).
+            let mut c = ClaimProc {
+                proc_num: p.proc_num,
+                pat_num: p.pat_num,
+                prov_num: p.prov_num,
+                status: ClaimProcStatus::Preauth,
+                plan_num: plan.plan_num,
+                ins_sub_num: sub.ins_sub_num,
+                allowed_override: -1.0,
+                percentage: -1,
+                percent_override: -1,
+                copay_amt: -1.0,
+                paid_other_ins: -1.0,
+                ded_est: -1.0,
+                ded_est_override: -1.0,
+                ins_est_total: existing.map_or(0.0, |e| e.ins_pay_est),
+                ins_est_total_override: -1.0,
+                copay_override: -1.0,
+                paid_other_ins_override: -1.0,
+                write_off_est: -1.0,
+                write_off_est_override: -1.0,
+                clinic_num: p.clinic_num,
+                claim_num: claim.claim_num,
+                no_bill_ins: existing.is_some_and(|e| e.no_bill_ins),
+                fee_billed: p.proc_fee,
+                ..Default::default()
+            };
+            c.code_sent = if plan.use_alt_code && !code.alternate_code1.is_empty() {
+                code.alternate_code1.clone()
+            } else {
+                let mut s = code.proc_code.clone();
+                if s.len() > 5 && s.starts_with('D') {
+                    s.truncate(5);
+                }
+                s
+            };
+            lines.push(c);
+            if !noted.contains(&code.code_num) {
+                if !claim.claim_note.is_empty() && !code.default_claim_note.is_empty() {
+                    claim.claim_note += "\n";
+                }
+                claim.claim_note += &code.default_claim_note;
+                noted.push(code.code_num);
+            }
+        }
+        for (i, c) in lines.iter_mut().enumerate() {
+            c.line_number = (i + 1) as u8;
+            self.cp_insert(c)?;
+        }
+        // The note is kept on the claim object 24.3 passes to CalculateAndUpdate, which saves it.
+        self.db.update(&claim, &before)?;
+        let data = self.ins_data(pat_num)?;
+        self.claim_calculate_and_update(claim.claim_num, &data)?;
+        Ok(Some(claim.claim_num))
+    }
+
     /// UpdateClaim alone (as Finalize Payment runs it before attaching), with its entry for sent or received claims.
     fn claim_update_only(&mut self, v: &mut ClaimView, f: &ClaimFields) -> Result<()> {
         let parse = |t: &str| -> Result<Option<chrono::NaiveDate>> {
@@ -1933,7 +2193,11 @@ impl Session {
             }
             crate::format::parse_short_date(t).map(Some).ok_or_else(|| crate::Error("Please fix data entry errors first.".into()))
         };
-        let ds = parse(&f.date_service)?.ok_or_else(|| crate::Error("Please enter a date of service".into()))?;
+        let ds = match parse(&f.date_service)? {
+            Some(d) => d,
+            None if v.claim.claim_type == "PreAuth" => cd_model::table::MIN_DATE,
+            None => return fail("Please enter a date of service"),
+        };
         let dsent = parse(&f.date_sent)?;
         let sent_or_rec = f.status == "S" || f.status == "R";
         if sent_or_rec && dsent.is_none() {
@@ -1968,7 +2232,7 @@ impl Session {
         if sent_or_rec {
             let pat = v.patient.clone();
             let user = self.user.clone();
-            let text = format!("{}, Date of service: {}", crate::format::name_lf(&pat.l_name, &pat.f_name, &pat.preferred, &pat.middle_i), crate::format::short_date(c.date_service));
+            let text = format!("{}, Date of service: {}", crate::format::name_lf(&pat.l_name, &pat.f_name, &pat.preferred, &pat.middle_i), crate::format::short_date_raw(c.date_service));
             security_log::write(&mut self.db, &user, EnumPermType::ClaimEdit, c.pat_num, &text, 0)?;
         }
         v.claim = c;

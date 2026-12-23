@@ -1422,3 +1422,62 @@ fn claim_split() {
         s.db.execute("DELETE FROM procedurelog WHERE ProcNum = ?", (p,)).unwrap();
     }
 }
+
+#[test]
+fn preauthorization_from_treatment_plan() {
+    let mut h = started("cd-test-preauth");
+    main(&mut h).select_patient_num(9005).unwrap();
+    click(&mut h, "Tx Plan");
+    h.run_steps(4);
+    let picked: Vec<i64> = {
+        let v = main(&mut h).treat_plan.as_mut().unwrap();
+        let rows: Vec<usize> = v.rows.iter().enumerate().filter(|(_, r)| r.proc_num != 0).map(|(i, _)| i).take(2).collect();
+        v.selected_rows = rows.iter().copied().collect();
+        rows.iter().map(|i| v.rows[*i].proc_num).collect()
+    };
+    h.get_by_label("PreAuth").click();
+    h.run_steps(6);
+    let n = {
+        let w = main(&mut h).claim.as_ref().expect("the preauthorization opens");
+        assert!(w.view.is_new && w.view.claim.claim_type == "PreAuth");
+        assert_eq!(w.view.claim_procs.iter().map(|c| c.proc_num).collect::<Vec<_>>(), picked);
+        w.view.claim.claim_num
+    };
+    h.query_all_by_label("Save").next().unwrap().click();
+    h.run_steps(6);
+    assert!(main(&mut h).claim.is_none(), "saved");
+    click(&mut h, "Tx Plan");
+    h.run_steps(4);
+    assert!(main(&mut h).treat_plan.as_ref().unwrap().preauths.iter().any(|p| p.0 == n), "listed in the module");
+    // Open it again: By Procedure enters the insurance estimate.
+    main(&mut h).open_claim_window(n, false).unwrap();
+    h.run_steps(6);
+    h.get_by_label("By Procedure").click();
+    h.run_steps(6);
+    main(&mut h).claim.as_mut().unwrap().pay.as_mut().unwrap().0[0].ins_pay = "41.00".into();
+    h.run_steps(2);
+    h.query_all_by_label("Save").next().unwrap().click();
+    h.run_steps(6);
+    {
+        let w = main(&mut h).claim.as_ref().unwrap();
+        assert!(w.pay.is_none() && w.fields.status == "R", "{:?}", w.error);
+    }
+    h.query_all_by_label("Save").next().unwrap().click();
+    h.run_steps(6);
+    assert!(main(&mut h).claim.is_none(), "{:?}", main(&mut h).claim.as_ref().map(|w| w.error.clone()));
+    let s = &mut main(&mut h).session;
+    let c = s.db.select_one::<cd_model::Claim>(n).unwrap().unwrap();
+    assert_eq!(c.claim_status, "R");
+    let line = s.db.select::<cd_model::ClaimProc>("WHERE ClaimNum = ? AND ProcNum = ?", (n, picked[0])).unwrap();
+    assert_eq!((line[0].status, line[0].ins_pay_est), (cd_model::ClaimProcStatus::Preauth, 41.0));
+    let est = s.db.select::<cd_model::ClaimProc>("WHERE ProcNum = ? AND Status = ?", (picked[0], cd_model::ClaimProcStatus::Estimate.0)).unwrap();
+    assert!(est.iter().all(|e| e.ins_est_total_override == 41.0), "the estimate takes the preauth amount");
+    for e in est {
+        let mut o = e.clone();
+        o.ins_est_total_override = -1.0;
+        s.db.update(&o, &e).unwrap();
+    }
+    s.db.execute("DELETE FROM claimproc WHERE ClaimNum = ?", (n,)).unwrap();
+    s.db.execute("DELETE FROM claim WHERE ClaimNum = ?", (n,)).unwrap();
+    s.db.execute("DELETE FROM claimtracking WHERE ClaimNum = ?", (n,)).unwrap();
+}
