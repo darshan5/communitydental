@@ -109,11 +109,7 @@ impl OthersForm {
             ui.put(at(308.0, 620.0, 125.0, 24.0), Button::new("Schedule Recall")).on_hover_text(NOT_BUILT);
             ui.put(at(442.0, 620.0, 125.0, 24.0), Button::new("NOTE for Patient")).on_hover_text(NOT_BUILT);
             if ui.put(at(576.0, 620.0, 125.0, 24.0), Button::new("Create New Appt")).clicked() {
-                if self.slot.is_some() {
-                    action = Some(OthersAction::MakeNew);
-                } else {
-                    result = Err("Making a new appointment for the pinboard is not built yet in this program. Double-click the book where it should go instead.".into());
-                }
+                action = Some(OthersAction::MakeNew);
             }
         });
         let _ = modal;

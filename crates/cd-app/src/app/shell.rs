@@ -73,6 +73,8 @@ pub(super) struct Main {
     /// The Payment button's amount box, and the Payment window.
     pub pay_amount: Option<super::payment::PayAmountBox>,
     pub payment: Option<Box<super::payment::PaymentWindow>>,
+    /// The next appointment saved in Edit Appointment goes to the pinboard (Make Appt, Create New Appt without a slot).
+    pub pin_next_saved: bool,
     /// An appointment dropped in the book, waiting on its questions.
     pub move_flow: Option<super::appt_toolbar::MoveFlow>,
     /// The Edit Adjustment window.
@@ -148,6 +150,7 @@ impl Main {
             break_flow: None,
             adjust: None,
             move_flow: None,
+            pin_next_saved: false,
             pay_amount: None,
             payment: None,
             book_question: None,
@@ -490,6 +493,13 @@ impl Main {
             self.open_commlog();
         }
         match closed {
+            Some(super::appt_edit::Closed::Saved(num)) if self.pin_next_saved => {
+                self.appt_edit = None;
+                self.pin_next_saved = false;
+                self.module = Module::Appointments;
+                self.add_to_pinboard(num)?;
+                self.after_change()?;
+            }
             Some(super::appt_edit::Closed::Saved(num)) => {
                 self.appt_edit = None;
                 if let Some((op, at)) = into {
@@ -507,7 +517,10 @@ impl Main {
                 self.appt_edit = None;
                 self.start_break_flow(apt_num, pat_num, proc, to, previous)?;
             }
-            Some(super::appt_edit::Closed::Cancelled) => self.appt_edit = None,
+            Some(super::appt_edit::Closed::Cancelled) => {
+                self.appt_edit = None;
+                self.pin_next_saved = false;
+            }
             Some(super::appt_edit::Closed::Deleted) => {
                 self.appt_edit = None;
                 if let Some(others) = &mut self.others {
@@ -552,8 +565,10 @@ impl Main {
     }
 
     /// FormApptsOther.MakeAppointment: offers an unscheduled appointment, else a new one.
-    fn make_appointment(&mut self, pat_num: i64, op_num: i64, at: chrono::NaiveDateTime) -> Outcome<()> {
-        let unsched = self.session.unsched_appts(pat_num).map_err(|e| e.to_string())?;
+    pub(super) fn make_appointment(&mut self, pat_num: i64, op_num: i64, at: chrono::NaiveDateTime) -> Outcome<()> {
+        let mut unsched = self.session.unsched_appts(pat_num).map_err(|e| e.to_string())?;
+        // Pinboard appointments don't count as unscheduled here.
+        unsched.retain(|a| !self.schedule.pinboard.iter().any(|p| p.apt_num == a.apt_num));
         if !unsched.is_empty() {
             let yes = if unsched.len() == 1 { AskAction::UseUnscheduled(unsched[0].apt_num, op_num, at) } else { AskAction::Nothing };
             self.ask = Some(Ask {
@@ -567,6 +582,7 @@ impl Main {
     }
 
     fn new_appointment(&mut self, pat_num: i64, op_num: i64, at: chrono::NaiveDateTime) -> Outcome<()> {
+        self.pin_next_saved = op_num == 0;
         let form = super::appt_edit::ApptEditForm::open_new(&mut self.session, pat_num, op_num, at).map_err(|e| e.to_string())?;
         if let Some(n) = &form.edit.notice {
             self.info = Some(n.clone());
@@ -605,10 +621,9 @@ impl Main {
             Some(super::appts_other::OthersAction::MakeNew) => {
                 let (pat, slot) = (form.data.patient.pat_num, form.slot);
                 self.others = None;
-                if let Some((op, at)) = slot {
-                    self.session.require(EnumPermType::AppointmentCreate).map_err(|e| e.to_string())?;
-                    return result.and(self.make_appointment(pat, op, at));
-                }
+                self.session.require(EnumPermType::AppointmentCreate).map_err(|e| e.to_string())?;
+                let (op, at) = slot.unwrap_or((0, cd_model::table::MIN_DATETIME));
+                return result.and(self.make_appointment(pat, op, at));
             }
             Some(super::appts_other::OthersAction::GoTo(apt_num)) => {
                 self.others = None;
@@ -654,6 +669,12 @@ impl Main {
         let Some(action) = answer else { return Ok(()) };
         self.ask = None;
         match action {
+            AskAction::UseUnscheduled(apt_num, 0, _) => {
+                self.pin_next_saved = true;
+                let form = super::appt_edit::ApptEditForm::open(&mut self.session, apt_num).map_err(|e| e.to_string())?;
+                self.appt_edit = Some(Box::new(form));
+                Ok(())
+            }
             AskAction::UseUnscheduled(apt_num, op, at) => {
                 let form = super::appt_edit::ApptEditForm::open_unscheduled(&mut self.session, apt_num, op, at).map_err(|e| e.to_string())?;
                 self.appt_edit = Some(Box::new(form));

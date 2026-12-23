@@ -168,8 +168,13 @@ impl Session {
 
     /// A new appointment at a time and operatory (AppointmentL.MakeNewAppointment with the book's settings), shown in the
     /// window but not saved.
+    /// Operatory 0 makes one for the pinboard: unscheduled, with no time (MakeNewAppointment without drawing settings).
     pub fn appt_edit_new(&mut self, pat_num: i64, op_num: i64, start: NaiveDateTime) -> Result<ApptEdit> {
         self.require(EnumPermType::AppointmentCreate)?;
+        let triggers = [EnumAutomationTrigger::ApptCreate.0, EnumAutomationTrigger::ApptNewPatCreate.0];
+        if !self.db.select::<Automation>("WHERE Autotrigger IN (?, ?)", (triggers[0], triggers[1]))?.is_empty() {
+            return fail("Automation when appointments are created (Setup, Automation) is not built yet in this program. Use the original program to make this appointment.");
+        }
         let Some(p) = self.db.select_one::<Patient>(pat_num)? else { return fail("Invalid patient passed in.  Please call support or try again.") };
         if !self.db.select::<PatRestriction>("WHERE PatNum = ? AND PatRestrictType = ?", (pat_num, PatRestrict::ApptSchedule.0))?.is_empty() {
             return fail("Not allowed due to patient restriction\nAppointment Scheduling");
@@ -193,11 +198,16 @@ impl Session {
             ..Default::default()
         };
         let mut notice = None;
-        if p.ask_to_arrive_early > 0 {
-            a.date_time_asked_to_arrive = start - chrono::TimeDelta::minutes(p.ask_to_arrive_early as i64);
-            notice = Some(format!("Ask patient to arrive {} minutes early at {}.", p.ask_to_arrive_early, short_time(a.date_time_asked_to_arrive)));
+        if op_num == 0 {
+            a.apt_status = ApptStatus::UnschedList;
+            a.apt_date_time = cd_model::table::MIN_DATETIME;
+        } else {
+            if p.ask_to_arrive_early > 0 {
+                a.date_time_asked_to_arrive = start - chrono::TimeDelta::minutes(p.ask_to_arrive_early as i64);
+                notice = Some(format!("Ask patient to arrive {} minutes early at {}.", p.ask_to_arrive_early, short_time(a.date_time_asked_to_arrive)));
+            }
+            self.assign_fields_for_operatory(&mut a)?;
         }
-        self.assign_fields_for_operatory(&mut a)?;
         // With no procedures attached, a new appointment gets the default length.
         let minutes: i64 = self.db.pref("AppointmentWithoutProcsDefaultLength")?.and_then(|v| v.parse().ok()).unwrap_or(0);
         a.pattern = if minutes > 0 { "/".repeat((minutes / 5) as usize) } else { "//////".into() };

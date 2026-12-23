@@ -875,3 +875,29 @@ fn pinboard_copy_and_drop() {
     assert_eq!(log[0].log_text, "Pin test, from 1/13/2026 10:00:00 AM, to 1/13/2026 11:00:00 AM");
     s.db.execute("DELETE FROM appointment WHERE AptNum = ?", (apt.apt_num,)).unwrap();
 }
+
+#[test]
+fn make_appt_goes_to_the_pinboard() {
+    let mut h = started("cd-test-makeappt");
+    show_demo_day(&mut h);
+    // Anna Allowed (12) has nothing outstanding, so Make Appt goes straight to a new appointment.
+    main(&mut h).select_patient_num(12).unwrap();
+    click(&mut h, "Appts");
+    h.run_steps(3);
+    click(&mut h, "Make Appt");
+    let form = main(&mut h).appt_edit.as_ref().expect("Edit Appointment opens");
+    assert_eq!(form.edit.appt.apt_status, cd_model::ApptStatus::UnschedList, "no time yet");
+    assert!(main(&mut h).pin_next_saved);
+    h.query_all_by_label("Save").last().unwrap().click();
+    h.run_steps(5);
+    assert!(main(&mut h).appt_edit.is_none(), "saved");
+    let item = main(&mut h).schedule.pinboard.last().cloned().expect("on the pinboard");
+    assert_eq!(item.pat_num, 12);
+    let a = main(&mut h).session.db.select_one::<cd_model::Appointment>(item.apt_num).unwrap().expect("saved");
+    assert_eq!((a.apt_status, a.op), (cd_model::ApptStatus::UnschedList, 0));
+    // Clear takes a brand new appointment that never got a time away again.
+    let n = main(&mut h).schedule.pinboard.len();
+    main(&mut h).schedule.pin_selected = Some(n - 1);
+    click(&mut h, "Clear");
+    assert!(main(&mut h).session.db.select_one::<cd_model::Appointment>(item.apt_num).unwrap().is_none(), "deleted");
+}

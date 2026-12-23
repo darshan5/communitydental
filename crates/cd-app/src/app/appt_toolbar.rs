@@ -56,7 +56,9 @@ impl Main {
             if ui.add_enabled(self.patient.is_some(), Button::new("Pat Appts").small()).on_hover_text("Patient Appointments").clicked() {
                 clicked = Some("PatAppts");
             }
-            ui.add(Button::new("Make Appt").small()).on_hover_text(format!("Make Appointment. {NOT_BUILT}"));
+            if ui.add(Button::new("Make Appt").small()).on_hover_text("Make Appointment").clicked() {
+                clicked = Some("Make");
+            }
             ui.add(Button::new("Make Recall").small()).on_hover_text(format!("Make Recall. {NOT_BUILT}"));
             ui.separator();
             for (name, tip) in [("Unsched", "Send to Unscheduled List"), ("Break", "Break Appointment"), ("Complete", ""), ("Delete", "")] {
@@ -76,6 +78,23 @@ impl Main {
                 let form = super::appts_other::OthersForm::open(&mut self.session, p.pat_num, None).map_err(|e| e.to_string())?;
                 self.others = Some(Box::new(form));
                 Ok(())
+            }
+            "Make" => {
+                // butMakeAppt_Click.
+                let Some(p) = self.patient.clone() else { return Err("Please select a patient first.".into()) };
+                self.session.require(cd_model::EnumPermType::AppointmentCreate).map_err(|e| e.to_string())?;
+                if !self.session.db.select::<cd_model::PatRestriction>("WHERE PatNum = ? AND PatRestrictType = ?", (p.pat_num, cd_model::PatRestrict::ApptSchedule.0)).map_err(|e| e.to_string())?.is_empty() {
+                    return Err("Not allowed due to patient restriction\r\nAppointment Scheduling".into());
+                }
+                if matches!(p.pat_status, cd_model::PatientStatus::Archived | cd_model::PatientStatus::Deceased) {
+                    return Err(format!("Appointments cannot be scheduled for {} patients.", p.pat_status.name().to_lowercase()));
+                }
+                if self.session.has_outstanding_appts(p.pat_num).map_err(|e| e.to_string())? {
+                    let form = super::appts_other::OthersForm::open(&mut self.session, p.pat_num, None).map_err(|e| e.to_string())?;
+                    self.others = Some(Box::new(form));
+                    return Ok(());
+                }
+                self.make_appointment(p.pat_num, 0, cd_model::table::MIN_DATETIME)
             }
             "Unsched" => {
                 let recall = self.session.book_unsched_check(apt).map_err(|e| e.to_string())?;
