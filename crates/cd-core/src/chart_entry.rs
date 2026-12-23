@@ -470,7 +470,7 @@ impl Session {
         }
         // The loop list: the claim history of the treatment-planned procedures before this one.
         let today = self.today();
-        let tp_cps = self.db.select::<ClaimProc>("WHERE PatNum = ? AND Status IN (?, ?, ?)", (pat_num, ClaimProcStatus::Estimate.0, ClaimProcStatus::CapEstimate.0, ClaimProcStatus::NotReceived.0))?;
+        let tp_cps = self.db.select::<ClaimProc>("WHERE PatNum = ? AND Status IN (?, ?)", (pat_num, ClaimProcStatus::Estimate.0, ClaimProcStatus::CapEstimate.0))?;
         let procs = self.db.select::<Procedure>("WHERE PatNum = ? AND ProcStatus != ? ORDER BY ProcDate", (pat_num, ProcStat::D.0))?;
         let mut looped: Vec<ClaimProcHist> = vec![];
         for x in procs.iter().filter(|x| x.proc_status == ProcStat::TP) {

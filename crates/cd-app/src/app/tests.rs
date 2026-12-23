@@ -1130,3 +1130,24 @@ fn chart_right_click_delete() {
     s.db.execute("DELETE FROM treatplanattach WHERE ProcNum = ?", (n,)).unwrap();
     s.db.execute("DELETE FROM procedurelog WHERE ProcNum = ?", (n,)).unwrap();
 }
+
+#[test]
+fn chart_right_click_set_ec() {
+    let mut h = started("cd-test-chartstatus");
+    main(&mut h).select_patient_num(8).unwrap();
+    let tx = cd_core::chart_entry::EnterTx { status: cd_model::ProcStat::TP, date: String::new(), priority: 0, dx: 0, prognosis: 0, teeth: vec![], surf: String::new() };
+    let n = main(&mut h).session.enter_typed_code(8, "T1698", &tx).unwrap().added[0];
+    click(&mut h, "Chart");
+    h.run_steps(6);
+    let i = chart(&mut h).rows.iter().position(|r| r.proc_num == n).expect("the new procedure shows");
+    chart(&mut h).selected = Some(i);
+    chart(&mut h).status_run = Some((cd_model::ProcStat::EC, vec![], vec![], None)); // as the right-click menu's Set EC does
+    h.run_steps(4);
+    let r = chart(&mut h).rows.iter().find(|r| r.proc_num == n).cloned().unwrap();
+    assert_eq!(r.proc_status, Some(cd_model::ProcStat::EC));
+    let s = &mut main(&mut h).session;
+    s.db.execute("DELETE FROM claimproc WHERE ProcNum = ?", (n,)).unwrap();
+    s.db.execute("DELETE FROM treatplanattach WHERE ProcNum = ?", (n,)).unwrap();
+    s.db.execute("DELETE FROM procnote WHERE ProcNum = ?", (n,)).unwrap();
+    s.db.execute("DELETE FROM procedurelog WHERE ProcNum = ?", (n,)).unwrap();
+}

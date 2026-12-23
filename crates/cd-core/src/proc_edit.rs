@@ -695,8 +695,12 @@ impl Session {
 
     /// Procedures.CheckPermissionsAndGlobalLockDate for a procedure that was complete or existing.
     fn check_perms_and_lock(&mut self, v: &ProcEdit, date: NaiveDate, fee: f64) -> Result<()> {
-        let old = &v.old;
-        let new = &v.proc;
+        let (old, new) = (v.old.clone(), v.proc.clone());
+        self.check_perms_and_lock_for(&old, &new, date, fee)
+    }
+
+    /// Procedures.CheckPermissionsAndGlobalLockDate.
+    fn check_perms_and_lock_for(&mut self, old: &Procedure, new: &Procedure, date: NaiveDate, fee: f64) -> Result<()> {
         let perm = existing(EnumPermType::ProcCompleteStatusEdit, old);
         if old.proc_status != new.proc_status {
             self.require_dated(perm, perm_date(old, None), 0, -1.0)?;
@@ -821,6 +825,12 @@ impl Session {
     /// The rest of Procedures.FormProcEditUpdate after the row: the appointment's description, the discount entry,
     /// the plan priority, the completion entries and the missing tooth for an extraction.
     fn after_proc_edit_update(&mut self, p: &Procedure, old: &Procedure, code: &ProcedureCode, is_new: bool) -> Result<()> {
+        self.after_proc_edit_update_as(p, old, code, is_new, false)
+    }
+
+    /// As `after_proc_edit_update`; `time_differs` when 24.3's procedure date carries a time (an appointment's), so it
+    /// counts as changed even on the same day.
+    fn after_proc_edit_update_as(&mut self, p: &Procedure, old: &Procedure, code: &ProcedureCode, is_new: bool, time_differs: bool) -> Result<()> {
         let user = self.user.clone();
         // Appointments.UpdateProcDescriptionForAppt.
         if !(p.apt_num == 0 && p.planned_apt_num == 0 && old.apt_num == 0 && old.planned_apt_num == 0) {
@@ -895,7 +905,7 @@ impl Session {
                     let old_code = self.db.select_one::<ProcedureCode>(old.code_num)?.map(|c| c.proc_code).unwrap_or_default();
                     text += &format!("\nCode {old_code} with fee of {:.2} changed to code {} with fee of {:.2}", old.proc_fee, code.proc_code, p.proc_fee);
                 }
-                if p.proc_date != old.proc_date {
+                if p.proc_date != old.proc_date || time_differs {
                     text += &format!("\nProcDate changed from {} to {}", short_date(old.proc_date), short_date(p.proc_date));
                 }
                 if p.surf != old.surf {
@@ -1137,5 +1147,225 @@ impl Session {
             messages.push(format!("Not allowed to delete TP procedures with payments attached.\r{skip_attached} item(s) skipped. "));
         }
         Ok(messages)
+    }
+}
+
+/// What Set Complete, Set EC or Set EO needs answered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StatusAsk {
+    /// "This procedure has adjustments attached..." for this procedure.
+    AdjustmentsGo(i64),
+}
+
+impl Session {
+    /// The right-click menu's Set Complete, Set EC and Set EO for the selected procedures
+    /// (ControlChart.MenuItemSetSelectedProcsStatus). `date_text` is the Enter Treatment date box. `answered`: the
+    /// procedures whose adjustments may go.
+    pub fn chart_set_status(&mut self, pat_num: i64, proc_nums: &[i64], status: ProcStat, date_text: &str, answered: &[i64]) -> Result<Option<StatusAsk>> {
+        if proc_nums.is_empty() {
+            return fail("Please select an item first.");
+        }
+        let now = self.db.now()?;
+        let pat = self.db.select_one::<Patient>(pat_num)?.unwrap_or_default();
+        let typed_date = crate::format::parse_short_date(date_text);
+        // CanChangeProcsStatus for every row first.
+        let mut olds = vec![];
+        for n in proc_nums {
+            if status == ProcStat::C && !self.pref_is("AllowSettingProcsComplete", "1")? {
+                return fail("Only single appointments and tasks may be set complete. If you want to be able to set procedures complete, you must turn on that option in Setup | Preferences | Chart - Procedures.");
+            }
+            let Some(old) = self.db.select_one::<Procedure>(*n)?.filter(|p| p.proc_status != ProcStat::D) else { return fail("Procedure has been deleted.") };
+            let code = self.db.select_one::<ProcedureCode>(old.code_num)?.unwrap_or_default();
+            if code.proc_code == "~GRP~" {
+                return fail("Only procedures, single appointments, or single tasks may be set complete.");
+            }
+            if status == ProcStat::C && self.db.select_one::<Def>(code.proc_cat)?.is_some_and(|d| d.is_hidden) {
+                return fail(format!("Procedure is in a hidden category: {}", code.proc_code));
+            }
+            if old.is_locked {
+                return fail("Locked procedures cannot be edited.");
+            }
+            if old.proc_status == status {
+                return fail(format!("Procedure's status already is {}", status.name()));
+            }
+            let mut new = old.clone();
+            new.proc_status = status;
+            let mut date = typed_date.unwrap_or(cd_model::table::MIN_DATE);
+            let mut appt = None;
+            if new.apt_num != 0 {
+                let a = self.db.select_one::<Appointment>(new.apt_num)?.unwrap_or_default();
+                if a.apt_date_time.date() > now.date() {
+                    return fail(format!("Not allowed because a procedure is attached to a future appointment with a date of {}", short_date(a.apt_date_time.date())));
+                }
+                date = a.apt_date_time.date();
+                appt = Some(a);
+            }
+            if date.year() < 1880 {
+                date = now.date();
+            }
+            if is_done(old.proc_status) {
+                self.check_perms_and_lock_for(&old, &new, date, old.proc_fee)?;
+            }
+            let cps = self.db.select::<ClaimProc>("WHERE ProcNum = ?", (old.proc_num,))?;
+            let on_claim = |p: &Procedure| p.proc_status == ProcStat::C && cps.iter().any(|c| c.claim_num != 0 && c.status != ClaimProcStatus::Preauth);
+            if old.proc_status == ProcStat::C {
+                if !self.db.select::<Adjustment>("WHERE ProcNum = ?", (old.proc_num,))?.is_empty() && !answered.contains(&old.proc_num) {
+                    return Ok(Some(StatusAsk::AdjustmentsGo(old.proc_num)));
+                }
+                let sum: f64 = self.db.select::<PaySplit>("WHERE ProcNum = ?", (old.proc_num,))?.iter().map(|s| s.split_amt).sum();
+                if sum != 0.0 {
+                    return fail("Not allowed to modify the status of a procedure that has payments attached to it. Detach payments from the procedure first.");
+                }
+                if on_claim(&old) {
+                    return fail("This is a completed procedure that is attached to a claim.  You must remove the procedure from the claim or delete the claim before editing the status.");
+                }
+                if !self.db.select::<OrthoProcLink>("WHERE ProcNum = ?", (old.proc_num,))?.is_empty() {
+                    return fail("Cannot change the status of completed procedures that are linked to an ortho cases. Detach the procedure from the ortho case first.");
+                }
+            }
+            if status == ProcStat::C {
+                if on_claim(&new) {
+                    return fail("This is a completed procedure that is attached to a claim.  You must remove the procedure from the claim or delete the claim before editing the status.");
+                }
+                let d = appt.as_ref().map_or(date, |a| a.apt_date_time.date());
+                self.require_dated(EnumPermType::ProcComplCreate, d, new.code_num, new.proc_fee)?;
+                if date > now.date() && !self.pref_is("FutureTransDatesAllowed", "1")? {
+                    return fail("Completed procedures cannot be set for future dates.");
+                }
+            }
+            olds.push(old);
+        }
+        // What this program does not do yet, before anything is written.
+        for old in &olds {
+            if !self.db.select::<ProcMultiVisit>("WHERE ProcNum = ?", (old.proc_num,))?.is_empty() {
+                return not_built("Changing the status of a procedure in a multi-visit group");
+            }
+            if !self.db.select::<PayPlanCharge>("WHERE ProcNum = ?", (old.proc_num,))?.is_empty() || !self.db.select::<PayPlanLink>("WHERE FKey = ? AND LinkType = ?", (old.proc_num, PayPlanLinkType::Procedure.0))?.is_empty() {
+                return not_built("Changing the status of a procedure on a payment plan");
+            }
+            if old.proc_status == ProcStat::TP && status == ProcStat::C && !self.db.select::<PaySplit>("WHERE ProcNum = ? AND UnearnedType != 0", (old.proc_num,))?.is_empty() {
+                return not_built("Completing a procedure with prepayments attached (the transfer)");
+            }
+            let note = self.db.select::<ProcNote>("WHERE ProcNum = ? ORDER BY EntryDateTime DESC, ProcNoteNum DESC LIMIT 1", (old.proc_num,))?.pop().unwrap_or_default();
+            if status == ProcStat::C && !note.signature.is_empty() {
+                return not_built("Completing a procedure with a signed note");
+            }
+        }
+        if status == ProcStat::C {
+            if self.pref_is("SalesTaxDoAutomate", "1")? {
+                return not_built("Completed procedures with automatic sales tax");
+            }
+            if !self.db.select::<Automation>("WHERE Autotrigger = ?", (EnumAutomationTrigger::ProcedureComplete.0,))?.is_empty() {
+                return not_built("Automation when procedures are completed (Setup, Automation)");
+            }
+            if !self.db.select::<DiscountPlanSub>("WHERE PatNum = ?", (pat_num,))?.is_empty() {
+                return not_built("Completing a procedure for a patient with a discount plan");
+            }
+        }
+        if !self.db.select::<OrthoCase>("WHERE PatNum = ? AND IsActive = 1", (pat_num,))?.is_empty() {
+            return not_built("Changing procedure status for a patient with an active ortho case");
+        }
+        if !self.db.select::<PayPlan>("WHERE Guarantor = ?", (pat_num,))?.is_empty() {
+            return not_built("Changing procedure status for a payment plan guarantor (its plans' procedures in the estimates)");
+        }
+        let cpoe = self.user_cpoe()?;
+        let data = self.ins_data(pat_num)?;
+        let today = self.today();
+        let hist = self.hist_list(&data, pat_num, today, -1)?;
+        // GetManyProc order: by ProcNum.
+        olds.sort_by_key(|p| p.proc_num);
+        for old in olds {
+            let note_row = self.db.select::<ProcNote>("WHERE ProcNum = ? ORDER BY EntryDateTime DESC, ProcNoteNum DESC LIMIT 1", (old.proc_num,))?.pop().unwrap_or_default();
+            let mut new = old.clone();
+            new.proc_status = status;
+            let code = self.db.select_one::<ProcedureCode>(new.code_num)?.unwrap_or_default();
+            let mut note = note_row.note.clone();
+            if status == ProcStat::C {
+                let rows = self.db.select::<ProcCodeNote>("WHERE ProvNum = ? AND CodeNum = ?", (new.prov_num, new.code_num))?;
+                let default = rows.iter().find(|n| n.proc_status == ProcStat::C).map(|n| n.note.clone()).unwrap_or_else(|| code.default_note.clone());
+                if !note.is_empty() && !default.is_empty() {
+                    note += "\r\n";
+                }
+                note += &default;
+                if !self.pref_is("ProcPromptForAutoNote", "1")? {
+                    note = strip_prompts(&note);
+                }
+                new.date_entry_c = now.date();
+                if new.diagnostic_code.is_empty() {
+                    if code.diagnostic_codes.is_empty() {
+                        new.diagnostic_code = self.db.pref("ICD9DefaultForNewProcs")?.unwrap_or_default();
+                    } else {
+                        let list: Vec<&str> = code.diagnostic_codes.split(',').collect();
+                        new.diagnostic_code = list[0].to_string();
+                        new.diagnostic_code2 = list.get(1).map_or(String::new(), |x| x.to_string());
+                        new.diagnostic_code3 = list.get(2).map_or(String::new(), |x| x.to_string());
+                        new.diagnostic_code4 = list.get(3).map_or(String::new(), |x| x.to_string());
+                    }
+                    new.icd_version = self.db.pref("DxIcdVersion")?.and_then(|x| x.parse().ok()).unwrap_or(0);
+                }
+                // 24.3 sets the first visit here only for the broken-appointment codes.
+                if code.proc_code == "D9986" || code.proc_code == "D9987" {
+                    self.first_visit_situation2(pat_num)?;
+                }
+            }
+            let mut time_differs = false;
+            let place = |s: &mut Session, clinic: i64| -> Result<PlaceOfService> {
+                Ok(match s.db.select_one::<Clinic>(clinic)? {
+                    Some(c) if clinic != 0 => c.default_place_service,
+                    _ => PlaceOfService(s.db.pref("DefaultProcedurePlaceService")?.and_then(|v| v.parse().ok()).unwrap_or(0)),
+                })
+            };
+            if new.apt_num != 0 {
+                let a = self.db.select_one::<Appointment>(new.apt_num)?.unwrap_or_default();
+                new.clinic_num = a.clinic_num;
+                new.proc_date = a.apt_date_time.date();
+                time_differs = a.apt_date_time.time() != chrono::NaiveTime::MIN;
+                new.place_service = place(self, a.clinic_num)?;
+            } else {
+                new.proc_date = typed_date.unwrap_or(cd_model::table::MIN_DATE);
+                new.place_service = place(self, pat.clinic_num)?;
+            }
+            if new.proc_date.year() < 1880 {
+                new.proc_date = now.date();
+            }
+            new.site_num = pat.site_num;
+            if matches!(new.proc_status, ProcStat::EC | ProcStat::EO) {
+                new.diagnostic_code = String::new();
+            }
+            if cpoe {
+                new.is_cpoe = true;
+            }
+            self.proc_update(&mut new, &old, (&note, note_row.user_num, false, &note_row.note, note_row.user_num, !note_row.signature.is_empty()))?;
+            self.after_proc_edit_update_as(&new, &old, &code, false, time_differs)?;
+            // The estimates, with the claim history of the treatment-planned procedures before this one.
+            let tp_cps = self.db.select::<ClaimProc>("WHERE PatNum = ? AND Status IN (?, ?)", (pat_num, ClaimProcStatus::Estimate.0, ClaimProcStatus::CapEstimate.0))?;
+            // Procedures.GetTpForPats: by date, then sorted with ProcedureLogic.CompareProcedures.
+            let mut tps = self.db.select::<Procedure>("WHERE PatNum = ? AND ProcStatus = ? ORDER BY ProcDate", (pat_num, ProcStat::TP.0))?;
+            let prio: std::collections::HashMap<i64, i32> =
+                self.db.select::<Def>("WHERE Category = ? ORDER BY ItemOrder", (DefCat::TxPriorities.0,))?.iter().enumerate().map(|(i, d)| (d.def_num, i as i32)).collect();
+            let codes: std::collections::HashMap<i64, String> = self.db.select::<ProcedureCode>("", ())?.into_iter().map(|c| (c.code_num, c.proc_code)).collect();
+            crate::dotnet_sort::sort_by(&mut tps, |a, b| crate::treat_plan::compare_procedures(a, b, &prio, &codes));
+            let mut looped = vec![];
+            for x in &tps {
+                if x.proc_num == new.proc_num {
+                    break;
+                }
+                looped.extend(crate::ins_hist::hist_for_proc(&tp_cps, x, x.code_num, &data, today));
+            }
+            let mut cps = tp_cps.clone();
+            let saved = self.db.select_one::<Procedure>(new.proc_num)?.unwrap_or(new.clone());
+            self.compute_estimates(&saved, &mut cps, false, &data, Some(History { hist: &hist, looped: &looped }), true)?;
+        }
+        self.recall_synch(pat_num)?;
+        Ok(None)
+    }
+
+    /// Userods.IsUserCpoe.
+    fn user_cpoe(&mut self) -> Result<bool> {
+        if self.user.prov_num == 0 {
+            return Ok(false);
+        }
+        let Some(prov) = self.db.select_one::<Provider>(self.user.prov_num)? else { return Ok(false) };
+        Ok(!self.db.select::<EhrProvKey>("WHERE LName = ? AND FName = ?", (prov.l_name, prov.f_name))?.is_empty())
     }
 }

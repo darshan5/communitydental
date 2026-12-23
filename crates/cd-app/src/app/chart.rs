@@ -34,6 +34,9 @@ pub(super) struct Chart {
     /// Rows selected with Ctrl or Shift (indexes into `rows`), and a Delete asked for from the right-click menu.
     pub picked: std::collections::BTreeSet<usize>,
     pub confirm_delete: bool,
+    /// Set Complete, EC or EO asked for from the right-click menu: the status, the procedures, the answers so far, and
+    /// the procedure whose adjustments question is showing.
+    pub status_run: Option<(cd_model::ProcStat, Vec<i64>, Vec<i64>, Option<i64>)>,
     /// Procedures typed without what they need, each for the Edit Procedure window in turn, with the panel's choices.
     pub pending: std::collections::VecDeque<cd_model::Procedure>,
     pub pending_tx: Option<cd_core::chart_entry::EnterTx>,
@@ -51,12 +54,14 @@ pub(super) struct Entry {
     pub surf_pressed: [bool; 6],
     pub surf: String,
     pub code: String,
+    /// The date box (empty for today).
+    pub date: String,
     pub error: Option<String>,
 }
 
 impl Default for Entry {
     fn default() -> Entry {
-        Entry { status: cd_model::ProcStat::TP, teeth: vec![], surf_pressed: [false; 6], surf: String::new(), code: String::new(), error: None }
+        Entry { status: cd_model::ProcStat::TP, teeth: vec![], surf_pressed: [false; 6], surf: String::new(), code: String::new(), date: String::new(), error: None }
     }
 }
 
@@ -112,6 +117,7 @@ impl Chart {
             open_proc: None,
             picked: Default::default(),
             confirm_delete: false,
+            status_run: None,
             pending: Default::default(),
             pending_tx: None,
             buttons: session.proc_button_panel()?,
@@ -161,6 +167,54 @@ impl Chart {
 
 impl Chart {
     pub fn show(&mut self, ui: &mut egui::Ui, session: &mut Session, folder: &Path) -> Outcome<()> {
+        if let Some((st, mut procs, mut answered, asking)) = self.status_run.take() {
+            if procs.is_empty() {
+                let mut idx: Vec<usize> = self.picked.iter().copied().collect();
+                if let Some(s) = self.selected {
+                    if !idx.contains(&s) {
+                        idx.push(s);
+                    }
+                }
+                idx.sort();
+                if idx.iter().any(|i| self.rows.get(*i).is_some_and(|r| r.proc_num == 0)) {
+                    return Err("Only procedures, single appointments, or single tasks may be set complete.".into());
+                }
+                procs = idx.iter().filter_map(|i| self.rows.get(*i)).map(|r| r.proc_num).collect();
+            }
+            let mut go = asking.is_none();
+            if let Some(n) = asking {
+                let mut answer = None;
+                egui::Modal::new(egui::Id::unique("chart_status_q")).show(ui.ctx(), |ui| {
+                    ui.set_max_width(420.0);
+                    ui.label("This procedure has adjustments attached to it. Changing the status from completed will delete any adjustments for the procedure. Continue?");
+                    ui.horizontal(|ui| {
+                        if ui.button("Yes").clicked() {
+                            answer = Some(true);
+                        }
+                        if ui.button("No").clicked() {
+                            answer = Some(false);
+                        }
+                    });
+                });
+                match answer {
+                    None => self.status_run = Some((st, procs.clone(), answered.clone(), asking)),
+                    Some(false) => {}
+                    Some(true) => {
+                        answered.push(n);
+                        go = true;
+                    }
+                }
+            }
+            if go {
+                session.db.ensure_connected().map_err(|e| e.to_string())?;
+                let date = self.entry.date.clone();
+                match session.chart_set_status(self.patient.pat_num, &procs, st, &date, &answered) {
+                    Ok(Some(cd_core::proc_edit::StatusAsk::AdjustmentsGo(n))) => self.status_run = Some((st, procs, answered, Some(n))),
+                    Ok(None) => self.refresh(session).map_err(|e| e.to_string())?,
+                    Err(e) => return Err(e.0),
+                }
+            }
+        }
         if self.confirm_delete {
             let mut answer = None;
             egui::Modal::new(egui::Id::unique("chart_delete")).show(ui.ctx(), |ui| {
@@ -334,7 +388,12 @@ impl Chart {
                             self.confirm_delete = true;
                             ui.close();
                         }
-                        ui.add_enabled(false, egui::Button::new("Set Complete")).on_disabled_hover_text("Not built yet in this program.");
+                        for (t, st) in [("Set Complete", cd_model::ProcStat::C), ("Set EC", cd_model::ProcStat::EC), ("Set EO", cd_model::ProcStat::EO)] {
+                            if ui.button(t).clicked() {
+                                self.status_run = Some((st, vec![], vec![], None));
+                                ui.close();
+                            }
+                        }
                         ui.add_enabled(false, egui::Button::new("Group Note")).on_disabled_hover_text("Not built yet in this program.");
                     });
                     if resp.double_clicked() && r.proc_num != 0 {
