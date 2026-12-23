@@ -938,3 +938,46 @@ fn payment_manual_split() {
     s.db.execute("DELETE FROM paysplit WHERE PayNum = ?", (pay_num,)).unwrap();
     s.db.execute("DELETE FROM payment WHERE PayNum = ?", (pay_num,)).unwrap();
 }
+
+#[test]
+fn chart_enter_a_typed_code() {
+    let mut h = started("cd-test-chartentry");
+    {
+        let s = &mut main(&mut h).session;
+        let old = s.db.select::<cd_model::Procedure>("WHERE PatNum = 9005 AND CodeNum = (SELECT CodeNum FROM procedurecode WHERE ProcCode = 'T6531') AND ToothNum = '3' AND ProcStatus = 1", ()).unwrap();
+        for p in old {
+            s.db.execute("DELETE FROM claimproc WHERE ProcNum = ?", (p.proc_num,)).unwrap();
+            s.db.execute("DELETE FROM treatplanattach WHERE ProcNum = ?", (p.proc_num,)).unwrap();
+            s.db.execute("DELETE FROM procedurelog WHERE ProcNum = ?", (p.proc_num,)).unwrap();
+        }
+    }
+    let plans_before: Vec<i64> = main(&mut h).session.db.select::<cd_model::TreatPlan>("WHERE PatNum = 9005", ()).unwrap().iter().map(|t| t.treat_plan_num).collect();
+    main(&mut h).select_patient_num(9005).unwrap();
+    click(&mut h, "Chart");
+    h.run_steps(4);
+    assert!(h.query_by_label("Enter Treatment").is_some());
+    let before = main(&mut h).chart.as_ref().unwrap().lines.len();
+    {
+        let c = main(&mut h).chart.as_mut().unwrap();
+        c.entry.teeth = vec!["3".into()];
+        c.entry.code = "T6531".into();
+    }
+    h.query_all_by_label("OK").last().unwrap().click();
+    h.run_steps(4);
+    let c = main(&mut h).chart.as_ref().unwrap();
+    assert_eq!(c.entry.error, None);
+    assert!(c.entry.teeth.is_empty() && c.entry.code.is_empty(), "the panel clears");
+    assert_eq!(c.lines.len(), before + 1, "the new procedure shows");
+    let s = &mut main(&mut h).session;
+    let p = s.db.select::<cd_model::Procedure>("WHERE PatNum = 9005 AND CodeNum = (SELECT CodeNum FROM procedurecode WHERE ProcCode = 'T6531') AND ToothNum = '3' AND ProcStatus = 1", ()).unwrap();
+    assert_eq!(p.len(), 1);
+    assert!(!s.db.select::<cd_model::ClaimProc>("WHERE ProcNum = ?", (p[0].proc_num,)).unwrap().is_empty(), "estimates made");
+    s.db.execute("DELETE FROM claimproc WHERE ProcNum = ?", (p[0].proc_num,)).unwrap();
+    s.db.execute("DELETE FROM treatplanattach WHERE ProcNum = ?", (p[0].proc_num,)).unwrap();
+    s.db.execute("DELETE FROM procedurelog WHERE ProcNum = ?", (p[0].proc_num,)).unwrap();
+    for t in s.db.select::<cd_model::TreatPlan>("WHERE PatNum = 9005", ()).unwrap() {
+        if !plans_before.contains(&t.treat_plan_num) {
+            s.db.execute("DELETE FROM treatplan WHERE TreatPlanNum = ?", (t.treat_plan_num,)).unwrap();
+        }
+    }
+}

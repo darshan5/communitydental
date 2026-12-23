@@ -24,6 +24,24 @@ pub(super) struct Chart {
     pub transcript: String,
     pub visit: Visit,
     pub unfinished: Option<PathBuf>,
+    pub entry: Entry,
+}
+
+/// The Enter Treatment panel.
+pub(super) struct Entry {
+    pub status: cd_model::ProcStat,
+    /// Selected teeth, in the order picked.
+    pub teeth: Vec<String>,
+    pub surf_pressed: [bool; 6],
+    pub surf: String,
+    pub code: String,
+    pub error: Option<String>,
+}
+
+impl Default for Entry {
+    fn default() -> Entry {
+        Entry { status: cd_model::ProcStat::TP, teeth: vec![], surf_pressed: [false; 6], surf: String::new(), code: String::new(), error: None }
+    }
 }
 
 pub(super) enum Visit {
@@ -75,6 +93,7 @@ impl Chart {
             visit: Visit::Idle,
             unfinished: cd_core::recordings::find_unfinished(&cd_core::recordings::folder(), session.user.user_num, patient.pat_num),
             patient,
+            entry: Entry::default(),
         })
     }
     pub fn is_busy(&self) -> bool {
@@ -110,6 +129,9 @@ impl Chart {
     pub fn show(&mut self, ui: &mut egui::Ui, session: &mut Session, folder: &Path) -> Outcome<()> {
         if !self.patient.med_urg_note.trim().is_empty() {
             egui::Panel::top("urgent").show(ui, |ui| ui.colored_label(RED, format!("Medical: {}", self.patient.med_urg_note.trim())));
+        }
+        if let Err(e) = egui::Panel::left("enter_tx").resizable(false).exact_size(300.0).show(ui, |ui| self.show_entry(ui, session)).inner {
+            return Err(e);
         }
         let result = egui::Panel::bottom("note").resizable(true).default_size(300.0).show(ui, |ui| self.show_note(ui, session, folder)).inner;
         egui::CentralPanel::default().show(ui, |ui| self.show_lines(ui));
@@ -328,3 +350,91 @@ impl Chart {
     }
 }
 
+
+impl Chart {
+    /// The Enter Treatment tab: teeth, surfaces, the new procedures' status, and a typed code.
+    fn show_entry(&mut self, ui: &mut egui::Ui, session: &mut Session) -> Outcome<()> {
+        use cd_core::chart_entry::{surf_from_buttons, EnterTx, SURF_BUTTONS};
+        use cd_model::ProcStat;
+        let e = &mut self.entry;
+        ui.add_space(4.0);
+        ui.strong("Enter Treatment");
+        ui.add_space(4.0);
+        // The tooth chart, as a picker: upper 1 to 16, lower 32 to 17 (the patient's right on the left).
+        let mut toggled = None;
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(1.0, 2.0);
+            for row in [(1..=16).collect::<Vec<i32>>(), (17..=32).rev().collect::<Vec<i32>>()] {
+                ui.horizontal(|ui| {
+                    for t in row {
+                        let id = t.to_string();
+                        let on = e.teeth.contains(&id);
+                        let b = Button::new(egui::RichText::new(&id).size(11.0)).min_size(egui::vec2(16.5, 24.0)).selected(on);
+                        if ui.add(b).clicked() {
+                            toggled = Some(id);
+                        }
+                    }
+                });
+            }
+        });
+        if let Some(t) = toggled {
+            if let Some(i) = e.teeth.iter().position(|x| *x == t) {
+                e.teeth.remove(i);
+            } else {
+                e.teeth.push(t);
+            }
+            e.surf = surf_from_buttons(e.surf_pressed, &e.teeth);
+        }
+        ui.horizontal(|ui| {
+            for (i, label) in SURF_BUTTONS.iter().enumerate() {
+                if ui.add(Button::new(*label).selected(e.surf_pressed[i]).min_size(egui::vec2(34.0, 22.0))).clicked() && !e.teeth.is_empty() {
+                    e.surf_pressed[i] = !e.surf_pressed[i];
+                    e.surf = surf_from_buttons(e.surf_pressed, &e.teeth);
+                }
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label("Surfaces");
+            ui.add(TextEdit::singleline(&mut e.surf).desired_width(80.0));
+        });
+        ui.add_space(4.0);
+        egui::Grid::new("entry_status").num_columns(2).show(ui, |ui| {
+            for (i, (st, label)) in [(ProcStat::TP, "TreatPlan"), (ProcStat::C, "Complete"), (ProcStat::EC, "ExstCurProv"), (ProcStat::EO, "ExstOther"), (ProcStat::R, "Referred"), (ProcStat::Cn, "Condition")].into_iter().enumerate() {
+                ui.radio_value(&mut e.status, st, label);
+                if i % 2 == 1 {
+                    ui.end_row();
+                }
+            }
+        });
+        ui.add_space(6.0);
+        let mut enter = false;
+        ui.horizontal(|ui| {
+            let r = ui.add(TextEdit::singleline(&mut e.code).hint_text("Type Proc Code").desired_width(150.0));
+            if e.code == "d" {
+                e.code = "D".into();
+            }
+            if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                enter = true;
+            }
+            enter |= ui.button("OK").clicked();
+        });
+        if let Some(err) = &e.error {
+            ui.colored_label(RED, err);
+        }
+        ui.add_space(6.0);
+        ui.weak("Procedure buttons, quick buttons, diagnosis, priority and prognosis are not built yet.");
+        if enter {
+            let tx = EnterTx { status: e.status, date: String::new(), priority: 0, dx: 0, prognosis: 0, teeth: e.teeth.clone(), surf: e.surf.clone() };
+            session.db.ensure_connected().map_err(|x| x.to_string())?;
+            match session.enter_typed_code(self.patient.pat_num, &e.code, &tx) {
+                Ok(_) => {
+                    // ClearButtons, and the chart refills without the selection.
+                    *e = Entry { status: e.status, ..Entry::default() };
+                    self.lines = session.open_chart(self.patient.pat_num).map_err(|x| x.to_string())?;
+                }
+                Err(x) => e.error = Some(x.0),
+            }
+        }
+        Ok(())
+    }
+}
