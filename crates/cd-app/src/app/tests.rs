@@ -1108,3 +1108,25 @@ fn chart_procedure_button() {
     s.db.execute("DELETE FROM treatplanattach WHERE ProcNum = ?", (made[0].proc_num,)).unwrap();
     s.db.execute("DELETE FROM procedurelog WHERE ProcNum = ?", (made[0].proc_num,)).unwrap();
 }
+
+#[test]
+fn chart_right_click_delete() {
+    let mut h = started("cd-test-chartdelete");
+    main(&mut h).select_patient_num(8).unwrap();
+    let tx = cd_core::chart_entry::EnterTx { status: cd_model::ProcStat::TP, date: String::new(), priority: 0, dx: 0, prognosis: 0, teeth: vec![], surf: String::new() };
+    let n = main(&mut h).session.enter_typed_code(8, "T1665", &tx).unwrap().added[0];
+    click(&mut h, "Chart");
+    h.run_steps(6);
+    let i = chart(&mut h).rows.iter().position(|r| r.proc_num == n).expect("the new procedure shows");
+    chart(&mut h).selected = Some(i);
+    chart(&mut h).confirm_delete = true; // as the right-click menu's Delete does
+    h.run_steps(3);
+    assert!(h.query_by_label("Delete Selected Item(s)?").is_some());
+    h.query_all_by_label("OK").last().unwrap().click();
+    h.run_steps(4);
+    assert!(!chart(&mut h).rows.iter().any(|r| r.proc_num == n), "gone from the grid");
+    let s = &mut main(&mut h).session;
+    assert_eq!(s.db.select_one::<cd_model::Procedure>(n).unwrap().unwrap().proc_status, cd_model::ProcStat::D);
+    s.db.execute("DELETE FROM treatplanattach WHERE ProcNum = ?", (n,)).unwrap();
+    s.db.execute("DELETE FROM procedurelog WHERE ProcNum = ?", (n,)).unwrap();
+}

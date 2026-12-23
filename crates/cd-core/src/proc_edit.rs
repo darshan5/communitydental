@@ -937,9 +937,7 @@ impl Session {
                 return fail("Not allowed to delete the last procedure from an appointment.");
             }
         }
-        if v.proc.apt_num != 0 || v.proc.planned_apt_num != 0 {
-            return not_built("Deleting a procedure attached to an appointment (the appointment type's required procedures)");
-        }
+        self.refuse_required_procs(&[v.proc.clone()])?;
         self.proc_delete(v.proc.proc_num)?;
         self.recall_synch(old.pat_num)?;
         let (perm, tag) = match old.proc_status {
@@ -954,15 +952,41 @@ impl Session {
 
     /// Procedures.Delete (ValidateDelete first).
     pub fn proc_delete(&mut self, proc_num: i64) -> Result<()> {
-        let cps = self.db.select::<ClaimProc>("WHERE ProcNum = ?", (proc_num,))?;
-        if cps.iter().any(|c| c.claim_num != 0 && c.status != ClaimProcStatus::Preauth) {
+        // Procedures.ValidateDelete.
+        let count = |s: &mut Session, sql: &str| -> Result<i64> { Ok(s.db.rows(sql, (proc_num,))?.first().map_or(0, |r| r[0].as_i64())) };
+        if count(self, &format!("SELECT COUNT(*) FROM claimproc WHERE ProcNum = ? AND ClaimNum > 0 AND Status != {}", ClaimProcStatus::Preauth.0))? != 0 {
             return fail("Not allowed to delete a procedure that is attached to a claim.");
         }
-        if !self.db.select::<PaySplit>("WHERE ProcNum = ?", (proc_num,))?.is_empty() {
-            return fail("Not allowed to delete a procedure that is attached to a payment.");
+        if count(
+            self,
+            &format!(
+                "SELECT COUNT(*) FROM claimproc WHERE ProcNum = ? AND InsPayAmt > 0 AND Status IN ({},{},{},{})",
+                ClaimProcStatus::Received.0,
+                ClaimProcStatus::Supplemental.0,
+                ClaimProcStatus::CapClaim.0,
+                ClaimProcStatus::CapComplete.0
+            ),
+        )? != 0
+        {
+            return fail("Not allowed to delete a procedure that is attached to an insurance payment.");
         }
-        if !self.db.select::<PayPlanCharge>("WHERE ProcNum = ?", (proc_num,))?.is_empty() || !self.db.select::<ProcMultiVisit>("WHERE ProcNum = ?", (proc_num,))?.is_empty() {
-            return not_built("Deleting a procedure on a payment plan or in a multi-visit group");
+        if count(self, "SELECT COUNT(*) FROM refattach WHERE ProcNum = ?")? != 0 {
+            return fail("Not allowed to delete a procedure with referrals attached.");
+        }
+        if count(self, "SELECT COUNT(*) FROM paysplit WHERE ProcNum = ?")? != 0 {
+            return fail("Not allowed to delete a procedure that is attached to a patient payment.");
+        }
+        if count(self, "SELECT COUNT(*) FROM adjustment WHERE ProcNum = ?")? != 0 {
+            return fail("Not allowed to delete a procedure that is attached to an adjustment.");
+        }
+        if count(self, "SELECT COUNT(*) FROM rxpat WHERE ProcNum = ?")? != 0 {
+            return fail("Not allowed to delete a procedure that is attached to a prescription.");
+        }
+        if count(self, "SELECT COUNT(*) FROM payplancharge WHERE ProcNum = ?")? != 0 || count(self, &format!("SELECT COUNT(*) FROM payplanlink WHERE FKey = ? AND LinkType = {}", PayPlanLinkType::Procedure.0))? != 0 {
+            return fail("Not allowed to delete a procedure that is attached to a payment plan.");
+        }
+        if !self.db.select::<ProcMultiVisit>("WHERE ProcNum = ?", (proc_num,))?.is_empty() {
+            return not_built("Deleting a procedure in a multi-visit group");
         }
         for a in self.db.select::<Adjustment>("WHERE ProcNum = ?", (proc_num,))? {
             let pat = self.db.select_one::<Patient>(a.pat_num)?.unwrap_or_default();
@@ -1003,6 +1027,25 @@ impl Session {
 }
 
 impl Session {
+    /// Appointments.CheckRequiredProcForApptType: appointments whose type needs certain codes are not handled yet.
+    pub(crate) fn refuse_required_procs(&mut self, procs: &[Procedure]) -> Result<()> {
+        let mut apts: Vec<i64> = procs.iter().flat_map(|p| [p.apt_num, p.planned_apt_num]).filter(|n| *n > 0).collect();
+        apts.sort();
+        apts.dedup();
+        for n in apts {
+            let Some(a) = self.db.select_one::<Appointment>(n)? else { continue };
+            if a.appointment_type_num == 0 {
+                continue;
+            }
+            if let Some(t) = self.db.select_one::<AppointmentType>(a.appointment_type_num)? {
+                if t.required_proc_codes_needed.0 != 0 {
+                    return not_built("Deleting procedures from an appointment whose type requires procedure codes");
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Appointments.Update: the row, a history entry when something changed, and callback alerts cleared.
     pub(crate) fn appt_update(&mut self, n: &Appointment, old: &Appointment) -> Result<bool> {
         let changed = self.db.update(n, old)?;
@@ -1019,4 +1062,80 @@ impl Session {
 
 fn area_range(code: &ProcedureCode) -> bool {
     code.treat_area == TreatmentArea::ToothRange || code.area_also_tooth_range
+}
+
+impl Session {
+    /// The progress notes' Delete for the selected procedures (ControlChart.DeleteRows). Returns the messages 24.3
+    /// shows after (skipped items and delete errors).
+    pub fn chart_delete_procs(&mut self, pat_num: i64, proc_nums: &[i64]) -> Result<Vec<String>> {
+        let procs: Vec<Procedure> = self.db.select::<Procedure>("WHERE PatNum = ? AND ProcStatus != 6", (pat_num,))?.into_iter().filter(|p| proc_nums.contains(&p.proc_num)).collect();
+        self.refuse_required_procs(&procs)?;
+        if self.pref_is("ApptsRequireProc", "1")? {
+            let all = self.db.select::<Procedure>("WHERE PatNum = ? AND ProcStatus != 6", (pat_num,))?;
+            let mut apts: Vec<i64> = procs.iter().flat_map(|p| [p.planned_apt_num, p.apt_num]).filter(|n| *n > 0).collect();
+            apts.dedup();
+            for a in apts {
+                let mine = procs.iter().filter(|p| p.apt_num == a).count();
+                let total = all.iter().filter(|p| p.apt_num == a).count();
+                if mine >= total && mine != 0 {
+                    return fail("At least one procedure must be attached to the appointment.");
+                }
+            }
+        }
+        let (mut skip_sec, mut skip_c, mut skip_attached, mut skip_ortho) = (0, 0, 0, 0);
+        let mut messages = vec![];
+        for n in proc_nums {
+            let Some(p) = procs.iter().find(|p| p.proc_num == *n).cloned() else { continue };
+            // CanDeleteRow.
+            if is_done(p.proc_status) || p.is_locked {
+                skip_c += 1;
+                continue;
+            }
+            if !self.db.select::<OrthoProcLink>("WHERE ProcNum = ?", (p.proc_num,))?.is_empty() {
+                skip_ortho += 1;
+                continue;
+            }
+            let code = self.db.select_one::<ProcedureCode>(p.code_num)?.unwrap_or_default();
+            if code.proc_code == "~GRP~" {
+                let items = self.db.select::<ProcGroupItem>("WHERE GroupNum = ?", (p.proc_num,))?;
+                let done = self.db.select::<Procedure>("WHERE PatNum = ?", (pat_num,))?.iter().any(|x| is_done(x.proc_status) && items.iter().any(|i| i.proc_num == x.proc_num));
+                if done {
+                    skip_c += 1;
+                    continue;
+                }
+            }
+            let date = if matches!(p.proc_status, ProcStat::TP | ProcStat::TPi) { p.date_entry_c } else { p.proc_date };
+            if self.require_dated(EnumPermType::ProcDelete, date, 0, -1.0).is_err() {
+                skip_sec += 1;
+                continue;
+            }
+            if !self.db.select::<PaySplit>("WHERE ProcNum = ?", (p.proc_num,))?.is_empty() {
+                skip_attached += 1;
+                continue;
+            }
+            if let Err(e) = self.proc_delete(p.proc_num) {
+                messages.push(e.0);
+                continue;
+            }
+            let qty = p.unit_qty + p.base_units;
+            let fee = if qty > 0 { p.proc_fee * qty as f64 } else { p.proc_fee };
+            let text = format!("{} ({}), {}", code.proc_code, p.proc_status.name(), currency(fee));
+            let user = self.user.clone();
+            security_log::write(&mut self.db, &user, EnumPermType::ProcDelete, pat_num, &text, 0)?;
+        }
+        self.recall_synch(pat_num)?;
+        if skip_c > 0 {
+            messages.push(format!("Not allowed to delete completed procedures from here.\r{skip_c} item(s) skipped."));
+        }
+        if skip_ortho > 0 {
+            messages.push(format!("Not allowed to delete procedures that are linked to ortho cases. Detach the procedure or delete the ortho case first.\r{skip_ortho} item(s) skipped."));
+        }
+        if skip_sec > 0 {
+            messages.push(format!("Not allowed to delete procedures due to security.\r{skip_sec} item(s) skipped."));
+        }
+        if skip_attached > 0 {
+            messages.push(format!("Not allowed to delete TP procedures with payments attached.\r{skip_attached} item(s) skipped. "));
+        }
+        Ok(messages)
+    }
 }

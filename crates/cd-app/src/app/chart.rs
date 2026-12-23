@@ -31,6 +31,9 @@ pub(super) struct Chart {
     pub entry: Entry,
     /// A procedure double-clicked, for the Edit Procedure window.
     pub open_proc: Option<i64>,
+    /// Rows selected with Ctrl or Shift (indexes into `rows`), and a Delete asked for from the right-click menu.
+    pub picked: std::collections::BTreeSet<usize>,
+    pub confirm_delete: bool,
     /// Procedures typed without what they need, each for the Edit Procedure window in turn, with the panel's choices.
     pub pending: std::collections::VecDeque<cd_model::Procedure>,
     pub pending_tx: Option<cd_core::chart_entry::EnterTx>,
@@ -107,6 +110,8 @@ impl Chart {
             patient,
             entry: Entry::default(),
             open_proc: None,
+            picked: Default::default(),
+            confirm_delete: false,
             pending: Default::default(),
             pending_tx: None,
             buttons: session.proc_button_panel()?,
@@ -121,6 +126,7 @@ impl Chart {
         if self.selected.is_some_and(|i| i >= self.rows.len()) {
             self.selected = None;
         }
+        self.picked.clear();
         Ok(())
     }
 
@@ -155,6 +161,44 @@ impl Chart {
 
 impl Chart {
     pub fn show(&mut self, ui: &mut egui::Ui, session: &mut Session, folder: &Path) -> Outcome<()> {
+        if self.confirm_delete {
+            let mut answer = None;
+            egui::Modal::new(egui::Id::unique("chart_delete")).show(ui.ctx(), |ui| {
+                ui.label("Delete Selected Item(s)?");
+                ui.horizontal(|ui| {
+                    if ui.button("OK").clicked() {
+                        answer = Some(true);
+                    }
+                    if ui.button("Cancel").clicked() {
+                        answer = Some(false);
+                    }
+                });
+            });
+            match answer {
+                None => {}
+                Some(false) => self.confirm_delete = false,
+                Some(true) => {
+                    self.confirm_delete = false;
+                    let mut idx: Vec<usize> = self.picked.iter().copied().collect();
+                    if let Some(s) = self.selected {
+                        if !idx.contains(&s) {
+                            idx.push(s);
+                        }
+                    }
+                    idx.sort();
+                    let procs: Vec<i64> = idx.iter().filter_map(|i| self.rows.get(*i)).filter(|r| r.proc_num != 0).map(|r| r.proc_num).collect();
+                    session.db.ensure_connected().map_err(|e| e.to_string())?;
+                    let result = session.chart_delete_procs(self.patient.pat_num, &procs);
+                    self.selected = None;
+                    self.refresh(session).map_err(|e| e.to_string())?;
+                    match result {
+                        Ok(m) if !m.is_empty() => return Err(m.join("\n")),
+                        Ok(_) => {}
+                        Err(e) => return Err(e.0),
+                    }
+                }
+            }
+        }
         if !self.patient.med_urg_note.trim().is_empty() {
             egui::Panel::top("urgent").show(ui, |ui| ui.colored_label(RED, format!("Medical: {}", self.patient.med_urg_note.trim())));
         }
@@ -236,7 +280,7 @@ impl Chart {
                     let r = &self.rows[i];
                     let text_color = argb(&r.color_text).unwrap_or(Color32::BLACK);
                     let back = argb(&r.color_back).filter(|c| *c != Color32::WHITE);
-                    row.set_selected(self.selected == Some(i));
+                    row.set_selected(self.selected == Some(i) || self.picked.contains(&i));
                     let note = &shown_notes[vi];
                     for (ci, c) in cols.iter().enumerate() {
                         let w = widths[ci];
@@ -263,10 +307,36 @@ impl Chart {
                         });
                     }
                     let resp = row.response();
-                    if resp.clicked() {
-                        self.selected = Some(i);
+                    if resp.clicked() || resp.secondary_clicked() {
+                        let mods = resp.ctx.input(|x| x.modifiers);
+                        if resp.clicked() && mods.command {
+                            if !self.picked.insert(i) {
+                                self.picked.remove(&i);
+                            }
+                            if let Some(s) = self.selected {
+                                self.picked.insert(s);
+                            }
+                        } else if resp.clicked() && mods.shift {
+                            let from = self.selected.unwrap_or(i);
+                            let (a, b) = if visible.iter().position(|x| *x == from) <= visible.iter().position(|x| *x == i) { (from, i) } else { (i, from) };
+                            let (pa, pb) = (visible.iter().position(|x| *x == a).unwrap_or(0), visible.iter().position(|x| *x == b).unwrap_or(0));
+                            self.picked = visible[pa..=pb].iter().copied().collect();
+                        } else if !(resp.secondary_clicked() && (self.picked.contains(&i) || self.selected == Some(i))) {
+                            self.picked.clear();
+                        }
+                        if !(resp.secondary_clicked() && self.picked.contains(&i)) {
+                            self.selected = Some(i);
+                        }
                         self.to_procedure = r.proc_num != 0;
                     }
+                    resp.context_menu(|ui| {
+                        if ui.button("Delete").clicked() {
+                            self.confirm_delete = true;
+                            ui.close();
+                        }
+                        ui.add_enabled(false, egui::Button::new("Set Complete")).on_disabled_hover_text("Not built yet in this program.");
+                        ui.add_enabled(false, egui::Button::new("Group Note")).on_disabled_hover_text("Not built yet in this program.");
+                    });
                     if resp.double_clicked() && r.proc_num != 0 {
                         self.open_proc = Some(r.proc_num);
                     }
