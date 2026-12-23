@@ -1319,3 +1319,46 @@ fn claim_receive_by_procedure() {
     s.db.execute("DELETE FROM treatplanattach WHERE ProcNum = ?", (n,)).unwrap();
     s.db.execute("DELETE FROM procedurelog WHERE ProcNum = ?", (n,)).unwrap();
 }
+
+#[test]
+fn claim_receive_by_total() {
+    let mut h = started("cd-test-claimtotal");
+    let tx = cd_core::chart_entry::EnterTx { status: cd_model::ProcStat::TP, date: String::new(), priority: 0, dx: 0, prognosis: 0, teeth: vec![], surf: String::new() };
+    let n = main(&mut h).session.enter_typed_code(9001, "T1698", &tx).unwrap().added[0];
+    main(&mut h).session.db.execute("UPDATE procedurelog SET ProcStatus = 2, DateComplete = CURDATE() WHERE ProcNum = ?", (n,)).unwrap();
+    let (made, _) = main(&mut h).session.claims_create(9001, &[n], false).unwrap();
+    main(&mut h).select_patient_num(9001).unwrap();
+    main(&mut h).edit_claim(made[0]).unwrap();
+    h.run_steps(8);
+    h.get_by_label("By Total").click();
+    h.run_steps(4);
+    h.get_by_role(Role::TextInput).type_text("33.25");
+    h.run_steps(2);
+    h.get_by_label("OK").click();
+    h.run_steps(6);
+    {
+        let w = main(&mut h).claim.as_ref().unwrap();
+        assert!(w.pay_total && w.pay.as_ref().is_some_and(|p| p.0[0].ins_pay == "33.25"), "the payment window opens with the amount: {:?}", w.error);
+    }
+    h.query_all_by_label("Save").next().unwrap().click();
+    h.run_steps(6);
+    if main(&mut h).claim.as_ref().unwrap().pay_question.is_some() {
+        h.get_by_label("OK").click();
+        h.run_steps(6);
+    }
+    {
+        let w = main(&mut h).claim.as_ref().unwrap();
+        assert!(w.pay.is_none() && w.payment_entered && w.fields.status == "R" && !w.mark_all_question, "{:?}", w.error);
+    }
+    let s = &mut main(&mut h).session;
+    let cp = s.db.select::<cd_model::ClaimProc>("WHERE ClaimNum = ? AND ProcNum = ?", (made[0], n)).unwrap();
+    assert_eq!((cp[0].status, cp[0].ins_pay_amt), (cd_model::ClaimProcStatus::Received, 33.25));
+    for k in &made {
+        s.db.execute("DELETE FROM claim WHERE ClaimNum = ?", (*k,)).unwrap();
+        s.db.execute("DELETE FROM claimtracking WHERE ClaimNum = ?", (*k,)).unwrap();
+    }
+    s.db.execute("DELETE FROM claimsnapshot WHERE ProcNum = ?", (n,)).unwrap();
+    s.db.execute("DELETE FROM claimproc WHERE ProcNum = ?", (n,)).unwrap();
+    s.db.execute("DELETE FROM treatplanattach WHERE ProcNum = ?", (n,)).unwrap();
+    s.db.execute("DELETE FROM procedurelog WHERE ProcNum = ?", (n,)).unwrap();
+}

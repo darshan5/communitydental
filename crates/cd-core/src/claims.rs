@@ -1189,9 +1189,87 @@ impl Session {
         Ok(out)
     }
 
+    /// By Total (butPayTotal_Click with ClaimPayByTotalSplitsAuto): the amount typed is spread over the lines
+    /// expecting payment (ClaimProcs.ApplyAsTotalPayment), then the same payment window as By Procedure.
+    pub fn claim_pay_by_total(&mut self, v: &ClaimView, amount: &str) -> Result<Vec<PayLine>> {
+        self.require(EnumPermType::InsPayCreate)?;
+        if v.claim.claim_type == "PreAuth" {
+            return fail("PreAuthorizations can only be entered by procedure.");
+        }
+        if v.claim.claim_status == "I" {
+            return fail("Cannot receive a claim with a status of 'Hold for In Process'.");
+        }
+        if self.db.pref("OrthoInsPayConsolidated")?.as_deref() == Some("1") {
+            return not_built("Consolidated ortho insurance payments");
+        }
+        let cps = &v.claim_procs;
+        let has_cap = cps.iter().any(|c| c.status == ClaimProcStatus::CapClaim);
+        if self.db.pref("ClaimPayByTotalSplitsAuto")?.as_deref() != Some("1") || has_cap {
+            return not_built("Receiving a claim as one total payment line");
+        }
+        if cps.iter().any(|c| c.status == ClaimProcStatus::Received) {
+            return fail("As Total payments cannot be made on received claims. Use Supplemental payments instead.");
+        }
+        let total: f64 = if amount.trim().is_empty() { 0.0 } else { amount.trim().parse().map_err(|_| crate::Error("Please fix data entry errors first.".into()))? };
+        if total < 0.0 {
+            return fail("Please enter a value greater than or equal to 0.");
+        }
+        let today = self.today();
+        let mut arr: Vec<ClaimProc> = cps.iter().filter(|c| matches!(c.status, ClaimProcStatus::NotReceived | ClaimProcStatus::Supplemental)).cloned().collect();
+        if !arr.is_empty() {
+            let plans = self.db.select::<PayPlan>("WHERE PatNum = ? AND PlanNum = ? AND InsSubNum = ?", (v.claim.pat_num, v.claim.plan_num, v.claim.ins_sub_num))?;
+            if !plans.is_empty() {
+                return not_built("Insurance payment plans when receiving a claim");
+            }
+        }
+        for c in arr.iter_mut() {
+            c.pay_plan_num = 0;
+            c.date_cp = today;
+        }
+        if arr.is_empty() {
+            return fail("There are no procedures to be paid on this claim.");
+        }
+        let olds = arr.clone();
+        let procs = self.db.select::<Procedure>("WHERE PatNum = ?", (v.claim.pat_num,))?;
+        apply_as_total_payment(&mut arr, total, &procs);
+        let codes: HashMap<i64, ProcedureCode> = self.db.select::<ProcedureCode>("", ())?.into_iter().map(|c| (c.code_num, c)).collect();
+        let mut out = vec![];
+        for (c, old) in arr.into_iter().zip(olds) {
+            let p = procs.iter().find(|p| p.proc_num == c.proc_num).cloned().unwrap_or_default();
+            let code = codes.get(&p.code_num).cloned().unwrap_or_default();
+            out.push(PayLine {
+                ded: format!("{:.2}", c.ded_applied),
+                allowed: if c.allowed_override == -1.0 { String::new() } else { format!("{:.2}", c.allowed_override) },
+                ins_pay: format!("{:.2}", c.ins_pay_amt),
+                write_off: format!("{:.2}", c.write_off),
+                remarks: c.remarks.clone(),
+                fee_total: p.proc_fee * (p.base_units + p.unit_qty).max(1) as f64,
+                code: code.proc_code.clone(),
+                tooth: p.tooth_num.clone(),
+                descript: code.descript.clone(),
+                old,
+                cp: c,
+            });
+        }
+        Ok(out)
+    }
+
     /// FormClaimPayTotal's Save, then the rest of By Procedure: the lines saved, supplemental transfers removed.
     /// `credits_ok`: the user answered OK to the negative remaining warning.
     pub fn claim_pay_save(&mut self, v: &mut ClaimView, lines: &mut [PayLine], credits_ok: bool) -> Result<PaySave> {
+        self.claim_pay_save_as(v, lines, credits_ok, false)
+    }
+
+    /// The same for By Total: 24.3 opens that payment window without the from-claim flag, so its entries are
+    /// insurance payment edits, and nothing asks to mark the other lines received.
+    pub fn claim_pay_total_save(&mut self, v: &mut ClaimView, lines: &mut [PayLine], credits_ok: bool) -> Result<PaySave> {
+        match self.claim_pay_save_as(v, lines, credits_ok, true)? {
+            PaySave::Done { .. } => Ok(PaySave::Done { not_all_received: false }),
+            m => Ok(m),
+        }
+    }
+
+    fn claim_pay_save_as(&mut self, v: &mut ClaimView, lines: &mut [PayLine], credits_ok: bool, by_total: bool) -> Result<PaySave> {
         // SaveGridChanges.
         let num = |t: &str| -> Option<f64> { if t.trim().is_empty() { Some(0.0) } else { t.trim().parse().ok() } };
         for (i, l) in lines.iter().enumerate() {
@@ -1269,7 +1347,7 @@ impl Session {
             self.db.insert(&mut t)?;
         }
         for l in lines.iter() {
-            self.audit_ins_pay(&l.cp, &l.old, true)?;
+            self.audit_ins_pay(&l.cp, &l.old, !by_total)?;
         }
         // butPayProc_Click: each line saved.
         for l in lines.iter_mut() {
@@ -1755,5 +1833,58 @@ impl Session {
             self.receive_as_no_payment_if_needed(v.claim.claim_num)?;
         }
         Ok(())
+    }
+}
+
+/// ClaimProcs.ApplyAsTotalPayment: lines received, then the total spread first up to each line's estimate (capped at
+/// its billed fee), then up to its procedure fee, newest payment date first; the rest on the first line.
+fn apply_as_total_payment(arr: &mut [ClaimProc], total: f64, procs: &[Procedure]) {
+    let mut idx: Vec<usize> = (0..arr.len()).filter(|i| !matches!(arr[*i].status, ClaimProcStatus::Supplemental | ClaimProcStatus::Received | ClaimProcStatus::CapComplete)).collect();
+    // OrderByDescending is stable.
+    idx.sort_by(|a, b| arr[*b].date_cp.cmp(&arr[*a].date_cp));
+    let existing: f64 = idx.iter().filter(|i| arr[**i].proc_num == 0).map(|i| arr[*i].ins_pay_amt).sum();
+    idx.retain(|i| arr[*i].proc_num != 0);
+    if idx.is_empty() || total <= existing {
+        return;
+    }
+    let mut remaining = total - existing;
+    let supp: Vec<f64> = idx.iter().map(|i| arr.iter().filter(|x| x.status == ClaimProcStatus::Supplemental && x.line_number == arr[*i].line_number).map(|x| x.ins_pay_amt).sum()).collect();
+    for c in arr.iter_mut() {
+        if c.status == ClaimProcStatus::NotReceived {
+            c.status = ClaimProcStatus::Received;
+        }
+    }
+    for (k, i) in idx.iter().enumerate() {
+        let c = &mut arr[*i];
+        let prev = supp[k];
+        if c.ins_pay_amt + prev >= c.ins_pay_est || c.ins_pay_est == 0.0 || c.ins_pay_est <= prev {
+            continue;
+        }
+        let est = c.fee_billed.min(c.ins_pay_est);
+        if remaining - (est - prev) <= 0.0 {
+            c.ins_pay_amt += remaining;
+            return;
+        }
+        let alloc = est - c.ins_pay_amt - prev;
+        remaining -= alloc;
+        c.ins_pay_amt += alloc;
+    }
+    for (k, i) in idx.iter().enumerate() {
+        let c = &mut arr[*i];
+        let prev = supp[k];
+        let fee = procs.iter().find(|p| p.proc_num == c.proc_num).map_or(0.0, |p| p.proc_fee);
+        if fee == 0.0 || c.ins_pay_amt + prev >= fee {
+            continue;
+        }
+        if remaining - (fee - c.ins_pay_amt - prev) <= 0.0 {
+            c.ins_pay_amt += remaining;
+            return;
+        }
+        remaining -= fee - c.ins_pay_amt - prev;
+        c.ins_pay_amt += fee - c.ins_pay_amt - prev;
+    }
+    // Anything left goes on the first line.
+    if remaining >= 0.0 {
+        arr[idx[0]].ins_pay_amt += remaining;
     }
 }
