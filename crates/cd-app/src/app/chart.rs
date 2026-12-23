@@ -37,6 +37,8 @@ pub(super) struct Chart {
     /// Set Complete, EC or EO asked for from the right-click menu: the status, the procedures, the answers so far, and
     /// the procedure whose adjustments question is showing.
     pub status_run: Option<(cd_model::ProcStat, Vec<i64>, Vec<i64>, Option<i64>)>,
+    /// Group Note asked for from the right-click menu, with the selected procedures.
+    pub group_request: Option<Vec<i64>>,
     /// Procedures typed without what they need, each for the Edit Procedure window in turn, with the panel's choices.
     pub pending: std::collections::VecDeque<cd_model::Procedure>,
     pub pending_tx: Option<cd_core::chart_entry::EnterTx>,
@@ -118,6 +120,7 @@ impl Chart {
             picked: Default::default(),
             confirm_delete: false,
             status_run: None,
+            group_request: None,
             pending: Default::default(),
             pending_tx: None,
             buttons: session.proc_button_panel()?,
@@ -394,7 +397,17 @@ impl Chart {
                                 ui.close();
                             }
                         }
-                        ui.add_enabled(false, egui::Button::new("Group Note")).on_disabled_hover_text("Not built yet in this program.");
+                        if ui.button("Group Note").clicked() {
+                            let mut idx: Vec<usize> = self.picked.iter().copied().collect();
+                            if let Some(s) = self.selected {
+                                if !idx.contains(&s) {
+                                    idx.push(s);
+                                }
+                            }
+                            idx.sort();
+                            self.group_request = Some(idx.iter().filter_map(|i| self.rows.get(*i)).map(|r| r.proc_num).collect());
+                            ui.close();
+                        }
                     });
                     if resp.double_clicked() && r.proc_num != 0 {
                         self.open_proc = Some(r.proc_num);

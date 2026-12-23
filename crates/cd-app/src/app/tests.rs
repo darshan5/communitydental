@@ -1151,3 +1151,27 @@ fn chart_right_click_set_ec() {
     s.db.execute("DELETE FROM procnote WHERE ProcNum = ?", (n,)).unwrap();
     s.db.execute("DELETE FROM procedurelog WHERE ProcNum = ?", (n,)).unwrap();
 }
+
+#[test]
+fn chart_group_note() {
+    let mut h = started("cd-test-groupnote");
+    main(&mut h).select_patient_num(9).unwrap();
+    click(&mut h, "Chart");
+    h.run_steps(4);
+    chart(&mut h).group_request = Some(vec![52, 51]); // as the right-click menu's Group Note does
+    h.run_steps(4);
+    assert!(main(&mut h).group_note.as_ref().is_some_and(|w| w.view.is_new), "the group note window opens");
+    let g = main(&mut h).group_note.as_ref().unwrap().view.group.proc_num;
+    main(&mut h).group_note.as_mut().unwrap().note = "Both done today.".into();
+    h.run_steps(6);
+    h.query_all_by_label("Save").next().unwrap().click();
+    h.run_steps(4);
+    assert!(main(&mut h).group_note.is_none(), "saved and closed");
+    assert!(chart(&mut h).rows.iter().any(|r| r.proc_num == g && r.note == "Both done today."), "the group note shows with its note");
+    let s = &mut main(&mut h).session;
+    // Put the procedures' own notes back as they were (aggregating group notes clears them) and remove the group.
+    s.db.execute("DELETE FROM procnote WHERE ProcNum IN (51, 52) AND Note = '' AND EntryDateTime >= CURDATE()", ()).unwrap();
+    s.db.execute("DELETE FROM procnote WHERE ProcNum = ?", (g,)).unwrap();
+    s.db.execute("DELETE FROM procgroupitem WHERE GroupNum = ?", (g,)).unwrap();
+    s.db.execute("DELETE FROM procedurelog WHERE ProcNum = ?", (g,)).unwrap();
+}

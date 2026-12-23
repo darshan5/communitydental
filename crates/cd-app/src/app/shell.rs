@@ -74,6 +74,7 @@ pub(super) struct Main {
     pub pay_amount: Option<super::payment::PayAmountBox>,
     pub payment: Option<Box<super::payment::PaymentWindow>>,
     pub proc_edit: Option<Box<super::proc_edit::ProcEditWindow>>,
+    pub group_note: Option<Box<super::group_note::GroupNoteWindow>>,
     /// The next appointment saved in Edit Appointment goes to the pinboard (Make Appt, Create New Appt without a slot).
     pub pin_next_saved: bool,
     /// An appointment dropped in the book, waiting on its questions.
@@ -155,6 +156,7 @@ impl Main {
             pay_amount: None,
             payment: None,
             proc_edit: None,
+            group_note: None,
             book_question: None,
             book_break: None,
             pending_slot: None,
@@ -230,6 +232,7 @@ impl Main {
         result = result.and(self.show_adjust(ui.ctx()));
         result = result.and(self.show_payment(ui.ctx()));
         result = result.and(self.show_proc_edit(ui.ctx()));
+        result = result.and(self.show_group_note(ui.ctx()));
         result = result.and(self.show_commlog(ui.ctx()));
         result = result.and(self.show_ask(ui.ctx()));
         self.show_info(ui.ctx());
@@ -342,7 +345,23 @@ impl Main {
                 let Some(chart) = &mut self.chart else { return Ok(()) };
                 let r = chart.show(ui, &mut self.session, folder);
                 if let Some(n) = self.chart.as_mut().and_then(|c| c.open_proc.take()) {
-                    self.edit_procedure(n)?;
+                    // A group note opens its own window.
+                    let is_group = self.chart.as_ref().is_some_and(|c| c.rows.iter().any(|r| r.proc_num == n && r.proc_code == "~GRP~"));
+                    if is_group {
+                        match self.session.group_note_open(n) {
+                            Ok(v) => self.open_group_note(v),
+                            Err(e) => self.info = Some(e.0),
+                        }
+                    } else {
+                        self.edit_procedure(n)?;
+                    }
+                }
+                if let Some(procs) = self.chart.as_mut().and_then(|c| c.group_request.take()) {
+                    let pat = self.chart.as_ref().map_or(0, |c| c.patient.pat_num);
+                    match self.session.group_note_create(pat, &procs) {
+                        Ok(v) => self.open_group_note(v),
+                        Err(e) => self.info = Some(e.0),
+                    }
                 }
                 // A procedure button click in progress: on to its next procedure that needs the window, or its end.
                 if self.proc_edit.is_none() {

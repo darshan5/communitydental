@@ -10,6 +10,7 @@ mod chart;
 mod family;
 mod payment;
 mod proc_edit;
+mod group_note;
 mod treat_plan;
 mod shell;
 mod widgets;

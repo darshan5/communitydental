@@ -7,6 +7,7 @@ pub mod chart_entry;
 pub mod proc_edit;
 pub mod proc_buttons;
 pub mod prog_notes;
+pub mod group_note;
 pub mod config;
 pub mod estimates;
 pub mod ins_hist;
@@ -98,4 +99,21 @@ pub fn open(settings: &Settings) -> Result<Db> {
         return fail("This office logs on through eClinicalWorks, which this program does not support.");
     }
     Ok(db)
+}
+
+/// Removes [[auto note]] prompts (Regex \[\[.+?\]\]).
+pub(crate) fn proc_edit_strip(note: &str) -> String {
+    let mut out = String::new();
+    let mut rest = note;
+    while let Some(start) = rest.find("[[") {
+        let after = &rest[start + 2..];
+        match after.char_indices().skip(1).find(|(i, _)| after[*i..].starts_with("]]")) {
+            Some((end, _)) => {
+                out += &rest[..start];
+                rest = &after[end + 2..];
+            }
+            None => break,
+        }
+    }
+    out + rest
 }
