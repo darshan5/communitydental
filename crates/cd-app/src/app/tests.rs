@@ -1350,8 +1350,30 @@ fn claim_receive_by_total() {
         let w = main(&mut h).claim.as_ref().unwrap();
         assert!(w.pay.is_none() && w.payment_entered && w.fields.status == "R" && !w.mark_all_question, "{:?}", w.error);
     }
+    // Supplemental on the received line: cancelled once (its line goes away), then saved.
+    main(&mut h).claim.as_mut().unwrap().picked = vec![0];
+    h.get_by_label("Supplemental").click();
+    h.run_steps(6);
+    assert!(main(&mut h).claim.as_ref().unwrap().pay_supp, "{:?}", main(&mut h).claim.as_ref().unwrap().error);
+    h.query_all_by_label("Cancel").next().unwrap().click();
+    h.run_steps(6);
+    assert_eq!(main(&mut h).session.db.select::<cd_model::ClaimProc>("WHERE ClaimNum = ?", (made[0],)).unwrap().len(), 1, "cancel removes the new line");
+    main(&mut h).claim.as_mut().unwrap().picked = vec![0];
+    h.get_by_label("Supplemental").click();
+    h.run_steps(6);
+    main(&mut h).claim.as_mut().unwrap().pay.as_mut().unwrap().0[0].ins_pay = "4.75".into();
+    h.run_steps(2);
+    h.query_all_by_label("Save").next().unwrap().click();
+    h.run_steps(6);
+    if main(&mut h).claim.as_ref().unwrap().pay_question.is_some() {
+        h.get_by_label("OK").click();
+        h.run_steps(6);
+    }
+    assert!(main(&mut h).claim.as_ref().unwrap().pay.is_none(), "{:?}", main(&mut h).claim.as_ref().unwrap().error);
     let s = &mut main(&mut h).session;
-    let cp = s.db.select::<cd_model::ClaimProc>("WHERE ClaimNum = ? AND ProcNum = ?", (made[0], n)).unwrap();
+    let supp = s.db.select::<cd_model::ClaimProc>("WHERE ClaimNum = ? AND Status = ?", (made[0], cd_model::ClaimProcStatus::Supplemental.0)).unwrap();
+    assert_eq!((supp.len(), supp[0].ins_pay_amt, supp[0].fee_billed), (1, 4.75, 0.0));
+    let cp = s.db.select::<cd_model::ClaimProc>("WHERE ClaimNum = ? AND ProcNum = ? AND Status = ?", (made[0], n, cd_model::ClaimProcStatus::Received.0)).unwrap();
     assert_eq!((cp[0].status, cp[0].ins_pay_amt), (cd_model::ClaimProcStatus::Received, 33.25));
     for k in &made {
         s.db.execute("DELETE FROM claim WHERE ClaimNum = ?", (*k,)).unwrap();

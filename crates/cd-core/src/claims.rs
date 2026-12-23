@@ -1254,6 +1254,74 @@ impl Session {
         Ok(out)
     }
 
+    /// Supplemental (MakeSuppPayment): a new supplemental line inserted for each selected received procedure
+    /// (ClaimProcs.CreateSuppClaimProcs), then the payment window. Cancel deletes them (claim_pay_supp_cancel).
+    pub fn claim_pay_supp(&mut self, v: &ClaimView, selected: &[usize]) -> Result<Vec<PayLine>> {
+        if self.db.pref("OrthoInsPayConsolidated")?.as_deref() == Some("1") {
+            return not_built("Consolidated ortho insurance payments");
+        }
+        self.require(EnumPermType::InsPayCreate)?;
+        if selected.is_empty() {
+            return fail("This is only for additional payments on procedures already marked received.  Please highlight procedures first.");
+        }
+        let cps = &v.claim_procs;
+        if selected.iter().any(|i| cps[*i].status != ClaimProcStatus::Received) {
+            return fail("All selected procedures must be status received.");
+        }
+        if selected.iter().any(|i| cps[*i].proc_num == 0) {
+            return fail("Select the procedures that you want to enter a supplemental payment for.  If you want to make a supplemental payment on a payment previously entered as total, click 'As Total' again.");
+        }
+        let today = self.today();
+        let codes: HashMap<i64, ProcedureCode> = self.db.select::<ProcedureCode>("", ())?.into_iter().map(|c| (c.code_num, c)).collect();
+        let mut out = vec![];
+        for i in selected {
+            let mut c = cps[*i].clone();
+            c.fee_billed = 0.0;
+            if c.pay_plan_num != 0 {
+                let closed = self.db.select_one::<PayPlan>(c.pay_plan_num)?.is_some_and(|p| p.is_closed);
+                if closed {
+                    c.pay_plan_num = 0;
+                }
+            }
+            c.claim_payment_num = 0;
+            c.ded_applied = 0.0;
+            c.ins_pay_amt = 0.0;
+            c.ins_pay_est = 0.0;
+            c.remarks = String::new();
+            c.status = ClaimProcStatus::Supplemental;
+            c.write_off = 0.0;
+            c.date_cp = today;
+            c.date_entry = today;
+            c.date_ins_finalized = cd_model::table::MIN_DATE;
+            self.cp_insert(&mut c)?;
+            let p = v.procs.iter().find(|p| p.proc_num == c.proc_num).cloned().unwrap_or_default();
+            let code = codes.get(&p.code_num).cloned().unwrap_or_default();
+            out.push(PayLine {
+                ded: format!("{:.2}", c.ded_applied),
+                allowed: if c.allowed_override == -1.0 { String::new() } else { format!("{:.2}", c.allowed_override) },
+                ins_pay: format!("{:.2}", c.ins_pay_amt),
+                write_off: format!("{:.2}", c.write_off),
+                remarks: String::new(),
+                fee_total: p.proc_fee * (p.base_units + p.unit_qty).max(1) as f64,
+                code: code.proc_code.clone(),
+                tooth: p.tooth_num.clone(),
+                descript: code.descript.clone(),
+                old: c.clone(),
+                cp: c,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Cancel in the supplemental payment window: its new lines are deleted.
+    pub fn claim_pay_supp_cancel(&mut self, v: &mut ClaimView, lines: &[PayLine]) -> Result<()> {
+        for l in lines {
+            self.db.execute("DELETE FROM claimproc WHERE ClaimProcNum = ?", (l.cp.claim_proc_num,))?;
+        }
+        v.claim_procs = self.db.select::<ClaimProc>("WHERE ClaimNum = ? ORDER BY LineNumber", (v.claim.claim_num,))?;
+        self.refresh_claim_rows(v)
+    }
+
     /// FormClaimPayTotal's Save, then the rest of By Procedure: the lines saved, supplemental transfers removed.
     /// `credits_ok`: the user answered OK to the negative remaining warning.
     pub fn claim_pay_save(&mut self, v: &mut ClaimView, lines: &mut [PayLine], credits_ok: bool) -> Result<PaySave> {
@@ -1267,6 +1335,11 @@ impl Session {
             PaySave::Done { .. } => Ok(PaySave::Done { not_all_received: false }),
             m => Ok(m),
         }
+    }
+
+    /// The supplemental payment window's Save (MakeSuppPayment's end): as By Total's.
+    pub fn claim_pay_supp_save(&mut self, v: &mut ClaimView, lines: &mut [PayLine], credits_ok: bool) -> Result<PaySave> {
+        self.claim_pay_total_save(v, lines, credits_ok)
     }
 
     fn claim_pay_save_as(&mut self, v: &mut ClaimView, lines: &mut [PayLine], credits_ok: bool, by_total: bool) -> Result<PaySave> {

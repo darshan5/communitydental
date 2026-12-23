@@ -30,6 +30,10 @@ pub(super) struct ClaimWindow {
     /// By Total: the amount box (InputBox) while it shows, and whether the payment window came from By Total.
     pub total_input: Option<String>,
     pub pay_total: bool,
+    /// The payment window holds new supplemental lines (Cancel deletes them).
+    pub pay_supp: bool,
+    /// The procedure rows selected (Ctrl+click adds), as 24.3's gridProc selection.
+    pub picked: Vec<usize>,
 }
 
 impl Main {
@@ -40,7 +44,7 @@ impl Main {
         self.account = None;
         let view = self.session.claim_open(made[0], true).map_err(|e| e.0)?;
         let fields = self.session.claim_fields(&view);
-        self.claim = Some(Box::new(ClaimWindow { view, fields, question: None, answered: vec![], confirm: None, error: None, chosen, pay: None, pay_question: None, mark_all_question: false, payment_entered: false, secondary_prompt: false, check: None, check_question: None, batch_cancel_question: false, stamp: Default::default(), total_input: None, pay_total: false }));
+        self.claim = Some(Box::new(ClaimWindow { view, fields, question: None, answered: vec![], confirm: None, error: None, chosen, pay: None, pay_question: None, mark_all_question: false, payment_entered: false, secondary_prompt: false, check: None, check_question: None, batch_cancel_question: false, stamp: Default::default(), total_input: None, pay_total: false, pay_supp: false, picked: vec![] }));
         Ok(())
     }
 
@@ -48,7 +52,7 @@ impl Main {
         self.session.db.ensure_connected().map_err(|e| e.to_string())?;
         let view = self.session.claim_open(claim_num, false).map_err(|e| e.0)?;
         let fields = self.session.claim_fields(&view);
-        self.claim = Some(Box::new(ClaimWindow { view, fields, question: None, answered: vec![], confirm: None, error: None, chosen: vec![], pay: None, pay_question: None, mark_all_question: false, payment_entered: false, secondary_prompt: false, check: None, check_question: None, batch_cancel_question: false, stamp: Default::default(), total_input: None, pay_total: false }));
+        self.claim = Some(Box::new(ClaimWindow { view, fields, question: None, answered: vec![], confirm: None, error: None, chosen: vec![], pay: None, pay_question: None, mark_all_question: false, payment_entered: false, secondary_prompt: false, check: None, check_question: None, batch_cancel_question: false, stamp: Default::default(), total_input: None, pay_total: false, pay_supp: false, picked: vec![] }));
         Ok(())
     }
 
@@ -162,6 +166,7 @@ impl Main {
                         w.error = None;
                         w.total_input = None;
                         w.pay_total = true;
+                        w.pay_supp = false;
                         w.pay = Some((lines, false));
                     }
                     Err(e) => w.error = Some(e.0),
@@ -209,8 +214,14 @@ impl Main {
                 });
             }
             if cancel {
-                w.pay = None;
+                let lines = w.pay.take().map(|p| p.0).unwrap_or_default();
                 w.error = None;
+                if w.pay_supp {
+                    w.pay_supp = false;
+                    if let Err(e) = s.claim_pay_supp_cancel(&mut w.view, &lines) {
+                        w.error = Some(e.0);
+                    }
+                }
             }
             if save {
                 w.error = None;
@@ -281,7 +292,7 @@ impl Main {
                 }
             }
         } else {
-            let (mut save, mut delete, mut cancel, mut by_proc, mut finalize, mut by_total) = (false, false, false, false, false, false);
+            let (mut save, mut delete, mut cancel, mut by_proc, mut finalize, mut by_total, mut supp) = (false, false, false, false, false, false, false);
             let v = &w.view;
             let f = &mut w.fields;
             egui::Modal::new(egui::Id::unique("claim_edit")).show(ctx, |ui| {
@@ -359,7 +370,20 @@ impl Main {
                 }
                 let (rect, _) = ui.allocate_exact_size(vec2(960.0, 230.0), egui::Sense::hover());
                 let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::top_down(egui::Align::Min)));
-                widgets::grid(&mut child, "claim_procs", &g, None);
+                let picked = w.picked.clone();
+                let r = widgets::grid_with(&mut child, "claim_procs", &g, |i| picked.contains(&i));
+                if let Some(i) = r.clicked {
+                    if ui.input(|x| x.modifiers.command) {
+                        if let Some(k) = w.picked.iter().position(|x| *x == i) {
+                            w.picked.remove(k);
+                        } else {
+                            w.picked.push(i);
+                            w.picked.sort();
+                        }
+                    } else {
+                        w.picked = vec![i];
+                    }
+                }
                 ui.horizontal(|ui| {
                     ui.label(format!(
                         "Totals:  Fee {:.2}   Est {:.2}   Ded {:.2}   Paid {:.2}   Writeoff {:.2}",
@@ -371,12 +395,12 @@ impl Main {
                 ui.horizontal(|ui| {
                     by_proc = ui.add(Button::new("By Procedure").min_size(vec2(95.0, 22.0))).on_hover_text("Receive the payment line by line").clicked();
                     by_total = ui.add(Button::new("By Total").min_size(vec2(95.0, 22.0))).on_hover_text("Receive one amount, spread over the procedures").clicked();
-                    ui.add_enabled(false, Button::new("Supplemental")).on_disabled_hover_text("Not built yet in this program.");
+                    supp = ui.add(Button::new("Supplemental").min_size(vec2(95.0, 22.0))).on_hover_text("An additional payment on the selected received procedures").clicked();
                     ui.separator();
                     finalize = ui.add(Button::new("Finalize Payment - This Claim Only")).clicked();
                     ui.add_enabled(false, Button::new("Batch")).on_disabled_hover_text("Batch insurance is not built yet in this program.");
                 });
-                ui.weak("Supplemental payments, batch insurance, sending, printing, attachments and the other tabs are not built yet. Electronic claim data checks are not run.");
+                ui.weak("Batch insurance, split claims, sending, printing, attachments and the other tabs are not built yet. Electronic claim data checks are not run.");
                 if let Some(e) = &w.error {
                     ui.colored_label(Color32::DARK_RED, e);
                 }
@@ -400,15 +424,28 @@ impl Main {
                     Err(e) => w.error = Some(e.0),
                 }
             }
+            if supp {
+                w.error = None;
+                match s.claim_pay_supp(&w.view, &w.picked) {
+                    Ok(lines) => {
+                        w.pay_total = false;
+                        w.pay_supp = true;
+                        w.pay = Some((lines, false));
+                    }
+                    Err(e) => w.error = Some(e.0),
+                }
+            }
             if by_total {
                 w.error = None;
                 w.total_input = Some(String::new());
             }
             if by_proc {
                 w.error = None;
-                match s.claim_pay_by_proc(&w.view, &[]) {
+                let picked = w.picked.clone();
+                match s.claim_pay_by_proc(&w.view, &picked) {
                     Ok(lines) => {
                         w.pay_total = false;
+                        w.pay_supp = false;
                         w.pay = Some((lines, false));
                     }
                     Err(e) => w.error = Some(e.0),
@@ -472,14 +509,27 @@ impl ClaimWindow {
             self.pay = Some((lines, ok));
             return;
         }
-        let r = if self.pay_total { s.claim_pay_total_save(&mut self.view, &mut lines, ok) } else { s.claim_pay_save(&mut self.view, &mut lines, ok) };
+        let r = if self.pay_supp {
+            s.claim_pay_supp_save(&mut self.view, &mut lines, ok)
+        } else if self.pay_total {
+            s.claim_pay_total_save(&mut self.view, &mut lines, ok)
+        } else {
+            s.claim_pay_save(&mut self.view, &mut lines, ok)
+        };
         match r {
             Ok(cd_core::claims::PaySave::AskCredits(t)) => {
                 self.pay_question = Some(t);
                 self.pay = Some((lines, ok));
             }
+            Ok(cd_core::claims::PaySave::Done { .. }) if self.pay_supp => {
+                // MakeSuppPayment: the payment is entered; the status stays.
+                self.pay_supp = false;
+                self.payment_entered = true;
+                self.picked.clear();
+            }
             Ok(cd_core::claims::PaySave::Done { not_all_received }) => {
                 self.payment_entered = true;
+                self.picked.clear();
                 self.fields.status = "R".into();
                 if self.fields.date_received.trim().is_empty() {
                     self.fields.date_received = cd_core::format::short_date(s.today());
