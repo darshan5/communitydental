@@ -28,6 +28,12 @@ fn main() {
             let (k, val) = kv.split_once('=').unwrap();
             let val = val.replace("\\n", "\r\n");
             match k {
+                "code" => {
+                    let n = s.db.select::<cd_model::ProcedureCode>("WHERE ProcCode = ?", (val.clone(),)).unwrap()[0].code_num;
+                    if let Err(e) = s.proc_edit_change_code(&mut v, &mut f, n) {
+                        stop = Some(e.0);
+                    }
+                }
                 "date" => f.date = val,
                 "fee" => f.fee = val,
                 "discount" => f.discount = val,

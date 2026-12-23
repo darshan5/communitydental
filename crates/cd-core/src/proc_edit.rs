@@ -1393,3 +1393,82 @@ impl Session {
         Ok(())
     }
 }
+
+/// One row of the procedure code picker.
+#[derive(Clone, Debug)]
+pub struct CodeRow {
+    pub code_num: i64,
+    pub category: String,
+    pub descript: String,
+    pub abbr: String,
+    pub proc_code: String,
+    pub fee: String,
+}
+
+impl Session {
+    /// The procedure codes to pick from (FormProcCodes in selection mode, simpler: visible categories, a search on
+    /// code, abbreviation and description, the first fee schedule's fee).
+    pub fn code_picker(&mut self, search: &str) -> Result<Vec<CodeRow>> {
+        let cats = self.db.select::<Def>("WHERE Category = ? AND IsHidden = 0 ORDER BY ItemOrder", (DefCat::ProcCodeCats.0,))?;
+        let codes = self.db.select::<ProcedureCode>("ORDER BY ProcCode", ())?;
+        let sched = self.db.select::<FeeSched>("WHERE IsHidden = 0 ORDER BY ItemOrder LIMIT 1", ())?.pop();
+        let fees: std::collections::HashMap<i64, f64> = match &sched {
+            Some(fs) => self.db.select::<Fee>("WHERE FeeSched = ? AND ClinicNum = 0 AND ProvNum = 0", (fs.fee_sched_num,))?.into_iter().map(|f| (f.code_num, f.amount)).collect(),
+            None => Default::default(),
+        };
+        let q = search.trim().to_lowercase();
+        let mut out = vec![];
+        for c in &cats {
+            for p in codes.iter().filter(|p| p.proc_cat == c.def_num) {
+                if !q.is_empty() && !(p.proc_code.to_lowercase().contains(&q) || p.abbr_desc.to_lowercase().contains(&q) || p.descript.to_lowercase().contains(&q)) {
+                    continue;
+                }
+                out.push(CodeRow {
+                    code_num: p.code_num,
+                    category: c.item_name.clone(),
+                    descript: p.descript.clone(),
+                    abbr: p.abbr_desc.clone(),
+                    proc_code: p.proc_code.clone(),
+                    fee: fees.get(&p.code_num).map_or(String::new(), |f| format!("{f:.2}")),
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    /// Change (butChange_Click): the new code if its treatment area matches, its fee, the default quadrant, sextant or
+    /// arch, and the estimates made again.
+    pub fn proc_edit_change_code(&mut self, v: &mut ProcEdit, f: &mut ProcFields, code_num: i64) -> Result<()> {
+        let new_code = self.db.select_one::<ProcedureCode>(code_num)?.unwrap_or_default();
+        if v.code.treat_area != new_code.treat_area || v.code.area_also_tooth_range != new_code.area_also_tooth_range {
+            return fail("Not allowed due to treatment area mismatch.");
+        }
+        if !v.splits.is_empty() || !v.adjustments.is_empty() {
+            return not_built("Changing the code of a procedure with payments or adjustments attached (the overpaid warning)");
+        }
+        v.proc.code_num = code_num;
+        let data = self.ins_data(v.patient.pat_num)?;
+        let pat = v.patient.clone();
+        v.proc.proc_fee = self.proc_fee(&data, &pat, &v.proc)?;
+        match new_code.treat_area {
+            TreatmentArea::Quad => v.proc.surf = "UR".into(),
+            TreatmentArea::Sextant => v.proc.surf = "1".into(),
+            TreatmentArea::Arch => v.proc.surf = "U".into(),
+            _ => {}
+        }
+        // ClearClaimProcs: every estimate not on an insurance payment goes, so new ones are made.
+        for c in v.claim_procs.iter().filter(|c| c.claim_payment_num == 0) {
+            self.db.execute("DELETE FROM claimproc WHERE ClaimProcNum = ?", (c.claim_proc_num,))?;
+        }
+        let mut cps = vec![];
+        let proc = v.proc.clone();
+        self.compute_estimates(&proc, &mut cps, true, &data, None, true)?;
+        v.claim_procs = self.db.select::<ClaimProc>("WHERE ProcNum = ?", (v.proc.proc_num,))?;
+        v.code = new_code;
+        f.fee = format!("{:.2}", v.proc.proc_fee);
+        if matches!(v.code.treat_area, TreatmentArea::Quad | TreatmentArea::Sextant | TreatmentArea::Arch) {
+            f.area = v.proc.surf.clone();
+        }
+        self.proc_edit_rows(v)
+    }
+}

@@ -1191,3 +1191,37 @@ fn edit_procedure_add_adjustment_opens_the_adjustment_window() {
     h.run_steps(4);
     assert!(main(&mut h).proc_edit.as_ref().is_some_and(|w| !w.reload_adjustments), "back in Edit Procedure, adjustments filled again");
 }
+
+#[test]
+fn edit_procedure_change_code() {
+    let mut h = started("cd-test-changecode");
+    let plans_before: Vec<i64> = main(&mut h).session.db.select::<cd_model::TreatPlan>("WHERE PatNum = 9004", ()).unwrap().iter().map(|t| t.treat_plan_num).collect();
+    main(&mut h).select_patient_num(9004).unwrap();
+    let tx = cd_core::chart_entry::EnterTx { status: cd_model::ProcStat::TP, date: String::new(), priority: 0, dx: 0, prognosis: 0, teeth: vec![], surf: String::new() };
+    let n = main(&mut h).session.enter_typed_code(9004, "T1356", &tx).unwrap().added[0];
+    main(&mut h).edit_procedure(n).unwrap();
+    h.run_steps(8);
+    h.get_by_label("Change").click();
+    h.run_steps(6);
+    let i = main(&mut h).proc_edit.as_ref().unwrap().picker.as_ref().expect("the code picker opens").1.iter().position(|r| r.proc_code == "T1665").unwrap();
+    main(&mut h).proc_edit.as_mut().unwrap().picker.as_mut().unwrap().2 = Some(i);
+    h.run_steps(2);
+    h.query_all_by_label("OK").last().unwrap().click();
+    h.run_steps(6);
+    assert_eq!(main(&mut h).proc_edit.as_ref().unwrap().view.code.proc_code, "T1665");
+    h.query_all_by_label("Save").next().unwrap().click();
+    h.run_steps(6);
+    assert!(main(&mut h).proc_edit.is_none(), "saved");
+    let s = &mut main(&mut h).session;
+    let code = s.db.select_one::<cd_model::Procedure>(n).unwrap().unwrap().code_num;
+    assert_eq!(s.db.select_one::<cd_model::ProcedureCode>(code).unwrap().unwrap().proc_code, "T1665");
+    s.db.execute("DELETE FROM claimproc WHERE ProcNum = ?", (n,)).unwrap();
+    s.db.execute("DELETE FROM treatplanattach WHERE ProcNum = ?", (n,)).unwrap();
+    s.db.execute("DELETE FROM procnote WHERE ProcNum = ?", (n,)).unwrap();
+    s.db.execute("DELETE FROM procedurelog WHERE ProcNum = ?", (n,)).unwrap();
+    for t in s.db.select::<cd_model::TreatPlan>("WHERE PatNum = 9004", ()).unwrap() {
+        if !plans_before.contains(&t.treat_plan_num) {
+            s.db.execute("DELETE FROM treatplan WHERE TreatPlanNum = ?", (t.treat_plan_num,)).unwrap();
+        }
+    }
+}

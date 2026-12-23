@@ -20,6 +20,8 @@ pub(super) struct ProcEditWindow {
     pub new_from: Option<cd_core::chart_entry::EnterTx>,
     /// The adjustment window opened from here has closed: fill the adjustments again.
     pub reload_adjustments: bool,
+    /// The code picker (Change): the search, its rows, the row picked.
+    pub picker: Option<(String, Vec<cd_core::proc_edit::CodeRow>, Option<usize>)>,
 }
 
 pub(super) enum ProcEditDone {
@@ -34,14 +36,14 @@ impl ProcEditWindow {
         s.db.ensure_connected()?;
         let view = s.proc_edit_open(proc_num, false)?;
         let fields = s.proc_edit_fields(&view);
-        Ok(ProcEditWindow { view, fields, question: None, answered: vec![], from_set_complete: false, confirm_delete: false, message: None, error: None, new_from: None, reload_adjustments: false })
+        Ok(ProcEditWindow { view, fields, question: None, answered: vec![], from_set_complete: false, confirm_delete: false, message: None, error: None, new_from: None, reload_adjustments: false, picker: None })
     }
 
     /// A procedure just charted from the Enter Treatment panel, opened as a new one.
     pub fn open_new(s: &mut Session, proc_num: i64, tx: cd_core::chart_entry::EnterTx) -> cd_core::Result<ProcEditWindow> {
         let view = s.proc_edit_open_as(proc_num, true, Some(tx.status))?;
         let fields = s.proc_edit_fields(&view);
-        Ok(ProcEditWindow { view, fields, question: None, answered: vec![], from_set_complete: false, confirm_delete: false, message: None, error: None, new_from: Some(tx), reload_adjustments: false })
+        Ok(ProcEditWindow { view, fields, question: None, answered: vec![], from_set_complete: false, confirm_delete: false, message: None, error: None, new_from: Some(tx), reload_adjustments: false, picker: None })
     }
 
     fn save(&mut self, s: &mut Session) -> Result<bool, String> {
@@ -103,6 +105,55 @@ impl ProcEditWindow {
                 }
             }
         }
+        if let Some((search, rows, sel)) = &mut self.picker {
+            let mut ok = false;
+            let mut cancel = false;
+            let mut refill = false;
+            egui::Modal::new(egui::Id::unique("proc_codes_pick")).show(ctx, |ui| {
+                ui.set_min_width(720.0);
+                ui.set_max_width(720.0);
+                ui.label(RichText::new("Procedure Codes").strong().size(15.0));
+                ui.horizontal(|ui| {
+                    ui.label("Search");
+                    refill = ui.add(TextEdit::singleline(search).desired_width(220.0)).changed();
+                });
+                let mut g = cd_core::grid::Grid::new("", &[("Category", 110.0), ("Description", 250.0), ("Abbr", 90.0), ("Code", 70.0), ("Fee", 60.0)]);
+                for r in rows.iter() {
+                    g.add(cd_core::grid::cells([r.category.clone(), r.descript.clone(), r.abbr.clone(), r.proc_code.clone(), r.fee.clone()]));
+                }
+                let (rect, _) = ui.allocate_exact_size(vec2(700.0, 420.0), egui::Sense::hover());
+                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::top_down(egui::Align::Min)));
+                let r = widgets::grid(&mut child, "proc_codes_grid", &g, *sel);
+                if let Some(i) = r.clicked {
+                    *sel = Some(i);
+                }
+                if let Some(i) = r.double_clicked {
+                    *sel = Some(i);
+                    ok = true;
+                }
+                ui.horizontal(|ui| {
+                    ok |= ui.button("OK").clicked();
+                    cancel = ui.button("Cancel").clicked();
+                });
+            });
+            if refill {
+                let q = search.clone();
+                *rows = s.code_picker(&q).map_err(|e| e.0)?;
+                *sel = None;
+            }
+            if cancel {
+                self.picker = None;
+            } else if ok {
+                if let Some(code_num) = sel.and_then(|i| rows.get(i)).map(|r| r.code_num) {
+                    self.picker = None;
+                    s.db.ensure_connected().map_err(|e| e.to_string())?;
+                    if let Err(e) = s.proc_edit_change_code(&mut self.view, &mut self.fields, code_num) {
+                        self.message = Some(e.0);
+                    }
+                }
+            }
+            return Ok(ProcEditDone::Open);
+        }
         if self.confirm_delete {
             let mut answer = None;
             egui::Modal::new(egui::Id::unique("proc_edit_del")).show(ctx, |ui| {
@@ -135,6 +186,7 @@ impl ProcEditWindow {
         let mut delete = false;
         let mut set_complete = false;
         let mut add_adjust = false;
+        let mut change = false;
         let mut new_status = None;
         let v = &self.view;
         let f = &mut self.fields;
@@ -159,7 +211,10 @@ impl ProcEditWindow {
                         ui.add(TextEdit::singleline(&mut f.date).desired_width(90.0));
                         ui.end_row();
                         ui.label("Procedure");
-                        ui.label(RichText::new(format!("{}  {}", v.code.proc_code, v.code.descript)).strong());
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(format!("{}  {}", v.code.proc_code, v.code.descript)).strong());
+                            change = ui.add_enabled(v.claim_procs.iter().all(|c| c.claim_num == 0), Button::new("Change")).clicked();
+                        });
                         ui.end_row();
                         match v.code.treat_area {
                             TreatmentArea::Surf => {
@@ -336,7 +391,7 @@ impl ProcEditWindow {
                     if ui.button("Add Adjustment").clicked() {
                         add_adjust = true;
                     }
-                    ui.weak("Add Estimate, Change code, signatures, medical and ordering fields are not built yet.");
+                    ui.weak("Add Estimate, signatures, medical and ordering fields are not built yet.");
                 });
             });
             });
@@ -362,6 +417,10 @@ impl ProcEditWindow {
                 Ok(None) => {}
                 Err(e) => self.error = Some(e.0),
             }
+        }
+        if change {
+            let rows = s.code_picker("").map_err(|e| e.0)?;
+            self.picker = Some((String::new(), rows, None));
         }
         if add_adjust {
             match s.proc_edit_new_adjustment(&self.view, self.fields.prov_num) {
