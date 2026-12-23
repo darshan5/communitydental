@@ -1481,3 +1481,60 @@ fn preauthorization_from_treatment_plan() {
     s.db.execute("DELETE FROM claim WHERE ClaimNum = ?", (n,)).unwrap();
     s.db.execute("DELETE FROM claimtracking WHERE ClaimNum = ?", (n,)).unwrap();
 }
+
+#[test]
+fn insurance_payment_plan() {
+    // Patient 13 is outside the families the claim tests receive payments for (a plan there would make them refuse).
+    let mut h = started("cd-test-insplan");
+    main(&mut h).select_patient_num(13).unwrap();
+    main(&mut h).new_ins_pay_plan(13).unwrap();
+    h.run_steps(6);
+    assert!(main(&mut h).pay_plan.as_ref().unwrap().view.is_new);
+    h.get_by_label("Change").click();
+    h.run_steps(4);
+    main(&mut h).pay_plan.as_mut().unwrap().picker.as_mut().unwrap().1 = Some(0);
+    h.get_by_label("OK").click();
+    h.run_steps(4);
+    {
+        let w = main(&mut h).pay_plan.as_mut().unwrap();
+        assert!(w.view.plan.plan_num != 0, "{:?}", w.error);
+        w.fields.amount = "600".into();
+        w.fields.pay_count = "6".into();
+        w.fields.period_payment.clear();
+        w.fields.completed_amt = "600".into();
+    }
+    h.run_steps(2);
+    h.get_by_label("Create Schedule").click();
+    h.run_steps(6);
+    {
+        let w = main(&mut h).pay_plan.as_ref().unwrap();
+        assert_eq!(w.totals.rows.len(), 6, "{:?}", w.error);
+        assert_eq!(w.totals.total_cost, "600.00");
+    }
+    h.query_all_by_label("Save").next().unwrap().click();
+    h.run_steps(6);
+    assert!(main(&mut h).pay_plan.is_none(), "saved");
+    let num = {
+        let db = &mut main(&mut h).session.db;
+        let p = db.select::<cd_model::PayPlan>("WHERE PatNum = 13 AND PlanNum != 0 ORDER BY PayPlanNum DESC", ()).unwrap();
+        let p = p.first().expect("the plan is saved").clone();
+        let charges = db.select::<cd_model::PayPlanCharge>("WHERE PayPlanNum = ?", (p.pay_plan_num,)).unwrap();
+        assert_eq!(charges.len(), 7, "six debits and the expected-payments credit");
+        assert!(charges.iter().any(|c| c.charge_type == cd_model::PayPlanChargeType::Credit && c.principal == 600.0));
+        p.pay_plan_num
+    };
+    // Opened again from the Account, then deleted.
+    main(&mut h).edit_pay_plan(num).unwrap();
+    h.run_steps(6);
+    assert_eq!(main(&mut h).pay_plan.as_ref().unwrap().totals.rows.len(), 6);
+    // The Appointments module behind has its own Delete; the window's is drawn last.
+    h.query_all_by_label("Delete").last().unwrap().click();
+    h.run_steps(4);
+    assert!(main(&mut h).pay_plan.as_ref().unwrap().confirm.is_some(), "asks first");
+    click(&mut h, "OK");
+    h.run_steps(6);
+    assert!(main(&mut h).pay_plan.is_none(), "{:?}", main(&mut h).pay_plan.as_ref().map(|w| w.error.clone()));
+    let db = &mut main(&mut h).session.db;
+    assert!(db.select_one::<cd_model::PayPlan>(num).unwrap().is_none());
+    assert!(db.select::<cd_model::PayPlanCharge>("WHERE PayPlanNum = ?", (num,)).unwrap().is_empty());
+}

@@ -123,12 +123,21 @@ impl Main {
         let mut edit_adj: Option<i64> = None;
         let mut new_claim = false;
         let mut edit_claim: Option<i64> = None;
+        let mut new_ins_plan = false;
+        let mut edit_plan: Option<i64> = None;
         // Toolbar, as in 24.3.
         ui.horizontal(|ui| {
             payment = ui.add(Button::new("Payment").small()).on_hover_text("Make Payment").clicked();
             adjustment = ui.add(Button::new("Adjustment").small()).on_hover_text("Add Adjustment").clicked();
             new_claim = ui.add(Button::new("New Claim").small()).on_hover_text("Create New Claim").clicked();
-            for name in ["Payment Plan", "Installment Plan", "Repeating Charge", "Statement", "Quick Procs"] {
+            ui.menu_button(RichText::new("Payment Plan").small(), |ui| {
+                ui.add_enabled(false, Button::new("Dynamic Payment Plan")).on_disabled_hover_text(NOT_BUILT);
+                if ui.button("Insurance Payment Plan").clicked() {
+                    new_ins_plan = true;
+                    ui.close();
+                }
+            });
+            for name in ["Installment Plan", "Repeating Charge", "Statement", "Quick Procs"] {
                 ui.add(Button::new(name).small()).on_hover_text(NOT_BUILT);
             }
         });
@@ -208,6 +217,8 @@ impl Main {
                         edit_pay = Some(row.pay_num);
                     } else if row.proc_num == 0 && row.claim_num != 0 {
                         edit_claim = Some(row.claim_num);
+                    } else if row.pay_plan_num != 0 && row.pay_plan_charge_num == 0 {
+                        edit_plan = Some(row.pay_plan_num);
                     } else {
                         v.error = Some("The window for this entry is not built yet in this program.".to_string());
                     }
@@ -259,6 +270,12 @@ impl Main {
         }
         if let Some(claim_num) = edit_claim {
             return self.edit_claim(claim_num);
+        }
+        if new_ins_plan {
+            return self.new_ins_pay_plan(patient.pat_num);
+        }
+        if let Some(n) = edit_plan {
+            return self.edit_pay_plan(n);
         }
         if let Some(pay_num) = edit_pay {
             return self.edit_payment(pay_num, patient.pat_num);

@@ -1,0 +1,496 @@
+//! The Edit Payment Plan window for insurance plans (FormPayPlan): terms, Create Schedule, the amortization
+//! grid with its totals, the charge window, Change plan, Save, Delete, Close Plan and Cancel.
+use super::shell::Main;
+use super::widgets;
+use super::Outcome;
+use cd_core::pay_plans::{PayPlanFields, PayPlanQuestion, PayPlanTotals, PayPlanView, RowTag};
+use eframe::egui::{self, vec2, Button, Color32, ComboBox, RichText, TextEdit};
+
+pub(super) struct PayPlanWindow {
+    pub view: PayPlanView,
+    pub fields: PayPlanFields,
+    pub totals: PayPlanTotals,
+    pub error: Option<String>,
+    pub question: Option<PayPlanQuestion>,
+    /// Delete, Clear or Close Plan waiting for its answer.
+    pub confirm: Option<&'static str>,
+    /// The insurance plan picker (FormInsPlanSelectFam): the family's plans and the row picked.
+    pub picker: Option<(Vec<(cd_model::InsSub, String, String, String, String)>, Option<usize>)>,
+    /// The charge window: the grid's charge index (None for Add), the charge, and its boxes.
+    pub charge: Option<ChargeEdit>,
+    pub selected: Option<usize>,
+}
+
+pub(super) struct ChargeEdit {
+    pub index: Option<usize>,
+    pub charge: cd_model::PayPlanCharge,
+    pub date: String,
+    pub principal: String,
+    pub interest: String,
+    pub note: String,
+}
+
+const FREQUENCIES: [&str; 5] = ["Weekly", "Every Other Week", "Specific Day of Month", "Monthly", "Quarterly"];
+const CONFIRM_DELETE: &str = "Delete payment plan? All debits and credits will also be deleted, and all recurring charges associated to the payment plan will stop and their settings will be cleared.";
+const CONFIRM_CLEAR: &str = "Clear all charges and adjustments from amortization schedule?  Credits will not be cleared.";
+const CONFIRM_CLOSE: &str = "Closing out an insurance payment plan will change the Tx Completed Amt to match the amount insurance actually paid.  Do you want to continue?";
+
+impl Main {
+    /// Payment Plan > Insurance Payment Plan in the Account.
+    pub(super) fn new_ins_pay_plan(&mut self, pat_num: i64) -> Outcome<()> {
+        self.session.db.ensure_connected().map_err(|e| e.to_string())?;
+        let (view, fields) = self.session.pay_plan_new_ins(pat_num).map_err(|e| e.0)?;
+        self.open_pay_plan(view, fields)
+    }
+
+    pub(super) fn edit_pay_plan(&mut self, pay_plan_num: i64) -> Outcome<()> {
+        self.session.db.ensure_connected().map_err(|e| e.to_string())?;
+        let (view, fields) = self.session.pay_plan_open(pay_plan_num).map_err(|e| e.0)?;
+        self.open_pay_plan(view, fields)
+    }
+
+    fn open_pay_plan(&mut self, view: PayPlanView, mut fields: PayPlanFields) -> Outcome<()> {
+        let totals = self.session.pay_plan_fill(&view, &mut fields).map_err(|e| e.0)?;
+        self.pay_plan = Some(Box::new(PayPlanWindow { view, fields, totals, error: None, question: None, confirm: None, picker: None, charge: None, selected: None }));
+        Ok(())
+    }
+
+    pub(super) fn show_pay_plan(&mut self, ctx: &egui::Context) -> Outcome<()> {
+        let Some(w) = &mut self.pay_plan else { return Ok(()) };
+        let s = &mut self.session;
+        let mut closed = false;
+        let mut open_claim: Option<i64> = None;
+        // Questions first.
+        if let Some(q) = w.question.clone() {
+            let mut answer = None;
+            egui::Modal::new(egui::Id::unique("payplan_q")).show(ctx, |ui| {
+                ui.set_max_width(440.0);
+                ui.label(q.text());
+                ui.horizontal(|ui| {
+                    if ui.button("OK").clicked() {
+                        answer = Some(true);
+                    }
+                    if ui.button("Cancel").clicked() {
+                        answer = Some(false);
+                    }
+                });
+            });
+            match answer {
+                None => return Ok(()),
+                Some(false) => w.question = None,
+                Some(true) => {
+                    w.question = None;
+                    let r = match q {
+                        PayPlanQuestion::ReplaceSchedule => s.pay_plan_create_schedule(&mut w.view, &mut w.fields, true),
+                        PayPlanQuestion::CompletedMismatch => s.pay_plan_save(&mut w.view, &mut w.fields, &[q.clone()]),
+                    };
+                    match r {
+                        Ok(None) if q == PayPlanQuestion::CompletedMismatch => closed = true,
+                        Ok(Some(q2)) => w.question = Some(q2),
+                        Ok(None) => {}
+                        Err(e) => w.error = Some(e.0),
+                    }
+                    w.refill(s);
+                }
+            }
+            if closed {
+                self.pay_plan = None;
+                self.account = None;
+            }
+            return Ok(());
+        }
+        if let Some(text) = w.confirm {
+            let mut answer = None;
+            egui::Modal::new(egui::Id::unique("payplan_confirm")).show(ctx, |ui| {
+                ui.set_max_width(440.0);
+                ui.label(text);
+                ui.horizontal(|ui| {
+                    let (yes, no) = if text == CONFIRM_DELETE { ("OK", "Cancel") } else { ("Yes", "No") };
+                    if ui.button(yes).clicked() {
+                        answer = Some(true);
+                    }
+                    if ui.button(no).clicked() {
+                        answer = Some(false);
+                    }
+                });
+            });
+            match answer {
+                None => return Ok(()),
+                Some(false) => w.confirm = None,
+                Some(true) => {
+                    w.confirm = None;
+                    if text == CONFIRM_DELETE {
+                        match s.pay_plan_delete(&w.view, &w.fields) {
+                            Ok(()) => closed = true,
+                            Err(e) => w.error = Some(e.0),
+                        }
+                    } else if text == CONFIRM_CLEAR {
+                        s.pay_plan_clear(&mut w.view, &mut w.fields);
+                        w.refill(s);
+                    } else {
+                        match s.pay_plan_close_ins(&mut w.view, &mut w.fields) {
+                            Ok(()) => closed = true,
+                            Err(e) => w.error = Some(e.0),
+                        }
+                    }
+                }
+            }
+            if closed {
+                self.pay_plan = None;
+                self.account = None;
+            }
+            return Ok(());
+        }
+        // The insurance plan picker.
+        if let Some((choices, row)) = &mut w.picker {
+            let (mut ok, mut cancel) = (false, false);
+            egui::Modal::new(egui::Id::unique("payplan_ins_pick")).show(ctx, |ui| {
+                ui.set_width(560.0);
+                ui.label(RichText::new("Select Insurance Plan").strong().size(15.0));
+                let mut g = cd_core::grid::Grid::new("Insurance Plans", &[("Subscriber", 140.0), ("Ins Carrier", 100.0), ("Date Effect.", 90.0), ("Date Term.", 90.0)]);
+                for (_, who, car, eff, term) in choices.iter() {
+                    g.add(cd_core::grid::cells(vec![who.clone(), car.clone(), eff.clone(), term.clone()]));
+                }
+                let (rect, _) = ui.allocate_exact_size(vec2(540.0, 140.0), egui::Sense::hover());
+                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::top_down(egui::Align::Min)));
+                let r = widgets::grid(&mut child, "payplan_ins_plans", &g, *row);
+                if let Some(i) = r.clicked {
+                    *row = Some(i);
+                }
+                if let Some(i) = r.double_clicked {
+                    *row = Some(i);
+                    ok = true;
+                }
+                ui.horizontal(|ui| {
+                    ok |= ui.button("OK").clicked();
+                    cancel = ui.button("Cancel").clicked();
+                });
+            });
+            if cancel {
+                w.picker = None;
+            } else if ok {
+                match *row {
+                    None => w.error = Some("Please select a plan first.".into()),
+                    Some(i) => {
+                        let sub = choices[i].0.ins_sub_num;
+                        w.picker = None;
+                        if let Err(e) = s.pay_plan_set_ins(&mut w.view, sub) {
+                            w.error = Some(e.0);
+                        }
+                    }
+                }
+            }
+            return Ok(());
+        }
+        // The charge window (FormPayPlanChargeEdit).
+        if let Some(c) = &mut w.charge {
+            let (mut save, mut delete, mut cancel) = (false, false, false);
+            egui::Modal::new(egui::Id::unique("payplan_charge")).show(ctx, |ui| {
+                ui.set_width(380.0);
+                ui.label(RichText::new("Payment Plan Charge").strong().size(15.0));
+                let adjustment = c.charge.principal < 0.0;
+                let rate_locked = w.view.plan.apr != 0.0;
+                egui::Grid::new("payplan_charge_grid").num_columns(2).spacing([8.0, 5.0]).show(ui, |ui| {
+                    ui.label("Date");
+                    ui.add(TextEdit::singleline(&mut c.date).desired_width(100.0));
+                    ui.end_row();
+                    ui.label("Principal");
+                    ui.add_enabled(!rate_locked, TextEdit::singleline(&mut c.principal).desired_width(100.0));
+                    ui.end_row();
+                    if !adjustment {
+                        ui.label("Interest");
+                        ui.add_enabled(false, TextEdit::singleline(&mut c.interest).desired_width(100.0));
+                        ui.end_row();
+                    }
+                    ui.label("Note");
+                    ui.add(TextEdit::multiline(&mut c.note).desired_width(240.0).desired_rows(3));
+                    ui.end_row();
+                });
+                if let Some(e) = &w.error {
+                    ui.colored_label(Color32::DARK_RED, e);
+                }
+                ui.horizontal(|ui| {
+                    delete = ui.add_enabled(c.index.is_some(), Button::new("Delete")).clicked();
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        cancel = ui.button("Cancel").clicked();
+                        save = ui.add(Button::new(RichText::new("Save").strong())).clicked();
+                    });
+                });
+            });
+            if cancel {
+                w.charge = None;
+                w.error = None;
+            } else if delete {
+                let i = c.index.unwrap();
+                match s.pay_plan_charge_delete(&mut w.view, &mut w.fields, i) {
+                    Ok(()) => {
+                        w.charge = None;
+                        w.error = None;
+                        w.refill(s);
+                    }
+                    Err(e) => w.error = Some(e.0),
+                }
+            } else if save {
+                let c = w.charge.take().unwrap();
+                match s.pay_plan_charge_save(&mut w.view, &mut w.fields, c.index, c.charge.clone(), &c.date, &c.principal, &c.interest, &c.note) {
+                    Ok(()) => {
+                        w.error = None;
+                        w.refill(s);
+                    }
+                    Err(e) => {
+                        w.error = Some(e.0);
+                        w.charge = Some(c);
+                    }
+                }
+            }
+            return Ok(());
+        }
+        let (mut create, mut save, mut cancel, mut delete, mut close, mut add, mut clear, mut change) = (false, false, false, false, false, false, false, false);
+        let mut edit_row: Option<usize> = None;
+        let exclude_before = w.fields.exclude_past;
+        let f = &mut w.fields;
+        let v = &w.view;
+        let t = &w.totals;
+        egui::Modal::new(egui::Id::unique("payplan_edit")).show(ctx, |ui| {
+            ui.set_min_width(1000.0);
+            ui.set_max_width(1000.0);
+            let title = if v.is_ins { "Insurance Payment Plan" } else { "Old Payment Plan" };
+            ui.label(RichText::new(title).strong().size(15.0));
+            if v.plan.is_closed {
+                ui.colored_label(Color32::DARK_RED, "Closed");
+            }
+            ui.horizontal_top(|ui| {
+                ui.vertical(|ui| {
+                    ui.set_width(380.0);
+                    egui::Grid::new("payplan_top").num_columns(2).spacing([8.0, 5.0]).show(ui, |ui| {
+                        ui.label("Patient");
+                        ui.label(cd_core::format::patient_lf(&v.patient));
+                        ui.end_row();
+                        ui.label("Insurance Plan");
+                        ui.horizontal(|ui| {
+                            ui.label(&v.ins_plan_text);
+                            change = ui.small_button("Change").clicked();
+                        });
+                        ui.end_row();
+                        ui.label("Date of Agreement");
+                        ui.add(TextEdit::singleline(&mut f.date).desired_width(100.0));
+                        ui.end_row();
+                        ui.label("Category");
+                        let name = v.categories.iter().find(|d| d.def_num == f.category).map_or("None".to_string(), |d| d.item_name.clone());
+                        ComboBox::from_id_salt("payplan_cat").width(180.0).selected_text(name).show_ui(ui, |ui| {
+                            ui.selectable_value(&mut f.category, 0, "None");
+                            for d in &v.categories {
+                                ui.selectable_value(&mut f.category, d.def_num, &d.item_name);
+                            }
+                        });
+                        ui.end_row();
+                        ui.label("Provider");
+                        let name = v.providers.iter().find(|p| p.prov_num == f.prov_num).map_or(String::new(), |p| p.abbr.clone());
+                        ComboBox::from_id_salt("payplan_prov").width(180.0).selected_text(name).show_ui(ui, |ui| {
+                            for p in &v.providers {
+                                ui.selectable_value(&mut f.prov_num, p.prov_num, &p.abbr);
+                            }
+                        });
+                        ui.end_row();
+                        ui.label("Tx Completed Amt");
+                        ui.add(TextEdit::singleline(&mut f.completed_amt).desired_width(100.0));
+                        ui.end_row();
+                    });
+                });
+                ui.vertical(|ui| {
+                    ui.set_width(300.0);
+                    ui.label(RichText::new("Terms").strong());
+                    egui::Grid::new("payplan_terms").num_columns(2).spacing([8.0, 5.0]).show(ui, |ui| {
+                        ui.label("Total Amount");
+                        ui.add(TextEdit::singleline(&mut f.amount).desired_width(100.0));
+                        ui.end_row();
+                        ui.label("Date of First Payment");
+                        ui.add(TextEdit::singleline(&mut f.date_first_pay).desired_width(100.0));
+                        ui.end_row();
+                        ui.label("Down Payment");
+                        ui.add(TextEdit::singleline(&mut f.down_payment).desired_width(100.0));
+                        ui.end_row();
+                        ui.label("APR");
+                        ui.add(TextEdit::singleline(&mut f.apr).desired_width(100.0));
+                        ui.end_row();
+                        if f.apr.trim().parse::<f64>().unwrap_or(0.0) != 0.0 {
+                            ui.label("Interest starts after (periods)");
+                            if ui.add(TextEdit::singleline(&mut f.interest_delay).desired_width(60.0)).changed() {
+                                f.date_interest_start.clear();
+                            }
+                            ui.end_row();
+                            ui.label("or on date");
+                            if ui.add(TextEdit::singleline(&mut f.date_interest_start).desired_width(100.0)).changed() {
+                                f.interest_delay.clear();
+                            }
+                            ui.end_row();
+                        }
+                        ui.label("Frequency");
+                        ComboBox::from_id_salt("payplan_freq").width(160.0).selected_text(FREQUENCIES[f.frequency.clamp(0, 4) as usize]).show_ui(ui, |ui| {
+                            for (i, n) in FREQUENCIES.iter().enumerate() {
+                                ui.selectable_value(&mut f.frequency, i as i64, *n);
+                            }
+                        });
+                        ui.end_row();
+                        ui.label("Number of Payments");
+                        if ui.add(TextEdit::singleline(&mut f.pay_count).desired_width(60.0)).changed() {
+                            f.period_payment.clear();
+                        }
+                        ui.end_row();
+                        ui.label("or Payment Amt");
+                        if ui.add(TextEdit::singleline(&mut f.period_payment).desired_width(100.0)).changed() {
+                            f.pay_count.clear();
+                        }
+                        ui.end_row();
+                    });
+                    ui.horizontal(|ui| {
+                        create = ui.add(Button::new("Create Schedule")).clicked();
+                        ui.add_enabled(false, Button::new("Recalculate")).on_disabled_hover_text("Insurance payment plans can't be recalculated.");
+                    });
+                });
+                ui.vertical(|ui| {
+                    ui.set_width(260.0);
+                    egui::Grid::new("payplan_sums").num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
+                        for (l, x) in [
+                            ("Total Cost of Loan", &t.total_cost),
+                            ("Amount Paid", &format!("{:.2}", v.amt_paid)),
+                            ("Principal Paid", &t.princ_paid),
+                            ("Accumulated Due", &t.accumulated_due),
+                        ] {
+                            ui.label(l);
+                            ui.label(x);
+                            ui.end_row();
+                        }
+                    });
+                    ui.label("Note");
+                    ui.add(TextEdit::multiline(&mut f.note).desired_width(250.0).desired_rows(5));
+                });
+            });
+            ui.add_space(4.0);
+            let mut g = cd_core::grid::Grid::new(
+                "Amortization Schedule",
+                &[("Date", 74.0), ("Provider", 60.0), ("Description", 220.0), ("Principal", 75.0), ("Interest", 65.0), ("Due", 75.0), ("Payment", 75.0), ("Adjustment", 80.0), ("Balance", 80.0)],
+            );
+            for r in &t.rows {
+                g.add(cd_core::grid::cells(r.cells.clone()));
+            }
+            let (rect, _) = ui.allocate_exact_size(vec2(980.0, 260.0), egui::Sense::hover());
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::top_down(egui::Align::Min)));
+            let r = widgets::grid(&mut child, "payplan_rows", &g, w.selected);
+            if let Some(i) = r.clicked {
+                w.selected = Some(i);
+            }
+            if let Some(i) = r.double_clicked {
+                edit_row = Some(i);
+            }
+            ui.horizontal(|ui| {
+                ui.label(format!(
+                    "Current Totals:  Principal {}   Interest {}   Due {}   Payment {}   Adjustment {}   Balance {}",
+                    t.principal, t.interest, t.due, t.payment, t.adjustment, t.balance
+                ));
+            });
+            ui.horizontal(|ui| {
+                add = ui.button("Add").clicked();
+                clear = ui.button("Clear Schedule").clicked();
+                ui.add_enabled(false, Button::new("Adj")).on_disabled_hover_text("Payment plan adjustments are not built yet in this program.");
+                ui.checkbox(&mut f.exclude_past, "Exclude past activity");
+            });
+            if let Some(e) = &w.error {
+                ui.colored_label(Color32::DARK_RED, e);
+            }
+            ui.horizontal(|ui| {
+                if !v.is_new {
+                    delete = ui.add_enabled(!v.plan.is_closed, Button::new("Delete")).clicked();
+                    close = ui.add_enabled(!v.plan.is_closed, Button::new("Close Plan")).clicked();
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    cancel = ui.add(Button::new("Cancel").min_size(vec2(75.0, 24.0))).clicked();
+                    let label = if v.plan.is_closed { "Reopen" } else { "Save" };
+                    save = ui.add(Button::new(RichText::new(label).strong()).min_size(vec2(75.0, 24.0))).clicked();
+                });
+            });
+        });
+        if w.fields.exclude_past != exclude_before {
+            w.refill(s);
+        }
+        if let Some(i) = edit_row {
+            match w.totals.rows.get(i).map(|r| r.tag.clone()) {
+                Some(RowTag::Charge(k)) => {
+                    let c = w.view.charges[k].clone();
+                    w.charge = Some(ChargeEdit { index: Some(k), date: cd_core::format::short_date(c.charge_date), principal: format!("{:.2}", c.principal), interest: format!("{:.2}", c.interest), note: c.note.clone(), charge: c });
+                }
+                Some(RowTag::Claim(n)) => open_claim = Some(n),
+                None => {}
+            }
+        }
+        if change {
+            match s.preauth_plan_choices(w.view.plan.pat_num) {
+                Ok(choices) => w.picker = Some((choices, None)),
+                Err(e) => w.error = Some(e.0),
+            }
+        }
+        if create {
+            w.error = None;
+            match s.pay_plan_create_schedule(&mut w.view, &mut w.fields, false) {
+                Ok(Some(q)) => w.question = Some(q),
+                Ok(None) => {}
+                Err(e) => w.error = Some(e.0),
+            }
+            w.refill(s);
+        }
+        if add {
+            match s.pay_plan_new_charge(&w.view, &w.fields) {
+                Ok(c) => w.charge = Some(ChargeEdit { index: None, date: cd_core::format::short_date(c.charge_date), principal: "0.00".into(), interest: "0.00".into(), note: String::new(), charge: c }),
+                Err(e) => w.error = Some(e.0),
+            }
+        }
+        if clear {
+            w.confirm = Some(CONFIRM_CLEAR);
+        }
+        if delete {
+            w.confirm = Some(CONFIRM_DELETE);
+        }
+        if close {
+            w.confirm = Some(CONFIRM_CLOSE);
+        }
+        if save {
+            w.error = None;
+            s.db.ensure_connected().map_err(|e| e.to_string())?;
+            if w.view.plan.is_closed {
+                // Reopen: the window's plan opens again; Save then saves it.
+                w.view.plan.is_closed = false;
+            } else {
+                match s.pay_plan_save(&mut w.view, &mut w.fields, &[]) {
+                    Ok(None) => closed = true,
+                    Ok(Some(q)) => w.question = Some(q),
+                    Err(e) => w.error = Some(e.0),
+                }
+            }
+        }
+        if cancel {
+            if let Err(e) = s.pay_plan_cancel_new(&w.view) {
+                w.error = Some(e.0);
+            } else {
+                closed = true;
+            }
+        }
+        if closed {
+            self.pay_plan = None;
+            self.account = None;
+            return Ok(());
+        }
+        if let Some(n) = open_claim {
+            return self.edit_claim(n);
+        }
+        Ok(())
+    }
+}
+
+impl PayPlanWindow {
+    fn refill(&mut self, s: &mut cd_core::Session) {
+        match s.pay_plan_fill(&self.view, &mut self.fields) {
+            Ok(t) => self.totals = t,
+            Err(e) => self.error = Some(e.0),
+        }
+    }
+}
