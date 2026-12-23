@@ -14,7 +14,7 @@ pub(super) struct OthersForm {
     show_complete_planned: bool,
     selected: Option<usize>,
     /// "Do you really want to move a previously scheduled appointment?" waiting for Yes or No.
-    confirm_pin: Option<i64>,
+    confirm_pin: Option<(i64, &'static str)>,
 }
 
 pub(super) enum OthersAction {
@@ -99,8 +99,8 @@ impl OthersForm {
                     Some(i) => {
                         let n = self.data.grid.rows[i].key;
                         match session.others_to_pinboard(n) {
-                            Ok(true) => self.confirm_pin = Some(n),
-                            Ok(false) => action = Some(OthersAction::Pin(n)),
+                            Ok(Some(q)) => self.confirm_pin = Some((n, q)),
+                            Ok(None) => action = Some(OthersAction::Pin(n)),
                             Err(e) => result = Err(e.0),
                         }
                     }
@@ -113,9 +113,9 @@ impl OthersForm {
             }
         });
         let _ = modal;
-        if let Some(n) = self.confirm_pin {
+        if let Some((n, q)) = self.confirm_pin {
             egui::Modal::new(egui::Id::unique("ao_pin_confirm")).show(ctx, |ui| {
-                ui.label("Do you really want to move a previously scheduled appointment?");
+                ui.label(q);
                 ui.horizontal(|ui| {
                     if ui.button("Yes").clicked() {
                         action = Some(OthersAction::Pin(n));

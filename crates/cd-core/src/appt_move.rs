@@ -480,8 +480,16 @@ impl Session {
             return fail("This appointment has been deleted since it was moved to the pinboard. It will now be cleared from the pinboard.");
         };
         let mut a = old.clone();
-        if a.apt_status == ApptStatus::Planned {
-            return not_built("Scheduling a planned appointment from the pinboard");
+        let planned = a.apt_status == ApptStatus::Planned;
+        if planned {
+            self.require(EnumPermType::AppointmentCreate)?;
+            if self.db.select::<PatRestriction>("WHERE PatNum = ? AND PatRestrictType = ?", (a.pat_num, PatRestrict::ApptSchedule.0))?.first().is_some() {
+                return fail("Not allowed due to patient restriction\r\nAppointment Scheduling");
+            }
+            // Appointments.IsProcAlreadyAttached: 24.3 then opens Edit Appointment on the new one.
+            if !self.db.select::<Procedure>("WHERE PatNum = ? AND PlannedAptNum = ? AND ProcStatus != ? AND AptNum > 0", (a.pat_num, a.apt_num, ProcStat::D.0))?.is_empty() {
+                return not_built("Scheduling a planned appointment whose procedures are already on another appointment");
+            }
         }
         let pat = self.db.select_one::<Patient>(a.pat_num)?.unwrap_or_default();
         a.apt_date_time = at;
@@ -539,7 +547,8 @@ impl Session {
                             a.is_hygiene = false;
                         }
                     }
-                    let procs = self.db.select::<Procedure>("WHERE AptNum = ? ORDER BY ProcNum", (a.apt_num,))?;
+                    let col = if planned { "PlannedAptNum" } else { "AptNum" };
+                    let procs = self.db.select::<Procedure>(&format!("WHERE {col} = ? ORDER BY ProcNum"), (a.apt_num,))?;
                     let calc = self.pattern_for(a.prov_num, a.prov_hyg, &procs)?;
                     if a.pattern != calc && self.has_permission(EnumPermType::AppointmentResize)? && !a.time_locked {
                         match answers.get(&MoveQuestion::ChangeLength) {
@@ -563,7 +572,8 @@ impl Session {
             return not_built("Scheduling appointments for a patient with a discount plan");
         }
         if self.pref_is("InsChecksFrequency", "1")? {
-            let procs = self.db.select::<Procedure>("WHERE AptNum = ? ORDER BY ProcNum", (a.apt_num,))?;
+            let col = if planned { "PlannedAptNum" } else { "AptNum" };
+            let procs = self.db.select::<Procedure>(&format!("WHERE {col} = ? ORDER BY ProcNum"), (a.apt_num,))?;
             let conflicts = self.frequency_conflicts(&a, &procs)?;
             if !conflicts.is_empty() {
                 let q = MoveQuestion::Frequency(format!("Scheduling this appointment for this date will cause frequency conflicts for the following procedures:\r\n{conflicts}\r\nDo you want to continue?"));
@@ -585,7 +595,7 @@ impl Session {
         if self.db.pref("ApptSchedEnforceSpecialty")?.and_then(|v| v.parse::<i64>().ok()).unwrap_or(0) != 0 {
             return not_built("Scheduling appointments when clinic specialties are enforced");
         }
-        let is_create = old.apt_status == ApptStatus::UnschedList;
+        let is_create = old.apt_status == ApptStatus::UnschedList || planned;
         if is_create && !self.db.select::<Automation>("WHERE Autotrigger = ?", (EnumAutomationTrigger::ProcSchedule.0,))?.is_empty() {
             return not_built("Automation when procedures are scheduled (Setup, Automation)");
         }
@@ -603,6 +613,9 @@ impl Session {
             }
         }
         let first_confirmed = self.db.select::<Def>("WHERE Category = ? AND IsHidden = 0 ORDER BY ItemOrder LIMIT 1", (DefCat::ApptConfirmed.0,))?.first().map_or(0, |d| d.def_num);
+        if planned {
+            return self.schedule_planned(a, &old, first_confirmed);
+        }
         a.confirmed = first_confirmed;
         if self.db.update(&a, &old)? {
             self.history_entry_for(a.apt_num, HistAppointmentAction::Changed)?;
@@ -627,6 +640,48 @@ impl Session {
         let procs = self.db.select::<Procedure>("WHERE AptNum = ? ORDER BY ProcNum", (a.apt_num,))?;
         self.set_providers_in_appt(&a, &procs)?;
         self.recall_synch_scheduled(a.pat_num)?;
+        Ok(MoveStep::Done)
+    }
+
+    /// Appointments.SchedulePlannedApt and the rest of the pinboard drop for a planned appointment: a scheduled copy
+    /// made from it, its procedures and lab cases moved over, then the entry, providers and recall dates.
+    fn schedule_planned(&mut self, planned: Appointment, old: &Appointment, first_confirmed: i64) -> Result<MoveStep> {
+        let mut n = planned.clone();
+        n.apt_num = 0;
+        n.next_apt_num = planned.apt_num;
+        n.apt_status = ApptStatus::Scheduled;
+        if self.pref_is("AppointmentTimeIsLocked", "1")? {
+            n.time_locked = true;
+        }
+        if n.confirmed == 0 {
+            n.confirmed = first_confirmed;
+        }
+        if n.prov_num == 0 {
+            n.prov_num = self.db.select::<Provider>("WHERE IsHidden = 0 ORDER BY ItemOrder LIMIT 1", ())?.first().map_or(0, |p| p.prov_num);
+        }
+        n.sec_user_num_entry = self.user.user_num;
+        self.db.insert(&mut n)?;
+        let n = self.db.select_one::<Appointment>(n.apt_num)?.unwrap_or(n);
+        self.history_entry(&n, HistAppointmentAction::Created)?;
+        for f in self.db.select::<ApptField>("WHERE AptNum = ? ORDER BY ApptFieldNum", (planned.apt_num,))? {
+            let mut c = ApptField { apt_num: n.apt_num, field_name: f.field_name, field_value: f.field_value, ..Default::default() };
+            self.db.insert(&mut c)?;
+        }
+        for p in self.db.select::<Procedure>("WHERE PatNum = ? AND PlannedAptNum = ? AND ProcStatus != ?", (planned.pat_num, planned.apt_num, ProcStat::D.0))? {
+            if p.apt_num == 0 {
+                self.db.execute("UPDATE procedurelog SET AptNum = ? WHERE ProcNum IN (?)", (n.apt_num, p.proc_num))?;
+            }
+        }
+        let labs: Vec<String> = self.db.select::<LabCase>("WHERE PlannedAptNum = ?", (planned.apt_num,))?.iter().map(|l| l.lab_case_num.to_string()).collect();
+        if !labs.is_empty() {
+            self.db.execute(&format!("UPDATE labcase SET AptNum = ? WHERE LabCaseNum IN ({})", labs.join(",")), (n.apt_num,))?;
+        }
+        let user = self.user.clone();
+        let text = format!("{}, {}", dt(n.apt_date_time), n.proc_descript);
+        security_log::write_full(&mut self.db, &user, EnumPermType::AppointmentCreate, n.pat_num, &text, n.apt_num, old.date_t_stamp)?;
+        let procs = self.db.select::<Procedure>("WHERE AptNum = ? ORDER BY ProcNum", (n.apt_num,))?;
+        self.set_providers_in_appt(&n, &procs)?;
+        self.recall_synch_scheduled(n.pat_num)?;
         Ok(MoveStep::Done)
     }
 
@@ -769,19 +824,21 @@ impl Session {
         Ok(Some(PinItem { apt_num, pat_num: a.pat_num, patient: crate::format::patient_lf(&pat), procs: a.proc_descript.clone(), minutes: a.pattern.chars().count() as i64 * 5, status: a.apt_status, color }))
     }
 
-    /// FormApptsOther's Copy To Pinboard: the checks, and the question for an appointment already scheduled (true
-    /// when it must be asked).
-    pub fn others_to_pinboard(&mut self, apt_num: i64) -> Result<bool> {
+    /// FormApptsOther's Copy To Pinboard: the checks, and the question to ask first, if any.
+    pub fn others_to_pinboard(&mut self, apt_num: i64) -> Result<Option<&'static str>> {
         self.require(EnumPermType::AppointmentMove)?;
         let Some(a) = self.db.select_one::<Appointment>(apt_num)? else { return fail("Please select appointment first.") };
         if self.db.select::<PatRestriction>("WHERE PatNum = ? AND PatRestrictType = ?", (a.pat_num, PatRestrict::ApptSchedule.0))?.first().is_some() {
             return fail("Not allowed due to patient restriction\r\nAppointment Scheduling");
         }
         match a.apt_status {
-            ApptStatus::Planned => not_built("Scheduling a planned appointment from the pinboard"),
+            ApptStatus::Planned => {
+                let scheduled = !self.db.select::<Appointment>("WHERE PatNum = ? AND NextAptNum = ?", (a.pat_num, a.apt_num))?.is_empty();
+                Ok(scheduled.then_some("The Planned appointment is already scheduled.  Do you wish to continue?"))
+            }
             ApptStatus::Complete => fail("Not allowed to move a completed appointment from here."),
-            ApptStatus::Scheduled => Ok(true),
-            _ => Ok(false),
+            ApptStatus::Scheduled => Ok(Some("Do you really want to move a previously scheduled appointment?")),
+            _ => Ok(None),
         }
     }
 }
