@@ -9,6 +9,7 @@ pub mod proc_buttons;
 pub mod prog_notes;
 pub mod group_note;
 pub mod claims;
+pub mod pay_plans;
 pub mod config;
 pub mod estimates;
 pub mod ins_hist;

@@ -171,7 +171,7 @@ impl Db {
                 marks.push("NOW()");
             } else {
                 marks.push("?");
-                values.push(to_sql(item.get(i), col.note));
+                values.push(to_sql(money(T::NAME, col.name, item.get(i)), col.note));
             }
         }
         let sql = format!("INSERT INTO {} ({}) VALUES ({})", T::NAME, names.join(","), marks.join(","));
@@ -191,7 +191,7 @@ impl Db {
         for (i, col) in T::COLS.iter().enumerate() {
             if col.update && self.has_column(T::NAME, col.name) && new.get(i) != old.get(i) {
                 sets.push(format!("{} = ?", col.name));
-                values.push(to_sql(new.get(i), col.note));
+                values.push(to_sql(money(T::NAME, col.name, new.get(i)), col.note));
             }
         }
         if sets.is_empty() {
@@ -258,6 +258,48 @@ fn from_sql(value: Option<&Value>) -> Val {
     }
 }
 
+/// The other program writes every double with ToString("f") (POut.Double): two decimals, except the few columns it
+/// writes with four. Doubles are written here the same way, so the stored values match.
+fn money(table: &str, col: &str, value: Val) -> Val {
+    match value {
+        Val::F64(x) => {
+            let places = match (table, col) {
+                ("repeatcharge", "ChargeAmtAlt") | ("resellerservice", "Fee") | ("resellerservice", "FeeRetail") => 4,
+                _ => 2,
+            };
+            Val::F64(dotnet_round(x, places))
+        }
+        v => v,
+    }
+}
+
+/// double.ToString("F2") in .NET Framework: the value to 15 significant digits, then rounded half away from zero.
+pub fn dotnet_round(x: f64, places: i32) -> f64 {
+    if !x.is_finite() || x == 0.0 {
+        return x;
+    }
+    let sci = format!("{:.14e}", x.abs());
+    let (mant, exp) = sci.split_once('e').unwrap_or((&sci, "0"));
+    let exp: i32 = exp.parse().unwrap_or(0);
+    let digits: i128 = mant.replace('.', "").parse().unwrap_or(0);
+    // x = digits * 10^(exp-14); scaled = x * 10^places = digits * 10^(exp-14+places).
+    let shift = exp - 14 + places;
+    let scaled: i128 = if shift >= 0 {
+        if shift > 20 {
+            return x;
+        }
+        digits * 10i128.pow(shift as u32)
+    } else if -shift > 30 {
+        0
+    } else {
+        let div = 10i128.pow((-shift) as u32);
+        let (q, r) = (digits / div, digits % div);
+        if r * 2 >= div { q + 1 } else { q }
+    };
+    let text = format!("{}{}e-{}", if x < 0.0 { "-" } else { "" }, scaled, places);
+    text.parse().unwrap_or(x)
+}
+
 fn to_sql(value: Val, note: bool) -> Value {
     match value {
         Val::I64(x) => Value::Int(x),
@@ -275,5 +317,21 @@ fn to_sql(value: Val, note: bool) -> Value {
             let s = t.num_seconds().unsigned_abs();
             Value::Time(t < TimeDelta::zero(), (s / 86400) as u32, (s / 3600 % 24) as u8, (s / 60 % 60) as u8, (s % 60) as u8, 0)
         }
+    }
+}
+
+#[cfg(test)]
+mod money_tests {
+    use super::dotnet_round;
+
+    #[test]
+    fn rounds_like_the_other_program() {
+        assert_eq!(dotnet_round(74.58999999999999, 2), 74.59);
+        assert_eq!(dotnet_round(2.675, 2), 2.68);
+        assert_eq!(dotnet_round(-1.005, 2), -1.01);
+        assert_eq!(dotnet_round(1.0049999, 2), 1.0);
+        assert_eq!(dotnet_round(123.456789, 4), 123.4568);
+        assert_eq!(dotnet_round(0.125, 2), 0.13);
+        assert_eq!(dotnet_round(1e-9, 2), 0.0);
     }
 }
