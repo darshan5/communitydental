@@ -30,6 +30,10 @@ pub(super) struct Chart {
     /// Procedures typed without what they need, each for the Edit Procedure window in turn, with the panel's choices.
     pub pending: std::collections::VecDeque<cd_model::Procedure>,
     pub pending_tx: Option<cd_core::chart_entry::EnterTx>,
+    /// The procedure buttons, and a click in progress.
+    pub buttons: cd_core::proc_buttons::ButtonPanel,
+    pub button_cat: i64,
+    pub button_run: Option<cd_core::proc_buttons::ButtonRun>,
 }
 
 /// The Enter Treatment panel.
@@ -102,6 +106,9 @@ impl Chart {
             open_proc: None,
             pending: Default::default(),
             pending_tx: None,
+            buttons: session.proc_button_panel()?,
+            button_cat: 0,
+            button_run: None,
         })
     }
     pub fn is_busy(&self) -> bool {
@@ -436,7 +443,75 @@ impl Chart {
             ui.colored_label(RED, err);
         }
         ui.add_space(6.0);
-        ui.weak("Procedure buttons, quick buttons, diagnosis, priority and prognosis are not built yet.");
+        // Procedure buttons by category, then the quick buttons, as 24.3's panel.
+        let mut clicked: Option<(Option<i64>, Option<i64>)> = None;
+        let cats = self.buttons.categories.clone();
+        if self.button_cat == 0 {
+            self.button_cat = cats.first().map_or(0, |c| c.def_num);
+        }
+        ui.horizontal_wrapped(|ui| {
+            for c in &cats {
+                if ui.selectable_label(self.button_cat == c.def_num, &c.item_name).clicked() {
+                    self.button_cat = c.def_num;
+                }
+            }
+        });
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.set_width(270.0);
+            ui.horizontal_wrapped(|ui| {
+                for b in self.buttons.buttons.iter().filter(|b| b.category == self.button_cat) {
+                    if ui.add(Button::new(&b.description).min_size(egui::vec2(84.0, 26.0))).clicked() {
+                        clicked = Some((Some(b.proc_button_num), None));
+                    }
+                }
+            });
+        });
+        if !self.buttons.quick.is_empty() {
+            ui.add_space(4.0);
+            let mut row = i32::MIN;
+            let quick = self.buttons.quick.clone();
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.set_width(270.0);
+                let mut items: Vec<&cd_model::ProcButtonQuick> = vec![];
+                let flush = |ui: &mut egui::Ui, items: &mut Vec<&cd_model::ProcButtonQuick>, clicked: &mut Option<(Option<i64>, Option<i64>)>| {
+                    if items.is_empty() {
+                        return;
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        for q in items.iter() {
+                            if q.is_label {
+                                ui.strong(q.description.trim());
+                            } else if ui.add(Button::new(&q.description).min_size(egui::vec2(44.0, 22.0))).clicked() {
+                                *clicked = Some((None, Some(q.proc_button_quick_num)));
+                            }
+                        }
+                    });
+                    items.clear();
+                };
+                for q in &quick {
+                    if q.y_pos != row {
+                        flush(ui, &mut items, &mut clicked);
+                        row = q.y_pos;
+                    }
+                    items.push(q);
+                }
+                flush(ui, &mut items, &mut clicked);
+            });
+        }
+        ui.weak("Diagnosis, priority, prognosis and the date are not built yet.");
+        if let Some((button, quick)) = clicked {
+            let e = &mut self.entry;
+            let tx = EnterTx { status: e.status, date: String::new(), priority: 0, dx: 0, prognosis: 0, teeth: e.teeth.clone(), surf: e.surf.clone() };
+            session.db.ensure_connected().map_err(|x| x.to_string())?;
+            match session.proc_button_start(self.patient.pat_num, button, quick, &tx) {
+                Ok(run) => {
+                    e.error = None;
+                    self.button_run = Some(run);
+                }
+                Err(x) => e.error = Some(x.0),
+            }
+        }
+        let e = &mut self.entry;
         if enter {
             let tx = EnterTx { status: e.status, date: String::new(), priority: 0, dx: 0, prognosis: 0, teeth: e.teeth.clone(), surf: e.surf.clone() };
             session.db.ensure_connected().map_err(|x| x.to_string())?;

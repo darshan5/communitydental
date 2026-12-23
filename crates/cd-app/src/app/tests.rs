@@ -1075,3 +1075,31 @@ fn chart_code_without_tooth_opens_edit_procedure() {
         }
     }
 }
+
+#[test]
+fn chart_procedure_button() {
+    let mut h = started("cd-test-procbutton");
+    let ext = |h: &mut Ui| main(h).session.db.select::<cd_model::Procedure>("WHERE PatNum = 9002 AND ProcStatus = 1 AND ToothNum = '30' AND CodeNum = (SELECT CodeNum FROM procedurecode WHERE ProcCode = 'T6357')", ()).unwrap();
+    for p in ext(&mut h) {
+        let s = &mut main(&mut h).session;
+        s.db.execute("DELETE FROM claimproc WHERE ProcNum = ?", (p.proc_num,)).unwrap();
+        s.db.execute("DELETE FROM treatplanattach WHERE ProcNum = ?", (p.proc_num,)).unwrap();
+        s.db.execute("DELETE FROM procedurelog WHERE ProcNum = ?", (p.proc_num,)).unwrap();
+    }
+    main(&mut h).select_patient_num(9002).unwrap();
+    click(&mut h, "Chart");
+    h.run_steps(4);
+    assert!(h.query_by_label("Extraction").is_some(), "the General buttons show");
+    main(&mut h).chart.as_mut().unwrap().entry.teeth = vec!["30".into()];
+    h.get_by_label("Extraction").click();
+    h.run_steps(6);
+    let c = main(&mut h).chart.as_ref().unwrap();
+    assert_eq!(c.entry.error, None);
+    assert!(c.button_run.is_none() && c.entry.teeth.is_empty(), "the click finished and the panel cleared");
+    let made = ext(&mut h);
+    assert_eq!(made.len(), 1, "an extraction on tooth 30 is planned");
+    let s = &mut main(&mut h).session;
+    s.db.execute("DELETE FROM claimproc WHERE ProcNum = ?", (made[0].proc_num,)).unwrap();
+    s.db.execute("DELETE FROM treatplanattach WHERE ProcNum = ?", (made[0].proc_num,)).unwrap();
+    s.db.execute("DELETE FROM procedurelog WHERE ProcNum = ?", (made[0].proc_num,)).unwrap();
+}

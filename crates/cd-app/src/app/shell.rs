@@ -344,6 +344,40 @@ impl Main {
                 if let Some(n) = self.chart.as_mut().and_then(|c| c.open_proc.take()) {
                     self.edit_procedure(n)?;
                 }
+                // A procedure button click in progress: on to its next procedure that needs the window, or its end.
+                if self.proc_edit.is_none() {
+                    if let Some(mut run) = self.chart.as_mut().and_then(|c| c.button_run.take()) {
+                        let pat = self.chart.as_ref().map_or(0, |c| c.patient.pat_num);
+                        match self.session.button_run_next(&mut run) {
+                            Ok(cd_core::proc_buttons::RunStep::Window(p)) => {
+                                let tx = run.tx.clone();
+                                match self.session.chart_pending(pat, p, &tx).and_then(|n| super::proc_edit::ProcEditWindow::open_new(&mut self.session, n, tx)) {
+                                    Ok(w) => self.proc_edit = Some(Box::new(w)),
+                                    Err(e) => run.messages.push(e.0),
+                                }
+                                if let Some(c) = &mut self.chart {
+                                    c.button_run = Some(run);
+                                }
+                            }
+                            Ok(cd_core::proc_buttons::RunStep::Done) => {
+                                if let Some(c) = &mut self.chart {
+                                    // ClearButtons, and the chart fills again without the selection.
+                                    c.entry = super::chart::Entry { status: c.entry.status, ..Default::default() };
+                                    c.lines = self.session.open_chart(pat).map_err(|e| e.to_string())?;
+                                }
+                                if !run.messages.is_empty() {
+                                    self.info = Some(run.messages.join("\n"));
+                                }
+                            }
+                            Err(e) => {
+                                self.info = Some(e.0);
+                                if let Some(c) = &mut self.chart {
+                                    c.lines = self.session.open_chart(pat).map_err(|e| e.to_string())?;
+                                }
+                            }
+                        }
+                    }
+                }
                 // The next procedure waiting for the Edit Procedure window, charted only now (AddProcedure).
                 if self.proc_edit.is_none() {
                     if let Some((p, tx, pat)) = self.chart.as_mut().and_then(|c| Some((c.pending.pop_front()?, c.pending_tx.clone()?, c.patient.pat_num))) {

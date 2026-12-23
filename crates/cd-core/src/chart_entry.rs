@@ -295,7 +295,7 @@ impl Session {
     }
 
     /// The cases where 24.3 would open the Edit Procedure window or another window, and data not ported.
-    fn refuse_chart_entry(&mut self, pat_num: i64, code: &ProcedureCode, tx: &EnterTx) -> Result<()> {
+    pub(crate) fn refuse_chart_entry(&mut self, pat_num: i64, code: &ProcedureCode, tx: &EnterTx) -> Result<()> {
         if code.paint_type == ToothPaintingType::Extraction && !self.db.select::<AutoCodeItem>("WHERE CodeNum = ?", (code.code_num,))?.is_empty() {
             return not_built("Charting an extraction code that has auto codes (Setup, Auto Codes)");
         }
@@ -320,7 +320,12 @@ impl Session {
     }
 
     /// AddQuick: AddProcHelper, then the set-complete helper and the entry for a completed procedure.
-    fn add_quick(&mut self, pat_num: i64, mut p: Procedure, tx: &EnterTx, date_tp: NaiveDate) -> Result<Vec<i64>> {
+    fn add_quick(&mut self, pat_num: i64, p: Procedure, tx: &EnterTx, date_tp: NaiveDate) -> Result<Vec<i64>> {
+        self.add_quick_as(pat_num, p, tx, date_tp, false)
+    }
+
+    /// AddQuick for a procedure charted as an additional one.
+    pub(crate) fn add_quick_as(&mut self, pat_num: i64, mut p: Procedure, tx: &EnterTx, date_tp: NaiveDate, additional: bool) -> Result<Vec<i64>> {
         let code = self.db.select_one::<ProcedureCode>(p.code_num)?.unwrap_or_default();
         if self.db.select_one::<Def>(code.proc_cat)?.is_some_and(|d| d.is_hidden) {
             return fail(format!("Cannot add procedure because it is in a hidden category: {}", code.proc_code));
@@ -333,7 +338,7 @@ impl Session {
         let mut probe = p.clone();
         probe.pat_num = pat_num;
         let mandibular = !p.tooth_range.is_empty() && p.tooth_range.split(',').any(|t| !is_maxillary(t));
-        if self.recommended_code_num(&probe, &code, mandibular, false)? != p.code_num {
+        if self.recommended_code_num_as(&probe, &code, mandibular, false, additional)? != p.code_num {
             return not_built("The auto code suggestion (a different code fits this tooth and surfaces)");
         }
         self.add_proc_helper(pat_num, &mut p, &code, tx)?;
@@ -685,6 +690,11 @@ fn surf_for_claims(surf: &str, tooth: &str) -> String {
 impl Session {
     /// AutoCodeItems.GetRecommendedCodeNum: the code the office's auto codes suggest for this procedure.
     pub fn recommended_code_num(&mut self, p: &Procedure, code: &ProcedureCode, is_mandibular: bool, attached_to_claim: bool) -> Result<i64> {
+        self.recommended_code_num_as(p, code, is_mandibular, attached_to_claim, false)
+    }
+
+    /// As `recommended_code_num`, for a procedure charted as an additional one (procedure buttons, teeth after the first).
+    pub fn recommended_code_num_as(&mut self, p: &Procedure, code: &ProcedureCode, is_mandibular: bool, attached_to_claim: bool, is_additional: bool) -> Result<i64> {
         if matches!(code.treat_area, TreatmentArea::Mouth | TreatmentArea::None | TreatmentArea::Quad | TreatmentArea::Sextant) || attached_to_claim {
             return Ok(p.code_num);
         }
@@ -703,29 +713,25 @@ impl Session {
             }
             _ => (p.tooth_num.clone(), surf_for_claims(&p.surf, &p.tooth_num)),
         };
-        self.verify_auto_code(code.code_num, &tooth, &surf, p.is_additional_or_false(), p.pat_num)
+        self.verify_auto_code(code.code_num, &tooth, &surf, is_additional, p.pat_num)
     }
 
-    /// AutoCodeItems.VerifyCode.
-    fn verify_auto_code(&mut self, code_num: i64, tooth: &str, surf: &str, is_additional: bool, pat_num: i64) -> Result<i64> {
-        let Some(item) = self.db.select::<AutoCodeItem>("WHERE CodeNum = ? ORDER BY AutoCodeItemNum LIMIT 1", (code_num,))?.pop() else { return Ok(code_num) };
-        let Some(auto) = self.db.select_one::<AutoCode>(item.auto_code_num)? else { return Ok(code_num) };
-        if auto.less_intrusive {
-            return Ok(code_num);
-        }
-        // Procedures.WillBeMissing: missing already, or an extraction charted.
+    /// Procedures.WillBeMissing: missing already, or an extraction charted.
+    pub(crate) fn will_be_missing(&mut self, tooth: &str, pat_num: i64) -> Result<bool> {
         let missing = self.db.rows("SELECT COUNT(*) FROM toothinitial WHERE ToothNum = ? AND PatNum = ? AND InitialType = 0", (tooth.to_string(), pat_num))?;
-        let mut will_be_missing = missing.first().map_or(0, |r| r[0].as_i64()) != 0;
-        if !will_be_missing {
-            let ext = self.db.rows(
-                "SELECT COUNT(*) FROM procedurelog,procedurecode WHERE procedurelog.CodeNum = procedurecode.CodeNum AND procedurelog.ToothNum = ? AND procedurelog.PatNum = ? AND procedurelog.ProcStatus <> 6 AND procedurelog.ProcStatus <> 8 AND procedurecode.PaintType = 1",
-                (tooth.to_string(), pat_num),
-            )?;
-            will_be_missing = ext.first().map_or(0, |r| r[0].as_i64()) != 0;
+        if missing.first().map_or(0, |r| r[0].as_i64()) != 0 {
+            return Ok(true);
         }
-        let pat = self.db.select_one::<Patient>(pat_num)?.unwrap_or_default();
-        let age = crate::ins_hist::age(pat.birthdate, self.today());
-        let items = self.db.select::<AutoCodeItem>("WHERE AutoCodeNum = ? ORDER BY AutoCodeItemNum", (item.auto_code_num,))?;
+        let ext = self.db.rows(
+            "SELECT COUNT(*) FROM procedurelog,procedurecode WHERE procedurelog.CodeNum = procedurecode.CodeNum AND procedurelog.ToothNum = ? AND procedurelog.PatNum = ? AND procedurelog.ProcStatus <> 6 AND procedurelog.ProcStatus <> 8 AND procedurecode.PaintType = 1",
+            (tooth.to_string(), pat_num),
+        )?;
+        Ok(ext.first().map_or(0, |r| r[0].as_i64()) != 0)
+    }
+
+    /// The first of an auto code's items whose conditions all hold.
+    pub(crate) fn auto_code_match(&mut self, auto_code_num: i64, tooth: &str, surf: &str, is_additional: bool, will_be_missing: bool, age: i32) -> Result<Option<i64>> {
+        let items = self.db.select::<AutoCodeItem>("WHERE AutoCodeNum = ? ORDER BY AutoCodeItemNum", (auto_code_num,))?;
         for it in items {
             let conds = self.db.select::<AutoCodeCond>("WHERE AutoCodeItemNum = ? ORDER BY AutoCodeCondNum", (it.auto_code_item_num,))?;
             let met = conds.iter().all(|c| match c.cond {
@@ -750,19 +756,49 @@ impl Session {
                 _ => false,
             });
             if met {
-                return Ok(it.code_num);
+                return Ok(Some(it.code_num));
             }
+        }
+        Ok(None)
+    }
+
+    /// AutoCodeItems.GetCodeNum: the matching item's code, else the first item's (0 with none).
+    pub(crate) fn auto_code_num_for(&mut self, auto_code_num: i64, tooth: &str, surf: &str, is_additional: bool, pat_num: i64, will_be_missing: bool) -> Result<i64> {
+        let first = self.db.select::<AutoCodeItem>("WHERE AutoCodeNum = ? ORDER BY AutoCodeItemNum LIMIT 1", (auto_code_num,))?;
+        let Some(first) = first.first() else { return Ok(0) };
+        let pat = self.db.select_one::<Patient>(pat_num)?.unwrap_or_default();
+        let age = crate::ins_hist::age(pat.birthdate, self.today());
+        Ok(self.auto_code_match(auto_code_num, tooth, surf, is_additional, will_be_missing, age)?.unwrap_or(first.code_num))
+    }
+
+    /// AutoCodeItems.VerifyCode.
+    fn verify_auto_code(&mut self, code_num: i64, tooth: &str, surf: &str, is_additional: bool, pat_num: i64) -> Result<i64> {
+        let Some(item) = self.db.select::<AutoCodeItem>("WHERE CodeNum = ? ORDER BY AutoCodeItemNum LIMIT 1", (code_num,))?.pop() else { return Ok(code_num) };
+        let Some(auto) = self.db.select_one::<AutoCode>(item.auto_code_num)? else { return Ok(code_num) };
+        if auto.less_intrusive {
+            return Ok(code_num);
+        }
+        let will_be_missing = self.will_be_missing(tooth, pat_num)?;
+        let pat = self.db.select_one::<Patient>(pat_num)?.unwrap_or_default();
+        let age = crate::ins_hist::age(pat.birthdate, self.today());
+        if let Some(n) = self.auto_code_match(item.auto_code_num, tooth, surf, is_additional, will_be_missing, age)? {
+            return Ok(n);
         }
         Ok(code_num)
     }
 }
 
-/// Procedure.IsAdditional is not a column; it is false outside procedure buttons.
-trait Additional {
-    fn is_additional_or_false(&self) -> bool;
+
+/// Tooth.GetQuadsForTeeth and GetArchesForTeeth, for the procedure buttons.
+pub(crate) fn quads_of(teeth: &[String]) -> Vec<String> {
+    quads_for_teeth(teeth)
 }
-impl Additional for Procedure {
-    fn is_additional_or_false(&self) -> bool {
-        false
-    }
+pub(crate) fn arches_of(teeth: &[String]) -> Vec<String> {
+    arches_for_teeth(teeth)
+}
+pub(crate) fn maxillary(t: &str) -> bool {
+    is_maxillary(t)
+}
+pub(crate) fn claim_surf(surf: &str, tooth: &str) -> String {
+    surf_for_claims(surf, tooth)
 }
