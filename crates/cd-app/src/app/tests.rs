@@ -981,3 +981,45 @@ fn chart_enter_a_typed_code() {
         }
     }
 }
+
+#[test]
+fn edit_procedure_window_saves_and_deletes() {
+    let mut h = started("cd-test-procedit");
+    let plans_before: Vec<i64> = main(&mut h).session.db.select::<cd_model::TreatPlan>("WHERE PatNum = 9004", ()).unwrap().iter().map(|t| t.treat_plan_num).collect();
+    main(&mut h).select_patient_num(9004).unwrap();
+    let tx = cd_core::chart_entry::EnterTx { status: cd_model::ProcStat::TP, date: String::new(), priority: 0, dx: 0, prognosis: 0, teeth: vec!["14".into()], surf: String::new() };
+    let n = main(&mut h).session.enter_typed_code(9004, "T6531", &tx).unwrap()[0];
+    main(&mut h).edit_procedure(n).unwrap();
+    h.run_steps(3);
+    assert!(h.query_by_label_contains("Edit Procedure").is_some(), "the window opens");
+    {
+        let w = main(&mut h).proc_edit.as_mut().unwrap();
+        w.fields.fee = "777.00".into();
+        w.fields.prosth = 1;
+    }
+    h.run_steps(6);
+    h.query_all_by_label("Save").next().unwrap().click();
+    h.run_steps(4);
+    assert!(main(&mut h).proc_edit.is_none(), "saved and closed");
+    let fee = main(&mut h).session.db.select_one::<cd_model::Procedure>(n).unwrap().unwrap().proc_fee;
+    assert_eq!(fee, 777.0);
+    main(&mut h).edit_procedure(n).unwrap();
+    h.run_steps(8);
+    h.query_all_by_label("Delete").last().unwrap().click();
+    h.run_steps(3);
+    assert!(h.query_by_label("Delete Procedure?").is_some());
+    h.query_all_by_label("OK").last().unwrap().click();
+    h.run_steps(4);
+    assert!(main(&mut h).proc_edit.is_none(), "deleted and closed");
+    let s = &mut main(&mut h).session;
+    assert_eq!(s.db.select_one::<cd_model::Procedure>(n).unwrap().unwrap().proc_status, cd_model::ProcStat::D);
+    assert!(s.db.select::<cd_model::ClaimProc>("WHERE ProcNum = ?", (n,)).unwrap().is_empty());
+    s.db.execute("DELETE FROM treatplanattach WHERE ProcNum = ?", (n,)).unwrap();
+    s.db.execute("DELETE FROM procnote WHERE ProcNum = ?", (n,)).unwrap();
+    s.db.execute("DELETE FROM procedurelog WHERE ProcNum = ?", (n,)).unwrap();
+    for t in s.db.select::<cd_model::TreatPlan>("WHERE PatNum = 9004", ()).unwrap() {
+        if !plans_before.contains(&t.treat_plan_num) {
+            s.db.execute("DELETE FROM treatplan WHERE TreatPlanNum = ?", (t.treat_plan_num,)).unwrap();
+        }
+    }
+}

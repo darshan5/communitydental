@@ -73,6 +73,7 @@ pub(super) struct Main {
     /// The Payment button's amount box, and the Payment window.
     pub pay_amount: Option<super::payment::PayAmountBox>,
     pub payment: Option<Box<super::payment::PaymentWindow>>,
+    pub proc_edit: Option<Box<super::proc_edit::ProcEditWindow>>,
     /// The next appointment saved in Edit Appointment goes to the pinboard (Make Appt, Create New Appt without a slot).
     pub pin_next_saved: bool,
     /// An appointment dropped in the book, waiting on its questions.
@@ -153,6 +154,7 @@ impl Main {
             pin_next_saved: false,
             pay_amount: None,
             payment: None,
+            proc_edit: None,
             book_question: None,
             book_break: None,
             pending_slot: None,
@@ -227,6 +229,7 @@ impl Main {
         result = result.and(self.show_break_flow(ui.ctx()));
         result = result.and(self.show_adjust(ui.ctx()));
         result = result.and(self.show_payment(ui.ctx()));
+        result = result.and(self.show_proc_edit(ui.ctx()));
         result = result.and(self.show_commlog(ui.ctx()));
         result = result.and(self.show_ask(ui.ctx()));
         self.show_info(ui.ctx());
@@ -337,7 +340,11 @@ impl Main {
                     }
                 }
                 let Some(chart) = &mut self.chart else { return Ok(()) };
-                chart.show(ui, &mut self.session, folder)
+                let r = chart.show(ui, &mut self.session, folder);
+                if let Some(n) = self.chart.as_mut().and_then(|c| c.open_proc.take()) {
+                    self.edit_procedure(n)?;
+                }
+                r
             }
             m => {
                 widgets::not_built(ui, match m {

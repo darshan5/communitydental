@@ -1,0 +1,97 @@
+//! The Edit Procedure window on cdtest (to compare with the reference program):
+//! proc_edit procedit "procNum|key=val;key=val|answers"... Keys: status, complete, delete, date, fee, discount,
+//! tooth, surf, area, prov, dx, prio, place, claimnote, note (\n for a new line). Answers Y/N, one per question.
+use cd_core::proc_edit::ProcSave;
+use cd_core::{auth, open};
+use cd_db::Settings;
+use cd_model::ProcStat;
+
+fn main() {
+    let settings = Settings { server: "127.0.0.1".into(), database: "cdtest".into(), user: "root".into(), password: String::new() };
+    let mut s = auth::log_on(open(&settings).unwrap(), "admin", "").map_err(|e| e.1).unwrap();
+    for a in std::env::args().skip(2) {
+        let parts: Vec<&str> = a.split('|').collect();
+        let num: i64 = parts[0].parse().unwrap();
+        let answers: Vec<bool> = parts.get(2).unwrap_or(&"").chars().map(|c| c == 'Y').collect();
+        let mut v = match s.proc_edit_open(num, false) {
+            Ok(v) => v,
+            Err(e) => {
+                println!("refused {num}: {}", e.0);
+                continue;
+            }
+        };
+        let mut f = s.proc_edit_fields(&v);
+        let mut from_complete = false;
+        let mut stop = None;
+        let mut delete = false;
+        for kv in parts.get(1).unwrap_or(&"").split(';').filter(|x| !x.is_empty()) {
+            let (k, val) = kv.split_once('=').unwrap();
+            let val = val.replace("\\n", "\r\n");
+            match k {
+                "date" => f.date = val,
+                "fee" => f.fee = val,
+                "discount" => f.discount = val,
+                "tooth" => f.tooth = val,
+                "surf" => f.surf = val,
+                "area" => f.area = val,
+                "prov" => f.prov_num = val.parse().unwrap(),
+                "dx" => f.dx = val.parse().unwrap(),
+                "prio" => f.priority = val.parse().unwrap(),
+                "place" => f.place = val.parse().unwrap(),
+                "claimnote" => f.claim_note = val,
+                "note" => f.note = val,
+                "delete" => delete = true,
+                "status" => {
+                    let st = match val.as_str() {
+                        "TP" => ProcStat::TP,
+                        "C" => ProcStat::C,
+                        "EC" => ProcStat::EC,
+                        "EO" => ProcStat::EO,
+                        "R" => ProcStat::R,
+                        _ => ProcStat::Cn,
+                    };
+                    stop = s.proc_edit_status(&mut v, &mut f, st).unwrap();
+                }
+                "complete" => {
+                    stop = s.proc_edit_set_complete(&mut v, &mut f).unwrap();
+                    from_complete = true;
+                }
+                _ => panic!("key {k}"),
+            }
+        }
+        if let Some(m) = stop {
+            println!("stopped {num}: {m}");
+            continue;
+        }
+        if delete {
+            match s.proc_edit_delete(&v) {
+                Ok(()) => println!("deleted {num}"),
+                Err(e) => println!("refused {num}: {}", e.0),
+            }
+            continue;
+        }
+        let mut answered = vec![];
+        let mut i = 0;
+        loop {
+            match s.proc_edit_save(&mut v, &mut f, &answered, from_complete) {
+                Ok(ProcSave::Done) => {
+                    println!("saved {num}");
+                    break;
+                }
+                Ok(ProcSave::Ask(q)) => {
+                    let y = answers.get(i).copied().unwrap_or(false);
+                    i += 1;
+                    println!("ask {:?} -> {y}", q);
+                    if !y {
+                        break;
+                    }
+                    answered.push(q);
+                }
+                Err(e) => {
+                    println!("refused {num}: {}", e.0);
+                    break;
+                }
+            }
+        }
+    }
+}

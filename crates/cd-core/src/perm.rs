@@ -76,7 +76,7 @@ impl Session {
         Ok(())
     }
 
-    fn permissions(&mut self, perm: EnumPermType) -> Result<Vec<GroupPermission>> {
+    pub(crate) fn permissions(&mut self, perm: EnumPermType) -> Result<Vec<GroupPermission>> {
         let rows = self.db.select::<GroupPermission>("WHERE PermType = ? AND FKey = 0", (perm.0,))?;
         Ok(rows.into_iter().filter(|x| self.groups.contains(&x.user_group_num)).collect())
     }

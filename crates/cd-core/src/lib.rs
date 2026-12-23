@@ -4,6 +4,7 @@ pub mod appts_other;
 pub mod auth;
 pub mod chart;
 pub mod chart_entry;
+pub mod proc_edit;
 pub mod config;
 pub mod estimates;
 pub mod ins_hist;

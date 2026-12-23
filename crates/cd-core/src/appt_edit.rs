@@ -850,7 +850,7 @@ impl Session {
     }
 
     /// Appointments.SetProcDescript: "#12-MOD-Comp, Pro" and the same with each procedure's color.
-    fn set_proc_descript(&mut self, appt: &mut Appointment, procs: &[Procedure]) -> Result<()> {
+    pub(crate) fn set_proc_descript(&mut self, appt: &mut Appointment, procs: &[Procedure]) -> Result<()> {
         appt.proc_descript.clear();
         appt.procs_colored.clear();
         // Newer databases keep an order for these; older ones list them as entered.

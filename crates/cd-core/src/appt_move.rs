@@ -82,7 +82,7 @@ pub enum MoveStep {
 }
 
 impl Session {
-    fn pref_is(&mut self, name: &str, v: &str) -> Result<bool> {
+    pub(crate) fn pref_is(&mut self, name: &str, v: &str) -> Result<bool> {
         Ok(self.db.pref(name)?.as_deref() == Some(v))
     }
 

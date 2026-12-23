@@ -308,6 +308,7 @@ impl Main {
         let mut result: Outcome<()> = Ok(());
         let mut refill = false;
         let mut info: Option<String> = None;
+        let mut open_proc: Option<i64> = None;
         let mut save_clicked = false;
         let mut new_clicked = false;
         let mut edit_plan: Option<TreatPlan> = None;
@@ -426,8 +427,8 @@ impl Main {
                     }
                 }
                 if let Some(i) = r.double_clicked {
-                    if v.rows.get(i).is_some_and(|r| r.proc_num != 0) {
-                        info = Some(format!("The Edit Procedure window is {}", NOT_BUILT.to_lowercase()));
+                    if let Some(r) = v.rows.get(i).filter(|r| r.proc_num != 0) {
+                        open_proc = Some(r.proc_num);
                     }
                 }
             });
@@ -560,6 +561,9 @@ impl Main {
         }
         if let Some(i) = info {
             self.info = Some(i);
+        }
+        if let Some(n) = open_proc {
+            result = result.and(self.edit_procedure(n));
         }
         result
     }

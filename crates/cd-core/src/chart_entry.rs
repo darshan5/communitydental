@@ -38,11 +38,19 @@ pub fn tooth_to_int(t: &str) -> i64 {
     }
 }
 
-fn is_valid_tooth(t: &str) -> bool {
-    if let Ok(n) = t.parse::<i64>() {
-        return (1..=32).contains(&n) || (51..=82).contains(&n);
+/// Tooth.IsValidDB (and IsValidEntry for Universal numbering).
+pub fn is_valid_tooth(t: &str) -> bool {
+    let b = t.as_bytes();
+    match b.len() {
+        1 if (b'A'..=b'T').contains(&b[0]) => return true,
+        2 if (b'A'..=b'T').contains(&b[0]) && b[1] == b'S' => return true,
+        _ => {}
     }
-    t.len() == 1 && matches!(t.chars().next(), Some('A'..='T'))
+    if b.is_empty() || b.len() > 2 || !(b'1'..=b'9').contains(&b[0]) || !b.iter().all(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    let n: i64 = t.parse().unwrap_or(0);
+    n <= 32 || (51..=82).contains(&n)
 }
 
 pub fn is_anterior(t: &str) -> bool {
@@ -190,8 +198,8 @@ impl Session {
         if window {
             return not_built("Charting this code without the teeth or surfaces it needs (the Edit Procedure window)");
         }
-        if !self.db.select::<AutoCodeItem>("WHERE CodeNum = ?", (code.code_num,))?.is_empty() {
-            return not_built("Charting a code that has auto codes (Setup, Auto Codes)");
+        if code.paint_type == ToothPaintingType::Extraction && !self.db.select::<AutoCodeItem>("WHERE CodeNum = ?", (code.code_num,))?.is_empty() {
+            return not_built("Charting an extraction code that has auto codes (Setup, Auto Codes)");
         }
         if !self.db.select::<DiscountPlanSub>("WHERE PatNum = ?", (pat_num,))?.is_empty() {
             return not_built("Charting for a patient with a discount plan");
@@ -222,6 +230,13 @@ impl Session {
         p.date_tp = date_tp;
         if tx.status == ProcStat::C && p.date_tp > self.today() && self.db.pref("FutureTransDatesAllowed")?.as_deref() != Some("1") {
             return fail("Completed procedures cannot be set for future dates.");
+        }
+        // AutoCodeItems.GetRecommendedCodeNum: a different suggested code would open the auto code window.
+        let mut probe = p.clone();
+        probe.pat_num = pat_num;
+        let mandibular = !p.tooth_range.is_empty() && p.tooth_range.split(',').any(|t| !is_maxillary(t));
+        if self.recommended_code_num(&probe, &code, mandibular, false)? != p.code_num {
+            return not_built("The auto code suggestion (a different code fits this tooth and surfaces)");
         }
         self.add_proc_helper(pat_num, &mut p, &code, tx)?;
         // ChartModules.AddProcSetCompleteHelper.
@@ -511,4 +526,145 @@ pub fn surf_from_buttons(pressed: [bool; 6], teeth: &[String]) -> String {
         s += "L";
     }
     s
+}
+
+fn is_primary(t: &str) -> bool {
+    let b = t.as_bytes();
+    (b.len() == 1 && (b'A'..=b'T').contains(&b[0])) || (b.len() == 2 && (b'A'..=b'T').contains(&b[0]) && b[1] == b'S')
+}
+
+fn is_maxillary(t: &str) -> bool {
+    is_valid_tooth(t) && (1..=16).contains(&tooth_to_int(t))
+}
+
+fn is_premolar(t: &str) -> bool {
+    is_valid_tooth(t) && matches!(tooth_to_int(t), 4 | 5 | 12 | 13 | 20 | 21 | 28 | 29)
+}
+
+fn is_molar(t: &str) -> bool {
+    if !is_valid_tooth(t) {
+        return false;
+    }
+    let n = tooth_to_int(t);
+    if is_primary(t) {
+        return n <= 5 || n >= 28 || (12..=21).contains(&n);
+    }
+    (1..=3).contains(&n) || (14..=19).contains(&n) || (30..=32).contains(&n)
+}
+
+/// Tooth.SurfTidyForClaims (US): like the display tidy, but O, I, B and F need a known tooth.
+fn surf_for_claims(surf: &str, tooth: &str) -> String {
+    let s: Vec<String> = surf.chars().map(|c| c.to_uppercase().to_string()).collect();
+    let has = |x: &str| s.iter().any(|c| c == x);
+    let mut out = String::new();
+    if has("M") {
+        out += "M";
+    }
+    if is_posterior(tooth) && has("O") {
+        out += "O";
+    }
+    if is_anterior(tooth) && has("I") {
+        out += "I";
+    }
+    if has("D") {
+        out += "D";
+    }
+    if is_posterior(tooth) && has("B") {
+        out += "B";
+    }
+    if is_anterior(tooth) && has("F") {
+        out += "F";
+    }
+    if has("V") {
+        out += "V";
+    }
+    if has("L") {
+        out += "L";
+    }
+    out
+}
+
+impl Session {
+    /// AutoCodeItems.GetRecommendedCodeNum: the code the office's auto codes suggest for this procedure.
+    pub fn recommended_code_num(&mut self, p: &Procedure, code: &ProcedureCode, is_mandibular: bool, attached_to_claim: bool) -> Result<i64> {
+        if matches!(code.treat_area, TreatmentArea::Mouth | TreatmentArea::None | TreatmentArea::Quad | TreatmentArea::Sextant) || attached_to_claim {
+            return Ok(p.code_num);
+        }
+        let (tooth, surf) = match code.treat_area {
+            TreatmentArea::Arch => {
+                if p.surf.is_empty() {
+                    return Ok(p.code_num);
+                }
+                (if p.surf == "U" { "1" } else { "32" }.to_string(), String::new())
+            }
+            TreatmentArea::ToothRange => {
+                if p.tooth_range.is_empty() {
+                    return Ok(p.code_num);
+                }
+                (if is_mandibular { "32" } else { "1" }.to_string(), String::new())
+            }
+            _ => (p.tooth_num.clone(), surf_for_claims(&p.surf, &p.tooth_num)),
+        };
+        self.verify_auto_code(code.code_num, &tooth, &surf, p.is_additional_or_false(), p.pat_num)
+    }
+
+    /// AutoCodeItems.VerifyCode.
+    fn verify_auto_code(&mut self, code_num: i64, tooth: &str, surf: &str, is_additional: bool, pat_num: i64) -> Result<i64> {
+        let Some(item) = self.db.select::<AutoCodeItem>("WHERE CodeNum = ? ORDER BY AutoCodeItemNum LIMIT 1", (code_num,))?.pop() else { return Ok(code_num) };
+        let Some(auto) = self.db.select_one::<AutoCode>(item.auto_code_num)? else { return Ok(code_num) };
+        if auto.less_intrusive {
+            return Ok(code_num);
+        }
+        // Procedures.WillBeMissing: missing already, or an extraction charted.
+        let missing = self.db.rows("SELECT COUNT(*) FROM toothinitial WHERE ToothNum = ? AND PatNum = ? AND InitialType = 0", (tooth.to_string(), pat_num))?;
+        let mut will_be_missing = missing.first().map_or(0, |r| r[0].as_i64()) != 0;
+        if !will_be_missing {
+            let ext = self.db.rows(
+                "SELECT COUNT(*) FROM procedurelog,procedurecode WHERE procedurelog.CodeNum = procedurecode.CodeNum AND procedurelog.ToothNum = ? AND procedurelog.PatNum = ? AND procedurelog.ProcStatus <> 6 AND procedurelog.ProcStatus <> 8 AND procedurecode.PaintType = 1",
+                (tooth.to_string(), pat_num),
+            )?;
+            will_be_missing = ext.first().map_or(0, |r| r[0].as_i64()) != 0;
+        }
+        let pat = self.db.select_one::<Patient>(pat_num)?.unwrap_or_default();
+        let age = crate::ins_hist::age(pat.birthdate, self.today());
+        let items = self.db.select::<AutoCodeItem>("WHERE AutoCodeNum = ? ORDER BY AutoCodeItemNum", (item.auto_code_num,))?;
+        for it in items {
+            let conds = self.db.select::<AutoCodeCond>("WHERE AutoCodeItemNum = ? ORDER BY AutoCodeCondNum", (it.auto_code_item_num,))?;
+            let met = conds.iter().all(|c| match c.cond {
+                AutoCondition::Anterior => is_anterior(tooth),
+                AutoCondition::Posterior => is_posterior(tooth),
+                AutoCondition::Premolar => is_premolar(tooth),
+                AutoCondition::Molar => is_molar(tooth),
+                AutoCondition::One_Surf => surf.len() == 1,
+                AutoCondition::Two_Surf => surf.len() == 2,
+                AutoCondition::Three_Surf => surf.len() == 3,
+                AutoCondition::Four_Surf => surf.len() == 4,
+                AutoCondition::Five_Surf => surf.len() == 5,
+                AutoCondition::First => !is_additional,
+                AutoCondition::EachAdditional => is_additional,
+                AutoCondition::Maxillary => is_maxillary(tooth),
+                AutoCondition::Mandibular => !is_maxillary(tooth),
+                AutoCondition::Primary => is_primary(tooth),
+                AutoCondition::Permanent => !is_primary(tooth),
+                AutoCondition::Pontic => will_be_missing,
+                AutoCondition::Retainer => !will_be_missing,
+                AutoCondition::AgeOver18 => age > 18,
+                _ => false,
+            });
+            if met {
+                return Ok(it.code_num);
+            }
+        }
+        Ok(code_num)
+    }
+}
+
+/// Procedure.IsAdditional is not a column; it is false outside procedure buttons.
+trait Additional {
+    fn is_additional_or_false(&self) -> bool;
+}
+impl Additional for Procedure {
+    fn is_additional_or_false(&self) -> bool {
+        false
+    }
 }

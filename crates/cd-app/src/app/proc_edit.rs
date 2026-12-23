@@ -1,0 +1,404 @@
+//! The Edit Procedure window (double-click a procedure in the Chart's progress notes or a treatment plan).
+use super::shell::Main;
+use super::widgets;
+use super::Outcome;
+use cd_core::proc_edit::{ProcEdit, ProcFields, ProcQuestion, ProcSave};
+use cd_core::Session;
+use cd_model::{ProcStat, TreatmentArea};
+use eframe::egui::{self, vec2, Button, Color32, ComboBox, RichText, TextEdit};
+
+pub(super) struct ProcEditWindow {
+    pub view: ProcEdit,
+    pub fields: ProcFields,
+    pub question: Option<ProcQuestion>,
+    pub answered: Vec<ProcQuestion>,
+    pub from_set_complete: bool,
+    pub confirm_delete: bool,
+    pub message: Option<String>,
+    pub error: Option<String>,
+}
+
+pub(super) enum ProcEditDone {
+    Open,
+    Closed { changed: bool },
+}
+
+impl ProcEditWindow {
+    pub fn open(s: &mut Session, proc_num: i64) -> cd_core::Result<ProcEditWindow> {
+        s.db.ensure_connected()?;
+        let view = s.proc_edit_open(proc_num, false)?;
+        let fields = s.proc_edit_fields(&view);
+        Ok(ProcEditWindow { view, fields, question: None, answered: vec![], from_set_complete: false, confirm_delete: false, message: None, error: None })
+    }
+
+    fn save(&mut self, s: &mut Session) -> Result<bool, String> {
+        match s.proc_edit_save(&mut self.view, &mut self.fields, &self.answered, self.from_set_complete) {
+            Ok(ProcSave::Done) => Ok(true),
+            Ok(ProcSave::Ask(q)) => {
+                self.question = Some(q);
+                Ok(false)
+            }
+            Err(e) => {
+                self.error = Some(e.0);
+                self.from_set_complete = false;
+                Ok(false)
+            }
+        }
+    }
+
+    pub fn show(&mut self, ctx: &egui::Context, s: &mut Session) -> Result<ProcEditDone, String> {
+        // Messages and questions first, over the window.
+        if let Some(m) = self.message.clone() {
+            let mut ok = false;
+            egui::Modal::new(egui::Id::unique("proc_edit_msg")).show(ctx, |ui| {
+                ui.set_max_width(420.0);
+                ui.label(&m);
+                ok = ui.button("OK").clicked();
+            });
+            if ok {
+                self.message = None;
+            }
+            return Ok(ProcEditDone::Open);
+        }
+        if let Some(q) = self.question {
+            let mut answer = None;
+            egui::Modal::new(egui::Id::unique("proc_edit_q")).show(ctx, |ui| {
+                ui.set_max_width(420.0);
+                ui.label(q.text());
+                ui.horizontal(|ui| {
+                    if ui.button("Yes").clicked() {
+                        answer = Some(true);
+                    }
+                    if ui.button("No").clicked() {
+                        answer = Some(false);
+                    }
+                });
+            });
+            match answer {
+                None => return Ok(ProcEditDone::Open),
+                Some(false) => {
+                    self.question = None;
+                    self.answered.clear();
+                    self.from_set_complete = false;
+                    return Ok(ProcEditDone::Open);
+                }
+                Some(true) => {
+                    self.question = None;
+                    self.answered.push(q);
+                    s.db.ensure_connected().map_err(|e| e.to_string())?;
+                    return Ok(if self.save(s)? { ProcEditDone::Closed { changed: true } } else { ProcEditDone::Open });
+                }
+            }
+        }
+        if self.confirm_delete {
+            let mut answer = None;
+            egui::Modal::new(egui::Id::unique("proc_edit_del")).show(ctx, |ui| {
+                ui.label("Delete Procedure?");
+                ui.horizontal(|ui| {
+                    if ui.button("OK").clicked() {
+                        answer = Some(true);
+                    }
+                    if ui.button("Cancel").clicked() {
+                        answer = Some(false);
+                    }
+                });
+            });
+            match answer {
+                None => return Ok(ProcEditDone::Open),
+                Some(false) => self.confirm_delete = false,
+                Some(true) => {
+                    self.confirm_delete = false;
+                    s.db.ensure_connected().map_err(|e| e.to_string())?;
+                    match s.proc_edit_delete(&self.view) {
+                        Ok(()) => return Ok(ProcEditDone::Closed { changed: true }),
+                        Err(e) => self.error = Some(e.0),
+                    }
+                }
+            }
+            return Ok(ProcEditDone::Open);
+        }
+        let mut save = false;
+        let mut cancel = false;
+        let mut delete = false;
+        let mut set_complete = false;
+        let mut new_status = None;
+        let v = &self.view;
+        let f = &mut self.fields;
+        let can_note = v.can_edit_note && !v.signed;
+        egui::Modal::new(egui::Id::unique("proc_edit")).show(ctx, |ui| {
+            ui.set_min_width(900.0);
+            ui.set_max_width(900.0);
+            let name = cd_core::format::name_lf(&v.patient.l_name, &v.patient.f_name, &v.patient.preferred, &v.patient.middle_i);
+            ui.label(RichText::new(format!("Edit Procedure - {name}")).strong().size(15.0));
+            ui.add_space(4.0);
+            let body_h = (ctx.content_rect().height() - 170.0).max(200.0);
+            egui::ScrollArea::vertical().max_height(body_h).auto_shrink([false, true]).show(ui, |ui| {
+            ui.horizontal_top(|ui| {
+                ui.vertical(|ui| {
+                    ui.set_min_width(420.0);
+                    ui.set_max_width(420.0);
+                    egui::Grid::new("pe_top").num_columns(2).spacing([8.0, 5.0]).show(ui, |ui| {
+                        ui.label("Date TP");
+                        ui.add(TextEdit::singleline(&mut f.date_tp).desired_width(90.0));
+                        ui.end_row();
+                        ui.label("Date");
+                        ui.add(TextEdit::singleline(&mut f.date).desired_width(90.0));
+                        ui.end_row();
+                        ui.label("Procedure");
+                        ui.label(RichText::new(format!("{}  {}", v.code.proc_code, v.code.descript)).strong());
+                        ui.end_row();
+                        match v.code.treat_area {
+                            TreatmentArea::Surf => {
+                                ui.label("Tooth");
+                                ui.add(TextEdit::singleline(&mut f.tooth).desired_width(50.0));
+                                ui.end_row();
+                                ui.label("Surfaces");
+                                ui.add(TextEdit::singleline(&mut f.surf).desired_width(80.0));
+                                ui.end_row();
+                            }
+                            TreatmentArea::Tooth => {
+                                ui.label("Tooth");
+                                ui.add(TextEdit::singleline(&mut f.tooth).desired_width(50.0));
+                                ui.end_row();
+                            }
+                            TreatmentArea::Quad => {
+                                ui.label("Quadrant");
+                                ui.horizontal(|ui| {
+                                    for q in ["UR", "UL", "LR", "LL"] {
+                                        ui.radio_value(&mut f.area, q.to_string(), q);
+                                    }
+                                });
+                                ui.end_row();
+                            }
+                            TreatmentArea::Sextant => {
+                                ui.label("Sextant");
+                                ui.horizontal(|ui| {
+                                    for q in ["1", "2", "3", "4", "5", "6"] {
+                                        ui.radio_value(&mut f.area, q.to_string(), q);
+                                    }
+                                });
+                                ui.end_row();
+                            }
+                            TreatmentArea::Arch => {
+                                ui.label("Arch");
+                                ui.horizontal(|ui| {
+                                    ui.radio_value(&mut f.area, "U".to_string(), "Maxillary");
+                                    ui.radio_value(&mut f.area, "L".to_string(), "Mandibular");
+                                });
+                                ui.end_row();
+                            }
+                            _ => {}
+                        }
+                        if v.code.treat_area == TreatmentArea::ToothRange || v.code.area_also_tooth_range {
+                            ui.label("Tooth range");
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing = vec2(1.0, 2.0);
+                                for row in [(1..=16).collect::<Vec<i32>>(), (17..=32).rev().collect::<Vec<i32>>()] {
+                                    ui.horizontal(|ui| {
+                                        for t in row {
+                                            let id = t.to_string();
+                                            let on = f.range.contains(&id);
+                                            if ui.add(Button::new(RichText::new(&id).size(10.0)).min_size(vec2(18.0, 20.0)).selected(on)).clicked() {
+                                                if on {
+                                                    f.range.retain(|x| *x != id);
+                                                } else {
+                                                    f.range.push(id);
+                                                }
+                                            }
+                                        }
+                                    });
+                                }
+                            });
+                            ui.end_row();
+                        }
+                        ui.label("Amount");
+                        ui.add(TextEdit::singleline(&mut f.fee).desired_width(90.0));
+                        ui.end_row();
+                        ui.label("Discount");
+                        ui.add(TextEdit::singleline(&mut f.discount).desired_width(90.0));
+                        ui.end_row();
+                        ui.label("Status");
+                        ui.horizontal(|ui| {
+                            let text = v.statuses.iter().find(|(s, _)| *s == f.status).map_or("", |(_, t)| *t);
+                            ui.add_enabled_ui(f.status != ProcStat::TPi, |ui| {
+                                ComboBox::from_id_salt("pe_status").width(170.0).selected_text(text).show_ui(ui, |ui| {
+                                    for (st, t) in &v.statuses {
+                                        if ui.selectable_label(f.status == *st, *t).clicked() && f.status != *st {
+                                            new_status = Some(*st);
+                                        }
+                                    }
+                                });
+                            });
+                            set_complete = ui.add_enabled(f.status != ProcStat::TPi, Button::new("Set Complete")).clicked();
+                        });
+                        ui.end_row();
+                        ui.label("Provider");
+                        let name = v.providers.iter().find(|p| p.prov_num == f.prov_num).map_or(String::new(), |p| p.abbr.clone());
+                        ComboBox::from_id_salt("pe_prov").width(170.0).selected_text(name).show_ui(ui, |ui| {
+                            for p in &v.providers {
+                                ui.selectable_value(&mut f.prov_num, p.prov_num, &p.abbr);
+                            }
+                        });
+                        ui.end_row();
+                        let def_combo = |ui: &mut egui::Ui, id: &str, label: &str, none: Option<&str>, defs: &[cd_model::Def], value: &mut i64| {
+                            ui.label(label);
+                            let text = defs.iter().find(|d| d.def_num == *value).map_or(none.unwrap_or("").to_string(), |d| d.item_name.clone());
+                            ComboBox::from_id_salt(id).width(170.0).selected_text(text).show_ui(ui, |ui| {
+                                if let Some(n) = none {
+                                    ui.selectable_value(value, 0, n);
+                                }
+                                for d in defs {
+                                    ui.selectable_value(value, d.def_num, &d.item_name);
+                                }
+                            });
+                            ui.end_row();
+                        };
+                        def_combo(ui, "pe_dx", "Diagnosis", None, &v.diagnoses, &mut f.dx);
+                        def_combo(ui, "pe_prog", "Prognosis", Some("no prognosis"), &v.prognoses, &mut f.prognosis);
+                        def_combo(ui, "pe_prio", "Priority", Some("no priority"), &v.priorities, &mut f.priority);
+                        def_combo(ui, "pe_bt1", "Billing Type 1", Some("none"), &v.billing_types, &mut f.billing_type_one);
+                        def_combo(ui, "pe_bt2", "Billing Type 2", Some("none"), &v.billing_types, &mut f.billing_type_two);
+                        ui.label("Place of Service");
+                        ComboBox::from_id_salt("pe_place").width(170.0).selected_text(cd_model::PlaceOfService(f.place).name()).show_ui(ui, |ui| {
+                            for n in 0..=20 {
+                                let name = cd_model::PlaceOfService(n).name();
+                                if name.is_empty() || name.chars().all(|c| c.is_ascii_digit()) {
+                                    continue;
+                                }
+                                ui.selectable_value(&mut f.place, n, name);
+                            }
+                        });
+                        ui.end_row();
+                    });
+                    ui.checkbox(&mut f.hide_graphics, "Hide Graphics");
+                    if v.code.is_prosth {
+                        ui.group(|ui| {
+                            ui.label("Crown, Bridge, or Denture");
+                            ui.horizontal(|ui| {
+                                for (i, t) in ["No", "Initial", "Replacement"].iter().enumerate() {
+                                    ui.radio_value(&mut f.prosth, i, *t);
+                                }
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label("Original Date");
+                                ui.add(TextEdit::singleline(&mut f.date_original_prosth).desired_width(90.0));
+                                ui.checkbox(&mut f.is_date_prosth_est, "Is Estimated");
+                            });
+                        });
+                    }
+                });
+                ui.vertical(|ui| {
+                    ui.set_min_width(450.0);
+                    ui.set_max_width(450.0);
+                    ui.label(RichText::new("Notes").strong());
+                    ui.add_enabled(can_note, TextEdit::multiline(&mut f.note).desired_width(440.0).desired_rows(7));
+                    if v.signed {
+                        ui.weak("Signed note: changing a signed note is not built yet in this program.");
+                    } else if !v.can_edit_note {
+                        ui.colored_label(Color32::DARK_RED, "Notes can only be edited by users with permission.");
+                    }
+                    ui.horizontal(|ui| {
+                        ui.label("Claim Note");
+                        ui.add(TextEdit::singleline(&mut f.claim_note).desired_width(360.0));
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Billing Note");
+                        ui.add(TextEdit::singleline(&mut f.billing_note).desired_width(360.0));
+                    });
+                    ui.add_space(6.0);
+                    let mini = |ui: &mut egui::Ui, id: &str, title: &str, cols: &[(&str, f32)], rows: Vec<Vec<String>>| {
+                        let mut g = cd_core::grid::Grid::new(title, cols);
+                        for r in rows {
+                            g.add(cd_core::grid::cells(r));
+                        }
+                        // A fixed place, so that the grid (which fills what it is given) cannot grow the window.
+                        let (rect, _) = ui.allocate_exact_size(vec2(440.0, 96.0), egui::Sense::hover());
+                        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::top_down(egui::Align::Min)));
+                        widgets::grid(&mut child, id, &g, None);
+                    };
+                    mini(ui, "pe_ins", "Insurance Estimates and Payments", &[("Carrier", 130.0), ("Status", 80.0), ("Estimate", 70.0), ("Paid", 60.0), ("Write-off", 70.0)], v.ins_rows.iter().map(|r| r.to_vec()).collect());
+                    mini(ui, "pe_pay", "Patient Payments", &[("Date", 90.0), ("Amount", 80.0)], v.pay_rows.iter().map(|r| r[..2].to_vec()).collect());
+                    mini(ui, "pe_adj", "Adjustments", &[("Date", 90.0), ("Amount", 80.0), ("Type", 180.0)], v.adj_rows.iter().map(|r| r.to_vec()).collect());
+                    ui.weak("Add Estimate, Add Adjustment, Change code, signatures, medical and ordering fields are not built yet.");
+                });
+            });
+            });
+            if let Some(e) = &self.error {
+                ui.colored_label(Color32::DARK_RED, e);
+            }
+            ui.horizontal(|ui| {
+                delete = ui.add(Button::new("Delete").min_size(vec2(75.0, 24.0))).clicked();
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    cancel = ui.add(Button::new("Cancel").min_size(vec2(75.0, 24.0))).clicked();
+                    save = ui.add(Button::new(RichText::new("Save").strong()).fill(widgets::ACCENT.gamma_multiply(0.25)).min_size(vec2(75.0, 24.0))).clicked();
+                });
+            });
+        });
+        if cancel {
+            return Ok(ProcEditDone::Closed { changed: false });
+        }
+        s.db.ensure_connected().map_err(|e| e.to_string())?;
+        if let Some(st) = new_status {
+            self.error = None;
+            match s.proc_edit_status(&mut self.view, &mut self.fields, st) {
+                Ok(Some(m)) => self.message = Some(m),
+                Ok(None) => {}
+                Err(e) => self.error = Some(e.0),
+            }
+        }
+        if delete {
+            self.confirm_delete = true;
+        }
+        if set_complete {
+            self.error = None;
+            match s.proc_edit_set_complete(&mut self.view, &mut self.fields) {
+                Ok(Some(m)) => self.message = Some(m),
+                Ok(None) => {
+                    self.from_set_complete = true;
+                    self.answered.clear();
+                    if self.save(s)? {
+                        return Ok(ProcEditDone::Closed { changed: true });
+                    }
+                }
+                Err(e) => self.error = Some(e.0),
+            }
+        }
+        if save {
+            self.error = None;
+            self.answered.clear();
+            if self.save(s)? {
+                return Ok(ProcEditDone::Closed { changed: true });
+            }
+        }
+        Ok(ProcEditDone::Open)
+    }
+}
+
+impl Main {
+    pub(super) fn edit_procedure(&mut self, proc_num: i64) -> Outcome<()> {
+        match ProcEditWindow::open(&mut self.session, proc_num) {
+            Ok(w) => self.proc_edit = Some(Box::new(w)),
+            Err(e) => self.info = Some(e.0),
+        }
+        Ok(())
+    }
+
+    pub(super) fn show_proc_edit(&mut self, ctx: &egui::Context) -> Outcome<()> {
+        let Some(w) = &mut self.proc_edit else { return Ok(()) };
+        match w.show(ctx, &mut self.session)? {
+            ProcEditDone::Open => {}
+            ProcEditDone::Closed { changed } => {
+                self.proc_edit = None;
+                if changed {
+                    // The modules showing procedures fill again.
+                    if let (Some(c), Some(p)) = (&mut self.chart, &self.patient) {
+                        c.lines = self.session.open_chart(p.pat_num).map_err(|e| e.to_string())?;
+                    }
+                    self.treat_plan = None;
+                    self.account = None;
+                }
+            }
+        }
+        Ok(())
+    }
+}

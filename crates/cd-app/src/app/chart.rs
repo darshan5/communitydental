@@ -25,6 +25,8 @@ pub(super) struct Chart {
     pub visit: Visit,
     pub unfinished: Option<PathBuf>,
     pub entry: Entry,
+    /// A procedure double-clicked, for the Edit Procedure window.
+    pub open_proc: Option<i64>,
 }
 
 /// The Enter Treatment panel.
@@ -94,6 +96,7 @@ impl Chart {
             unfinished: cd_core::recordings::find_unfinished(&cd_core::recordings::folder(), session.user.user_num, patient.pat_num),
             patient,
             entry: Entry::default(),
+            open_proc: None,
         })
     }
     pub fn is_busy(&self) -> bool {
@@ -189,9 +192,15 @@ impl Chart {
                     cell(note_text(l));
                     cell(l.user.clone());
                     cell(l.fee.map(|f| format!("{f:.2}")).unwrap_or_default());
-                    if row.response().clicked() {
+                    let resp = row.response();
+                    if resp.clicked() {
                         self.selected = Some(i);
                         self.to_procedure = matches!(l.source, Source::Procedure { .. });
+                    }
+                    if resp.double_clicked() {
+                        if let Source::Procedure { proc_num, .. } = l.source {
+                            self.open_proc = Some(proc_num);
+                        }
                     }
                 });
             });
