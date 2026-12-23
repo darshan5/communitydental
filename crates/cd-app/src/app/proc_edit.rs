@@ -18,10 +18,14 @@ pub(super) struct ProcEditWindow {
     pub error: Option<String>,
     /// A new procedure from the Chart's Enter Treatment panel (AddProcedure), with the panel's choices.
     pub new_from: Option<cd_core::chart_entry::EnterTx>,
+    /// The adjustment window opened from here has closed: fill the adjustments again.
+    pub reload_adjustments: bool,
 }
 
 pub(super) enum ProcEditDone {
     Open,
+    /// Add Adjustment: the adjustment window opens over this one.
+    AddAdjustment(cd_model::Adjustment),
     Closed { changed: bool },
 }
 
@@ -30,14 +34,14 @@ impl ProcEditWindow {
         s.db.ensure_connected()?;
         let view = s.proc_edit_open(proc_num, false)?;
         let fields = s.proc_edit_fields(&view);
-        Ok(ProcEditWindow { view, fields, question: None, answered: vec![], from_set_complete: false, confirm_delete: false, message: None, error: None, new_from: None })
+        Ok(ProcEditWindow { view, fields, question: None, answered: vec![], from_set_complete: false, confirm_delete: false, message: None, error: None, new_from: None, reload_adjustments: false })
     }
 
     /// A procedure just charted from the Enter Treatment panel, opened as a new one.
     pub fn open_new(s: &mut Session, proc_num: i64, tx: cd_core::chart_entry::EnterTx) -> cd_core::Result<ProcEditWindow> {
         let view = s.proc_edit_open_as(proc_num, true, Some(tx.status))?;
         let fields = s.proc_edit_fields(&view);
-        Ok(ProcEditWindow { view, fields, question: None, answered: vec![], from_set_complete: false, confirm_delete: false, message: None, error: None, new_from: Some(tx) })
+        Ok(ProcEditWindow { view, fields, question: None, answered: vec![], from_set_complete: false, confirm_delete: false, message: None, error: None, new_from: Some(tx), reload_adjustments: false })
     }
 
     fn save(&mut self, s: &mut Session) -> Result<bool, String> {
@@ -130,6 +134,7 @@ impl ProcEditWindow {
         let mut cancel = false;
         let mut delete = false;
         let mut set_complete = false;
+        let mut add_adjust = false;
         let mut new_status = None;
         let v = &self.view;
         let f = &mut self.fields;
@@ -328,7 +333,10 @@ impl ProcEditWindow {
                     mini(ui, "pe_ins", "Insurance Estimates and Payments", &[("Carrier", 130.0), ("Status", 80.0), ("Estimate", 70.0), ("Paid", 60.0), ("Write-off", 70.0)], v.ins_rows.iter().map(|r| r.to_vec()).collect());
                     mini(ui, "pe_pay", "Patient Payments", &[("Date", 90.0), ("Amount", 80.0)], v.pay_rows.iter().map(|r| r[..2].to_vec()).collect());
                     mini(ui, "pe_adj", "Adjustments", &[("Date", 90.0), ("Amount", 80.0), ("Type", 180.0)], v.adj_rows.iter().map(|r| r.to_vec()).collect());
-                    ui.weak("Add Estimate, Add Adjustment, Change code, signatures, medical and ordering fields are not built yet.");
+                    if ui.button("Add Adjustment").clicked() {
+                        add_adjust = true;
+                    }
+                    ui.weak("Add Estimate, Change code, signatures, medical and ordering fields are not built yet.");
                 });
             });
             });
@@ -353,6 +361,12 @@ impl ProcEditWindow {
                 Ok(Some(m)) => self.message = Some(m),
                 Ok(None) => {}
                 Err(e) => self.error = Some(e.0),
+            }
+        }
+        if add_adjust {
+            match s.proc_edit_new_adjustment(&self.view, self.fields.prov_num) {
+                Ok(adj) => return Ok(ProcEditDone::AddAdjustment(adj)),
+                Err(e) => self.message = Some(e.0),
             }
         }
         if delete {
@@ -397,9 +411,23 @@ impl Main {
     }
 
     pub(super) fn show_proc_edit(&mut self, ctx: &egui::Context) -> Outcome<()> {
+        // The adjustment window opened from here is shown alone, then the adjustments are filled again.
+        if self.adjust.is_some() {
+            return Ok(());
+        }
         let Some(w) = &mut self.proc_edit else { return Ok(()) };
+        if w.reload_adjustments {
+            w.reload_adjustments = false;
+            self.session.proc_edit_reload_adjustments(&mut w.view, &mut w.fields).map_err(|e| e.0)?;
+        }
         match w.show(ctx, &mut self.session)? {
             ProcEditDone::Open => {}
+            ProcEditDone::AddAdjustment(adj) => {
+                let pat = adj.pat_num;
+                let form = super::adjust::AdjustForm::open(&mut self.session, adj, true, pat).map_err(|e| e.to_string())?;
+                self.adjust = Some(Box::new(form));
+                w.reload_adjustments = true;
+            }
             ProcEditDone::Closed { changed } => {
                 let w = self.proc_edit.take().unwrap();
                 if let Some(tx) = &w.new_from {

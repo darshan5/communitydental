@@ -1369,3 +1369,27 @@ impl Session {
         Ok(!self.db.select::<EhrProvKey>("WHERE LName = ? AND FName = ?", (prov.l_name, prov.f_name))?.is_empty())
     }
 }
+
+impl Session {
+    /// Add Adjustment (butAddAdjust_Click): a new adjustment for this completed procedure, for the adjustment window.
+    pub fn proc_edit_new_adjustment(&mut self, v: &ProcEdit, prov_num: i64) -> Result<Adjustment> {
+        self.require_dated(EnumPermType::ProcCompleteAddAdj, perm_date(&v.proc, None), 0, -1.0)?;
+        if v.proc.proc_status != ProcStat::C {
+            return fail("Adjustments may only be added to completed procedures.");
+        }
+        let today = self.today();
+        Ok(Adjustment { pat_num: v.patient.pat_num, prov_num, date_entry: today, adj_date: today, proc_date: v.proc.proc_date, proc_num: v.proc.proc_num, clinic_num: v.proc.clinic_num, ..Default::default() })
+    }
+
+    /// FillAdj after the adjustment window: the procedure's adjustments again, and the discount box for a completed one.
+    pub fn proc_edit_reload_adjustments(&mut self, v: &mut ProcEdit, f: &mut ProcFields) -> Result<()> {
+        v.adjustments = self.db.select::<Adjustment>("WHERE ProcNum = ? ORDER BY AdjDate", (v.proc.proc_num,))?;
+        self.proc_edit_rows(v)?;
+        if v.proc.proc_status == ProcStat::C {
+            let disc_type: i64 = self.db.pref("TreatPlanDiscountAdjustmentType")?.and_then(|x| x.parse().ok()).unwrap_or(0);
+            let amt: f64 = v.adjustments.iter().filter(|a| a.adj_type == disc_type).map(|a| -a.adj_amt).sum();
+            f.discount = format!("{amt:.2}");
+        }
+        Ok(())
+    }
+}

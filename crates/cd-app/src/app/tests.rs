@@ -1175,3 +1175,19 @@ fn chart_group_note() {
     s.db.execute("DELETE FROM procgroupitem WHERE GroupNum = ?", (g,)).unwrap();
     s.db.execute("DELETE FROM procedurelog WHERE ProcNum = ?", (g,)).unwrap();
 }
+
+#[test]
+fn edit_procedure_add_adjustment_opens_the_adjustment_window() {
+    let mut h = started("cd-test-procadj");
+    main(&mut h).select_patient_num(22).unwrap();
+    main(&mut h).edit_procedure(115).unwrap();
+    h.run_steps(8);
+    assert!(main(&mut h).proc_edit.is_some(), "Edit Procedure opens for the completed exam");
+    h.get_by_label("Add Adjustment").click();
+    h.run_steps(4);
+    let adj = main(&mut h).adjust.as_ref().map(|f| f.view.adj.proc_num);
+    assert_eq!(adj, Some(115), "the adjustment window opens attached to the procedure");
+    main(&mut h).adjust = None; // as Cancel does
+    h.run_steps(4);
+    assert!(main(&mut h).proc_edit.as_ref().is_some_and(|w| !w.reload_adjustments), "back in Edit Procedure, adjustments filled again");
+}
