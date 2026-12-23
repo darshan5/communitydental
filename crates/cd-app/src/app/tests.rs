@@ -1598,3 +1598,26 @@ fn dynamic_payment_plan() {
     assert!(db.select_one::<cd_model::PayPlan>(num).unwrap().is_none());
     assert!(db.select::<cd_model::PayPlanLink>("WHERE PayPlanNum = ?", (num,)).unwrap().is_empty());
 }
+
+#[test]
+fn tooth_chart_picture() {
+    // Renders patient 21's chart to a PNG (in the temp folder) and checks the teeth were drawn.
+    let ctx = egui::Context::default();
+    let mut h = started("cd-test-toothpic");
+    let s = &mut main(&mut h).session;
+    let pat: i64 = std::env::var("CD_TOOTH_PAT").ok().and_then(|v| v.parse().ok()).unwrap_or(21);
+    let rows = s.prog_notes(pat, &cd_core::prog_notes::ProgShow::default().filters()).unwrap();
+    let shown: Vec<_> = rows.iter().filter(|r| cd_core::prog_notes::ProgShow::default().keeps(r, pat)).cloned().collect();
+    let st = s.tooth_chart_state(pat, &shown).unwrap();
+    let mut pic = None;
+    let mut out = ctx.run_ui(Default::default(), |ui| {
+        pic = Some(super::tooth_draw::picture(&st, &["3".to_string()], egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(820.0, 614.0)), ui.ctx()));
+    });
+    out.textures_delta.clear();
+    let img = super::tooth_draw::rasterize(pic.as_ref().unwrap());
+    let path = std::env::temp_dir().join("cd_tooth_chart.png");
+    img.save(&path).unwrap();
+    let bg = img.get_pixel(5, 5);
+    let drawn = img.pixels().filter(|p| *p != bg).count();
+    assert!(drawn > 50_000, "teeth drawn: {drawn} pixels differ from the background");
+}

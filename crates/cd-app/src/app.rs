@@ -14,6 +14,8 @@ mod group_note;
 mod claim;
 mod pay_plan;
 mod dyn_plan;
+mod tooth_draw;
+mod tooth_lines;
 mod treat_plan;
 mod shell;
 mod widgets;

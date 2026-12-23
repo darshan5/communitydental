@@ -41,6 +41,10 @@ pub(super) struct Chart {
     pub status_run: Option<(cd_model::ProcStat, Vec<i64>, Vec<i64>, Option<i64>)>,
     /// Group Note asked for from the right-click menu, with the selected procedures.
     pub group_request: Option<Vec<i64>>,
+    /// The graphical tooth chart: its state, the picture drawn for it, and a key that changes when it must be redrawn.
+    pub tooth_state: Option<cd_core::tooth_chart::ToothChartState>,
+    pub tooth_cache: Option<(u64, super::tooth_draw::ChartPicture)>,
+    pub tooth_rev: u64,
     /// Procedures typed without what they need, each for the Edit Procedure window in turn, with the panel's choices.
     pub pending: std::collections::VecDeque<cd_model::Procedure>,
     pub pending_tx: Option<cd_core::chart_entry::EnterTx>,
@@ -103,7 +107,7 @@ pub(super) fn stop_recording(chart: &mut Chart) -> Result<(), String> {
 impl Chart {
     pub fn open(session: &mut Session, patient: Patient) -> cd_core::Result<Chart> {
         session.db.ensure_connected()?;
-        Ok(Chart {
+        let mut c = Chart {
             lines: session.open_chart(patient.pat_num)?,
             rows: session.prog_notes(patient.pat_num, &cd_core::prog_notes::ProgShow::default().filters())?,
             columns: session.prog_columns()?,
@@ -124,12 +128,18 @@ impl Chart {
             confirm_delete: false,
             status_run: None,
             group_request: None,
+            tooth_state: None,
+            tooth_cache: None,
+            tooth_rev: 0,
             pending: Default::default(),
             pending_tx: None,
             buttons: session.proc_button_panel()?,
             button_cat: 0,
             button_run: None,
-        })
+        };
+        let shown: Vec<cd_core::prog_notes::ProgRow> = c.rows.iter().filter(|r| c.show.keeps(r, c.patient.pat_num)).cloned().collect();
+        c.tooth_state = Some(session.tooth_chart_state(c.patient.pat_num, &shown)?);
+        Ok(c)
     }
     /// The progress notes again (after a change), without the module's audit entry.
     pub fn refresh(&mut self, session: &mut Session) -> cd_core::Result<()> {
@@ -139,6 +149,9 @@ impl Chart {
             self.selected = None;
         }
         self.picked.clear();
+        let shown: Vec<cd_core::prog_notes::ProgRow> = self.rows.iter().filter(|r| self.show.keeps(r, self.patient.pat_num)).cloned().collect();
+        self.tooth_state = Some(session.tooth_chart_state(self.patient.pat_num, &shown)?);
+        self.tooth_rev += 1;
         Ok(())
     }
 
@@ -262,7 +275,19 @@ impl Chart {
         if !self.patient.med_urg_note.trim().is_empty() {
             egui::Panel::top("urgent").show(ui, |ui| ui.colored_label(RED, format!("Medical: {}", self.patient.med_urg_note.trim())));
         }
-        if let Err(e) = egui::Panel::left("enter_tx").resizable(false).exact_size(300.0).show(ui, |ui| self.show_entry(ui, session)).inner {
+        // As in 24.3: the tooth chart at the top left, Enter Treatment beside it, the progress notes below.
+        let top = egui::Panel::top("tooth_top").resizable(false).exact_size(318.0).show(ui, |ui| {
+            ui.horizontal_top(|ui| {
+                self.show_tooth_chart(ui);
+                ui.vertical(|ui| {
+                    ui.set_width(300.0);
+                    self.show_entry(ui, session)
+                })
+                .inner
+            })
+            .inner
+        });
+        if let Err(e) = top.inner {
             return Err(e);
         }
         let result = egui::Panel::bottom("note").resizable(true).default_size(300.0).show(ui, |ui| self.show_note(ui, session, folder)).inner;
@@ -587,6 +612,28 @@ impl Chart {
 
 
 impl Chart {
+    /// The graphical tooth chart (24.3's 410 by 307 chart); a click selects or unselects a tooth.
+    fn show_tooth_chart(&mut self, ui: &mut egui::Ui) {
+        let Some(st) = &self.tooth_state else {
+            ui.allocate_space(egui::vec2(410.0, 307.0));
+            return;
+        };
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.tooth_rev.hash(&mut h);
+        self.entry.teeth.hash(&mut h);
+        let key = h.finish();
+        if let Some(t) = super::tooth_draw::show(ui, st, &self.entry.teeth, &mut self.tooth_cache, key, egui::vec2(410.0, 307.0)) {
+            let e = &mut self.entry;
+            if let Some(i) = e.teeth.iter().position(|x| *x == t) {
+                e.teeth.remove(i);
+            } else {
+                e.teeth.push(t);
+            }
+            e.surf = cd_core::chart_entry::surf_from_buttons(e.surf_pressed, &e.teeth);
+        }
+    }
+
     /// The Enter Treatment tab: teeth, surfaces, the new procedures' status, and a typed code.
     fn show_entry(&mut self, ui: &mut egui::Ui, session: &mut Session) -> Outcome<()> {
         use cd_core::chart_entry::{surf_from_buttons, EnterTx, SURF_BUTTONS};
@@ -595,31 +642,7 @@ impl Chart {
         ui.add_space(4.0);
         ui.strong("Enter Treatment");
         ui.add_space(4.0);
-        // The tooth chart, as a picker: upper 1 to 16, lower 32 to 17 (the patient's right on the left).
-        let mut toggled = None;
-        egui::Frame::group(ui.style()).show(ui, |ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(1.0, 2.0);
-            for row in [(1..=16).collect::<Vec<i32>>(), (17..=32).rev().collect::<Vec<i32>>()] {
-                ui.horizontal(|ui| {
-                    for t in row {
-                        let id = t.to_string();
-                        let on = e.teeth.contains(&id);
-                        let b = Button::new(egui::RichText::new(&id).size(11.0)).min_size(egui::vec2(16.5, 24.0)).selected(on);
-                        if ui.add(b).clicked() {
-                            toggled = Some(id);
-                        }
-                    }
-                });
-            }
-        });
-        if let Some(t) = toggled {
-            if let Some(i) = e.teeth.iter().position(|x| *x == t) {
-                e.teeth.remove(i);
-            } else {
-                e.teeth.push(t);
-            }
-            e.surf = surf_from_buttons(e.surf_pressed, &e.teeth);
-        }
+        ui.label(if e.teeth.is_empty() { "Teeth: click them on the chart".to_string() } else { format!("Teeth: {}", e.teeth.join(",")) });
         ui.horizontal(|ui| {
             for (i, label) in SURF_BUTTONS.iter().enumerate() {
                 if ui.add(Button::new(*label).selected(e.surf_pressed[i]).min_size(egui::vec2(34.0, 22.0))).clicked() && !e.teeth.is_empty() {

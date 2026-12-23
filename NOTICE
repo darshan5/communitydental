@@ -14,3 +14,5 @@ It is not a product of Open Dental Software, Inc., which does not endorse it. Na
 kept only to work with an existing installation.
 
 There is no warranty of any kind, to the extent the law permits: see sections 15 and 16 of the license.
+
+The tooth models in crates/cd-app/assets/teeth come from the same GPL source (SparksToothChart/Resources).

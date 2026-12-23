@@ -102,6 +102,8 @@ pub struct ProgRow {
     pub priority: i64,
     pub tooth_range: String,
     pub raw_tooth: String,
+    /// Procedure.Surf as stored (the chart paints from it).
+    pub surf_raw: String,
     pub proc_num_lab: i64,
     pub pat_num: i64,
     pub hide_graphics: bool,
@@ -214,7 +216,7 @@ impl Session {
             let appts: HashMap<i64, Appointment> = self.db.select::<Appointment>("WHERE PatNum = ?", (pat_num,))?.into_iter().map(|a| (a.apt_num, a)).collect();
             for p in procs {
                 let code = codes.get(&p.code_num).cloned().unwrap_or_default();
-                let mut r = ProgRow { proc_num: p.proc_num, proc_status: Some(p.proc_status), priority: p.priority, tooth_range: p.tooth_range.clone(), raw_tooth: p.tooth_num.clone(), proc_num_lab: p.proc_num_lab, pat_num, hide_graphics: p.hide_graphics, ..Default::default() };
+                let mut r = ProgRow { proc_num: p.proc_num, proc_status: Some(p.proc_status), priority: p.priority, tooth_range: p.tooth_range.clone(), raw_tooth: p.tooth_num.clone(), surf_raw: p.surf.clone(), proc_num_lab: p.proc_num_lab, pat_num, hide_graphics: p.hide_graphics, ..Default::default() };
                 // The appointment, when scheduled, broken or complete.
                 let apt_dt = appts.get(&p.apt_num).filter(|a| matches!(a.apt_status, ApptStatus::Scheduled | ApptStatus::Broken | ApptStatus::Complete)).map(|a| a.apt_date_time);
                 r.clinic = clinics.get(&p.clinic_num).map_or(String::new(), |c| c.abbr.clone());
