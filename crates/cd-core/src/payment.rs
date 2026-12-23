@@ -472,6 +472,7 @@ impl Session {
             let faux = build_faux(&mut entries, &data.pay_plan_charges, today);
             entries.extend(faux);
         }
+        self.distribute_ins_pay_plans(&mut entries, data)?;
         crate::dotnet_sort::sort_by(&mut entries, entry_sort);
         // Explicit linking.
         let mut current: Vec<PaySplit> = splits_for_payment.iter().filter(|s| s.split_num == 0).cloned().collect();
@@ -574,6 +575,371 @@ impl Session {
         }
         Ok((entries, suggested))
     }
+}
+
+impl Session {
+    /// ConstructListCharges for open insurance payment plans: what the plan's debits still expect from insurance comes
+    /// off the procedures whose claim lines are on the plan, up to each received line's estimate.
+    fn distribute_ins_pay_plans(&mut self, entries: &mut [PayEntry], data: &ChargesData) -> Result<()> {
+        let plans: Vec<&PayPlan> = data.pay_plans.iter().filter(|p| p.plan_num > 0 && !p.is_closed && data.claim_procs.iter().any(|c| c.pay_plan_num == p.pay_plan_num)).collect();
+        for plan in plans {
+            let debits = self.db.select::<PayPlanCharge>("WHERE PayPlanNum = ? AND ChargeType = ?", (plan.pay_plan_num, PayPlanChargeType::Debit.0))?;
+            if debits.is_empty() {
+                continue;
+            }
+            let mut amt: f64 = debits.iter().map(|c| c.principal).sum();
+            if amt <= 0.0 {
+                continue;
+            }
+            let cps: Vec<&ClaimProc> = data.claim_procs.iter().filter(|c| c.pay_plan_num == plan.pay_plan_num && c.ins_pay_est >= 0.0).collect();
+            for e in entries.iter_mut().filter(|e| e.is_proc() && e.amount_end > 0.0) {
+                if amt <= 0.0 {
+                    break;
+                }
+                if !cps.iter().any(|c| c.proc_num == e.proc_num) {
+                    continue;
+                }
+                let mine: Vec<&&ClaimProc> = cps.iter().filter(|c| c.proc_num == e.proc_num).collect();
+                let Some(est) = mine.iter().find(|c| c.status == ClaimProcStatus::Received) else { continue };
+                let mut take = est.ins_pay_est - mine.iter().map(|c| c.ins_pay_amt).sum::<f64>();
+                take = e.amount_end.min(take);
+                if take <= 0.0 {
+                    continue;
+                }
+                let remove = take.min(amt);
+                e.amount_end -= remove;
+                amt -= remove;
+            }
+        }
+        Ok(())
+    }
+
+    /// PaymentEdit.MakeIncomeTransferForClaimProcs, when a claim is received: patient money on the claim's
+    /// procedures past what is left of them after insurance moves to unearned income, and from there (or another
+    /// overpaid procedure) to the claim's procedures still owing, as one transfer payment. Returns its PayNum.
+    pub fn income_transfer_for_procs(&mut self, pat_num: i64, proc_nums: &[i64]) -> Result<Option<i64>> {
+        if proc_nums.is_empty() {
+            return Ok(None);
+        }
+        let fam = self.family_of(pat_num)?;
+        // GetConstructChargesData with isIncomeTransfer.
+        let mut data = self.charges_data(pat_num, &fam, 0, &[])?;
+        data.ins_pay_as_total.clear();
+        let proc_set: Vec<i64> = data.procs.iter().map(|p| p.proc_num).collect();
+        data.splits.retain(|x| !(x.unearned_type != 0 && x.proc_num != 0 && !proc_set.contains(&x.proc_num)));
+        if data.pay_plans.iter().any(|p| p.is_dynamic) {
+            return Err(crate::Error("Receiving a claim for a family with dynamic payment plans (the automatic income transfer) is not built yet in this program. Use the original program for this claim.".into()));
+        }
+        if data.pay_plans.iter().any(|p| !fam.contains(&p.pat_num) || (p.plan_num == 0 && !fam.contains(&p.guarantor))) {
+            return Err(crate::Error("Receiving a claim when a payment plan's patient or guarantor is outside the family (the automatic income transfer) is not built yet in this program. Use the original program for this claim.".into()));
+        }
+        // ConstructAndLinkChargeCredits(isIncomeTxfr): the charges and explicit linking only.
+        let include_estimates = self.db.pref("BalancesDontSubtractIns")?.as_deref() != Some("1");
+        let mut entries: Vec<PayEntry> = data.procs.iter().map(PayEntry::from_proc).collect();
+        for e in entries.iter_mut() {
+            let PayKind::Proc(p) = &e.kind else { continue };
+            let p = p.clone();
+            let mine: Vec<&ClaimProc> = data.claim_procs.iter().filter(|c| c.proc_num == p.proc_num).collect();
+            if mine.iter().all(|c| c.no_bill_ins) {
+                e.amount_end = crate::appt_edit::quantity(&p) * p.proc_fee;
+            } else {
+                let (ins, port) = ins_pay_and_portion(&p, &mine, include_estimates);
+                e.ins_pay_amt = ins;
+                e.amount_end = port;
+            }
+        }
+        entries.extend(data.adjustments.iter().map(PayEntry::from_adj));
+        let version: i64 = self.db.pref("PayPlansVersion")?.and_then(|v| v.parse().ok()).unwrap_or(1);
+        let use_guar = version != 4;
+        if !data.pay_plan_charges.is_empty() {
+            let today = self.today();
+            let faux = build_faux(&mut entries, &data.pay_plan_charges, today);
+            entries.extend(faux);
+        }
+        self.distribute_ins_pay_plans(&mut entries, &data)?;
+        crate::dotnet_sort::sort_by(&mut entries, entry_sort);
+        let mut current: Vec<PaySplit> = data.splits.clone();
+        let mut order: Vec<usize> = (0..current.len()).collect();
+        order.sort_by(|&a, &b| (current[a].split_num > 0).cmp(&(current[b].split_num > 0)).then(current[a].date_pay.cmp(&current[b].date_pay)));
+        let zzzfix = self.db.select::<ProcedureCode>("WHERE ProcCode = 'ZZZFIX'", ())?.first().map(|c| c.code_num);
+        let offset_adjs = self.db.pref("AdjustmentsOffsetEachOther")?.as_deref() == Some("1");
+        explicitly_link(&mut entries, &mut current, &order, zzzfix, offset_adjs, use_guar);
+        for e in entries.iter_mut() {
+            e.income_amt = e.splits.iter().map(|s| s.split_amt).sum();
+        }
+        let procs: Vec<TxEntry> = entries
+            .iter()
+            .filter(|e| e.is_proc() && proc_nums.contains(&e.proc_num))
+            .map(|e| TxEntry {
+                is_proc: true,
+                proc_fee: match &e.kind {
+                    PayKind::Proc(p) => p.proc_fee,
+                    _ => 0.0,
+                },
+                date: e.date,
+                pat_num: e.pat_num,
+                prov_num: e.prov_num,
+                clinic_num: e.clinic_num,
+                proc_num: e.proc_num,
+                pay_plan_num: e.pay_plan_num,
+                unearned_type: 0,
+                amount_end: round_dec(e.amount_end),
+                income_amt: round_dec(e.income_amt),
+            })
+            .collect();
+        let splits = self.try_create_income_transfer(procs, &data)?;
+        if splits.is_empty() {
+            return Ok(None);
+        }
+        // The transfer payment.
+        let pat = self.db.select_one::<Patient>(pat_num)?.unwrap_or_default();
+        let clinics_on = self.db.pref("EasyNoClinics")?.as_deref() == Some("0");
+        let mut clinic = 0;
+        if clinics_on {
+            clinic = match self.db.pref("PaymentClinicSetting")?.and_then(|v| v.parse::<i64>().ok()).unwrap_or(0) {
+                1 => pat.clinic_num,
+                _ => 0,
+            };
+            if clinic == 0 && pat.clinic_num != 0 {
+                return Err(crate::Error("Receiving a claim with clinics on (the automatic income transfer) is not built yet in this program. Use the original program for this claim.".into()));
+            }
+        }
+        let today = self.today();
+        let mut payment = Payment {
+            pay_date: today,
+            pat_num,
+            clinic_num: clinic,
+            date_entry: today,
+            process_status: ProcessStat(0),
+            pay_amt: 0.0,
+            pay_type: 0,
+            sec_user_num_entry: self.user.user_num,
+            ..Default::default()
+        };
+        self.db.insert(&mut payment)?;
+        for mut sp in splits {
+            sp.pay_num = payment.pay_num;
+            sp.sec_user_num_entry = self.user.user_num;
+            self.db.insert(&mut sp)?;
+        }
+        let user = self.user.clone();
+        crate::security_log::write(&mut self.db, &user, EnumPermType::PaymentCreate, pat_num, "Income transfer automatically created upon claim received.", 0)?;
+        Ok(Some(payment.pay_num))
+    }
+
+    /// TryCreateIncomeTransfer for the procedure entries of a received claim (its splits, empty when 24.3 makes none).
+    fn try_create_income_transfer(&mut self, mut list: Vec<TxEntry>, data: &ChargesData) -> Result<Vec<PaySplit>> {
+        let mut out: Vec<PaySplit> = vec![];
+        if list.is_empty() {
+            return Ok(out);
+        }
+        // Patient payment plans must have matching totals; 24.3 makes no transfer otherwise.
+        let patient_plans: Vec<&PayPlan> = data.pay_plans.iter().filter(|p| !p.is_dynamic && p.plan_num == 0).collect();
+        if !patient_plans.is_empty() {
+            let version: i64 = self.db.pref("PayPlansVersion")?.and_then(|v| v.parse().ok()).unwrap_or(1);
+            if version == 4 {
+                return Ok(out);
+            }
+            for p in &patient_plans {
+                let charges = self.db.select::<PayPlanCharge>("WHERE PayPlanNum = ?", (p.pay_plan_num,))?;
+                if charges.is_empty() {
+                    continue;
+                }
+                let tx: f64 = charges.iter().filter(|c| c.charge_type == PayPlanChargeType::Credit).map(|c| c.principal).sum();
+                // PayPlans.GetTotalPrinc.
+                let princ: f64 = charges.iter().filter(|c| c.charge_type == PayPlanChargeType::Debit).map(|c| c.principal).sum();
+                if (tx - princ).abs() > 0.0000001 {
+                    return Ok(out);
+                }
+            }
+        }
+        if list.iter().any(|e| e.pay_plan_num > 0) {
+            return Err(crate::Error("Receiving a claim for procedures on a payment plan (the automatic income transfer) is not built yet in this program. Use the original program for this claim.".into()));
+        }
+        // AccountEntrySort on procedures alone: by date (List.Sort).
+        crate::dotnet_sort::sort_by(&mut list, |a, b| a.date.cmp(&b.date));
+        let neg_as_income = self.db.pref("IncomeTransfersTreatNegativeProductionAsIncome")?.as_deref() == Some("1");
+        let prepay_prov = self.db.pref("AllowPrepayProvider")?.as_deref() == Some("1");
+        let prepay_type: i64 = self.db.pref("PrepaymentUnearnedType")?.and_then(|v| v.parse().ok()).unwrap_or(0);
+        let today = self.today();
+        // Non-payment plan entries, layer by layer.
+        for layer in 0..8 {
+            let idx: Vec<usize> = (0..list.len()).filter(|&i| list[i].pay_plan_num == 0 || (!list[i].is_proc && list[i].amount_end < 0.0)).collect();
+            let buckets = tx_buckets(&list, &idx, layer);
+            if layer == 0 {
+                for b in &buckets {
+                    // PreprocessProvPatClinicBuckets: an over-allocated procedure's excess goes to unearned.
+                    let mut unearned_here: Vec<usize> = vec![];
+                    let procs: Vec<usize> = b.iter().copied().filter(|&i| list[i].is_proc).collect();
+                    for (_, group) in group_by(procs.iter().map(|&i| (i, list[i].proc_num))) {
+                        let total: f64 = group.iter().map(|&i| list[i].amount_end).sum();
+                        if total.abs() < 0.0000001 {
+                            group.iter().for_each(|&i| list[i].amount_end = 0.0);
+                            continue;
+                        }
+                        if total > 0.0 {
+                            continue;
+                        }
+                        let first = list[group[0]].clone();
+                        let mut offset = total;
+                        if !neg_as_income {
+                            // GetTransferableIncomeAmount.
+                            let mut found = 0.0;
+                            let cands: Vec<usize> = group.iter().copied().filter(|&i| list[i].amount_end < 0.0 && list[i].income_amt > 0.0).collect();
+                            for i in cands {
+                                if (offset - found).abs() < 0.0000001 {
+                                    break;
+                                }
+                                let t = list[i].amount_end.abs().min(list[i].income_amt.abs());
+                                list[i].income_amt -= t;
+                                found -= t;
+                                list[i].amount_end += t;
+                            }
+                            offset = found;
+                        }
+                        let (off, unearned) = unearned_pair(offset, first.pat_num, first.prov_num, first.clinic_num, first.proc_num, today, prepay_prov, prepay_type);
+                        out.push(off.clone());
+                        out.push(unearned.clone());
+                        group.iter().for_each(|&i| {
+                            if list[i].amount_end < 0.0 {
+                                list[i].amount_end = 0.0
+                            }
+                        });
+                        list.push(TxEntry::from_split(&off, 0.0));
+                        list.push(TxEntry::from_split(&unearned, -unearned.split_amt));
+                        unearned_here.push(list.len() - 1);
+                    }
+                    // Several unearned entries in one bucket balance each other (BalanceAccountEntries): all are credits here.
+                    let _ = unearned_here;
+                }
+            }
+            // The buckets again with what preprocessing added (24.3 keeps processing its own list, which now holds them).
+            let idx2: Vec<usize> = (0..list.len()).filter(|&i| list[i].pay_plan_num == 0 || (!list[i].is_proc && list[i].amount_end < 0.0)).collect();
+            let buckets = if layer == 0 { tx_buckets_keep(&list, &buckets, &idx2, &idx) } else { tx_buckets(&list, &idx2, layer) };
+            for b in &buckets {
+                // TransferLoopHelper.
+                let pos: Vec<usize> = b.iter().copied().filter(|&i| list[i].amount_end > 0.0).collect();
+                let neg: Vec<usize> = b.iter().copied().filter(|&i| list[i].amount_end < 0.0).collect();
+                for &p in &pos {
+                    if list[p].amount_end <= 0.0 {
+                        continue;
+                    }
+                    for &n in &neg {
+                        if list[p].amount_end <= 0.0 {
+                            break;
+                        }
+                        if list[n].amount_end >= 0.0 {
+                            continue;
+                        }
+                        // CreateTransferHelper.
+                        if list[n].is_proc && list[n].proc_fee < 0.0 {
+                            continue;
+                        }
+                        let amt = list[p].amount_end.abs().min(list[n].amount_end.abs());
+                        if amt.abs() < 0.0000001 {
+                            continue;
+                        }
+                        let ps = list[p].split(amt, today);
+                        let ns = list[n].split(-amt, today);
+                        if !prepay_prov && ps.unearned_type != 0 && ps.prov_num != 0 {
+                            continue;
+                        }
+                        out.push(ps);
+                        out.push(ns);
+                        list[p].amount_end = round_dec(list[p].amount_end - amt);
+                        list[n].amount_end = round_dec(list[n].amount_end + amt);
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// An account entry as the income transfer sees it: a procedure, or a split it made.
+#[derive(Clone, Debug)]
+struct TxEntry {
+    is_proc: bool,
+    proc_fee: f64,
+    date: NaiveDate,
+    pat_num: i64,
+    prov_num: i64,
+    clinic_num: i64,
+    proc_num: i64,
+    pay_plan_num: i64,
+    unearned_type: i64,
+    amount_end: f64,
+    income_amt: f64,
+}
+
+impl TxEntry {
+    /// AccountEntry(PaySplit).
+    fn from_split(s: &PaySplit, amount_end: f64) -> TxEntry {
+        TxEntry {
+            is_proc: false,
+            proc_fee: 0.0,
+            date: s.date_pay,
+            pat_num: s.pat_num,
+            prov_num: s.prov_num,
+            clinic_num: s.clinic_num,
+            proc_num: s.proc_num,
+            pay_plan_num: s.pay_plan_num,
+            unearned_type: s.unearned_type,
+            amount_end,
+            income_amt: 0.0,
+        }
+    }
+
+    /// CreatePaySplitHelper.
+    fn split(&self, amt: f64, date: NaiveDate) -> PaySplit {
+        PaySplit {
+            proc_num: self.proc_num,
+            clinic_num: self.clinic_num,
+            date_pay: date,
+            pat_num: self.pat_num,
+            pay_plan_num: self.pay_plan_num,
+            prov_num: self.prov_num,
+            split_amt: amt,
+            unearned_type: self.unearned_type,
+            ..Default::default()
+        }
+    }
+}
+
+/// CreateUnearnedTransfer(amount, ...): the offset on the procedure and the unearned split.
+#[allow(clippy::too_many_arguments)]
+fn unearned_pair(amount: f64, pat: i64, prov: i64, clinic: i64, proc_num: i64, date: NaiveDate, prepay_prov: bool, prepay_type: i64) -> (PaySplit, PaySplit) {
+    let off = PaySplit { clinic_num: clinic, date_pay: date, pat_num: pat, proc_num, prov_num: prov, split_amt: amount, ..Default::default() };
+    let un = PaySplit { clinic_num: clinic, date_pay: date, pat_num: pat, prov_num: if prepay_prov { prov } else { 0 }, split_amt: -amount, unearned_type: prepay_type, ..Default::default() };
+    (off, un)
+}
+
+/// C# decimal arithmetic on money: values kept to the cent.
+fn round_dec(x: f64) -> f64 {
+    (x * 100.0).round() / 100.0
+}
+
+/// CreateTransferBucketsForLayer: GroupBy keeps the order keys first appear in.
+fn tx_buckets(list: &[TxEntry], idx: &[usize], layer: usize) -> Vec<Vec<usize>> {
+    let key = |e: &TxEntry| -> (i64, i64, i64) {
+        match layer {
+            0 => (e.prov_num, e.pat_num, e.clinic_num),
+            1 => (e.prov_num, e.pat_num, 0),
+            2 => (e.prov_num, e.clinic_num, 0),
+            3 => (e.pat_num, e.clinic_num, 0),
+            4 => (e.prov_num, 0, 0),
+            5 => (e.pat_num, 0, 0),
+            6 => (e.clinic_num, 0, 0),
+            _ => (0, 0, 0),
+        }
+    };
+    group_by(idx.iter().map(|&i| (i, key(&list[i])))).into_iter().map(|(_, g)| g).collect()
+}
+
+/// After ProvPatClinic preprocessing 24.3 walks the buckets it made before (the new entries were added to the
+/// process list, not to a bucket), so the buckets stay as they were.
+fn tx_buckets_keep(_list: &[TxEntry], before: &[Vec<usize>], _now: &[usize], _old: &[usize]) -> Vec<Vec<usize>> {
+    before.to_vec()
 }
 
 /// ClaimProcs.GetInsPay and GetPatPortion for one procedure (its claimprocs passed in).

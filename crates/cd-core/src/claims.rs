@@ -1429,18 +1429,9 @@ impl Session {
         if plan.allowed_fee_sched != 0 && lines.iter().any(|l| l.cp.allowed_override != -1.0) {
             return not_built("Saving allowed amounts to the allowed fee schedule");
         }
-        // The automatic income transfer on receiving (IncomeTransfersMadeUponClaimReceived) is not ported; refuse
-        // only when it could move money: a family payment plan, or a procedure ending overpaid.
+        // The automatic income transfer on receiving runs after Save; what it can't do yet is refused before anything is saved.
         if self.income_transfer_on_receive()? {
-            let fam = self.db.select_one::<Patient>(v.claim.pat_num)?.map_or(0, |p| p.guarantor);
-            if !self.db.select::<PayPlan>("WHERE Guarantor = ? OR PatNum IN (SELECT PatNum FROM patient WHERE Guarantor = ?)", (fam, fam))?.is_empty() {
-                return not_built("Receiving a claim for a family with payment plans (the automatic income transfer)");
-            }
-            for l in lines.iter() {
-                if self.proc_overpaid_after(&l.cp)? {
-                    return not_built("Receiving a claim that overpays a procedure (the automatic income transfer)");
-                }
-            }
+            self.income_transfer_refusal(v.claim.pat_num)?;
         }
         // Snapshots on insurance payment.
         if self.db.pref("ClaimSnapshotEnabled")?.as_deref() == Some("1") && self.db.pref("ClaimSnapshotTriggerType")?.as_deref() == Some("InsPayment") {
@@ -1502,14 +1493,21 @@ impl Session {
         Ok(v == 1)
     }
 
-    /// Whether 24.3's automatic income transfer would find this procedure overpaid: its patient payments and
-    /// adjustments past its fee (insurance does not count there).
-    fn proc_overpaid_after(&mut self, line: &ClaimProc) -> Result<bool> {
-        let Some(p) = self.db.select_one::<Procedure>(line.proc_num)? else { return Ok(false) };
-        let fee = p.proc_fee * (p.base_units + p.unit_qty).max(1) as f64;
-        let adj: f64 = self.db.select::<Adjustment>("WHERE ProcNum = ?", (p.proc_num,))?.iter().map(|a| a.adj_amt).sum();
-        let pat: f64 = self.db.select::<PaySplit>("WHERE ProcNum = ?", (p.proc_num,))?.iter().map(|s| s.split_amt).sum();
-        Ok(fee + adj - pat < -0.005)
+    /// What the automatic income transfer on receiving can't do yet (checked before the payment is saved).
+    pub(crate) fn income_transfer_refusal(&mut self, pat_num: i64) -> Result<()> {
+        let fam = self.family_of(pat_num)?;
+        let list = fam.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(",");
+        let plans = self.db.query::<PayPlan>(&format!("SELECT * FROM payplan WHERE Guarantor={pat_num} OR PatNum IN({list})"), ())?;
+        if plans.iter().any(|p| p.is_dynamic) {
+            return not_built("Receiving a claim for a family with dynamic payment plans (the automatic income transfer)");
+        }
+        if plans.iter().any(|p| !fam.contains(&p.pat_num) || (p.plan_num == 0 && !fam.contains(&p.guarantor))) {
+            return not_built("Receiving a claim when a payment plan's patient or guarantor is outside the family (the automatic income transfer)");
+        }
+        if self.db.pref("EasyNoClinics")?.as_deref() == Some("0") {
+            return not_built("Receiving a claim with clinics on (the automatic income transfer)");
+        }
+        Ok(())
     }
 
     /// ClaimL.AreCreditsGreaterThanProcFee: Some(answer) when 24.3 stops or asks.
@@ -1635,6 +1633,11 @@ impl Session {
                     self.claim_calculate_and_update(c.claim_num, &data)?;
                 }
             }
+        }
+        // PaymentEdit.MakeIncomeTransferForClaimProcs, if the user may make payments today.
+        if self.income_transfer_on_receive()? && self.has_permission(EnumPermType::PaymentCreate)? && self.global_date_lock(EnumPermType::PaymentCreate, self.today()).is_ok() {
+            let procs: Vec<i64> = self.db.select::<ClaimProc>("WHERE ClaimNum = ?", (v.claim.claim_num,))?.iter().map(|c| c.proc_num).collect();
+            self.income_transfer_for_procs(v.claim.pat_num, &procs)?;
         }
         if recalc && v.claim.claim_type == "P" {
             self.recalc_secondaries_of(v.claim.claim_num)?;
