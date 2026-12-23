@@ -233,3 +233,68 @@ impl Main {
         self.book_break_now(apt, Some(code), to)
     }
 }
+
+/// A drag-and-drop move waiting on its questions (MoveAppointment's message boxes).
+pub(super) struct MoveFlow {
+    pub apt_num: i64,
+    pub op_num: i64,
+    pub at: chrono::NaiveDateTime,
+    pub answers: cd_core::appt_move::MoveAnswers,
+    pub asking: Option<cd_core::appt_move::MoveQuestion>,
+}
+
+impl Main {
+    /// Runs the move until it asks something or finishes.
+    pub(super) fn step_move(&mut self) -> Outcome<()> {
+        let Some(f) = &mut self.move_flow else { return Ok(()) };
+        self.session.db.ensure_connected().map_err(|e| e.to_string())?;
+        match self.session.appt_move(f.apt_num, f.op_num, f.at, &f.answers) {
+            Ok(cd_core::appt_move::MoveStep::Ask(q)) => {
+                f.asking = Some(q);
+                Ok(())
+            }
+            Ok(cd_core::appt_move::MoveStep::Done) => {
+                self.move_flow = None;
+                self.after_change()
+            }
+            Ok(cd_core::appt_move::MoveStep::Stopped) => {
+                self.move_flow = None;
+                Ok(())
+            }
+            Err(e) => {
+                self.move_flow = None;
+                self.schedule.day = None;
+                Err(e.0)
+            }
+        }
+    }
+
+    pub(super) fn show_move_flow(&mut self, ctx: &egui::Context) -> Outcome<()> {
+        let Some(f) = &mut self.move_flow else { return Ok(()) };
+        let Some(q) = f.asking.clone() else { return Ok(()) };
+        let mut answer = None;
+        egui::Modal::new(Id::unique("move_question")).show(ctx, |ui| {
+            ui.set_width(400.0);
+            ui.label(q.text().replace("\r\n", "\n"));
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if q.is_info() {
+                    if ui.add(Button::new("OK").min_size(vec2(75.0, 24.0))).clicked() {
+                        answer = Some(true);
+                    }
+                } else {
+                    if ui.add(Button::new("Yes").min_size(vec2(75.0, 24.0))).clicked() {
+                        answer = Some(true);
+                    }
+                    if ui.add(Button::new("No").min_size(vec2(75.0, 24.0))).clicked() {
+                        answer = Some(false);
+                    }
+                }
+            });
+        });
+        let Some(yes) = answer else { return Ok(()) };
+        f.answers.answer(&q, yes);
+        f.asking = None;
+        self.step_move()
+    }
+}

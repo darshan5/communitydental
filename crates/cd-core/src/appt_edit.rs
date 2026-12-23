@@ -241,7 +241,7 @@ impl Session {
     }
 
     /// Schedules.GetAssignedProvNumForSpot: a provider scheduled in this operatory at that time, else the operatory's own.
-    fn assigned_prov_for_spot(&mut self, op: &Operatory, secondary: bool, at: NaiveDateTime) -> Result<i64> {
+    pub(crate) fn assigned_prov_for_spot(&mut self, op: &Operatory, secondary: bool, at: NaiveDateTime) -> Result<i64> {
         let date = at.date().format("%Y-%m-%d").to_string();
         let scheds = self.db.query::<Schedule>(
             "SELECT schedule.* FROM schedule INNER JOIN scheduleop ON scheduleop.ScheduleNum = schedule.ScheduleNum \
@@ -286,7 +286,7 @@ impl Session {
     }
 
     /// Appointments.TryAdjustAppointment_HasOverlap.
-    fn appt_overlaps(&mut self, a: &Appointment, end_check: bool, blockout_check: bool) -> Result<bool> {
+    pub(crate) fn appt_overlaps(&mut self, a: &Appointment, end_check: bool, blockout_check: bool) -> Result<bool> {
         let minutes = a.pattern.chars().count() as i64 * 5;
         if blockout_check && self.no_schedule_blockout(a.apt_date_time, a.op, minutes, a.appointment_type_num)? {
             return Ok(true);

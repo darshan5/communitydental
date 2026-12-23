@@ -620,6 +620,7 @@ fn appointment_toolbar_break_and_unsched() {
     // An appointment of the test's own on the demo day (a copy of 39 without procedures), so the demo's stay as they are.
     let apt = {
         let s = &mut main(&mut h).session;
+        s.db.execute("DELETE FROM appointment WHERE ProcDescript = 'Toolbar test'", ()).unwrap();
         let mut a = s.db.select_one::<cd_model::Appointment>(39).unwrap().unwrap();
         a.apt_date_time = a.apt_date_time.date().and_hms_opt(16, 0, 0).unwrap();
         a.proc_descript = "Toolbar test".into();
@@ -768,4 +769,55 @@ fn account_payment_window() {
     assert!(main(&mut h).payment.is_none());
     assert!(main(&mut h).session.db.select_one::<cd_model::Payment>(pay_num).unwrap().is_none(), "deleted");
     assert!(main(&mut h).session.db.select::<cd_model::PaySplit>("WHERE PayNum = ?", (pay_num,)).unwrap().is_empty());
+}
+
+#[test]
+fn drag_an_appointment_an_hour_later() {
+    let mut h = started("cd-test-drag");
+    show_demo_day(&mut h);
+    let apt = {
+        let s = &mut main(&mut h).session;
+        s.db.execute("DELETE FROM appointment WHERE ProcDescript = 'Drag test'", ()).unwrap();
+        let mut a = s.db.select_one::<cd_model::Appointment>(39).unwrap().unwrap();
+        a.apt_date_time = a.apt_date_time.date().and_hms_opt(14, 0, 0).unwrap();
+        a.op = 3;
+        a.proc_descript = "Drag test".into();
+        s.db.insert(&mut a).unwrap();
+        a
+    };
+    main(&mut h).after_change().unwrap();
+    h.run_steps(4);
+    let (rect, step) = {
+        let m = main(&mut h);
+        let day = m.schedule.day.as_ref().unwrap();
+        let i = day.blocks.iter().position(|b| b.apt_num == apt.apt_num).expect("on the book");
+        let r = m.schedule.drawn.iter().filter(|d| d.1 == apt.pat_num).map(|d| d.0).nth(0).unwrap();
+        let _ = i;
+        (r, 16.0 * (60 / day.increment) as f32 * day.rows_per_incr as f32)
+    };
+    // The drawn list holds every block of the patient; take the one at 11 am in the third column (the rightmost).
+    let rect = main(&mut h).schedule.drawn.iter().filter(|d| d.1 == apt.pat_num).map(|d| d.0).fold(rect, |a, b| if b.left() > a.left() { b } else { a });
+    let from = rect.center();
+    let to = from + egui::vec2(0.0, step);
+    h.hover_at(from);
+    h.run_steps(2);
+    h.event(egui::Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() });
+    h.run_steps(2);
+    for k in 1..=6 {
+        h.event(egui::Event::PointerMoved(from + (to - from) * (k as f32 / 6.0)));
+        h.run_steps(1);
+    }
+    h.event(egui::Event::PointerButton { pos: to, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() });
+    h.run_steps(4);
+    assert!(h.query_by_label("Move Appointment?").is_some(), "24.3 asks first");
+    click(&mut h, "Yes");
+    while h.query_by_label("Change provider?").is_some() || h.query_by_label("Reset Confirmation Status?").is_some() {
+        click(&mut h, "Yes");
+    }
+    let s = &mut main(&mut h).session;
+    let after = s.db.select_one::<cd_model::Appointment>(apt.apt_num).unwrap().unwrap();
+    assert_eq!(after.apt_date_time, apt.apt_date_time + chrono::TimeDelta::hours(1), "an hour later");
+    let log = s.db.select::<cd_model::SecurityLog>("WHERE FKey = ? AND PermType = ? ORDER BY SecurityLogNum DESC LIMIT 1", (apt.apt_num, cd_model::EnumPermType::AppointmentMove.0)).unwrap();
+    assert_eq!(log[0].log_text, "Drag test from 1/13/2026 2:00:00 PM, to 1/13/2026 3:00:00 PM");
+    s.db.execute("DELETE FROM appointment WHERE AptNum = ?", (apt.apt_num,)).unwrap();
 }

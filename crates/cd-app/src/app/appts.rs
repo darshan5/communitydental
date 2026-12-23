@@ -32,6 +32,20 @@ pub(super) enum Picked {
     Open(i64, i64),
     /// A double click on an empty slot makes an appointment there: the operatory and the time, rounded down to the increment.
     Empty(i64, chrono::NaiveDateTime),
+    /// An appointment dragged to an operatory and time (rounded to the nearest increment).
+    Move(i64, i64, chrono::NaiveDateTime),
+    /// An appointment's bottom edge dragged: its new length in minutes.
+    Resize(i64, i64),
+}
+
+/// An appointment being dragged: which, where the pointer grabbed it, and whether by its bottom edge.
+#[derive(Clone, Copy)]
+struct Drag {
+    apt_num: i64,
+    grab: egui::Vec2,
+    rect: Rect,
+    origin: Pos2,
+    resize: bool,
 }
 
 /// Height of one row, which is one increment (or part of one, with several rows per increment).
@@ -124,6 +138,16 @@ impl Main {
                 Ok(())
             }
             Some(Picked::Empty(op_num, at)) => self.start_appointment_at(op_num, at),
+            Some(Picked::Move(apt_num, op_num, at)) => {
+                self.schedule.selected_apt = apt_num;
+                self.move_flow = Some(super::appt_toolbar::MoveFlow { apt_num, op_num, at, answers: Default::default(), asking: None });
+                self.step_move()
+            }
+            Some(Picked::Resize(apt_num, minutes)) => {
+                self.session.db.ensure_connected().map_err(|e| e.to_string())?;
+                self.session.appt_resize(apt_num, minutes).map_err(|e| e.to_string())?;
+                self.after_change()
+            }
         }
     }
 }
@@ -175,7 +199,8 @@ fn draw_day(ui: &mut egui::Ui, day: &Day, selected: i64, scroll_to: Option<f32>)
             area = area.vertical_scroll_offset(y);
         }
         area.show(ui, |ui| {
-            let (rect, response) = ui.allocate_exact_size(vec2(width, height), Sense::click());
+            let (rect, response) = ui.allocate_exact_size(vec2(width, height), Sense::click_and_drag());
+            let drag_id = egui::Id::unique("book_drag");
             let p = ui.painter_at(rect);
             let top = rect.top();
             let y = |minute: i64| top + y_of(day, minute);
@@ -264,6 +289,7 @@ fn draw_day(ui: &mut egui::Ui, day: &Day, selected: i64, scroll_to: Option<f32>)
             }
             // Appointments.
             let mut hovered: Option<(&Block, Rect)> = None;
+            let mut blocks_drawn: Vec<(i64, Rect)> = vec![];
             for b in &day.blocks {
                 let start = b.start.hour() as i64 * 60 + b.start.minute() as i64;
                 let lane = (column - 1.0) / b.lanes as f32;
@@ -277,6 +303,7 @@ fn draw_day(ui: &mut egui::Ui, day: &Day, selected: i64, scroll_to: Option<f32>)
                     hovered = Some((b, r));
                 }
                 drawn.push((r, b.pat_num));
+                blocks_drawn.push((b.apt_num, r));
             }
             // The time now, on today's book.
             let now = Local::now();
@@ -284,7 +311,46 @@ fn draw_day(ui: &mut egui::Ui, day: &Day, selected: i64, scroll_to: Option<f32>)
                 let ny = y(now.hour() as i64 * 60 + now.minute() as i64);
                 p.hline(rect.x_range(), ny, Stroke::new(1.6, Color32::RED));
             }
-            if let Some((b, _)) = hovered {
+            // Dragging: grab an appointment (by its bottom edge to resize), let go to move it.
+            let to_minute = |py: f32| -> i64 { (((py - top) / ROW) * day.increment as f32 / day.rows_per_incr.max(1) as f32) as i64 };
+            let round = |m: i64| -> i64 {
+                let inc = day.increment.max(1);
+                ((m as f64 / inc as f64).round() as i64) * inc
+            };
+            if response.drag_started() {
+                // Where the button went down, not where the drag was noticed a few pixels later.
+                let origin = ui.input(|i| i.pointer.press_origin());
+                if let Some((apt_num, r)) = origin.and_then(|o| blocks_drawn.iter().rev().find(|(_, r)| r.contains(o)).copied()) {
+                    let origin = origin.unwrap_or_default();
+                    let resize = origin.y > r.bottom() - 6.0;
+                    ui.data_mut(|d| d.insert_temp(drag_id, Drag { apt_num, grab: origin - r.min, rect: r, origin, resize }));
+                }
+            }
+            let drag: Option<Drag> = ui.data(|d| d.get_temp(drag_id));
+            if let (Some(g), Some(pos)) = (drag, response.interact_pointer_pos().or(ui.input(|i| i.pointer.latest_pos()))) {
+                let ghost = if g.resize { Rect::from_min_max(g.rect.min, pos2(g.rect.right(), pos.y.max(g.rect.top() + 4.0))) } else { Rect::from_min_size(pos - g.grab, g.rect.size()) };
+                if response.dragged() {
+                    p.rect_stroke(ghost, 2.0, Stroke::new(2.0, Color32::from_rgb(37, 99, 235)), StrokeKind::Outside);
+                }
+                if response.drag_stopped() {
+                    ui.data_mut(|d| d.remove::<Drag>(drag_id));
+                    let moved = (pos.x - g.origin.x).abs() >= 7.0 || (pos.y - g.origin.y).abs() >= 7.0;
+                    if moved && g.resize {
+                        let start = to_minute(g.rect.top() + 0.5);
+                        let bottom = round(to_minute(ghost.bottom()));
+                        picked = Some(Picked::Resize(g.apt_num, bottom - round(start)));
+                    } else if moved {
+                        let cx = ghost.center().x;
+                        let index = if cx < x_ops { 0 } else { (((cx - x_ops) / column) as usize).min(day.columns.len().saturating_sub(1)) };
+                        let minute = round(to_minute(ghost.top().max(top))).clamp(0, 24 * 60 - day.increment);
+                        if let Some(c) = day.columns.get(index) {
+                            picked = Some(Picked::Move(g.apt_num, c.op_num, day.date.and_time(chrono::NaiveTime::MIN) + chrono::TimeDelta::minutes(minute)));
+                        }
+                    }
+                }
+            }
+            if picked.is_some() {
+            } else if let Some((b, _)) = hovered {
                 if response.double_clicked() {
                     picked = Some(Picked::Open(b.pat_num, b.apt_num));
                 } else if response.clicked() {

@@ -16,6 +16,7 @@ pub mod recall;
 pub mod appt_complete;
 pub mod appt_break;
 pub mod appt_toolbar;
+pub mod appt_move;
 pub mod aging;
 pub mod account;
 pub mod account_entries;

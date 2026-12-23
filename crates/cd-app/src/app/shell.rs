@@ -73,6 +73,8 @@ pub(super) struct Main {
     /// The Payment button's amount box, and the Payment window.
     pub pay_amount: Option<super::payment::PayAmountBox>,
     pub payment: Option<Box<super::payment::PaymentWindow>>,
+    /// An appointment dropped in the book, waiting on its questions.
+    pub move_flow: Option<super::appt_toolbar::MoveFlow>,
     /// The Edit Adjustment window.
     pub adjust: Option<Box<super::adjust::AdjustForm>>,
     /// A message box from the Appointments toolbar.
@@ -145,6 +147,7 @@ impl Main {
             others: None,
             break_flow: None,
             adjust: None,
+            move_flow: None,
             pay_amount: None,
             payment: None,
             book_question: None,
@@ -217,6 +220,7 @@ impl Main {
         result = result.and(self.show_others(ui.ctx()));
         result = result.and(self.show_appt_edit(ui.ctx()));
         result = result.and(self.show_book_dialogs(ui.ctx()));
+        result = result.and(self.show_move_flow(ui.ctx()));
         result = result.and(self.show_break_flow(ui.ctx()));
         result = result.and(self.show_adjust(ui.ctx()));
         result = result.and(self.show_payment(ui.ctx()));
