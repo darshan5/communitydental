@@ -1621,3 +1621,87 @@ fn tooth_chart_picture() {
     let drawn = img.pixels().filter(|p| *p != bg).count();
     assert!(drawn > 50_000, "teeth drawn: {drawn} pixels differ from the background");
 }
+
+#[test]
+fn batch_insurance() {
+    // Manage > Batch Ins > Add: a new check, a sent claim tried (nothing received to attach), closed, then reopened
+    // from the list and deleted. Touches no claim lines, so the claim tests running alongside are unaffected.
+    let mut h = started("cd-test-batchins");
+    main(&mut h).module = super::shell::Module::Manage;
+    h.run_steps(4);
+    h.get_by_label("Batch Ins").click();
+    h.run_steps(4);
+    assert!(main(&mut h).batch_ins.is_some());
+    h.get_by_label("Add").click();
+    h.run_steps(4);
+    {
+        let b = main(&mut h).batch_ins.as_mut().unwrap();
+        let (_, f) = b.check.as_mut().expect("the check window");
+        f.amount = "12.34".into();
+        f.carrier = "Batch test carrier".into();
+        f.check_num = "BT1".into();
+    }
+    h.run_steps(2);
+    h.get_by_label("Save").click();
+    h.run_steps(6);
+    let num = {
+        let b = main(&mut h).batch_ins.as_ref().unwrap();
+        assert!(b.check.is_none(), "saved: {:?}", b.error);
+        let w = b.batch.as_ref().expect("the batch window");
+        assert!(w.attached.is_empty());
+        assert!(w.check.is_partial);
+        w.check.claim_payment_num
+    };
+    // Every claim in the outstanding grid is sent or received; pick a sent one, which has nothing to attach.
+    {
+        let b = main(&mut h).batch_ins.as_mut().unwrap();
+        let w = b.batch.as_mut().unwrap();
+        w.carrier.clear();
+        let s = &mut main(&mut h).session;
+        let out = s.batch_outstanding("").unwrap();
+        assert!(out.iter().all(|c| c.status == "S" || c.status == "R"));
+        let b = main(&mut h).batch_ins.as_mut().unwrap();
+        let w = b.batch.as_mut().unwrap();
+        w.outstanding = out;
+        w.sel_out = w.outstanding.iter().position(|c| c.status == "S" && c.ins_pay_amt == 0.0).into_iter().collect();
+    }
+    if !main(&mut h).batch_ins.as_ref().unwrap().batch.as_ref().unwrap().sel_out.is_empty() {
+        h.get_by_label("Attach").click();
+        h.run_steps(4);
+        let b = main(&mut h).batch_ins.as_ref().unwrap();
+        assert!(b.batch.as_ref().unwrap().attached.is_empty());
+        assert!(b.error.as_deref().is_some_and(|e| e.contains("no valid received payments")), "{:?}", b.error);
+    }
+    // Save refuses (amounts differ); Close keeps it partial and returns to the list, which shows it.
+    h.query_all_by_label("Save").last().unwrap().click();
+    h.run_steps(4);
+    assert_eq!(main(&mut h).batch_ins.as_ref().unwrap().error.as_deref(), Some("Amounts do not match."));
+    h.get_by_label("Close").click();
+    h.run_steps(6);
+    {
+        let b = main(&mut h).batch_ins.as_mut().unwrap();
+        assert!(b.batch.is_none(), "{:?}", b.error);
+        let i = b.rows.iter().position(|r| r.payment.claim_payment_num == num).expect("the check is listed");
+        assert_eq!(b.rows[i].cells[3], "X", "still partial");
+        let s = &mut main(&mut h).session;
+        let log = s.db.select::<cd_model::SecurityLog>("WHERE LogText = ?", (format!("Claim Payment: {num}"),)).unwrap();
+        assert_eq!(log.len(), 1);
+    }
+    // Reopened (double-click in 24.3) and deleted.
+    {
+        let b = main(&mut h).batch_ins.as_mut().unwrap();
+        let cp = b.rows.iter().find(|r| r.payment.claim_payment_num == num).unwrap().payment.clone();
+        let w = super::manage::BatchWin::for_test(cp);
+        b.batch = Some(w);
+    }
+    h.run_steps(4);
+    h.get_by_label("Delete").click();
+    h.run_steps(4);
+    click(&mut h, "OK");
+    h.run_steps(6);
+    assert!(main(&mut h).batch_ins.as_ref().unwrap().batch.is_none());
+    assert!(main(&mut h).session.db.select_one::<cd_model::ClaimPayment>(num).unwrap().is_none());
+    h.get_by_label("Close").click();
+    h.run_steps(4);
+    assert!(main(&mut h).batch_ins.is_none());
+}

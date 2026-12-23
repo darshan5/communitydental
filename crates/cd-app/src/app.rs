@@ -14,6 +14,7 @@ mod group_note;
 mod claim;
 mod pay_plan;
 mod dyn_plan;
+mod manage;
 mod tooth_draw;
 mod tooth_lines;
 mod treat_plan;

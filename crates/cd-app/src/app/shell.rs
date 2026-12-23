@@ -77,6 +77,7 @@ pub(super) struct Main {
     pub group_note: Option<Box<super::group_note::GroupNoteWindow>>,
     pub pay_plan: Option<Box<super::pay_plan::PayPlanWindow>>,
     pub dyn_plan: Option<Box<super::dyn_plan::DynPlanWindow>>,
+    pub batch_ins: Option<Box<super::manage::BatchState>>,
     pub claim: Option<Box<super::claim::ClaimWindow>>,
     /// The next appointment saved in Edit Appointment goes to the pinboard (Make Appt, Create New Appt without a slot).
     pub pin_next_saved: bool,
@@ -162,6 +163,7 @@ impl Main {
             group_note: None,
             pay_plan: None,
             dyn_plan: None,
+            batch_ins: None,
             claim: None,
             book_question: None,
             book_break: None,
@@ -242,6 +244,7 @@ impl Main {
         result = result.and(self.show_claim(ui.ctx()));
         result = result.and(self.show_pay_plan(ui.ctx()));
         result = result.and(self.show_dyn_plan(ui.ctx()));
+        result = result.and(self.show_batch_ins(ui.ctx()));
         result = result.and(self.show_commlog(ui.ctx()));
         result = result.and(self.show_ask(ui.ctx()));
         self.show_info(ui.ctx());
@@ -425,11 +428,9 @@ impl Main {
                 }
                 r
             }
-            m => {
-                widgets::not_built(ui, match m {
-                    Module::Images => "Images",
-                    _ => "Manage",
-                });
+            Module::Manage => self.show_manage(ui),
+            _ => {
+                widgets::not_built(ui, "Images");
                 Ok(())
             }
         }

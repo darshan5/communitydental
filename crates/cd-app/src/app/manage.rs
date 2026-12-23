@@ -1,0 +1,504 @@
+//! The Manage module (ControlManage): its buttons, with Batch Ins built — the list of insurance checks
+//! (FormClaimPayList), the check window (FormClaimPayEdit) and the batch window (FormClaimPayBatch).
+use super::shell::Main;
+use super::widgets;
+use super::Outcome;
+use cd_core::claims::{BatchClaim, CheckFields, CheckMode, CheckRow, CheckView};
+use eframe::egui::{self, vec2, Button, Color32, ComboBox, RichText, TextEdit};
+
+/// Batch Insurance's windows, as they stack.
+#[derive(Default)]
+pub(super) struct BatchState {
+    pub from: String,
+    pub to: String,
+    pub pay_group: i64,
+    pub rows: Vec<CheckRow>,
+    pub selected: Option<usize>,
+    /// The check window open over the list or the batch window.
+    pub check: Option<(CheckView, CheckFields)>,
+    pub check_question: Option<String>,
+    /// The batch window: its check, the attached and outstanding claims, the filters and selections.
+    pub batch: Option<BatchWin>,
+    pub error: Option<String>,
+}
+
+pub(super) struct BatchWin {
+    pub check: cd_model::ClaimPayment,
+    pub attached: Vec<BatchClaim>,
+    pub outstanding: Vec<BatchClaim>,
+    pub carrier: String,
+    pub name: String,
+    pub claim_id: String,
+    pub sel_attached: Vec<usize>,
+    pub sel_out: Vec<usize>,
+    pub confirm: Option<&'static str>,
+    pub secondary: Option<String>,
+}
+
+const BUTTONS: [&str; 12] = ["Daily", "Daily Graph", "Deposits", "Billing", "Accounting", "Backup", "Supply Inventory", "Send Claims", "ERAs", "Import Ins Plans", "Emails", "Tasks"];
+
+impl Main {
+    pub(super) fn show_manage(&mut self, ui: &mut egui::Ui) -> Outcome<()> {
+        let mut open_batch = false;
+        ui.add_space(6.0);
+        ui.label(RichText::new("Manage").strong().size(16.0));
+        ui.add_space(4.0);
+        egui::Grid::new("manage_buttons").num_columns(4).spacing([8.0, 8.0]).show(ui, |ui| {
+            open_batch = ui.add(Button::new("Batch Ins").min_size(vec2(130.0, 28.0))).on_hover_text("Insurance checks: attach received claims to them").clicked();
+            for (i, b) in BUTTONS.iter().enumerate() {
+                ui.add_enabled(false, Button::new(*b).min_size(vec2(130.0, 28.0))).on_disabled_hover_text("Not built yet.");
+                if (i + 2) % 4 == 0 {
+                    ui.end_row();
+                }
+            }
+        });
+        ui.add_space(8.0);
+        ui.weak("Time clock, messaging and the other parts of this module are not built yet.");
+        if open_batch {
+            self.session.db.ensure_connected().map_err(|e| e.to_string())?;
+            let today = self.session.today();
+            let mut b = BatchState { from: cd_core::format::short_date(today - chrono::Duration::days(10)), to: cd_core::format::short_date(today), ..Default::default() };
+            b.rows = self.session.check_list(&b.from, &b.to, 0).map_err(|e| e.0)?;
+            self.batch_ins = Some(Box::new(b));
+        }
+        Ok(())
+    }
+
+    pub(super) fn show_batch_ins(&mut self, ctx: &egui::Context) -> Outcome<()> {
+        let Some(b) = &mut self.batch_ins else { return Ok(()) };
+        let s = &mut self.session;
+        // The check window first, over everything.
+        if let Some(q) = b.check_question.clone() {
+            let mut answer = None;
+            egui::Modal::new(egui::Id::unique("bi_check_q")).show(ctx, |ui| {
+                ui.set_max_width(460.0);
+                ui.label(&q);
+                ui.horizontal(|ui| {
+                    if ui.button("OK").clicked() {
+                        answer = Some(true);
+                    }
+                    if ui.button("Cancel").clicked() {
+                        answer = Some(false);
+                    }
+                });
+            });
+            match answer {
+                None => return Ok(()),
+                Some(false) => b.check_question = None,
+                Some(true) => {
+                    b.check_question = None;
+                    if let Some((c, f)) = &mut b.check {
+                        match s.check_save(c, f, true) {
+                            Ok(_) => b.check_saved(s),
+                            Err(e) => b.error = Some(e.0),
+                        }
+                    }
+                }
+            }
+            return Ok(());
+        }
+        if let Some((c, f)) = &mut b.check {
+            let (mut save, mut cancel) = (false, false);
+            egui::Modal::new(egui::Id::unique("bi_check")).show(ctx, |ui| {
+                ui.set_min_width(460.0);
+                ui.label(RichText::new("Edit Insurance Payment").strong().size(15.0));
+                egui::Grid::new("bi_check_grid").num_columns(2).spacing([8.0, 5.0]).show(ui, |ui| {
+                    for (l, v) in [("Payment Date", &mut f.date), ("Date Issued", &mut f.date_issued), ("Amount", &mut f.amount), ("Check #", &mut f.check_num), ("Bank-Branch", &mut f.bank_branch), ("Carrier Name", &mut f.carrier)] {
+                        ui.label(l);
+                        ui.add(TextEdit::singleline(v).desired_width(220.0));
+                        ui.end_row();
+                    }
+                    ui.label("Payment Type");
+                    let name = c.pay_types.iter().find(|d| d.def_num == f.pay_type).map_or(String::new(), |d| d.item_name.clone());
+                    ComboBox::from_id_salt("bi_check_type").width(220.0).selected_text(name).show_ui(ui, |ui| {
+                        for d in &c.pay_types {
+                            ui.selectable_value(&mut f.pay_type, d.def_num, &d.item_name);
+                        }
+                    });
+                    ui.end_row();
+                    ui.label("Payment Group");
+                    let name = c.pay_groups.iter().find(|d| d.def_num == f.pay_group).map_or(String::new(), |d| d.item_name.clone());
+                    ComboBox::from_id_salt("bi_check_group").width(220.0).selected_text(name).show_ui(ui, |ui| {
+                        for d in &c.pay_groups {
+                            ui.selectable_value(&mut f.pay_group, d.def_num, &d.item_name);
+                        }
+                    });
+                    ui.end_row();
+                    ui.label("Note");
+                    ui.add(TextEdit::multiline(&mut f.note).desired_width(220.0).desired_rows(3));
+                    ui.end_row();
+                });
+                if let Some(e) = &b.error {
+                    ui.colored_label(Color32::DARK_RED, e);
+                }
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        cancel = ui.add(Button::new("Cancel").min_size(vec2(75.0, 24.0))).clicked();
+                        save = ui.add(Button::new(RichText::new("Save").strong()).min_size(vec2(75.0, 24.0))).clicked();
+                    });
+                });
+            });
+            if cancel {
+                b.check = None;
+                b.error = None;
+            } else if save {
+                b.error = None;
+                match s.check_save(c, f, false) {
+                    Ok(Some(q)) => b.check_question = Some(q),
+                    Ok(None) => b.check_saved(s),
+                    Err(e) => b.error = Some(e.0),
+                }
+            }
+            return Ok(());
+        }
+        if b.batch.is_some() {
+            return self.show_batch_window(ctx);
+        }
+        // FormClaimPayList.
+        let (mut close, mut refresh, mut add) = (false, false, false);
+        let mut open: Option<usize> = None;
+        let groups = s.db.select::<cd_model::Def>("WHERE Category = ? AND IsHidden = 0 ORDER BY ItemOrder", (cd_model::DefCat::ClaimPaymentGroups.0,)).map_err(|e| e.to_string())?;
+        egui::Modal::new(egui::Id::unique("bi_list")).show(ctx, |ui| {
+            ui.set_min_width(900.0);
+            ui.label(RichText::new("Insurance Payments").strong().size(15.0));
+            ui.horizontal(|ui| {
+                ui.label("From");
+                ui.add(TextEdit::singleline(&mut b.from).desired_width(90.0));
+                ui.label("To");
+                ui.add(TextEdit::singleline(&mut b.to).desired_width(90.0));
+                ui.label("Payment Group");
+                let name = groups.iter().find(|d| d.def_num == b.pay_group).map_or("All".to_string(), |d| d.item_name.clone());
+                ComboBox::from_id_salt("bi_group").width(140.0).selected_text(name).show_ui(ui, |ui| {
+                    ui.selectable_value(&mut b.pay_group, 0, "All");
+                    for d in &groups {
+                        ui.selectable_value(&mut b.pay_group, d.def_num, &d.item_name);
+                    }
+                });
+                refresh = ui.button("Refresh").clicked();
+            });
+            let mut g = cd_core::grid::Grid::new("Insurance Payments", &[("Date", 75.0), ("Type", 90.0), ("Amount", 85.0), ("Partial", 50.0), ("Carrier", 220.0), ("PayGroup", 90.0), ("Note", 200.0), ("Scanned", 55.0)]);
+            for r in &b.rows {
+                g.add(cd_core::grid::cells(r.cells.clone()));
+            }
+            let (rect, _) = ui.allocate_exact_size(vec2(880.0, 360.0), egui::Sense::hover());
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::top_down(egui::Align::Min)));
+            let r = widgets::grid(&mut child, "bi_rows", &g, b.selected);
+            if let Some(i) = r.clicked {
+                b.selected = Some(i);
+            }
+            if let Some(i) = r.double_clicked {
+                open = Some(i);
+            }
+            if let Some(e) = &b.error {
+                ui.colored_label(Color32::DARK_RED, e);
+            }
+            ui.horizontal(|ui| {
+                add = ui.button("Add").clicked();
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    close = ui.add(Button::new("Close").min_size(vec2(75.0, 24.0))).clicked();
+                });
+            });
+        });
+        if refresh {
+            b.error = None;
+            match s.check_list(&b.from, &b.to, b.pay_group) {
+                Ok(r) => b.rows = r,
+                Err(e) => b.error = Some(e.0),
+            }
+        }
+        if add {
+            b.error = None;
+            match s.check_new() {
+                Ok(c) => {
+                    let f = s.check_fields(&c);
+                    b.check = Some((c, f));
+                }
+                Err(e) => b.error = Some(e.0),
+            }
+        }
+        if let Some(i) = open {
+            if let Err(e) = s.require(cd_model::EnumPermType::InsPayCreate) {
+                b.error = Some(e.0);
+            } else if let Some(r) = b.rows.get(i) {
+                let cp = r.payment.clone();
+                b.open_batch(s, cp);
+            }
+        }
+        if close {
+            self.batch_ins = None;
+        }
+        Ok(())
+    }
+
+    /// FormClaimPayBatch from Batch Insurance.
+    fn show_batch_window(&mut self, ctx: &egui::Context) -> Outcome<()> {
+        let Some(b) = &mut self.batch_ins else { return Ok(()) };
+        let s = &mut self.session;
+        let Some(w) = &mut b.batch else { return Ok(()) };
+        if let Some(m) = w.secondary.clone() {
+            let mut ok = false;
+            egui::Modal::new(egui::Id::unique("bi_secondary")).show(ctx, |ui| {
+                ui.set_max_width(520.0);
+                ui.label(&m);
+                ok = ui.button("OK").clicked();
+            });
+            if ok {
+                w.secondary = None;
+                b.batch = None;
+                b.refresh_list(s);
+            }
+            return Ok(());
+        }
+        if let Some(text) = w.confirm {
+            let mut answer = None;
+            egui::Modal::new(egui::Id::unique("bi_confirm")).show(ctx, |ui| {
+                ui.set_max_width(440.0);
+                ui.label(text);
+                ui.horizontal(|ui| {
+                    if ui.button("OK").clicked() {
+                        answer = Some(true);
+                    }
+                    if ui.button("Cancel").clicked() {
+                        answer = Some(false);
+                    }
+                });
+            });
+            match answer {
+                None => return Ok(()),
+                Some(false) => w.confirm = None,
+                Some(true) => {
+                    w.confirm = None;
+                    b.error = None;
+                    match text {
+                        "Remove selected claims from this check?" => {
+                            let claims: Vec<i64> = w.sel_attached.iter().filter_map(|i| w.attached.get(*i)).map(|c| c.claim_num).collect();
+                            if let Err(e) = s.batch_detach(&w.check, &claims) {
+                                b.error = Some(e.0);
+                            }
+                            w.sel_attached.clear();
+                            w.reload(s, false);
+                        }
+                        "Delete this insurance check?" => match s.batch_delete(&w.check) {
+                            Ok(()) => {
+                                b.batch = None;
+                                b.refresh_list(s);
+                            }
+                            Err(e) => b.error = Some(e.0),
+                        },
+                        _ => {
+                            // "Amounts do not match.  Continue anyway?"
+                            match s.batch_close(w.check.claim_payment_num, false, true) {
+                                Ok(_) => {
+                                    b.batch = None;
+                                    b.refresh_list(s);
+                                }
+                                Err(e) => b.error = Some(e.0),
+                            }
+                        }
+                    }
+                }
+            }
+            return Ok(());
+        }
+        let (mut save, mut close, mut delete, mut attach, mut detach, mut up, mut down, mut edit, mut refresh) = (false, false, false, false, false, false, false, false, false);
+        let mut open_claim: Option<i64> = None;
+        let partial = w.check.is_partial;
+        egui::Modal::new(egui::Id::unique("bi_batch")).show(ctx, |ui| {
+            ui.set_min_width(900.0);
+            ui.label(RichText::new("Insurance Payment (EOB)").strong().size(15.0));
+            let c = &w.check;
+            ui.horizontal(|ui| {
+                ui.label(format!("{}   Check # {}   Date {}   Amount {:.2}", c.carrier_name, c.check_num, cd_core::format::short_date(c.check_date), c.check_amt));
+                edit = ui.small_button("Edit").clicked();
+            });
+            let cols = [("#", 25.0), ("Service Date", 80.0), ("Clinic", 70.0), ("Claim Status", 80.0), ("Carrier", 186.0), ("Patient", 160.0), ("Fee", 70.0), ("Payment", 70.0)];
+            let mut g = cd_core::grid::Grid::new("Attached to this Payment", &cols);
+            for r in &w.attached {
+                g.add(cd_core::grid::cells(r.cells(true)));
+            }
+            let (rect, _) = ui.allocate_exact_size(vec2(880.0, 170.0), egui::Sense::hover());
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::top_down(egui::Align::Min)));
+            let sel = w.sel_attached.clone();
+            let r = widgets::grid_with(&mut child, "bi_attached", &g, |i| sel.contains(&i));
+            if let Some(i) = r.clicked {
+                toggle(&mut w.sel_attached, i, ui.input(|x| x.modifiers.command));
+            }
+            if let Some(i) = r.double_clicked {
+                open_claim = w.attached.get(i).map(|c| c.claim_num);
+            }
+            let total: f64 = w.attached.iter().map(|c| c.ins_pay_amt).sum();
+            ui.horizontal(|ui| {
+                up = ui.button("Up").clicked();
+                down = ui.button("Down").clicked();
+                detach = ui.button("Detach").clicked();
+                ui.label(format!("Total: {total:.2}"));
+            });
+            if partial {
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.label("Carrier");
+                    refresh |= ui.add(TextEdit::singleline(&mut w.carrier).desired_width(160.0)).lost_focus();
+                    ui.label("Patient");
+                    ui.add(TextEdit::singleline(&mut w.name).desired_width(120.0));
+                    ui.label("Claim ID");
+                    ui.add(TextEdit::singleline(&mut w.claim_id).desired_width(100.0));
+                    refresh |= ui.button("Refresh").clicked();
+                });
+                let mut g = cd_core::grid::Grid::new("All Outstanding Claims", &cols);
+                let shown: Vec<usize> = (0..w.outstanding.len())
+                    .filter(|&i| {
+                        let c = &w.outstanding[i];
+                        (w.claim_id.is_empty() || c.claim_identifier.contains(w.claim_id.trim())) && (w.name.is_empty() || c.pat_name.to_lowercase().contains(&w.name.to_lowercase().trim().to_string()))
+                    })
+                    .collect();
+                for &i in &shown {
+                    g.add(cd_core::grid::cells(w.outstanding[i].cells(false)));
+                }
+                let (rect, _) = ui.allocate_exact_size(vec2(880.0, 200.0), egui::Sense::hover());
+                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::top_down(egui::Align::Min)));
+                let sel: Vec<usize> = w.sel_out.iter().filter_map(|x| shown.iter().position(|s| s == x)).collect();
+                let r = widgets::grid_with(&mut child, "bi_out", &g, |i| sel.contains(&i));
+                if let Some(i) = r.clicked {
+                    toggle(&mut w.sel_out, shown[i], ui.input(|x| x.modifiers.command));
+                }
+                attach = ui.button("Attach").clicked();
+            }
+            if let Some(e) = &b.error {
+                ui.colored_label(Color32::DARK_RED, e);
+            }
+            ui.horizontal(|ui| {
+                delete = ui.button("Delete").clicked();
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    close = ui.add(Button::new("Close").min_size(vec2(75.0, 24.0))).clicked();
+                    save = ui.add(Button::new(RichText::new("Save").strong()).min_size(vec2(75.0, 24.0))).clicked();
+                });
+            });
+        });
+        if refresh {
+            w.reload(s, true);
+        }
+        if attach {
+            b.error = None;
+            let claims: Vec<i64> = w.sel_out.iter().filter_map(|i| w.outstanding.get(*i)).map(|c| c.claim_num).collect();
+            match s.batch_attach(&w.check, &claims, w.attached.len()) {
+                Ok(true) => b.error = Some("There was at least one outstanding claim selected with no valid received payments.".into()),
+                Ok(false) => {}
+                Err(e) => b.error = Some(e.0),
+            }
+            w.sel_out.clear();
+            w.reload(s, true);
+        }
+        if detach {
+            if w.sel_attached.is_empty() {
+                b.error = Some("Please select a claim from the attached claims grid above.".into());
+            } else {
+                w.confirm = Some("Remove selected claims from this check?");
+            }
+        }
+        if up || down {
+            if w.sel_attached.len() == 1 {
+                let i = w.sel_attached[0];
+                let list = w.attached.clone();
+                if let Err(e) = s.batch_move(&w.check, &list, i, up) {
+                    b.error = Some(e.0);
+                }
+                let j = if up { i.saturating_sub(1) } else { (i + 1).min(list.len().saturating_sub(1)) };
+                w.sel_attached = vec![j];
+                w.reload(s, false);
+            } else {
+                b.error = Some("Please select an item in the grid first.".into());
+            }
+        }
+        if edit {
+            match s.check_open(w.check.claim_payment_num, CheckMode::Edit) {
+                Ok(c) => {
+                    let f = s.check_fields(&c);
+                    b.check = Some((c, f));
+                }
+                Err(e) => b.error = Some(e.0),
+            }
+        }
+        if delete {
+            w.confirm = Some("Delete this insurance check?");
+        }
+        if save || close {
+            b.error = None;
+            match s.batch_close(w.check.claim_payment_num, save, false) {
+                Ok((Some(_), _)) => w.confirm = Some("Amounts do not match.  Continue anyway?"),
+                Ok((None, Some(m))) => w.secondary = Some(m),
+                Ok((None, None)) => {
+                    b.batch = None;
+                    b.refresh_list(s);
+                }
+                Err(e) => b.error = Some(e.0),
+            }
+        }
+        if let Some(n) = open_claim {
+            return self.edit_claim(n);
+        }
+        Ok(())
+    }
+}
+
+fn toggle(list: &mut Vec<usize>, i: usize, add: bool) {
+    if add {
+        if let Some(k) = list.iter().position(|x| *x == i) {
+            list.remove(k);
+        } else {
+            list.push(i);
+        }
+    } else {
+        *list = vec![i];
+    }
+}
+
+impl BatchState {
+    /// After the check window's Save: a new check opens its batch window; an edited one shows again.
+    fn check_saved(&mut self, s: &mut cd_core::Session) {
+        let Some((c, _)) = self.check.take() else { return };
+        self.error = None;
+        let cp = c.payment.clone();
+        if c.mode == CheckMode::New || self.batch.is_none() {
+            self.open_batch(s, cp);
+        } else if let Some(w) = &mut self.batch {
+            w.check = cp;
+            w.reload(s, true);
+        }
+        self.refresh_list(s);
+    }
+
+    fn open_batch(&mut self, s: &mut cd_core::Session, check: cd_model::ClaimPayment) {
+        let mut w = BatchWin { check, attached: vec![], outstanding: vec![], carrier: String::new(), name: String::new(), claim_id: String::new(), sel_attached: vec![], sel_out: vec![], confirm: None, secondary: None };
+        w.carrier = w.check.carrier_name.clone();
+        w.reload(s, true);
+        self.batch = Some(w);
+    }
+
+    fn refresh_list(&mut self, s: &mut cd_core::Session) {
+        match s.check_list(&self.from, &self.to, self.pay_group) {
+            Ok(r) => self.rows = r,
+            Err(e) => self.error = Some(e.0),
+        }
+    }
+}
+
+impl BatchWin {
+    fn reload(&mut self, s: &mut cd_core::Session, outstanding: bool) {
+        if let Ok(Some(c)) = s.db.select_one::<cd_model::ClaimPayment>(self.check.claim_payment_num) {
+            self.check = c;
+        }
+        self.attached = s.batch_attached(self.check.claim_payment_num).unwrap_or_default();
+        if outstanding && self.check.is_partial {
+            self.outstanding = s.batch_outstanding(&self.carrier).unwrap_or_default();
+        }
+        let attached: Vec<i64> = self.attached.iter().map(|c| c.claim_num).collect();
+        self.outstanding.retain(|c| !attached.contains(&c.claim_num));
+    }
+}
+
+#[cfg(test)]
+impl BatchWin {
+    pub(super) fn for_test(check: cd_model::ClaimPayment) -> BatchWin {
+        BatchWin { check, attached: vec![], outstanding: vec![], carrier: String::new(), name: String::new(), claim_id: String::new(), sel_attached: vec![], sel_out: vec![], confirm: None, secondary: None }
+    }
+}

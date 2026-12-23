@@ -1671,6 +1671,18 @@ pub struct CheckView {
     pub pay_groups: Vec<Def>,
     /// The claims attached: claim num, patient, date of service, carrier, fee, paid.
     pub attached: Vec<(i64, String, String, String, f64, f64)>,
+    /// How the check window was opened.
+    pub mode: CheckMode,
+}
+
+/// FormClaimPayEdit's uses: finalizing from a claim (IsFinalizePayment, the check inserted already), a new check
+/// from Batch Insurance (IsNew), or editing a check.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CheckMode {
+    #[default]
+    Finalize,
+    New,
+    Edit,
 }
 
 /// FormClaimPayEdit's boxes.
@@ -1766,7 +1778,7 @@ impl Session {
             let paid: f64 = cps.iter().filter(|x| x.claim_num == n).map(|x| x.ins_pay_amt).sum();
             attached.push((n, crate::format::name_lf(&pat.l_name, &pat.f_name, &pat.preferred, &pat.middle_i), sd(c.date_service), cp.carrier_name.clone(), fee, paid));
         }
-        Ok(CheckView { old: cp.clone(), payment: cp, pay_types, pay_groups, attached })
+        Ok(CheckView { old: cp.clone(), payment: cp, pay_types, pay_groups, attached, mode: CheckMode::Finalize })
     }
 
     pub fn check_fields(&mut self, c: &CheckView) -> CheckFields {
@@ -1810,10 +1822,11 @@ impl Session {
         if f.pay_type == 0 {
             return fail("Payment type is required.");
         }
-        self.require_dated(EnumPermType::InsPayCreate, date, 0, -1.0)?;
+        let perm = if c.mode == CheckMode::Edit { EnumPermType::InsPayEdit } else { EnumPermType::InsPayCreate };
+        self.require_dated(perm, date, 0, -1.0)?;
         let attached_total: f64 = self.db.select::<ClaimProc>("WHERE ClaimPaymentNum = ?", (c.payment.claim_payment_num,))?.iter().map(|x| x.ins_pay_amt).sum();
         let mut p = c.payment.clone();
-        if (attached_total - amt).abs() > 0.0000001 {
+        if c.mode != CheckMode::New && (attached_total - amt).abs() > 0.0000001 {
             if !partial_ok {
                 return Ok(Some("Amount entered does not match Total Payments attached.\r\nIf you choose to continue, this insurance payment will be flagged as a partial payment, which will affect reports.\r\nClick OK to continue, or click Cancel to edit Amount.".into()));
             }
@@ -1830,15 +1843,32 @@ impl Session {
         p.bank_branch = f.bank_branch.clone();
         p.carrier_name = f.carrier.clone();
         p.note = f.note.clone();
-        // ClaimPayments.Update: the amount of a check on a deposit can't change.
-        let db = self.db.select_one::<ClaimPayment>(p.claim_payment_num)?.unwrap_or_default();
-        if db.deposit_num != 0 && db.check_amt != p.check_amt {
-            return fail("Not allowed to change the amount on checks attached to deposits.");
-        }
-        self.db.update(&p, &db)?;
         let user = self.user.clone();
-        let text = format!("Carrier Name: {}, Total Amount: {}, Check Date: {}, ClaimPaymentNum: {}", p.carrier_name, crate::format::currency(p.check_amt), crate::format::short_date_raw(p.check_date), p.claim_payment_num);
-        security_log::write(&mut self.db, &user, EnumPermType::InsPayCreate, 0, &text, 0)?;
+        if c.mode == CheckMode::New {
+            // ClaimPayments.Insert.
+            p.sec_user_num_entry = user.user_num;
+            self.db.insert(&mut p)?;
+        } else {
+            // ClaimPayments.Update: the amount of a check on a deposit can't change.
+            let db = self.db.select_one::<ClaimPayment>(p.claim_payment_num)?.unwrap_or_default();
+            if db.deposit_num != 0 && db.check_amt != p.check_amt {
+                return fail("Not allowed to change the amount on checks attached to deposits.");
+            }
+            self.db.update(&p, &db)?;
+        }
+        let text = if c.mode == CheckMode::Edit {
+            format!(
+                "Carrier Name: {}, Previous Amount: {}, New Amount: {}, Check Date: {}, ClaimPaymentNum: {}",
+                p.carrier_name,
+                crate::format::currency(c.old.check_amt),
+                crate::format::currency(p.check_amt),
+                crate::format::short_date_raw(p.check_date),
+                p.claim_payment_num
+            )
+        } else {
+            format!("Carrier Name: {}, Total Amount: {}, Check Date: {}, ClaimPaymentNum: {}", p.carrier_name, crate::format::currency(p.check_amt), crate::format::short_date_raw(p.check_date), p.claim_payment_num)
+        };
+        security_log::write(&mut self.db, &user, perm, 0, &text, 0)?;
         self.db.execute("UPDATE claimproc SET DateCP = ? WHERE ClaimPaymentNum = ? AND IsTransfer = 0", (p.check_date.format("%Y-%m-%d").to_string(), p.claim_payment_num))?;
         c.payment = p;
         Ok(None)
@@ -2321,5 +2351,318 @@ fn apply_as_total_payment(arr: &mut [ClaimProc], total: f64, procs: &[Procedure]
     // Anything left goes on the first line.
     if remaining >= 0.0 {
         arr[idx[0]].ins_pay_amt += remaining;
+    }
+}
+
+/// A claim in the batch window's grids (ClaimPaySplit).
+#[derive(Clone, Debug, Default)]
+pub struct BatchClaim {
+    pub claim_num: i64,
+    pub pat_num: i64,
+    pub date_claim: chrono::NaiveDate,
+    pub clinic_desc: String,
+    pub status: String,
+    pub carrier: String,
+    pub pat_name: String,
+    pub fee_billed: f64,
+    pub ins_pay_amt: f64,
+    pub payment_row: i64,
+    pub claim_identifier: String,
+}
+
+impl BatchClaim {
+    /// The row as the grids show it.
+    pub fn cells(&self, row_num: bool) -> Vec<String> {
+        vec![
+            if row_num { self.payment_row.to_string() } else { String::new() },
+            crate::format::short_date_raw(self.date_claim),
+            self.clinic_desc.clone(),
+            match self.status.as_str() {
+                "S" => "Sent".into(),
+                "R" => "Received".into(),
+                _ => "Unknown".into(),
+            },
+            self.carrier.clone(),
+            self.pat_name.clone(),
+            format!("{:.2}", self.fee_billed),
+            format!("{:.2}", self.ins_pay_amt),
+        ]
+    }
+}
+
+/// The Batch Insurance list's rows (ClaimPayments.GetForDateRange).
+#[derive(Clone, Debug)]
+pub struct CheckRow {
+    pub payment: ClaimPayment,
+    pub cells: Vec<String>,
+}
+
+impl Session {
+    /// Manage > Batch Insurance (FormClaimPayList): the checks dated in the range, with their pay group filter.
+    pub fn check_list(&mut self, from: &str, to: &str, pay_group: i64) -> Result<Vec<CheckRow>> {
+        if !self.has_permission(EnumPermType::InsPayCreate)? && !self.has_permission(EnumPermType::InsPayEdit)? {
+            return fail("Not authorized.\r\nA user with the SecurityAdmin permission must grant you access for:\r\nInsurance Payment Create or Insurance Payment Edit");
+        }
+        let d = |t: &str| crate::format::parse_short_date(t).unwrap_or(cd_model::table::MIN_DATE);
+        let mut sql = String::from("WHERE CheckDate >= ? AND CheckDate <= ?");
+        if pay_group != 0 {
+            sql += &format!(" AND PayGroup = {pay_group}");
+        }
+        sql += " ORDER BY CheckDate";
+        let checks = self.db.select::<ClaimPayment>(&sql, (d(from).format("%Y-%m-%d").to_string(), d(to).format("%Y-%m-%d").to_string()))?;
+        let defs: HashMap<i64, String> = self.db.select::<Def>("", ())?.into_iter().map(|x| (x.def_num, x.item_name)).collect();
+        let mut out = vec![];
+        for c in checks {
+            let scanned = !self.db.select::<EobAttach>("WHERE ClaimPaymentNum = ?", (c.claim_payment_num,))?.is_empty();
+            let cells = vec![
+                if chrono::Datelike::year(&c.check_date) < 1800 { String::new() } else { crate::format::short_date(c.check_date) },
+                defs.get(&c.pay_type).cloned().unwrap_or_default(),
+                crate::format::currency(c.check_amt),
+                if c.is_partial { "X".into() } else { String::new() },
+                c.carrier_name.clone(),
+                defs.get(&c.pay_group).cloned().unwrap_or_default(),
+                c.note.clone(),
+                if scanned { "X".into() } else { String::new() },
+            ];
+            out.push(CheckRow { payment: c, cells });
+        }
+        Ok(out)
+    }
+
+    /// Add in Batch Insurance: a new check (not saved until the check window's Save).
+    pub fn check_new(&mut self) -> Result<CheckView> {
+        self.require(EnumPermType::InsPayCreate)?;
+        let now = self.db.now()?;
+        let cp = ClaimPayment { check_date: now.date(), is_partial: true, ..Default::default() };
+        let mut v = self.check_view(cp)?;
+        v.mode = CheckMode::New;
+        Ok(v)
+    }
+
+    /// The check of a batch (its window opened from the list or the batch window's Edit).
+    pub fn check_open(&mut self, claim_payment_num: i64, mode: CheckMode) -> Result<CheckView> {
+        let Some(cp) = self.db.select_one::<ClaimPayment>(claim_payment_num)? else { return fail("Claim payment does not exist.") };
+        let mut v = self.check_view(cp)?;
+        v.mode = mode;
+        Ok(v)
+    }
+
+    /// The batch window's attached claims (Claims.GetAttachedToPayment), their payment rows renumbered 1, 2, 3...
+    pub fn batch_attached(&mut self, claim_payment_num: i64) -> Result<Vec<BatchClaim>> {
+        let rows = self.db.rows(
+            "SELECT claim.DateService,CONCAT(patient.LName,', ',patient.FName) patName_,carrier.CarrierName,ClaimFee,SUM(claimproc.InsPayAmt),claim.ClaimNum,claim.ClaimStatus,\
+             COALESCE(clinic.Description,''),claim.PatNum,claim.ClaimIdentifier,MIN(PaymentRow) \
+             FROM claim INNER JOIN patient ON patient.PatNum=claim.PatNum INNER JOIN insplan ON insplan.PlanNum=claim.PlanNum \
+             INNER JOIN carrier ON insplan.CarrierNum=carrier.CarrierNum INNER JOIN claimproc ON claimproc.ClaimNum=claim.ClaimNum \
+             LEFT JOIN clinic ON clinic.ClinicNum=claimproc.ClinicNum \
+             WHERE claimproc.ClaimPaymentNum = ? GROUP BY claim.ClaimNum ORDER BY MIN(claimproc.PaymentRow)",
+            (claim_payment_num,),
+        )?;
+        let mut out: Vec<BatchClaim> = rows.iter().map(batch_claim).collect();
+        for (i, c) in out.iter_mut().enumerate() {
+            if c.payment_row != i as i64 + 1 {
+                c.payment_row = i as i64 + 1;
+                self.db.execute("UPDATE claimproc SET PaymentRow = ? WHERE ClaimNum = ? AND ClaimPaymentNum = ?", (c.payment_row, c.claim_num, claim_payment_num))?;
+            }
+        }
+        Ok(out)
+    }
+
+    /// The outstanding claims (Claims.GetOutstandingClaims) for a carrier name typed (part of the name).
+    pub fn batch_outstanding(&mut self, carrier: &str) -> Result<Vec<BatchClaim>> {
+        let days: i64 = self.db.pref("ClaimPaymentNoShowZeroDate")?.and_then(|x| x.parse().ok()).unwrap_or(-1);
+        let after = if days >= 0 { Some(self.today() - chrono::Duration::days(days)) } else { None };
+        let date_or = after.map_or(String::new(), |d| format!(" OR claimproc.DateCP>='{}'", d.format("%Y-%m-%d")));
+        let carrier_where = if carrier.is_empty() { String::new() } else { format!("WHERE carrier.CarrierName LIKE '%{}%'", carrier.replace('\\', "\\\\").replace('\'', "\\'")) };
+        let attached_cond = if after.is_some() { String::new() } else { " AND ClaimStatus='S'".into() };
+        let sql = format!(
+            "SELECT outstanding.DateService,CONCAT(patient.LName,', ',patient.FName) AS patName_,outstanding.CarrierName,outstanding.feeBilled_,outstanding.insPayAmt_,\
+             outstanding.ClaimNum,outstanding.ClaimStatus,'' AS Description,outstanding.PatNum,outstanding.ClaimIdentifier,0 FROM (\
+             SELECT * FROM (SELECT claim.DateService,claim.ProvTreat,carrierA.CarrierName,claim.ClaimFee feeBilled_,claim.ClaimStatus,\
+             SUM(claimproc.InsPayAmt) insPayAmt_,claim.ClaimNum,claim.ClinicNum,claim.PatNum,\
+             SUM(CASE WHEN claimproc.ClaimPaymentNum=0 THEN 0 ELSE 1 END) AttachedCount,\
+             SUM(CASE WHEN claimproc.ClaimPaymentNum=0 AND claimproc.InsPayAmt!=0 THEN 1 ELSE 0 END) UnattachedPayCount,claim.ClaimIdentifier \
+             FROM (SELECT insplan.PlanNum,carrier.CarrierName FROM carrier INNER JOIN insplan ON carrier.CarrierNum=insplan.CarrierNum {carrier_where}) carrierA \
+             INNER JOIN claim ON carrierA.PlanNum=claim.PlanNum AND claim.ClaimType!='PreAuth' \
+             INNER JOIN claimproc ON claimproc.ClaimNum=claim.ClaimNum \
+             WHERE claimproc.IsTransfer=0 AND (claim.ClaimStatus='S' OR (claim.ClaimStatus='R' AND (claimproc.InsPayAmt!=0{date_or}))) GROUP BY claim.ClaimNum\
+             ) outstanding WHERE UnattachedPayCount > 0 OR (AttachedCount=0{attached_cond})) outstanding \
+             INNER JOIN patient ON patient.PatNum = outstanding.PatNum"
+        );
+        if self.db.pref("EasyNoClinics")?.as_deref() == Some("0") {
+            return not_built("Batch insurance with clinics");
+        }
+        let mut out: Vec<BatchClaim> = self.db.rows(&sql, ())?.iter().map(batch_claim).collect();
+        // OrderByDescending(starts with the name typed).ThenBy(carrier).ThenBy(patient), stable.
+        out.sort_by(|a, b| b.carrier.starts_with(carrier).cmp(&a.carrier.starts_with(carrier)).then(a.carrier.cmp(&b.carrier)).then(a.pat_name.cmp(&b.pat_name)));
+        Ok(out)
+    }
+
+    /// Attach (butAttach_Click): each selected claim's paid lines go on the check, numbered after the attached ones.
+    /// Ok(true) when some claim had no received payments to attach.
+    pub fn batch_attach(&mut self, cp: &ClaimPayment, claims: &[i64], attached_count: usize) -> Result<bool> {
+        if claims.is_empty() {
+            return fail("Please select at least one paid claim from the Outstanding Claims grid below.");
+        }
+        let mut row = attached_count as i64;
+        let mut none = false;
+        for c in claims {
+            // ClaimProcs.AttachToPayment (the row counts from the attached rows, 24.3 passes the count before adding).
+            let n = self.db.execute(
+                &format!(
+                    "UPDATE claimproc SET ClaimPaymentNum = ?, DateCP = ?, PaymentRow = ?, DateInsFinalized = (CASE DateInsFinalized WHEN '0001-01-01' THEN NOW() ELSE DateInsFinalized END) \
+                     WHERE ClaimNum = ? AND Status IN ({},{},{},{}) AND ClaimPaymentNum = 0 AND IsTransfer = 0",
+                    ClaimProcStatus::Received.0,
+                    ClaimProcStatus::Supplemental.0,
+                    ClaimProcStatus::CapComplete.0,
+                    ClaimProcStatus::CapClaim.0
+                ),
+                (cp.claim_payment_num, cp.check_date.format("%Y-%m-%d").to_string(), row, *c),
+            )?;
+            if n > 0 {
+                row += 1;
+            } else {
+                none = true;
+            }
+        }
+        Ok(none)
+    }
+
+    /// Detach (butDetach_Click) after "Remove selected claims from this check?" (OK).
+    pub fn batch_detach(&mut self, cp: &ClaimPayment, claims: &[i64]) -> Result<()> {
+        if claims.is_empty() {
+            return fail("Please select a claim from the attached claims grid above.");
+        }
+        let list = claims.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(",");
+        self.db.execute(
+            &format!("UPDATE claimproc SET DateInsFinalized='0001-01-01' WHERE ClaimPaymentNum = ? AND (SELECT DATE(SecDateEntry) FROM claimpayment WHERE ClaimPaymentNum = ?)=CURDATE() AND ClaimNum IN({list})"),
+            (cp.claim_payment_num, cp.claim_payment_num),
+        )?;
+        self.db.execute(&format!("UPDATE claimproc SET ClaimPaymentNum=0, PaymentRow=0 WHERE ClaimNum IN ({list}) AND ClaimPaymentNum = ?"), (cp.claim_payment_num,))?;
+        Ok(())
+    }
+
+    /// Up and Down: the attached claim at `index` swaps rows with its neighbor.
+    pub fn batch_move(&mut self, cp: &ClaimPayment, attached: &[BatchClaim], index: usize, up: bool) -> Result<()> {
+        let other = if up {
+            if index == 0 {
+                return Ok(());
+            }
+            index - 1
+        } else {
+            if index + 1 >= attached.len() {
+                return Ok(());
+            }
+            index + 1
+        };
+        let set = |s: &mut Session, claim: i64, row: usize| s.db.execute("UPDATE claimproc SET PaymentRow = ? WHERE ClaimNum = ? AND ClaimPaymentNum = ?", (row as i64, claim, cp.claim_payment_num));
+        set(self, attached[other].claim_num, index + 1)?;
+        set(self, attached[index].claim_num, other + 1)?;
+        Ok(())
+    }
+
+    /// Delete in the batch window after "Delete this insurance check?" (OK): ClaimPayments.Delete and its entry.
+    pub fn batch_delete(&mut self, cp: &ClaimPayment) -> Result<()> {
+        self.claim_payment_delete_pub(cp.claim_payment_num)?;
+        let user = self.user.clone();
+        security_log::write(&mut self.db, &user, EnumPermType::InsPayEdit, 0, &format!("Claim Payment Deleted: {}", cp.claim_payment_num), 0)
+    }
+
+    /// Closing the batch window from Batch Insurance (Save or Close; FormClaimPayBatch_FormClosing): a partial check
+    /// whose amount matches its claims stops being partial; a locked one that doesn't match asks first. `save`:
+    /// Save was clicked (its checks first). Ok(Some(question)) to ask "Amounts do not match.  Continue anyway?";
+    /// the second value is the secondary claims message 24.3 shows, if any.
+    pub fn batch_close(&mut self, claim_payment_num: i64, save: bool, mismatch_ok: bool) -> Result<(Option<String>, Option<String>)> {
+        let Some(p) = self.db.select_one::<ClaimPayment>(claim_payment_num)? else { return fail("Payment has been deleted in another instance of the program, please close and re-open.") };
+        let attached = self.batch_attached(claim_payment_num)?;
+        let total: f64 = attached.iter().map(|c| c.ins_pay_amt).sum();
+        let r = |x: f64| (x * 100.0).round() / 100.0;
+        let equal = (r(p.check_amt) - r(total)).abs() < 0.0000001;
+        if save {
+            if !equal {
+                return fail("Amounts do not match.");
+            }
+            if attached.is_empty() {
+                return fail("At least one claim must be attached to this insurance payment.");
+            }
+            let future = self.db.pref("AllowFutureInsPayments")?.as_deref() == Some("1") || self.db.pref("FutureTransDatesAllowed")?.as_deref() == Some("1");
+            if !future && p.check_date > self.db.now()?.date() {
+                return fail("Insurance Payment Date must not be a future date.");
+            }
+        }
+        let mut secondary = None;
+        if p.is_partial {
+            if equal {
+                if !attached.is_empty() && self.db.pref("PromptForSecondaryClaim")?.as_deref() != Some("1") {
+                    secondary = self.batch_secondary_message(&attached)?;
+                }
+                let mut n = p.clone();
+                n.is_partial = false;
+                self.db.update(&n, &p)?;
+            }
+        } else if !equal && !mismatch_ok {
+            return Ok((Some("Amounts do not match.  Continue anyway?".into()), None));
+        }
+        if self.db.pref("AgingCalculateOnBatchClaimReceipt")?.as_deref() == Some("1") {
+            let mut guars: Vec<i64> = vec![];
+            for c in &attached {
+                let g = self.db.select_one::<Patient>(c.pat_num)?.map_or(0, |x| x.guarantor);
+                if !guars.contains(&g) {
+                    guars.push(g);
+                }
+            }
+            for g in guars {
+                self.compute_aging(g)?;
+            }
+        }
+        let user = self.user.clone();
+        security_log::write(&mut self.db, &user, EnumPermType::InsPayEdit, 0, &format!("Claim Payment: {claim_payment_num}"), 0)?;
+        Ok((None, secondary))
+    }
+
+    /// ShowSecondaryClaims: the patients of the check's claims with secondary claims (Claims.GetSecondaryClaims).
+    fn batch_secondary_message(&mut self, attached: &[BatchClaim]) -> Result<Option<String>> {
+        let nums = attached.iter().map(|c| c.claim_num.to_string()).collect::<Vec<_>>().join(",");
+        let procs: Vec<String> = self.db.rows(&format!("SELECT DISTINCT ProcNum FROM claimproc WHERE ClaimNum IN ({nums}) AND ProcNum!=0"), ())?.iter().map(|r| r[0].as_i64().to_string()).collect();
+        if procs.is_empty() {
+            return Ok(None);
+        }
+        let rows = self.db.rows(
+            &format!(
+                "SELECT claimproc.PatNum,claimproc.ProcDate FROM claimproc JOIN claim ON claimproc.ClaimNum=claim.ClaimNum WHERE ProcNum IN ({}) AND claimproc.ClaimNum NOT IN ({nums}) AND ClaimType = 'S' GROUP BY claimproc.ClaimNum,claimproc.PatNum,claimproc.ProcDate",
+                procs.join(",")
+            ),
+            (),
+        )?;
+        if rows.is_empty() {
+            return Ok(None);
+        }
+        let mut msg = String::from("Some of the payments have secondary claims: \r\nDate of Service | PatNum | Patient Name");
+        for r in rows {
+            let pat = self.db.select_one::<Patient>(r[0].as_i64())?.unwrap_or_default();
+            msg += &format!("\r\n{} | {} | {}", crate::format::short_date_raw(r[1].as_date()), pat.pat_num, crate::format::name_lf(&pat.l_name, &pat.f_name, &pat.preferred, &pat.middle_i));
+        }
+        msg += "\r\n\r\nPrint this list, then use it to review and send secondary claims.";
+        Ok(Some(msg))
+    }
+
+    pub(crate) fn claim_payment_delete_pub(&mut self, num: i64) -> Result<()> {
+        self.claim_payment_delete(num)
+    }
+}
+
+fn batch_claim(r: &Vec<cd_model::table::Val>) -> BatchClaim {
+    BatchClaim {
+        date_claim: r[0].as_date(),
+        pat_name: r[1].as_str(),
+        carrier: r[2].as_str(),
+        fee_billed: r[3].as_f64(),
+        ins_pay_amt: r[4].as_f64(),
+        claim_num: r[5].as_i64(),
+        status: r[6].as_str(),
+        clinic_desc: r[7].as_str(),
+        pat_num: r[8].as_i64(),
+        claim_identifier: r[9].as_str(),
+        payment_row: r[10].as_i64(),
     }
 }
