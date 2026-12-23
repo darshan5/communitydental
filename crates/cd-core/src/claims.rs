@@ -1170,10 +1170,9 @@ impl Session {
                 c.ins_pay_amt = c.ins_pay_est;
                 c.pay_plan_num = 0;
                 if k == 0 {
-                    let plans = self.db.select::<PayPlan>("WHERE PatNum = ? AND PlanNum = ? AND InsSubNum = ?", (c.pat_num, c.plan_num, c.ins_sub_num))?;
-                    if !plans.is_empty() {
-                        return not_built("Insurance payment plans when receiving a claim");
-                    }
+                    c.pay_plan_num = self.ins_pay_plan_for(c.pat_num, c.plan_num, c.ins_sub_num, c.claim_num)?;
+                } else {
+                    c.pay_plan_num = out.first().map_or(0, |l: &PayLine| l.cp.pay_plan_num);
                 }
             }
             c.date_cp = today;
@@ -1224,14 +1223,9 @@ impl Session {
         }
         let today = self.today();
         let mut arr: Vec<ClaimProc> = cps.iter().filter(|c| matches!(c.status, ClaimProcStatus::NotReceived | ClaimProcStatus::Supplemental)).cloned().collect();
-        if !arr.is_empty() {
-            let plans = self.db.select::<PayPlan>("WHERE PatNum = ? AND PlanNum = ? AND InsSubNum = ?", (v.claim.pat_num, v.claim.plan_num, v.claim.ins_sub_num))?;
-            if !plans.is_empty() {
-                return not_built("Insurance payment plans when receiving a claim");
-            }
-        }
+        let plan_for_all = if arr.is_empty() { 0 } else { self.ins_pay_plan_for(v.claim.pat_num, v.claim.plan_num, v.claim.ins_sub_num, v.claim.claim_num)? };
         for c in arr.iter_mut() {
-            c.pay_plan_num = 0;
+            c.pay_plan_num = plan_for_all;
             c.date_cp = today;
         }
         if arr.is_empty() {
@@ -1355,6 +1349,28 @@ impl Session {
         self.db.execute("DELETE FROM claimproc WHERE ClaimNum = ? AND IsTransfer != 0", (v.claim.claim_num,))?;
         v.claim_procs = self.db.select::<ClaimProc>("WHERE ClaimNum = ? ORDER BY LineNumber", (v.claim.claim_num,))?;
         self.refresh_claim_rows(v)
+    }
+
+    /// PayPlans.GetValidInsPayPlans: the patient's insurance payment plans for this plan and subscriber not yet paid
+    /// in full, with no lines from other claims. One is used without asking; 24.3 asks when there are several.
+    fn ins_pay_plan_for(&mut self, pat_num: i64, plan_num: i64, ins_sub_num: i64, claim_num: i64) -> Result<i64> {
+        let mut sql = String::from(
+            "SELECT payplan.PayPlanNum,payplan.CompletedAmt,MAX(claimproc.ClaimNum) ClaimNum FROM payplan LEFT JOIN claimproc ON claimproc.PayPlanNum=payplan.PayPlanNum \
+             WHERE payplan.PatNum = ? AND payplan.PlanNum = ? AND payplan.InsSubNum = ?",
+        );
+        if claim_num > 0 {
+            sql += &format!(" AND (claimproc.ClaimNum IS NULL OR claimproc.ClaimNum={claim_num})");
+        }
+        sql += " GROUP BY payplan.PayPlanNum HAVING payplan.CompletedAmt>SUM(COALESCE(claimproc.InsPayAmt,0))";
+        if claim_num == 0 {
+            sql += " AND (MAX(claimproc.ClaimNum) IS NULL OR MAX(claimproc.ClaimNum)=0)";
+        }
+        let rows = self.db.rows(&sql, (pat_num, plan_num, ins_sub_num))?;
+        match rows.len() {
+            0 => Ok(0),
+            1 => Ok(rows[0][0].as_i64()),
+            _ => not_built("Choosing among several insurance payment plans when receiving a claim"),
+        }
     }
 
     /// FormClaimPayTotal's Save, then the rest of By Procedure: the lines saved, supplemental transfers removed.
