@@ -1285,18 +1285,31 @@ fn claim_receive_by_procedure() {
         let w = main(&mut h).claim.as_ref().unwrap();
         assert!(w.pay.is_none() && w.payment_entered && w.fields.status == "R", "{:?}", w.error);
     }
+    // Finalize Payment, This Claim Only: the check window, then the batch window.
+    h.get_by_label("Finalize Payment - This Claim Only").click();
+    h.run_steps(6);
+    assert!(main(&mut h).claim.as_ref().unwrap().check.is_some(), "{:?}", main(&mut h).claim.as_ref().unwrap().error);
+    main(&mut h).claim.as_mut().unwrap().check.as_mut().unwrap().1.check_num = "T123".into();
+    h.run_steps(4);
+    h.query_all_by_label("Save").next().unwrap().click();
+    h.run_steps(6);
+    assert!(main(&mut h).claim.as_ref().unwrap().check.as_ref().is_some_and(|c| c.2), "the batch window shows");
     h.query_all_by_label("Save").next().unwrap().click();
     h.run_steps(6);
     if main(&mut h).claim.as_ref().is_some_and(|w| w.secondary_prompt) {
         h.get_by_label("Do nothing").click();
         h.run_steps(4);
     }
-    assert!(main(&mut h).claim.is_none(), "saved");
+    assert!(main(&mut h).claim.is_none(), "finalized and closed");
     let s = &mut main(&mut h).session;
     let c = s.db.select_one::<cd_model::Claim>(made[0]).unwrap().unwrap();
     assert_eq!(c.claim_status, "R");
     let cp = s.db.select::<cd_model::ClaimProc>("WHERE ClaimNum = ? AND ProcNum = ?", (made[0], n)).unwrap();
     assert_eq!((cp[0].status, cp[0].ins_pay_amt), (cd_model::ClaimProcStatus::Received, 12.5));
+    assert!(cp[0].claim_payment_num != 0, "attached to the check");
+    let check = s.db.select_one::<cd_model::ClaimPayment>(cp[0].claim_payment_num).unwrap().unwrap();
+    assert_eq!((check.check_num.as_str(), check.check_amt, check.is_partial), ("T123", 12.5, false));
+    s.db.execute("DELETE FROM claimpayment WHERE ClaimPaymentNum = ?", (check.claim_payment_num,)).unwrap();
     for k in &made {
         s.db.execute("DELETE FROM claim WHERE ClaimNum = ?", (*k,)).unwrap();
         s.db.execute("DELETE FROM claimtracking WHERE ClaimNum = ?", (*k,)).unwrap();

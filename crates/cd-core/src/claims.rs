@@ -1316,23 +1316,14 @@ impl Session {
         Ok(v == 1)
     }
 
-    /// Whether a procedure's credits would pass its fee once this line is paid (with or without the other estimates).
+    /// Whether 24.3's automatic income transfer would find this procedure overpaid: its patient payments and
+    /// adjustments past its fee (insurance does not count there).
     fn proc_overpaid_after(&mut self, line: &ClaimProc) -> Result<bool> {
         let Some(p) = self.db.select_one::<Procedure>(line.proc_num)? else { return Ok(false) };
         let fee = p.proc_fee * (p.base_units + p.unit_qty).max(1) as f64;
         let adj: f64 = self.db.select::<Adjustment>("WHERE ProcNum = ?", (p.proc_num,))?.iter().map(|a| a.adj_amt).sum();
         let pat: f64 = self.db.select::<PaySplit>("WHERE ProcNum = ?", (p.proc_num,))?.iter().map(|s| s.split_amt).sum();
-        let mut paid = 0.0;
-        let mut est = 0.0;
-        for c in self.db.select::<ClaimProc>("WHERE ProcNum = ?", (p.proc_num,))? {
-            let c = if c.claim_proc_num == line.claim_proc_num { line.clone() } else { c };
-            match c.status {
-                ClaimProcStatus::Received | ClaimProcStatus::Supplemental | ClaimProcStatus::CapClaim => paid += c.ins_pay_amt + c.write_off,
-                ClaimProcStatus::NotReceived => est += c.ins_pay_est + crate::estimates::write_off_estimate(&c),
-                _ => {}
-            }
-        }
-        Ok(fee + adj - pat - paid < -0.005 || fee + adj - pat - paid - est < -0.005)
+        Ok(fee + adj - pat < -0.005)
     }
 
     /// ClaimL.AreCreditsGreaterThanProcFee: Some(answer) when 24.3 stops or asks.
@@ -1461,6 +1452,307 @@ impl Session {
         }
         if recalc && v.claim.claim_type == "P" {
             self.recalc_secondaries_of(v.claim.claim_num)?;
+        }
+        Ok(())
+    }
+}
+
+/// The insurance check being finalized from a claim.
+#[derive(Clone, Debug)]
+pub struct CheckView {
+    pub payment: ClaimPayment,
+    pub old: ClaimPayment,
+    pub pay_types: Vec<Def>,
+    pub pay_groups: Vec<Def>,
+    /// The claims attached: claim num, patient, date of service, carrier, fee, paid.
+    pub attached: Vec<(i64, String, String, String, f64, f64)>,
+}
+
+/// FormClaimPayEdit's boxes.
+#[derive(Clone, Debug, Default)]
+pub struct CheckFields {
+    pub date: String,
+    pub date_issued: String,
+    pub amount: String,
+    pub check_num: String,
+    pub bank_branch: String,
+    pub carrier: String,
+    pub pay_type: i64,
+    pub pay_group: i64,
+    pub note: String,
+}
+
+impl Session {
+    /// Finalize Payment, This Claim Only (FinalizePayment(true)) up to the check window: the claim updated, an
+    /// insurance check for today inserted, and the claim's paid lines attached to it.
+    pub fn claim_finalize_start(&mut self, v: &mut ClaimView, f: &ClaimFields) -> Result<CheckView> {
+        self.require(EnumPermType::InsPayCreate)?;
+        if f.status == "I" {
+            return fail("Cannot Finalize Payment with status Hold for In Process.");
+        }
+        if self.db.pref("ClaimPaymentBatchOnly")?.as_deref() == Some("1") {
+            return fail("Please use Batch Insurance in Manage Module to Finalize Payments.");
+        }
+        if self.db.select::<RequiredField>("WHERE FieldType = ?", (RequiredFieldType::InsPayEdit.0,))?.iter().any(|_| true) {
+            return not_built("Required fields on insurance payments");
+        }
+        if self.db.pref("ShowAutoDeposit")?.as_deref() == Some("1") {
+            return not_built("Automatic deposits on insurance payments");
+        }
+        if self.db.pref("ProviderIncomeTransferShows")?.as_deref() == Some("1") {
+            return not_built("The provider income transfer window after finalizing");
+        }
+        if self.db.pref("AgingCalculateOnBatchClaimReceipt")?.as_deref() == Some("1") {
+            return not_built("Running aging when a claim payment is received");
+        }
+        if self.db.pref("PromptForSecondaryClaim")?.as_deref() != Some("1") {
+            return not_built("Showing secondary claims after an insurance payment");
+        }
+        self.claim_update_only(v, f)?;
+        v.claim_procs = self.db.select::<ClaimProc>("WHERE ClaimNum = ? ORDER BY LineNumber", (v.claim.claim_num,))?;
+        let paid = |s: ClaimProcStatus| matches!(s, ClaimProcStatus::Received | ClaimProcStatus::Supplemental | ClaimProcStatus::CapComplete | ClaimProcStatus::CapClaim);
+        if !v.claim_procs.iter().any(|c| paid(c.status)) {
+            return fail("There are no valid received payments for this claim.");
+        }
+        let plan = self.db.select_one::<InsPlan>(v.claim.plan_num)?.unwrap_or_default();
+        let carrier = self.db.select_one::<Carrier>(plan.carrier_num)?.map(|c| c.carrier_name).unwrap_or_default();
+        let mut cp = ClaimPayment { check_date: self.db.now()?.date(), is_partial: true, clinic_num: v.claim.clinic_num, carrier_name: carrier, sec_user_num_entry: self.user.user_num, ..Default::default() };
+        self.db.insert(&mut cp)?;
+        // ClaimProcs.AttachAllOutstandingToPayment for this claim.
+        let days: i64 = self.db.pref("ClaimPaymentNoShowZeroDate")?.and_then(|x| x.parse().ok()).unwrap_or(-1);
+        let after = if days >= 0 { Some(self.today() - chrono::Duration::days(days)) } else { None };
+        let zero = match after {
+            Some(d) => format!("OR DateCP >= '{}'", d.format("%Y-%m-%d")),
+            None => String::new(),
+        };
+        self.db.execute(
+            &format!(
+                "UPDATE claimproc SET ClaimPaymentNum = ? WHERE ClaimPaymentNum = 0 AND IsTransfer = 0 AND Status IN ({},{},{},{}) AND (InsPayAmt != 0 {zero}) AND ClaimNum = ?",
+                ClaimProcStatus::Received.0,
+                ClaimProcStatus::Supplemental.0,
+                ClaimProcStatus::CapComplete.0,
+                ClaimProcStatus::CapClaim.0
+            ),
+            (cp.claim_payment_num, v.claim.claim_num),
+        )?;
+        let attached = self.db.select::<ClaimProc>("WHERE ClaimPaymentNum = ?", (cp.claim_payment_num,))?;
+        if attached.is_empty() {
+            self.claim_payment_delete(cp.claim_payment_num)?;
+            return fail("There are no insurance payments to attach. Older insurance payments may be filtered out due to the Preference\r\n'Show $0 claim payments in batch ins for number days'.");
+        }
+        let old = cp.clone();
+        cp.check_amt = attached.iter().map(|c| c.ins_pay_amt).sum();
+        self.db.update(&cp, &old)?;
+        self.check_view(cp)
+    }
+
+    fn check_view(&mut self, cp: ClaimPayment) -> Result<CheckView> {
+        let pay_types = self.db.select::<Def>("WHERE Category = ? AND IsHidden = 0 ORDER BY ItemOrder", (DefCat::InsurancePaymentType.0,))?;
+        let pay_groups = self.db.select::<Def>("WHERE Category = ? AND IsHidden = 0 ORDER BY ItemOrder", (DefCat::ClaimPaymentGroups.0,))?;
+        let cps = self.db.select::<ClaimProc>("WHERE ClaimPaymentNum = ?", (cp.claim_payment_num,))?;
+        let mut nums: Vec<i64> = cps.iter().map(|c| c.claim_num).collect();
+        nums.sort();
+        nums.dedup();
+        let mut attached = vec![];
+        for n in nums {
+            let Some(c) = self.db.select_one::<Claim>(n)? else { continue };
+            let pat = self.db.select_one::<Patient>(c.pat_num)?.unwrap_or_default();
+            let fee: f64 = cps.iter().filter(|x| x.claim_num == n).map(|x| x.fee_billed).sum();
+            let paid: f64 = cps.iter().filter(|x| x.claim_num == n).map(|x| x.ins_pay_amt).sum();
+            attached.push((n, crate::format::name_lf(&pat.l_name, &pat.f_name, &pat.preferred, &pat.middle_i), sd(c.date_service), cp.carrier_name.clone(), fee, paid));
+        }
+        Ok(CheckView { old: cp.clone(), payment: cp, pay_types, pay_groups, attached })
+    }
+
+    pub fn check_fields(&mut self, c: &CheckView) -> CheckFields {
+        let pick = self.db.pref("ClaimPaymentPickStatementType").ok().flatten();
+        let p = &c.payment;
+        let pay_type = if p.pay_type == 0 && pick.as_deref() != Some("1") { c.pay_types.first().map_or(0, |d| d.def_num) } else { p.pay_type };
+        CheckFields {
+            date: sd(p.check_date),
+            date_issued: sd(p.date_issued),
+            amount: format!("{:.2}", p.check_amt),
+            check_num: p.check_num.clone(),
+            bank_branch: p.bank_branch.clone(),
+            carrier: p.carrier_name.clone(),
+            pay_type,
+            pay_group: p.pay_group,
+            note: p.note.clone(),
+        }
+    }
+
+    /// FormClaimPayEdit's Save while finalizing. `partial_ok`: OK to "Amount entered does not match Total Payments".
+    /// Ok(Some(question)) when 24.3 asks.
+    pub fn check_save(&mut self, c: &mut CheckView, f: &CheckFields, partial_ok: bool) -> Result<Option<String>> {
+        if f.date.trim().is_empty() {
+            return fail("Please enter a date.");
+        }
+        let date = crate::format::parse_short_date(&f.date).ok_or_else(|| crate::Error("Please fix data entry errors first.".into()))?;
+        let now = self.db.now()?.date();
+        let future_ok = self.db.pref("FutureTransDatesAllowed")?.as_deref() == Some("1");
+        let future_ins = self.db.pref("AllowFutureInsPayments")?.as_deref() == Some("1");
+        if date > self.today() && !future_ok && !future_ins {
+            return fail("Payment date cannot be in the future.");
+        }
+        if f.carrier.trim().is_empty() {
+            return fail("Please enter a carrier.");
+        }
+        let issued = if f.date_issued.trim().is_empty() { cd_model::table::MIN_DATE } else { crate::format::parse_short_date(&f.date_issued).ok_or_else(|| crate::Error("Please fix data entry errors first.".into()))? };
+        let amt: f64 = if f.amount.trim().is_empty() { 0.0 } else { f.amount.trim().parse().map_err(|_| crate::Error("Please fix data entry errors first.".into()))? };
+        if !future_ins && date > now {
+            return fail("Insurance Payment Date must not be a future date.");
+        }
+        if f.pay_type == 0 {
+            return fail("Payment type is required.");
+        }
+        self.require_dated(EnumPermType::InsPayCreate, date, 0, -1.0)?;
+        let attached_total: f64 = self.db.select::<ClaimProc>("WHERE ClaimPaymentNum = ?", (c.payment.claim_payment_num,))?.iter().map(|x| x.ins_pay_amt).sum();
+        let mut p = c.payment.clone();
+        if (attached_total - amt).abs() > 0.0000001 {
+            if !partial_ok {
+                return Ok(Some("Amount entered does not match Total Payments attached.\r\nIf you choose to continue, this insurance payment will be flagged as a partial payment, which will affect reports.\r\nClick OK to continue, or click Cancel to edit Amount.".into()));
+            }
+            p.is_partial = true;
+        }
+        p.pay_type = f.pay_type;
+        if f.pay_group != 0 {
+            p.pay_group = f.pay_group;
+        }
+        p.check_date = date;
+        p.date_issued = issued;
+        p.check_amt = amt;
+        p.check_num = f.check_num.clone();
+        p.bank_branch = f.bank_branch.clone();
+        p.carrier_name = f.carrier.clone();
+        p.note = f.note.clone();
+        // ClaimPayments.Update: the amount of a check on a deposit can't change.
+        let db = self.db.select_one::<ClaimPayment>(p.claim_payment_num)?.unwrap_or_default();
+        if db.deposit_num != 0 && db.check_amt != p.check_amt {
+            return fail("Not allowed to change the amount on checks attached to deposits.");
+        }
+        self.db.update(&p, &db)?;
+        let user = self.user.clone();
+        let text = format!("Carrier Name: {}, Total Amount: {}, Check Date: {}, ClaimPaymentNum: {}", p.carrier_name, crate::format::currency(p.check_amt), crate::format::short_date(p.check_date), p.claim_payment_num);
+        security_log::write(&mut self.db, &user, EnumPermType::InsPayCreate, 0, &text, 0)?;
+        self.db.execute("UPDATE claimproc SET DateCP = ? WHERE ClaimPaymentNum = ? AND IsTransfer = 0", (p.check_date.format("%Y-%m-%d").to_string(), p.claim_payment_num))?;
+        c.payment = p;
+        Ok(None)
+    }
+
+    /// The batch window's Save (FormClaimPayBatch from a claim): the amounts must match; the check stops being
+    /// partial, with the entries; then the lines are dated finalized.
+    pub fn check_batch_save(&mut self, c: &mut CheckView, claim_num: i64) -> Result<()> {
+        let p = self.db.select_one::<ClaimPayment>(c.payment.claim_payment_num)?.ok_or_else(|| crate::Error("Payment has been deleted in another instance of the program, please close and re-open.".into()))?;
+        let total: f64 = self.db.select::<ClaimProc>("WHERE ClaimPaymentNum = ?", (p.claim_payment_num,))?.iter().map(|x| x.ins_pay_amt).sum();
+        let r = |x: f64| (x * 100.0).round() / 100.0;
+        if (r(p.check_amt) - r(total)).abs() > 0.0000001 {
+            return fail("Amounts do not match.");
+        }
+        if c.attached.is_empty() {
+            return fail("At least one claim must be attached to this insurance payment.");
+        }
+        let future = self.db.pref("AllowFutureInsPayments")?.as_deref() == Some("1") || self.db.pref("FutureTransDatesAllowed")?.as_deref() == Some("1");
+        if !future && p.check_date > self.db.now()?.date() {
+            return fail("Insurance Payment Date must not be a future date.");
+        }
+        // FormClosing with OK.
+        let user = self.user.clone();
+        if p.is_partial {
+            let mut n = p.clone();
+            n.is_partial = false;
+            self.db.update(&n, &p)?;
+        }
+        security_log::write(&mut self.db, &user, EnumPermType::InsPayCreate, 0, &format!("Claim Payment: {}", p.claim_payment_num), 0)?;
+        // ClaimProcs.DateInsFinalizedHelper for this claim.
+        let days: i64 = self.db.pref("ClaimPaymentNoShowZeroDate")?.and_then(|x| x.parse().ok()).unwrap_or(-1);
+        let zero = if days >= 0 { format!("OR DateCP >= '{}'", (self.today() - chrono::Duration::days(days)).format("%Y-%m-%d")) } else { String::new() };
+        self.db.execute(
+            &format!("UPDATE claimproc SET DateInsFinalized = (CASE DateInsFinalized WHEN '0001-01-01' THEN NOW() ELSE DateInsFinalized END) WHERE ClaimPaymentNum = ? AND (Status = '1' OR Status = '4' OR Status = '5') AND (InsPayAmt != 0 {zero}) AND ClaimNum = ?"),
+            (p.claim_payment_num, claim_num),
+        )?;
+        Ok(())
+    }
+
+    /// Cancel in the check or batch window: the check is deleted (with the batch window's entry when `logged`).
+    pub fn check_cancel(&mut self, c: &CheckView, logged: bool) -> Result<()> {
+        if logged {
+            let user = self.user.clone();
+            security_log::write(&mut self.db, &user, EnumPermType::InsPayEdit, 0, &format!("Claim Payment Deleted: {}", c.payment.claim_payment_num), 0)?;
+            self.db.execute("DELETE FROM eobattach WHERE ClaimPaymentNum = ?", (c.payment.claim_payment_num,))?;
+        }
+        self.claim_payment_delete(c.payment.claim_payment_num)
+    }
+
+    /// ClaimPayments.Delete.
+    fn claim_payment_delete(&mut self, num: i64) -> Result<()> {
+        let Some(p) = self.db.select_one::<ClaimPayment>(num)? else { return Ok(()) };
+        if p.deposit_num != 0 {
+            return fail("Not allowed to delete a payment attached to a deposit.");
+        }
+        if !self.db.select::<EobAttach>("WHERE ClaimPaymentNum = ?", (num,))?.is_empty() {
+            return fail("Not allowed to delete this payment because EOBs are attached.");
+        }
+        self.db.execute("UPDATE claimproc SET DateInsFinalized = '0001-01-01' WHERE ClaimPaymentNum = ? AND (SELECT DATE(SecDateEntry) FROM claimpayment WHERE ClaimPaymentNum = ?) = CURDATE()", (num, num))?;
+        self.db.execute("UPDATE claimproc SET ClaimPaymentNum = 0 WHERE ClaimPaymentNum = ?", (num,))?;
+        self.db.execute("DELETE FROM claimpayment WHERE ClaimPaymentNum = ?", (num,))?;
+        Ok(())
+    }
+
+    /// UpdateClaim alone (as Finalize Payment runs it before attaching), with its entry for sent or received claims.
+    fn claim_update_only(&mut self, v: &mut ClaimView, f: &ClaimFields) -> Result<()> {
+        let parse = |t: &str| -> Result<Option<chrono::NaiveDate>> {
+            if t.trim().is_empty() {
+                return Ok(None);
+            }
+            crate::format::parse_short_date(t).map(Some).ok_or_else(|| crate::Error("Please fix data entry errors first.".into()))
+        };
+        let ds = parse(&f.date_service)?.ok_or_else(|| crate::Error("Please enter a date of service".into()))?;
+        let dsent = parse(&f.date_sent)?;
+        let sent_or_rec = f.status == "S" || f.status == "R";
+        if sent_or_rec && dsent.is_none() {
+            return fail("Please enter date sent.");
+        }
+        let drec = parse(&f.date_received)?;
+        let mut c = self.db.select_one::<Claim>(v.claim.claim_num)?.unwrap_or_else(|| v.claim.clone());
+        let before = c.clone();
+        c.date_service = ds;
+        c.date_sent = dsent.unwrap_or(cd_model::table::MIN_DATE);
+        c.claim_status = f.status.clone();
+        if sent_or_rec && chrono::Datelike::year(&c.date_sent_orig) < 1880 {
+            c.date_sent_orig = self.today();
+        }
+        c.date_received = drec.unwrap_or(cd_model::table::MIN_DATE);
+        c.pat_relat = Relat(f.pat_relat);
+        c.prov_treat = f.prov_treat;
+        c.prov_bill = f.prov_bill;
+        c.prior_authorization_number = f.prior_auth.clone();
+        c.claim_note = f.note.clone();
+        c.ref_num_string = f.ref_num.clone();
+        if f.claim_identifier.trim().is_empty() {
+            c.claim_identifier = format!("{}{}", replace_patient(&self.db.pref("ClaimIdPrefix")?.unwrap_or_default(), &v.patient), c.claim_num);
+        } else {
+            c.claim_identifier = f.claim_identifier.clone();
+        }
+        self.db.update(&c, &before)?;
+        self.db.execute("DELETE FROM claimattach WHERE ClaimNum = ?", (c.claim_num,))?;
+        if sent_or_rec {
+            let pat = v.patient.clone();
+            let user = self.user.clone();
+            let text = format!("{}, Date of service: {}", crate::format::name_lf(&pat.l_name, &pat.f_name, &pat.preferred, &pat.middle_i), crate::format::short_date(c.date_service));
+            security_log::write(&mut self.db, &user, EnumPermType::ClaimEdit, c.pat_num, &text, 0)?;
+        }
+        v.claim = c;
+        Ok(())
+    }
+
+    /// The end of Finalize Payment: SaveCleanup (the claim's saved entry, and the received follow-ups).
+    pub fn claim_finalize_done(&mut self, v: &mut ClaimView, stamp: chrono::NaiveDateTime) -> Result<()> {
+        let pat = v.patient.clone();
+        let user = self.user.clone();
+        let text = if v.is_new { format!("New claim created for {},{}", pat.l_name, pat.f_name) } else { format!("Claim saved for {},{}", pat.l_name, pat.f_name) };
+        security_log::write_full(&mut self.db, &user, EnumPermType::ClaimEdit, pat.pat_num, &text, v.claim.claim_num, stamp)?;
+        if v.old.claim_status != "S" && v.claim.claim_status == "S" {
+            self.receive_as_no_payment_if_needed(v.claim.claim_num)?;
         }
         Ok(())
     }

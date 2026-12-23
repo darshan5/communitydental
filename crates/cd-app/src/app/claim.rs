@@ -22,6 +22,11 @@ pub(super) struct ClaimWindow {
     pub payment_entered: bool,
     /// After Save of a received claim: the unsent secondary claims prompt.
     pub secondary_prompt: bool,
+    /// Finalize Payment: the check, its boxes, and which window shows (false: the check, true: the batch).
+    pub check: Option<(cd_core::claims::CheckView, cd_core::claims::CheckFields, bool)>,
+    pub check_question: Option<String>,
+    pub batch_cancel_question: bool,
+    pub stamp: chrono::NaiveDateTime,
 }
 
 impl Main {
@@ -32,7 +37,7 @@ impl Main {
         self.account = None;
         let view = self.session.claim_open(made[0], true).map_err(|e| e.0)?;
         let fields = self.session.claim_fields(&view);
-        self.claim = Some(Box::new(ClaimWindow { view, fields, question: None, answered: vec![], confirm: None, error: None, chosen, pay: None, pay_question: None, mark_all_question: false, payment_entered: false, secondary_prompt: false }));
+        self.claim = Some(Box::new(ClaimWindow { view, fields, question: None, answered: vec![], confirm: None, error: None, chosen, pay: None, pay_question: None, mark_all_question: false, payment_entered: false, secondary_prompt: false, check: None, check_question: None, batch_cancel_question: false, stamp: Default::default() }));
         Ok(())
     }
 
@@ -40,7 +45,7 @@ impl Main {
         self.session.db.ensure_connected().map_err(|e| e.to_string())?;
         let view = self.session.claim_open(claim_num, false).map_err(|e| e.0)?;
         let fields = self.session.claim_fields(&view);
-        self.claim = Some(Box::new(ClaimWindow { view, fields, question: None, answered: vec![], confirm: None, error: None, chosen: vec![], pay: None, pay_question: None, mark_all_question: false, payment_entered: false, secondary_prompt: false }));
+        self.claim = Some(Box::new(ClaimWindow { view, fields, question: None, answered: vec![], confirm: None, error: None, chosen: vec![], pay: None, pay_question: None, mark_all_question: false, payment_entered: false, secondary_prompt: false, check: None, check_question: None, batch_cancel_question: false, stamp: Default::default() }));
         Ok(())
     }
 
@@ -125,6 +130,9 @@ impl Main {
                 }
             }
             return Ok(());
+        }
+        if w.check.is_some() {
+            return self.show_check(ctx);
         }
         if w.pay.is_some() {
             let mut save = false;
@@ -238,7 +246,7 @@ impl Main {
                 }
             }
         } else {
-            let (mut save, mut delete, mut cancel, mut by_proc) = (false, false, false, false);
+            let (mut save, mut delete, mut cancel, mut by_proc, mut finalize) = (false, false, false, false, false);
             let v = &w.view;
             let f = &mut w.fields;
             egui::Modal::new(egui::Id::unique("claim_edit")).show(ctx, |ui| {
@@ -329,6 +337,9 @@ impl Main {
                     by_proc = ui.add(Button::new("By Procedure").min_size(vec2(95.0, 22.0))).on_hover_text("Receive the payment line by line").clicked();
                     ui.add_enabled(false, Button::new("By Total")).on_disabled_hover_text("Not built yet in this program.");
                     ui.add_enabled(false, Button::new("Supplemental")).on_disabled_hover_text("Not built yet in this program.");
+                    ui.separator();
+                    finalize = ui.add(Button::new("Finalize Payment - This Claim Only")).clicked();
+                    ui.add_enabled(false, Button::new("Batch")).on_disabled_hover_text("Batch insurance is not built yet in this program.");
                 });
                 ui.weak("By Total, supplemental payments, insurance checks, sending, printing, attachments and the other tabs are not built yet. Electronic claim data checks are not run.");
                 if let Some(e) = &w.error {
@@ -342,6 +353,18 @@ impl Main {
                     });
                 });
             });
+            if finalize {
+                w.error = None;
+                w.stamp = w.view.claim.sec_date_t_edit;
+                s.db.ensure_connected().map_err(|e| e.to_string())?;
+                match s.claim_finalize_start(&mut w.view, &w.fields) {
+                    Ok(c) => {
+                        let f = s.check_fields(&c);
+                        w.check = Some((c, f, false));
+                    }
+                    Err(e) => w.error = Some(e.0),
+                }
+            }
             if by_proc {
                 w.error = None;
                 match s.claim_pay_by_proc(&w.view, &[]) {
@@ -425,5 +448,183 @@ impl ClaimWindow {
                 self.pay = Some((lines, ok));
             }
         }
+    }
+}
+
+impl Main {
+    /// The insurance check (FormClaimPayEdit) and then the batch window (FormClaimPayBatch) while finalizing.
+    fn show_check(&mut self, ctx: &egui::Context) -> Outcome<()> {
+        let Some(w) = &mut self.claim else { return Ok(()) };
+        let s = &mut self.session;
+        if let Some(q) = w.check_question.clone() {
+            let mut answer = None;
+            egui::Modal::new(egui::Id::unique("check_q")).show(ctx, |ui| {
+                ui.set_max_width(460.0);
+                ui.label(&q);
+                ui.horizontal(|ui| {
+                    if ui.button("OK").clicked() {
+                        answer = Some(true);
+                    }
+                    if ui.button("Cancel").clicked() {
+                        answer = Some(false);
+                    }
+                });
+            });
+            match answer {
+                None => {}
+                Some(false) => w.check_question = None,
+                Some(true) => {
+                    w.check_question = None;
+                    if let Some((c, f, batch)) = &mut w.check {
+                        match s.check_save(c, f, true) {
+                            Ok(_) => *batch = true,
+                            Err(e) => w.error = Some(e.0),
+                        }
+                    }
+                }
+            }
+            return Ok(());
+        }
+        if w.batch_cancel_question {
+            let mut answer = None;
+            egui::Modal::new(egui::Id::unique("batch_cancel_q")).show(ctx, |ui| {
+                ui.label("Delete this payment?");
+                ui.horizontal(|ui| {
+                    if ui.button("Yes").clicked() {
+                        answer = Some(true);
+                    }
+                    if ui.button("No").clicked() {
+                        answer = Some(false);
+                    }
+                });
+            });
+            match answer {
+                None => {}
+                Some(false) => w.batch_cancel_question = false,
+                Some(true) => {
+                    w.batch_cancel_question = false;
+                    if let Some((c, _, _)) = w.check.take() {
+                        if let Err(e) = s.check_cancel(&c, true) {
+                            w.error = Some(e.0);
+                        }
+                    }
+                }
+            }
+            return Ok(());
+        }
+        let Some((c, f, batch)) = &mut w.check else { return Ok(()) };
+        let (mut save, mut cancel) = (false, false);
+        if !*batch {
+            egui::Modal::new(egui::Id::unique("check_edit")).show(ctx, |ui| {
+                ui.set_min_width(460.0);
+                ui.label(RichText::new("Edit Insurance Payment").strong().size(15.0));
+                egui::Grid::new("check_grid").num_columns(2).spacing([8.0, 5.0]).show(ui, |ui| {
+                    for (l, v) in [("Payment Date", &mut f.date), ("Date Issued", &mut f.date_issued), ("Amount", &mut f.amount), ("Check #", &mut f.check_num), ("Bank-Branch", &mut f.bank_branch), ("Carrier Name", &mut f.carrier)] {
+                        ui.label(l);
+                        ui.add(TextEdit::singleline(v).desired_width(220.0));
+                        ui.end_row();
+                    }
+                    ui.label("Payment Type");
+                    let name = c.pay_types.iter().find(|d| d.def_num == f.pay_type).map_or(String::new(), |d| d.item_name.clone());
+                    ComboBox::from_id_salt("check_type").width(220.0).selected_text(name).show_ui(ui, |ui| {
+                        for d in &c.pay_types {
+                            ui.selectable_value(&mut f.pay_type, d.def_num, &d.item_name);
+                        }
+                    });
+                    ui.end_row();
+                    ui.label("Note");
+                    ui.add(TextEdit::multiline(&mut f.note).desired_width(220.0).desired_rows(3));
+                    ui.end_row();
+                });
+                if let Some(e) = &w.error {
+                    ui.colored_label(Color32::DARK_RED, e);
+                }
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        cancel = ui.add(Button::new("Cancel").min_size(vec2(75.0, 24.0))).clicked();
+                        save = ui.add(Button::new(RichText::new("Save").strong()).min_size(vec2(75.0, 24.0))).clicked();
+                    });
+                });
+            });
+            if cancel {
+                if let Some((c, _, _)) = w.check.take() {
+                    if let Err(e) = s.check_cancel(&c, false) {
+                        w.error = Some(e.0);
+                    }
+                }
+                return Ok(());
+            }
+            if save {
+                w.error = None;
+                match s.check_save(c, f, false) {
+                    Ok(Some(q)) => w.check_question = Some(q),
+                    Ok(None) => *batch = true,
+                    Err(e) => w.error = Some(e.0),
+                }
+            }
+            return Ok(());
+        }
+        egui::Modal::new(egui::Id::unique("check_batch")).show(ctx, |ui| {
+            ui.set_min_width(640.0);
+            ui.label(RichText::new("Insurance Payment (EOB)").strong().size(15.0));
+            ui.label(format!("{}   Check # {}   Amount {:.2}", c.payment.carrier_name, c.payment.check_num, c.payment.check_amt));
+            egui::Grid::new("batch_grid").num_columns(5).striped(true).show(ui, |ui| {
+                for h in ["Patient", "Date of Service", "Carrier", "Fee", "Paid"] {
+                    ui.strong(h);
+                }
+                ui.end_row();
+                for (_, pat, dos, car, fee, paid) in &c.attached {
+                    ui.label(pat);
+                    ui.label(dos);
+                    ui.label(car);
+                    ui.label(format!("{fee:.2}"));
+                    ui.label(format!("{paid:.2}"));
+                }
+                ui.end_row();
+            });
+            ui.weak("Attaching other claims, EOB scans and ERAs are not built yet.");
+            if let Some(e) = &w.error {
+                ui.colored_label(Color32::DARK_RED, e);
+            }
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    cancel = ui.add(Button::new("Close").min_size(vec2(75.0, 24.0))).clicked();
+                    save = ui.add(Button::new(RichText::new("Save").strong()).min_size(vec2(75.0, 24.0))).clicked();
+                });
+            });
+        });
+        if cancel {
+            w.batch_cancel_question = true;
+        }
+        if save {
+            w.error = None;
+            let claim_num = w.view.claim.claim_num;
+            match s.check_batch_save(c, claim_num) {
+                Ok(()) => {
+                    w.check = None;
+                    let stamp = w.stamp;
+                    s.claim_finalize_done(&mut w.view, stamp).map_err(|e| e.0)?;
+                    // FinalizePayment ends with SaveCleanup: the received follow-ups, then the window closes.
+                    let prompt = w.payment_entered
+                        && w.fields.status == "R"
+                        && s.db.pref("PromptForSecondaryClaim").ok().flatten().as_deref() == Some("1")
+                        && !s.claim_secondaries_waiting(claim_num).map_err(|e| e.0)?.is_empty();
+                    if prompt {
+                        w.secondary_prompt = true;
+                        return Ok(());
+                    }
+                    if w.payment_entered && w.fields.status == "R" {
+                        let v = w.view.clone();
+                        if let Err(e) = s.claim_received_followup(&v, false) {
+                            self.info = Some(e.0);
+                        }
+                    }
+                    self.claim = None;
+                    self.account = None;
+                }
+                Err(e) => w.error = Some(e.0),
+            }
+        }
+        Ok(())
     }
 }
