@@ -1,6 +1,6 @@
 //! The Chart module's progress notes (ChartModules.GetProgNotes in 24.3): procedures, commlogs, appointments and lab
-//! cases as rows, with 24.3's text, colors and sort. Tasks, emails, prescriptions, sheets, eForms, questionnaires and
-//! web chats are not built yet; `missing_types` says when a patient has any.
+//! cases, questionnaires, prescriptions, tasks, emails, sheets and eForms as rows, with 24.3's text, colors and sort.
+//! Web chats (24.3's own office only) are left out.
 use crate::chart_entry::{is_valid_tooth, surf_to_db, tooth_to_int};
 use crate::format::{short_date, short_time};
 use crate::{Result, Session};
@@ -23,6 +23,11 @@ pub struct ProgFilters {
     pub proc_notes: bool,
     pub referred: bool,
     pub treat_plan: bool,
+    pub email: bool,
+    pub form_pat: bool,
+    pub rx: bool,
+    pub sheets_eforms: bool,
+    pub tasks: bool,
 }
 
 impl Default for ProgFilters {
@@ -40,6 +45,11 @@ impl Default for ProgFilters {
             proc_notes: true,
             referred: true,
             treat_plan: true,
+            email: true,
+            form_pat: true,
+            rx: true,
+            sheets_eforms: true,
+            tasks: true,
         }
     }
 }
@@ -50,7 +60,17 @@ pub struct ProgRow {
     pub apt_num: i64,
     pub proc_num: i64,
     pub commlog_num: i64,
+    pub task_num: i64,
+    pub email_message_num: i64,
     pub lab_case_num: i64,
+    pub rx_num: i64,
+    pub sheet_num: i64,
+    pub form_pat_num: i64,
+    pub eform_num: i64,
+    pub doc_num: i64,
+    /// EmailMessage.HideIn (HideInFlags) and HtmlType.
+    pub email_hide_in: i64,
+    pub email_html_type: i64,
     pub proc_date: NaiveDateTime,
     pub color_text: String,
     pub color_back: String,
@@ -325,6 +345,46 @@ impl Session {
                 rows.push(r);
             }
         }
+        if f.form_pat {
+            for fp in self.db.select::<FormPat>("WHERE PatNum = ? ORDER BY FormDateTime", (pat_num,))? {
+                let d = fp.form_date_time;
+                let mut r = ProgRow { form_pat_num: fp.form_pat_num, color_back: argb(white), color_text: argb(color(6)), description: "Questionnaire".into(), ..Default::default() };
+                if d.time() != chrono::NaiveTime::MIN {
+                    r.proc_time = short_hm(d);
+                }
+                r.proc_date_text = if d.year() < 1880 { String::new() } else { padded(d.date()) };
+                // 24.3 stores the date as text in the DateTime column, so the time is lost.
+                r.proc_date = d.date().and_hms_opt(0, 0, 0).unwrap();
+                rows.push(r);
+            }
+        }
+        if f.rx {
+            let pharmacies: HashMap<i64, String> = self.db.select::<Pharmacy>("", ())?.into_iter().map(|p| (p.pharmacy_num, p.store_name)).collect();
+            let provs: HashMap<i64, String> = self.db.select::<Provider>("", ())?.into_iter().map(|p| (p.prov_num, p.abbr)).collect();
+            for rx in self.db.select::<RxPat>("WHERE PatNum = ? ORDER BY RxDate", (pat_num,))? {
+                let mut r = ProgRow { rx_num: rx.rx_num, color_back: argb(white), color_text: argb(color(5)), ..Default::default() };
+                r.description = format!("Rx - {} - #{}", rx.drug, rx.disp);
+                if rx.pharmacy_num != 0 {
+                    r.description += &format!("\r\n{}", pharmacies.get(&rx.pharmacy_num).cloned().unwrap_or_default());
+                }
+                r.note = rx.notes.clone();
+                let d = rx.rx_date;
+                r.proc_date_text = if d.year() < 1880 { String::new() } else { padded(d) };
+                r.proc_date = d.and_hms_opt(0, 0, 0).unwrap();
+                r.prov = provs.get(&rx.prov_num).cloned().unwrap_or_default();
+                if rx.rx_type.0 != 0 {
+                    let desc = match rx.rx_type.0 {
+                        1 => "Logicoy",
+                        2 => "Bamboo",
+                        _ => "",
+                    };
+                    r.description = format!("PDMP Access: {desc}\nTime Accessed: {}", short_time(rx.date_t_stamp));
+                    r.color_text = argb(-16777216);
+                    r.user = users.get(&rx.user_num).cloned().unwrap_or_default();
+                }
+                rows.push(r);
+            }
+        }
         if f.lab_cases {
             let labs = self.db.select::<LabCase>("WHERE PatNum = ? ORDER BY DateTimeCreated", (pat_num,))?;
             for l in labs {
@@ -350,6 +410,73 @@ impl Session {
                 if l.date_time_created.time() != chrono::NaiveTime::MIN {
                     r.proc_time = short_hm(l.date_time_created);
                 }
+                rows.push(r);
+            }
+        }
+        if f.tasks {
+            let fam: Vec<i64> = {
+                let g = self.db.select_one::<Patient>(pat_num)?.map_or(pat_num, |p| p.guarantor);
+                self.db.select::<Patient>("WHERE Guarantor = ?", (g,))?.iter().map(|p| p.pat_num).collect()
+            };
+            let fam_list = fam.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(",");
+            let sql = format!(
+                "SELECT task.TaskNum,task.TaskListNum,task.DateTask,task.Descript,task.TaskStatus,task.DateTimeEntry,task.UserNum,task.ObjectType,fampat.FName,fampat.PatNum \
+                 FROM patient pat INNER JOIN patient fampat ON fampat.Guarantor=pat.Guarantor \
+                 INNER JOIN task ON task.KeyNum=fampat.PatNum AND task.ObjectType=1 \
+                 WHERE pat.PatNum={pat_num} GROUP BY task.TaskNum \
+                 UNION ALL \
+                 SELECT task.TaskNum,task.TaskListNum,task.DateTask,task.Descript,task.TaskStatus,task.DateTimeEntry,task.UserNum,task.ObjectType,patient.FName,patient.PatNum \
+                 FROM task INNER JOIN appointment ON appointment.AptNum=task.KeyNum AND task.ObjectType=2 \
+                 LEFT JOIN patient ON patient.PatNum=appointment.PatNum \
+                 WHERE appointment.PatNum IN ({fam_list}) GROUP BY task.TaskNum ORDER BY DateTimeEntry"
+            );
+            let lists = self.db.select::<TaskList>("", ())?;
+            for t in self.db.rows(&sql, ())? {
+                let task_num = t[0].as_i64();
+                let mut r = ProgRow { task_num, color_text: argb(color(18)), color_back: argb(color(19)), ..Default::default() };
+                let mut txt = String::new();
+                let obj = t[7].as_i64();
+                if (obj == 1 || obj == 2) && t[9].as_i64() != pat_num {
+                    txt = format!("({}) ", t[8].as_str());
+                }
+                if t[4].as_i64() == 2 {
+                    txt += "Completed ";
+                    r.color_text = argb(color(20));
+                    r.color_back = argb(color(21));
+                }
+                // TaskLists.GetFullPath.
+                let mut path = String::new();
+                if let Some(mut l) = lists.iter().find(|l| l.task_list_num == t[1].as_i64()) {
+                    path = l.descript.clone();
+                    while l.parent != 0 {
+                        let Some(p) = lists.iter().find(|x| x.task_list_num == l.parent) else { break };
+                        path = format!("{}/{}", p.descript, path);
+                        l = p;
+                    }
+                }
+                r.description = format!("{txt}Task - In List: {path}");
+                let descript = t[3].as_str();
+                let mut note = String::new();
+                if !descript.starts_with("==") {
+                    note += &format!("{} - ", users.get(&t[6].as_i64()).cloned().unwrap_or_default());
+                }
+                note += &descript;
+                for n in self.db.select::<TaskNote>("WHERE TaskNum = ? ORDER BY DateTimeNote", (task_num,))? {
+                    note += &format!("\r\n=={} - {} {} - {}", users.get(&n.user_num).cloned().unwrap_or_default(), short_date(n.date_time_note.date()), short_time(n.date_time_note), n.note);
+                }
+                r.note = note;
+                r.pat_num = t[9].as_i64();
+                let mut d = t[2].as_date_time();
+                if d.year() < 1880 {
+                    d = t[5].as_date_time();
+                    r.proc_date_text = if d.year() < 1880 { String::new() } else { short_date(d.date()) };
+                } else {
+                    r.proc_date_text = padded(d.date());
+                }
+                if d.time() != chrono::NaiveTime::MIN {
+                    r.proc_time = short_hm(d);
+                }
+                r.proc_date = d;
                 rows.push(r);
             }
         }
@@ -413,6 +540,74 @@ impl Session {
             r.proc_date = d;
             rows.push(r);
         }
+        if f.email {
+            for e in self.db.select::<EmailMessage>("WHERE PatNum = ? AND SentOrReceived NOT IN (13,12) ORDER BY MsgDateTime", (pat_num,))? {
+                let mut r = ProgRow { email_message_num: e.email_message_num, color_back: argb(white), color_text: argb(color(6)), email_hide_in: e.hide_in.0, email_html_type: e.html_type.0, ..Default::default() };
+                let unsent = if e.sent_or_received.0 == 0 { "(unsent) " } else { "" };
+                r.description = format!("Email - {unsent}{}", e.subject);
+                r.note = e.body_text.clone();
+                let d = e.msg_date_time;
+                r.proc_date_text = if d.year() < 1880 { String::new() } else { padded(d.date()) };
+                r.proc_date = d;
+                if d.time() != chrono::NaiveTime::MIN {
+                    r.proc_time = short_hm(d);
+                }
+                r.user = users.get(&e.user_num).cloned().unwrap_or_default();
+                rows.push(r);
+            }
+        }
+        if f.sheets_eforms {
+            if self.db.pref("ShowFeaturePatientClone")?.as_deref() == Some("1") {
+                return Err(crate::Error("Sheets of patient clones in the progress notes are not built yet in this program.".into()));
+            }
+            let sigs = |s: &mut Session, sql: &str| -> Result<Vec<Vec<cd_model::table::Val>>> { Ok(s.db.rows(sql, ())?) };
+            let sheet_sql = format!(
+                "SELECT PatNum,Description,sheet.SheetNum,sheet.DocNum,sheet.IsDeleted,DateTimeSheet,SheetType,AVG(CASE WHEN FieldValue!='' THEN 1 ELSE 0 END) AS SigPresent \
+                 FROM sheet LEFT JOIN sheetfield ON sheet.SheetNum=sheetfield.SheetNum AND sheetfield.FieldType=9 \
+                 WHERE (sheet.PatNum={pat_num}) AND SheetType!=5 AND SheetType!=12 AND IsDeleted=0 \
+                 GROUP BY sheet.SheetNum,PatNum,Description,DateTimeSheet,SheetType ORDER BY DateTimeSheet"
+            );
+            for x in sigs(self, &sheet_sql)? {
+                let d = x[5].as_date_time();
+                let mut r = ProgRow { sheet_num: x[2].as_i64(), doc_num: x[3].as_i64(), color_back: argb(white), color_text: argb(-16777216), ..Default::default() };
+                if d.year() >= 1880 {
+                    r.date_entry_c = padded(d.date());
+                    r.date_tp = padded(d.date());
+                    r.proc_date_text = padded(d.date());
+                }
+                r.description = x[1].as_str();
+                if x[4].as_i64() == 1 {
+                    r.description += " (deleted)";
+                }
+                r.proc_date = d;
+                if d.time() != chrono::NaiveTime::MIN {
+                    r.proc_time = short_hm(d);
+                }
+                r.signature = sig_text(x[7].as_f64());
+                rows.push(r);
+            }
+            let eform_sql = format!(
+                "SELECT eform.PatNum,Description,eform.EFormNum,DateTimeShown,AVG(CASE WHEN ValueString!='' THEN 1 ELSE 0 END) AS SigPresent \
+                 FROM eform LEFT JOIN eformfield ON eform.EFormNum=eformfield.EFormNum AND eformfield.FieldType=5 \
+                 WHERE (eform.PatNum={pat_num}) GROUP BY eform.EFormNum,eform.PatNum,Description,DateTimeShown ORDER BY DateTimeShown"
+            );
+            for x in sigs(self, &eform_sql)? {
+                let d = x[3].as_date_time();
+                let mut r = ProgRow { eform_num: x[2].as_i64(), color_back: argb(white), color_text: argb(-16777216), ..Default::default() };
+                if d.year() >= 1880 {
+                    r.date_entry_c = padded(d.date());
+                    r.date_tp = padded(d.date());
+                    r.proc_date_text = padded(d.date());
+                }
+                r.description = x[1].as_str();
+                r.proc_date = d;
+                if d.time() != chrono::NaiveTime::MIN {
+                    r.proc_time = short_hm(d);
+                }
+                r.signature = sig_text(x[4].as_f64());
+                rows.push(r);
+            }
+        }
         // CompareChartRowsProper, with .NET's List.Sort.
         let prio_order: HashMap<i64, usize> = defs_all.iter().filter(|d| d.category == DefCat::TxPriorities).enumerate().map(|(i, d)| (d.def_num, i)).collect();
         crate::dotnet_sort::sort_by(&mut rows, |x, y| compare_rows(x, y, &prio_order));
@@ -425,15 +620,47 @@ impl Session {
     }
 }
 
+/// MarkupEdit.ConvertMarkupToPlainText, roughly: tags and wiki brackets removed.
+fn strip_markup(s: &str) -> String {
+    let mut out = String::new();
+    let mut in_tag = false;
+    for c in s.chars() {
+        match c {
+            '<' => in_tag = true,
+            '>' if in_tag => in_tag = false,
+            _ if !in_tag => out.push(c),
+            _ => {}
+        }
+    }
+    out.replace("[[", "").replace("]]", "")
+}
+
+/// "Signed" when every signature box is filled, "Partial" when some are.
+fn sig_text(avg: f64) -> String {
+    if avg == 1.0 {
+        "Signed".into()
+    } else if avg == 0.0 {
+        String::new()
+    } else {
+        "Partial".into()
+    }
+}
+
 fn kind(r: &ProgRow) -> i32 {
     if r.apt_num != 0 {
         0
     } else if r.proc_num != 0 {
         1
-    } else if r.commlog_num != 0 {
+    } else if r.commlog_num != 0 || r.task_num != 0 {
         2
+    } else if r.email_message_num != 0 {
+        3
     } else if r.lab_case_num != 0 {
         4
+    } else if r.rx_num != 0 {
+        5
+    } else if r.sheet_num != 0 {
+        6
     } else {
         0
     }
@@ -496,13 +723,13 @@ impl ProgRow {
             self.apt_num.to_string(),
             self.proc_num.to_string(),
             self.commlog_num.to_string(),
-            "0".into(),
-            "0".into(),
+            self.task_num.to_string(),
+            self.email_message_num.to_string(),
             self.lab_case_num.to_string(),
-            "0".into(),
-            "0".into(),
-            "0".into(),
-            "0".into(),
+            self.rx_num.to_string(),
+            self.sheet_num.to_string(),
+            self.form_pat_num.to_string(),
+            self.eform_num.to_string(),
             self.proc_date.format("%Y-%m-%d %H:%M:%S").to_string(),
             self.color_text.clone(),
             self.color_back.clone(),
@@ -548,12 +775,16 @@ pub struct ProgShow {
     pub family: bool,
     pub lab_cases: bool,
     pub notes: bool,
+    pub rx: bool,
+    pub tasks: bool,
+    pub email: bool,
+    pub sheets: bool,
 }
 
 impl Default for ProgShow {
     /// The default chart view (statuses TP, C, EC, R and Cn; every object type; notes).
     fn default() -> ProgShow {
-        ProgShow { tp: true, completed: true, existing: true, referred: true, conditions: true, appointments: true, commlog: true, commlog_auto: true, family: true, lab_cases: true, notes: true }
+        ProgShow { tp: true, completed: true, existing: true, referred: true, conditions: true, appointments: true, commlog: true, commlog_auto: true, family: true, lab_cases: true, notes: true, rx: true, tasks: true, email: true, sheets: true }
     }
 }
 
@@ -571,6 +802,11 @@ impl ProgShow {
             proc_notes: self.notes,
             referred: self.referred,
             treat_plan: self.tp,
+            email: self.email,
+            form_pat: true,
+            rx: self.rx,
+            sheets_eforms: self.sheets,
+            tasks: self.tasks,
         }
     }
 
@@ -600,11 +836,24 @@ impl ProgShow {
             }
             return true;
         }
+        if r.rx_num != 0 {
+            return self.rx;
+        }
         if r.lab_case_num != 0 {
             return self.lab_cases;
         }
+        if r.task_num != 0 {
+            return self.tasks && (r.pat_num == pat_num || self.family);
+        }
+        if r.email_message_num != 0 {
+            // HideInFlags.ChartProgNotes.
+            return self.email && r.email_hide_in & 4 == 0;
+        }
         if r.apt_num != 0 {
             return self.appointments;
+        }
+        if r.sheet_num != 0 {
+            return self.sheets;
         }
         true
     }
@@ -686,6 +935,14 @@ impl ProgRow {
     pub fn grid_note(&self, show: &ProgShow) -> String {
         if !show.notes {
             return String::new();
+        }
+        if self.email_message_num != 0 {
+            // EmailType: HTML notes show as plain text, raw HTML not at all.
+            return match self.email_html_type {
+                1 => strip_markup(&self.note.chars().take(30000).collect::<String>()),
+                2 => "Raw HTML Email".into(),
+                _ => self.note.clone(),
+            };
         }
         if is_automated(&self.comm_type, &self.comm_source) {
             note_first_line(&self.note)

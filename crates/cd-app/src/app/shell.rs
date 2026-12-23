@@ -353,6 +353,9 @@ impl Main {
                 }
                 let Some(chart) = &mut self.chart else { return Ok(()) };
                 let r = chart.show(ui, &mut self.session, folder);
+                if let Some(m) = self.chart.as_mut().and_then(|c| c.not_built_note.take()) {
+                    self.info = Some(m);
+                }
                 if let Some(n) = self.chart.as_mut().and_then(|c| c.open_proc.take()) {
                     // A group note opens its own window.
                     let is_group = self.chart.as_ref().is_some_and(|c| c.rows.iter().any(|r| r.proc_num == n && r.proc_code == "~GRP~"));

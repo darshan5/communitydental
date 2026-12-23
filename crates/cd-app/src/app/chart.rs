@@ -31,6 +31,8 @@ pub(super) struct Chart {
     pub entry: Entry,
     /// A procedure double-clicked, for the Edit Procedure window.
     pub open_proc: Option<i64>,
+    /// A row whose window isn't built was double-clicked: the message to show.
+    pub not_built_note: Option<String>,
     /// Rows selected with Ctrl or Shift (indexes into `rows`), and a Delete asked for from the right-click menu.
     pub picked: std::collections::BTreeSet<usize>,
     pub confirm_delete: bool,
@@ -117,6 +119,7 @@ impl Chart {
             patient,
             entry: Entry::default(),
             open_proc: None,
+            not_built_note: None,
             picked: Default::default(),
             confirm_delete: false,
             status_run: None,
@@ -283,7 +286,17 @@ impl Chart {
                 refill |= ui.checkbox(v, t).changed();
             }
             ui.separator();
-            for (v, t) in [(&mut s.appointments, "Appointments"), (&mut s.commlog, "Comm Log"), (&mut s.commlog_auto, "Auto"), (&mut s.family, "Family"), (&mut s.lab_cases, "Lab Cases")] {
+            for (v, t) in [
+                (&mut s.appointments, "Appointments"),
+                (&mut s.commlog, "Comm Log"),
+                (&mut s.commlog_auto, "Auto"),
+                (&mut s.family, "Family"),
+                (&mut s.lab_cases, "Lab Cases"),
+                (&mut s.rx, "Rx"),
+                (&mut s.tasks, "Tasks"),
+                (&mut s.email, "Email"),
+                (&mut s.sheets, "Sheets"),
+            ] {
                 refill |= ui.checkbox(v, t).changed();
             }
             ui.separator();
@@ -411,6 +424,8 @@ impl Chart {
                     });
                     if resp.double_clicked() && r.proc_num != 0 {
                         self.open_proc = Some(r.proc_num);
+                    } else if resp.double_clicked() && (r.rx_num != 0 || r.task_num != 0 || r.email_message_num != 0 || r.sheet_num != 0 || r.eform_num != 0 || r.form_pat_num != 0) {
+                        self.not_built_note = Some("The window for this entry is not built yet in this program.".into());
                     }
                 });
             });
