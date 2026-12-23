@@ -11,6 +11,7 @@ mod family;
 mod payment;
 mod proc_edit;
 mod group_note;
+mod claim;
 mod treat_plan;
 mod shell;
 mod widgets;

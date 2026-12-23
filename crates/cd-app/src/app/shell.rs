@@ -75,6 +75,7 @@ pub(super) struct Main {
     pub payment: Option<Box<super::payment::PaymentWindow>>,
     pub proc_edit: Option<Box<super::proc_edit::ProcEditWindow>>,
     pub group_note: Option<Box<super::group_note::GroupNoteWindow>>,
+    pub claim: Option<Box<super::claim::ClaimWindow>>,
     /// The next appointment saved in Edit Appointment goes to the pinboard (Make Appt, Create New Appt without a slot).
     pub pin_next_saved: bool,
     /// An appointment dropped in the book, waiting on its questions.
@@ -157,6 +158,7 @@ impl Main {
             payment: None,
             proc_edit: None,
             group_note: None,
+            claim: None,
             book_question: None,
             book_break: None,
             pending_slot: None,
@@ -233,6 +235,7 @@ impl Main {
         result = result.and(self.show_payment(ui.ctx()));
         result = result.and(self.show_proc_edit(ui.ctx()));
         result = result.and(self.show_group_note(ui.ctx()));
+        result = result.and(self.show_claim(ui.ctx()));
         result = result.and(self.show_commlog(ui.ctx()));
         result = result.and(self.show_ask(ui.ctx()));
         self.show_info(ui.ctx());

@@ -803,6 +803,12 @@ impl Session {
 
     /// ClaimProcs.ComputeBaseEst.
     #[allow(clippy::too_many_arguments)]
+    /// ClaimProcs.ComputeBaseEst without claim history (as deleting a claim runs it).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn compute_base_est_pub(&mut self, cp: &mut ClaimProc, proc: &Procedure, plan: &InsPlan, pat_plan_num: i64, data: &InsData, paid_other_tot: f64, paid_other_base: f64, write_off_other: f64) -> Result<()> {
+        self.compute_base_est(cp, proc, plan, pat_plan_num, data, None, paid_other_tot, paid_other_base, write_off_other)
+    }
+
     fn compute_base_est(&mut self, cp: &mut ClaimProc, proc: &Procedure, plan: &InsPlan, pat_plan_num: i64, data: &InsData, hist: Option<History>, paid_other_tot: f64, paid_other_base: f64, write_off_other: f64) -> Result<()> {
         if cp.status == ClaimProcStatus::Received && !data.prefs.ins_est_recalc_received {
             return Ok(());

@@ -1225,3 +1225,40 @@ fn edit_procedure_change_code() {
         }
     }
 }
+
+#[test]
+fn account_new_claim_and_save() {
+    let mut h = started("cd-test-newclaim");
+    let tx = cd_core::chart_entry::EnterTx { status: cd_model::ProcStat::TP, date: String::new(), priority: 0, dx: 0, prognosis: 0, teeth: vec![], surf: String::new() };
+    let n = main(&mut h).session.enter_typed_code(9003, "T1665", &tx).unwrap().added[0];
+    {
+        let s = &mut main(&mut h).session;
+        s.db.execute("UPDATE procedurelog SET ProcStatus = 2, DateComplete = CURDATE() WHERE ProcNum = ?", (n,)).unwrap();
+    }
+    main(&mut h).select_patient_num(9003).unwrap();
+    click(&mut h, "Account");
+    h.run_steps(4);
+    let i = main(&mut h).account.as_ref().unwrap().data.rows.iter().position(|r| r.proc_num == n).expect("the procedure is in the ledger");
+    main(&mut h).account.as_mut().unwrap().selected = vec![i];
+    click(&mut h, "New Claim");
+    h.run_steps(6);
+    let claim_num = main(&mut h).claim.as_ref().expect("Edit Claim opens").view.claim.claim_num;
+    assert!(main(&mut h).claim.as_ref().unwrap().view.is_new);
+    h.query_all_by_label("Save").next().unwrap().click();
+    h.run_steps(6);
+    assert!(main(&mut h).claim.is_none(), "saved");
+    let s = &mut main(&mut h).session;
+    let c = s.db.select_one::<cd_model::Claim>(claim_num).unwrap().unwrap();
+    assert_eq!((c.claim_status.as_str(), c.claim_type.as_str()), ("W", "P"));
+    let log = s.db.select::<cd_model::SecurityLog>("WHERE FKey = ? AND LogText LIKE 'New claim created%'", (claim_num,)).unwrap();
+    assert_eq!(log.len(), 1, "one entry, from Save");
+    // Remove the claims made (and the procedure).
+    let claims: Vec<i64> = s.db.select::<cd_model::ClaimProc>("WHERE ProcNum = ? AND ClaimNum != 0", (n,)).unwrap().iter().map(|c| c.claim_num).collect();
+    for k in claims {
+        s.db.execute("DELETE FROM claim WHERE ClaimNum = ?", (k,)).unwrap();
+        s.db.execute("DELETE FROM claimsnapshot WHERE ClaimProcNum IN (SELECT ClaimProcNum FROM claimproc WHERE ClaimNum = ?)", (k,)).unwrap();
+    }
+    s.db.execute("DELETE FROM claimproc WHERE ProcNum = ?", (n,)).unwrap();
+    s.db.execute("DELETE FROM treatplanattach WHERE ProcNum = ?", (n,)).unwrap();
+    s.db.execute("DELETE FROM procedurelog WHERE ProcNum = ?", (n,)).unwrap();
+}
