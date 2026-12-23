@@ -327,7 +327,7 @@ impl Session {
     }
 
     /// PayPlanProductionEntry.GetProductionForLinks.
-    fn production_for_links(&mut self, links: &[PayPlanLink]) -> Result<Vec<ProdEntry>> {
+    pub(crate) fn production_for_links(&mut self, links: &[PayPlanLink]) -> Result<Vec<ProdEntry>> {
         let mut out = vec![];
         let codes: std::collections::HashMap<i64, ProcedureCode> = self.db.select::<ProcedureCode>("", ())?.into_iter().map(|c| (c.code_num, c)).collect();
         let adj_types: std::collections::HashMap<i64, String> = self.db.select::<Def>("WHERE Category = ?", (DefCat::AdjTypes.0,))?.into_iter().map(|d| (d.def_num, d.item_name)).collect();
