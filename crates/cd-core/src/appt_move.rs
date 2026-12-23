@@ -473,6 +473,193 @@ impl Session {
         Ok(MoveStep::Done)
     }
 
+    /// Dropping an appointment from the pinboard onto the book (ControlAppt.pinBoard_ApptMovedFromPinboard). No
+    /// "Move Appointment?"; the confirmation is always reset. Call again with each answer.
+    pub fn appt_from_pinboard(&mut self, apt_num: i64, op_num: i64, at: NaiveDateTime, answers: &MoveAnswers) -> Result<MoveStep> {
+        let Some(old) = self.db.select_one::<Appointment>(apt_num)? else {
+            return fail("This appointment has been deleted since it was moved to the pinboard. It will now be cleared from the pinboard.");
+        };
+        let mut a = old.clone();
+        if a.apt_status == ApptStatus::Planned {
+            return not_built("Scheduling a planned appointment from the pinboard");
+        }
+        let pat = self.db.select_one::<Patient>(a.pat_num)?.unwrap_or_default();
+        a.apt_date_time = at;
+        if (at + TimeDelta::minutes(a.pattern.chars().count() as i64 * 5)).day() != at.day() {
+            return fail("You cannot have an appointment that starts and ends on different days.");
+        }
+        if !self.db.select::<AppointmentRule>("", ())?.is_empty() {
+            return not_built("Scheduling appointments when double-booking rules exist (Setup, Appointment Rules)");
+        }
+        let Some(op) = self.db.select_one::<Operatory>(op_num)? else { return fail("Invalid operatory") };
+        a.op = op_num;
+        if !a.is_hygiene {
+            a.is_hygiene = op.is_hygiene;
+        }
+        let dent = self.assigned_prov_for_spot(&op, false, a.apt_date_time)?;
+        let hyg = self.assigned_prov_for_spot(&op, true, a.apt_date_time)?;
+        if !matches!(a.apt_status, ApptStatus::PtNote | ApptStatus::PtNoteCompleted) {
+            if pat.ask_to_arrive_early > 0 {
+                a.date_time_asked_to_arrive = a.apt_date_time - TimeDelta::minutes(pat.ask_to_arrive_early as i64);
+                let q = MoveQuestion::ArriveInfo(format!("Ask patient to arrive {} minutes early at {}.", pat.ask_to_arrive_early, a.date_time_asked_to_arrive.format("%-I:%M %p")));
+                if answers.get(&q).is_none() {
+                    return Ok(MoveStep::Ask(q));
+                }
+            } else {
+                a.date_time_asked_to_arrive = cd_model::table::MIN_DATETIME;
+            }
+            if (dent != 0 && dent != a.prov_num) || (hyg != 0 && hyg != a.prov_hyg) {
+                let prompt: i64 = self.db.pref("ApptModuleProviderPrompt")?.and_then(|v| v.parse().ok()).unwrap_or(0);
+                let change = match prompt {
+                    2 => true,
+                    3 => false,
+                    _ => match answers.get(&MoveQuestion::ChangeProvider) {
+                        None => return Ok(MoveStep::Ask(MoveQuestion::ChangeProvider)),
+                        Some(v) => v,
+                    },
+                };
+                if change {
+                    if dent != 0 {
+                        a.prov_num = dent;
+                    }
+                    if hyg != 0 || self.pref_is("ApptSecondaryProviderConsiderOpOnly", "1")? {
+                        a.prov_hyg = hyg;
+                    }
+                    if op.is_hygiene {
+                        a.is_hygiene = true;
+                    } else if dent == 0 {
+                        if hyg != 0 {
+                            a.is_hygiene = true;
+                        }
+                    } else {
+                        if hyg == 0 {
+                            a.is_hygiene = false;
+                        }
+                        if op.prov_dentist != 0 {
+                            a.is_hygiene = false;
+                        }
+                    }
+                    let procs = self.db.select::<Procedure>("WHERE AptNum = ? ORDER BY ProcNum", (a.apt_num,))?;
+                    let calc = self.pattern_for(a.prov_num, a.prov_hyg, &procs)?;
+                    if a.pattern != calc && self.has_permission(EnumPermType::AppointmentResize)? && !a.time_locked {
+                        match answers.get(&MoveQuestion::ChangeLength) {
+                            None => return Ok(MoveStep::Ask(MoveQuestion::ChangeLength)),
+                            Some(true) => a.pattern = calc,
+                            Some(false) => {}
+                        }
+                    }
+                }
+            }
+            self.check_term_dates(&a, false)?;
+        }
+        if self.pref_is("ApptsAllowOverlap", "1")? {
+            if let Some(ns) = self.blocking_blockout(&a)? {
+                return fail(if ns { "Appointment cannot be scheduled on a blockout marked as 'Block appointment scheduling'." } else { "Appointment type cannot be scheduled on this blockout." });
+            }
+        } else if self.appt_overlaps(&a, true, true)? {
+            return fail("Appointment overlaps existing appointment or blockout.");
+        }
+        if !self.db.select::<DiscountPlanSub>("WHERE PatNum = ?", (a.pat_num,))?.is_empty() {
+            return not_built("Scheduling appointments for a patient with a discount plan");
+        }
+        if self.pref_is("InsChecksFrequency", "1")? {
+            let procs = self.db.select::<Procedure>("WHERE AptNum = ? ORDER BY ProcNum", (a.apt_num,))?;
+            let conflicts = self.frequency_conflicts(&a, &procs)?;
+            if !conflicts.is_empty() {
+                let q = MoveQuestion::Frequency(format!("Scheduling this appointment for this date will cause frequency conflicts for the following procedures:\r\n{conflicts}\r\nDo you want to continue?"));
+                match answers.get(&q) {
+                    None => return Ok(MoveStep::Ask(q)),
+                    Some(false) => return Ok(MoveStep::Stopped),
+                    Some(true) => {}
+                }
+            }
+        }
+        let old_op = self.db.select_one::<Operatory>(old.op)?;
+        if old_op.as_ref().is_none_or(|o| o.set_prospective != op.set_prospective) && (op.set_prospective != (pat.pat_status == PatientStatus::Prospective)) {
+            return not_built("Scheduling into or out of a prospective operatory");
+        }
+        if matches!(a.apt_status, ApptStatus::Broken | ApptStatus::UnschedList) {
+            a.apt_status = ApptStatus::Scheduled;
+        }
+        a.clinic_num = if op.clinic_num == 0 { pat.clinic_num } else { op.clinic_num };
+        if self.db.pref("ApptSchedEnforceSpecialty")?.and_then(|v| v.parse::<i64>().ok()).unwrap_or(0) != 0 {
+            return not_built("Scheduling appointments when clinic specialties are enforced");
+        }
+        let is_create = old.apt_status == ApptStatus::UnschedList;
+        if is_create && !self.db.select::<Automation>("WHERE Autotrigger = ?", (EnumAutomationTrigger::ProcSchedule.0,))?.is_empty() {
+            return not_built("Automation when procedures are scheduled (Setup, Automation)");
+        }
+        if old.apt_status != a.apt_status {
+            self.refuse_per_visit(a.pat_num)?;
+        }
+        // Everything asked: now the writes.
+        if old.is_new_patient && at.date() != old.apt_date_time.date() {
+            let done = self.db.rows(
+                "SELECT COUNT(*) from procedurelog INNER JOIN procedurecode on procedurecode.CodeNum = procedurelog.CodeNum AND procedurecode.ProcCode NOT IN ('D9986','D9987') WHERE PatNum = ? AND ProcStatus = '2'",
+                (a.pat_num,),
+            )?;
+            if done.first().map_or(0, |r| r[0].as_i64()) == 0 {
+                self.db.execute("UPDATE patient SET DateFirstVisit = ? WHERE PatNum = ?", (at.date().format("%Y-%m-%d").to_string(), a.pat_num))?;
+            }
+        }
+        let first_confirmed = self.db.select::<Def>("WHERE Category = ? AND IsHidden = 0 ORDER BY ItemOrder LIMIT 1", (DefCat::ApptConfirmed.0,))?.first().map_or(0, |d| d.def_num);
+        a.confirmed = first_confirmed;
+        if self.db.update(&a, &old)? {
+            self.history_entry_for(a.apt_num, HistAppointmentAction::Changed)?;
+        }
+        let declined: i64 = self.db.pref("ApptEConfirmStatusDeclined")?.and_then(|v| v.parse().ok()).unwrap_or(0);
+        if (old.confirmed == declined && a.confirmed != declined) || a.apt_status != ApptStatus::Scheduled {
+            self.delete_callback_alerts(a.apt_num)?;
+        }
+        let user = self.user.clone();
+        if old.apt_status == ApptStatus::UnschedList && old.apt_date_time.year() < 2 {
+            let text = format!("{}, {}", dt(a.apt_date_time), a.proc_descript);
+            security_log::write_full(&mut self.db, &user, EnumPermType::AppointmentCreate, a.pat_num, &text, a.apt_num, old.date_t_stamp)?;
+        } else {
+            let text = format!("{}, from {}, to {}", a.proc_descript, dt(old.apt_date_time), dt(a.apt_date_time));
+            security_log::write_full(&mut self.db, &user, EnumPermType::AppointmentMove, a.pat_num, &text, a.apt_num, old.date_t_stamp)?;
+        }
+        if a.confirmed != old.confirmed {
+            let name = |s: &mut Session, n: i64| -> Result<String> { Ok(s.db.select_one::<Def>(n)?.map(|d| d.item_name).unwrap_or_default()) };
+            let text = format!("Appointment confirmation status automatically changed from {} to {} from the appointment module.", name(self, old.confirmed)?, name(self, a.confirmed)?);
+            security_log::write_full(&mut self.db, &user, EnumPermType::ApptConfirmStatusEdit, a.pat_num, &text, a.apt_num, old.date_t_stamp)?;
+        }
+        let procs = self.db.select::<Procedure>("WHERE AptNum = ? ORDER BY ProcNum", (a.apt_num,))?;
+        self.set_providers_in_appt(&a, &procs)?;
+        self.recall_synch_scheduled(a.pat_num)?;
+        Ok(MoveStep::Done)
+    }
+
+    /// Copy to Pinboard (CopyToPin_Click): the checks before the appointment goes on the pinboard.
+    pub fn check_copy_to_pinboard(&mut self, apt_num: i64) -> Result<()> {
+        self.require(EnumPermType::AppointmentMove)?;
+        let Some(a) = self.db.select_one::<Appointment>(apt_num)? else { return fail("Appointment not found.") };
+        if a.apt_status == ApptStatus::Complete {
+            return fail("Not allowed to move completed appointments.");
+        }
+        if self.db.select::<PatRestriction>("WHERE PatNum = ? AND PatRestrictType = ?", (a.pat_num, PatRestrict::ApptSchedule.0))?.first().is_some() {
+            return fail("Not allowed due to patient restriction\r\nAppointment Scheduling");
+        }
+        if self.pref_is("BrokenApptRequiredOnMove", "1")? && a.apt_status == ApptStatus::Scheduled {
+            return not_built("Breaking an appointment before it goes to the pinboard (BrokenApptRequiredOnMove)");
+        }
+        Ok(())
+    }
+
+    /// Clearing an item off the pinboard (butClearPin_Click): a brand new appointment that never got a time is deleted.
+    pub fn clear_from_pinboard(&mut self, apt_num: i64) -> Result<()> {
+        let Some(a) = self.db.select_one::<Appointment>(apt_num)? else { return Ok(()) };
+        let delete = match a.apt_status {
+            ApptStatus::UnschedList => a.apt_date_time.year() < 1880,
+            ApptStatus::Planned => false,
+            _ => a.apt_date_time.year() <= 1880,
+        };
+        if delete {
+            self.remove_appt(&a)?;
+        }
+        Ok(())
+    }
+
     /// Resizing by the bottom edge (OnMouseUp while resizing): `minutes` is the new length, already rounded.
     pub fn appt_resize(&mut self, apt_num: i64, minutes: i64) -> Result<()> {
         self.require(EnumPermType::AppointmentResize)?;
@@ -560,4 +747,41 @@ fn is_operatory_hygiene(cur: bool, op: &Operatory, dent: i64, hyg: i64) -> bool 
         return false;
     }
     cur
+}
+
+/// An appointment as the pinboard shows it.
+#[derive(Clone, Debug)]
+pub struct PinItem {
+    pub apt_num: i64,
+    pub pat_num: i64,
+    pub patient: String,
+    pub procs: String,
+    pub minutes: i64,
+    pub status: ApptStatus,
+    pub color: u32,
+}
+
+impl Session {
+    pub fn pin_item(&mut self, apt_num: i64) -> Result<Option<PinItem>> {
+        let Some(a) = self.db.select_one::<Appointment>(apt_num)? else { return Ok(None) };
+        let pat = self.db.select_one::<Patient>(a.pat_num)?.unwrap_or_default();
+        let color = self.db.select_one::<Provider>(if a.is_hygiene && a.prov_hyg != 0 { a.prov_hyg } else { a.prov_num })?.map_or(0xFFFFFF, |p| p.prov_color as u32);
+        Ok(Some(PinItem { apt_num, pat_num: a.pat_num, patient: crate::format::patient_lf(&pat), procs: a.proc_descript.clone(), minutes: a.pattern.chars().count() as i64 * 5, status: a.apt_status, color }))
+    }
+
+    /// FormApptsOther's Copy To Pinboard: the checks, and the question for an appointment already scheduled (true
+    /// when it must be asked).
+    pub fn others_to_pinboard(&mut self, apt_num: i64) -> Result<bool> {
+        self.require(EnumPermType::AppointmentMove)?;
+        let Some(a) = self.db.select_one::<Appointment>(apt_num)? else { return fail("Please select appointment first.") };
+        if self.db.select::<PatRestriction>("WHERE PatNum = ? AND PatRestrictType = ?", (a.pat_num, PatRestrict::ApptSchedule.0))?.first().is_some() {
+            return fail("Not allowed due to patient restriction\r\nAppointment Scheduling");
+        }
+        match a.apt_status {
+            ApptStatus::Planned => not_built("Scheduling a planned appointment from the pinboard"),
+            ApptStatus::Complete => fail("Not allowed to move a completed appointment from here."),
+            ApptStatus::Scheduled => Ok(true),
+            _ => Ok(false),
+        }
+    }
 }

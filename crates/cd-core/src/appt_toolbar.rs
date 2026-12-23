@@ -175,6 +175,15 @@ impl Session {
             }
             self.set_appt_unsched(appt, appt.date_t_stamp)?;
         }
+        if to == BreakTo::Pinboard {
+            // AppointmentL.ValidateApptToPinboard; the screen then puts it on the pinboard.
+            if let Err(e) = self.require(EnumPermType::AppointmentMove) {
+                return Ok(Some(e.0));
+            }
+            if self.db.select::<PatRestriction>("WHERE PatNum = ? AND PatRestrictType = ?", (appt.pat_num, PatRestrict::ApptSchedule.0))?.first().is_some() {
+                return Ok(Some("Not allowed due to patient restriction\r\nAppointment Scheduling".into()));
+            }
+        }
         Ok(None)
     }
 

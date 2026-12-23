@@ -149,6 +149,9 @@ impl Main {
             Some(appt) => {
                 if let Some(msg) = self.session.book_break_finish(appt, flow.to).map_err(|e| e.to_string())? {
                     self.info = Some(msg);
+                } else if flow.to == BreakTo::Pinboard {
+                    let n = appt.apt_num;
+                    self.add_to_pinboard(n)?;
                 }
             }
             None => self.session.finish_break(flow.apt_num, flow.to, flow.previous).map_err(|e| e.to_string())?,

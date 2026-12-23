@@ -621,6 +621,11 @@ impl Main {
                     self.module = Module::Appointments;
                 }
             }
+            Some(super::appts_other::OthersAction::Pin(apt_num)) => {
+                self.others = None;
+                self.module = Module::Appointments;
+                return result.and(self.add_to_pinboard(apt_num));
+            }
             Some(super::appts_other::OthersAction::Edit(apt_num)) => {
                 let form = super::appt_edit::ApptEditForm::open(&mut self.session, apt_num).map_err(|e| e.to_string())?;
                 self.appt_edit = Some(Box::new(form));

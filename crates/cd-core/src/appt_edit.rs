@@ -1049,6 +1049,9 @@ impl Session {
             if self.break_choices(old)?.is_some() && c.broken_code == 0 {
                 return fail("Please select a broken procedure type.");
             }
+            if c.break_to == crate::appt_break::BreakTo::Pinboard {
+                return not_built("Sending a broken appointment to the pinboard from this window");
+            }
             self.check_break(old, c.break_to, c.broken_code != 0)?;
         }
         if self.db.pref("BrokenApptRequiredOnMove")?.as_deref() == Some("1") && old.apt_status == ApptStatus::Scheduled && c.status == ApptStatus::UnschedList {

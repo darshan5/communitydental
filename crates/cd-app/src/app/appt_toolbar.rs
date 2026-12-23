@@ -204,7 +204,9 @@ impl Main {
             if ui.add_sized(size, Button::new("Send to Unscheduled List")).clicked() {
                 choice = Some(BreakTo::Unsched);
             }
-            ui.add_enabled(false, Button::new("Copy to Pinboard").min_size(size)).on_disabled_hover_text(NOT_BUILT);
+            if ui.add_sized(size, Button::new("Copy to Pinboard")).clicked() {
+                choice = Some(BreakTo::Pinboard);
+            }
             if ui.add_sized(size, Button::new("Leave in Appt Module")).clicked() {
                 choice = Some(BreakTo::ApptBook);
             }
@@ -241,6 +243,8 @@ pub(super) struct MoveFlow {
     pub at: chrono::NaiveDateTime,
     pub answers: cd_core::appt_move::MoveAnswers,
     pub asking: Option<cd_core::appt_move::MoveQuestion>,
+    /// Dropped from the pinboard rather than dragged on the book.
+    pub from_pin: bool,
 }
 
 impl Main {
@@ -248,13 +252,21 @@ impl Main {
     pub(super) fn step_move(&mut self) -> Outcome<()> {
         let Some(f) = &mut self.move_flow else { return Ok(()) };
         self.session.db.ensure_connected().map_err(|e| e.to_string())?;
-        match self.session.appt_move(f.apt_num, f.op_num, f.at, &f.answers) {
+        let step = if f.from_pin { self.session.appt_from_pinboard(f.apt_num, f.op_num, f.at, &f.answers) } else { self.session.appt_move(f.apt_num, f.op_num, f.at, &f.answers) };
+        match step {
             Ok(cd_core::appt_move::MoveStep::Ask(q)) => {
                 f.asking = Some(q);
                 Ok(())
             }
             Ok(cd_core::appt_move::MoveStep::Done) => {
+                let (apt, from_pin) = (f.apt_num, f.from_pin);
                 self.move_flow = None;
+                if from_pin {
+                    // pinBoard.ClearAt: off the pinboard once it is on the book.
+                    self.schedule.pinboard.retain(|p| p.apt_num != apt);
+                    self.schedule.pin_selected = self.schedule.pinboard.len().checked_sub(1);
+                    self.schedule.selected_apt = apt;
+                }
                 self.after_change()
             }
             Ok(cd_core::appt_move::MoveStep::Stopped) => {
@@ -296,5 +308,89 @@ impl Main {
         f.answers.answer(&q, yes);
         f.asking = None;
         self.step_move()
+    }
+}
+
+impl Main {
+    /// Puts an appointment on the pinboard (SendToPinboard), once.
+    pub(super) fn add_to_pinboard(&mut self, apt_num: i64) -> Outcome<()> {
+        if self.schedule.pinboard.iter().any(|p| p.apt_num == apt_num) {
+            return Ok(());
+        }
+        if let Some(item) = self.session.pin_item(apt_num).map_err(|e| e.to_string())? {
+            let pat = item.pat_num;
+            self.schedule.pinboard.push(item);
+            self.schedule.pin_selected = Some(self.schedule.pinboard.len() - 1);
+            self.select_patient_num(pat)?;
+        }
+        Ok(())
+    }
+
+    /// Clear (butClearPin_Click).
+    pub(super) fn clear_pin(&mut self) -> Outcome<()> {
+        if self.schedule.pinboard.is_empty() {
+            return Err("There are no appointments on the pinboard to clear.".into());
+        }
+        let idx = if self.schedule.pinboard.len() == 1 {
+            0
+        } else {
+            match self.schedule.pin_selected {
+                Some(i) if i < self.schedule.pinboard.len() => i,
+                _ => return Err("Please select an appointment first.".into()),
+            }
+        };
+        let item = self.schedule.pinboard.remove(idx);
+        self.session.db.ensure_connected().map_err(|e| e.to_string())?;
+        self.session.clear_from_pinboard(item.apt_num).map_err(|e| e.to_string())?;
+        self.schedule.pin_selected = self.schedule.pinboard.len().checked_sub(1);
+        self.after_change()
+    }
+
+    /// The appointment right-click menu.
+    pub(super) fn menu_action(&mut self, apt_num: i64, action: super::appts::MenuAction) -> Outcome<()> {
+        use super::appts::MenuAction as M;
+        self.session.db.ensure_connected().map_err(|e| e.to_string())?;
+        match action {
+            M::CopyToPinboard => {
+                self.session.check_copy_to_pinboard(apt_num).map_err(|e| e.to_string())?;
+                self.add_to_pinboard(apt_num)
+            }
+            M::Unsched => {
+                let recall = self.session.book_unsched_check(apt_num).map_err(|e| e.to_string())?;
+                self.book_question = Some(if recall {
+                    BookQuestion { text: "Recall appointments cannot be sent to the Unscheduled List.\r\nDelete appointment instead?".into(), ok_cancel: false, yes: BookAction::DeleteConfirmed(apt_num), no: BookAction::Nothing }
+                } else {
+                    BookQuestion { text: "Send Appointment to Unscheduled List?".into(), ok_cancel: true, yes: BookAction::Unsched(apt_num), no: BookAction::Nothing }
+                });
+                Ok(())
+            }
+            M::Break => {
+                match self.session.book_break_start(apt_num).map_err(|e| e.to_string())? {
+                    BookBreak::Confirm => self.book_question = Some(BookQuestion { text: "Break appointment?".into(), ok_cancel: true, yes: BookAction::BreakPlain(apt_num), no: BookAction::Nothing }),
+                    BookBreak::Options { missed_ok, cancelled_ok } => {
+                        let missed = if !missed_ok && cancelled_ok { Some(false) } else { None };
+                        self.book_break = Some(BookBreakDialog { apt_num, missed_ok, cancelled_ok, missed, error: None });
+                    }
+                }
+                Ok(())
+            }
+            M::Complete => {
+                self.session.book_complete(apt_num).map_err(|e| e.to_string())?;
+                self.after_change()
+            }
+            M::Delete => {
+                let a = self.session.book_delete_check(apt_num).map_err(|e| e.to_string())?;
+                let note = matches!(a.apt_status, cd_model::ApptStatus::PtNote | cd_model::ApptStatus::PtNoteCompleted);
+                let text = if note { "Delete Patient Note?" } else { "Delete Appointment?" };
+                self.book_question = Some(BookQuestion { text: text.into(), ok_cancel: true, yes: BookAction::DeleteConfirmed(apt_num), no: BookAction::Nothing });
+                Ok(())
+            }
+            M::PatAppts => {
+                let Some(a) = self.session.db.select_one::<cd_model::Appointment>(apt_num).map_err(|e| e.to_string())? else { return Ok(()) };
+                let form = super::appts_other::OthersForm::open(&mut self.session, a.pat_num, None).map_err(|e| e.to_string())?;
+                self.others = Some(Box::new(form));
+                Ok(())
+            }
+        }
     }
 }

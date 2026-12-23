@@ -24,7 +24,8 @@ fn main() {
         let ans: Vec<bool> = f[3].chars().map(|c| c == 'Y').collect();
         let mut answers = MoveAnswers::default();
         loop {
-            match s.appt_move(num, f[1].parse().unwrap(), at, &answers) {
+            let step = if mode == "pinmove" { s.appt_from_pinboard(num, f[1].parse().unwrap(), at, &answers) } else { s.appt_move(num, f[1].parse().unwrap(), at, &answers) };
+            match step {
                 Ok(MoveStep::Done) => {
                     println!("moved {num}");
                     break;

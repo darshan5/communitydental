@@ -13,6 +13,8 @@ pub(super) struct OthersForm {
     pub slot: Option<(i64, NaiveDateTime)>,
     show_complete_planned: bool,
     selected: Option<usize>,
+    /// "Do you really want to move a previously scheduled appointment?" waiting for Yes or No.
+    confirm_pin: Option<i64>,
 }
 
 pub(super) enum OthersAction {
@@ -23,12 +25,14 @@ pub(super) enum OthersAction {
     GoTo(i64),
     /// A double click on an appointment: edit it.
     Edit(i64),
+    /// Copy To Pinboard.
+    Pin(i64),
 }
 
 impl OthersForm {
     pub fn open(session: &mut Session, pat_num: i64, slot: Option<(i64, NaiveDateTime)>) -> cd_core::Result<OthersForm> {
         session.db.ensure_connected()?;
-        Ok(OthersForm { data: session.appts_other(pat_num, false)?, slot, show_complete_planned: false, selected: None })
+        Ok(OthersForm { data: session.appts_other(pat_num, false)?, slot, show_complete_planned: false, selected: None, confirm_pin: None })
     }
 
     pub fn refresh(&mut self, session: &mut Session) -> cd_core::Result<()> {
@@ -89,18 +93,44 @@ impl OthersForm {
                     Some(i) => action = Some(OthersAction::GoTo(self.data.grid.rows[i].key)),
                 }
             }
-            ui.put(at(165.0, 620.0, 134.0, 24.0), Button::new("Copy To Pinboard")).on_hover_text(NOT_BUILT);
+            if ui.put(at(165.0, 620.0, 134.0, 24.0), Button::new("Copy To Pinboard")).clicked() {
+                match self.selected {
+                    None => result = Err("Please select appointment first.".into()),
+                    Some(i) => {
+                        let n = self.data.grid.rows[i].key;
+                        match session.others_to_pinboard(n) {
+                            Ok(true) => self.confirm_pin = Some(n),
+                            Ok(false) => action = Some(OthersAction::Pin(n)),
+                            Err(e) => result = Err(e.0),
+                        }
+                    }
+                }
+            }
             ui.put(at(308.0, 620.0, 125.0, 24.0), Button::new("Schedule Recall")).on_hover_text(NOT_BUILT);
             ui.put(at(442.0, 620.0, 125.0, 24.0), Button::new("NOTE for Patient")).on_hover_text(NOT_BUILT);
             if ui.put(at(576.0, 620.0, 125.0, 24.0), Button::new("Create New Appt")).clicked() {
                 if self.slot.is_some() {
                     action = Some(OthersAction::MakeNew);
                 } else {
-                    result = Err("A new appointment without a time goes to the pinboard, which is not built yet. Double-click the book where it should go instead.".into());
+                    result = Err("Making a new appointment for the pinboard is not built yet in this program. Double-click the book where it should go instead.".into());
                 }
             }
         });
         let _ = modal;
+        if let Some(n) = self.confirm_pin {
+            egui::Modal::new(egui::Id::unique("ao_pin_confirm")).show(ctx, |ui| {
+                ui.label("Do you really want to move a previously scheduled appointment?");
+                ui.horizontal(|ui| {
+                    if ui.button("Yes").clicked() {
+                        action = Some(OthersAction::Pin(n));
+                        self.confirm_pin = None;
+                    }
+                    if ui.button("No").clicked() {
+                        self.confirm_pin = None;
+                    }
+                });
+            });
+        }
         (action, result)
     }
 }

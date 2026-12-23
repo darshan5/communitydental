@@ -54,9 +54,6 @@ impl Session {
 
     /// What breaking with a charted procedure would touch that is not ported; checked before anything is written.
     pub(crate) fn check_break(&mut self, appt: &Appointment, to: BreakTo, charting: bool) -> Result<()> {
-        if to == BreakTo::Pinboard {
-            return not_built("Sending a broken appointment to the pinboard");
-        }
         if matches!(to, BreakTo::Unsched | BreakTo::Pinboard) && self.db.pref("WebSchedAsapEnabled")?.as_deref() == Some("1") {
             return not_built("Offering the opening to the ASAP list (Web Sched ASAP)");
         }

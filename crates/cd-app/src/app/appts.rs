@@ -5,7 +5,7 @@ use super::{Outcome, RED};
 use cd_core::schedule::{Block, Day, Span};
 use cd_model::{ApptStatus, ApptViewAlignment, ApptViewStackBehavior};
 use chrono::{Local, NaiveDate, Timelike};
-use eframe::egui::{self, pos2, vec2, Align2, Color32, ComboBox, FontId, Painter, Pos2, Rect, ScrollArea, Sense, Shape, Stroke, StrokeKind};
+use eframe::egui::{self, pos2, vec2, RichText, Align2, Color32, ComboBox, FontId, Painter, Pos2, Rect, ScrollArea, Sense, Shape, Stroke, StrokeKind};
 
 pub(super) struct Schedule {
     pub date: NaiveDate,
@@ -17,11 +17,14 @@ pub(super) struct Schedule {
     pub selected_apt: i64,
     /// The day the book was last scrolled to its start time for.
     pub scrolled: Option<NaiveDate>,
+    /// The pinboard: appointments waiting to be dragged onto the book (kept in memory, as 24.3 keeps it).
+    pub pinboard: Vec<cd_core::appt_move::PinItem>,
+    pub pin_selected: Option<usize>,
 }
 
 impl Schedule {
     pub fn new() -> Schedule {
-        Schedule { date: Local::now().date_naive(), day: None, view: None, drawn: vec![], selected_apt: 0, scrolled: None }
+        Schedule { date: Local::now().date_naive(), day: None, view: None, drawn: vec![], selected_apt: 0, scrolled: None, pinboard: vec![], pin_selected: None }
     }
 }
 
@@ -36,6 +39,28 @@ pub(super) enum Picked {
     Move(i64, i64, chrono::NaiveDateTime),
     /// An appointment's bottom edge dragged: its new length in minutes.
     Resize(i64, i64),
+    /// A pinboard appointment dropped on the book.
+    FromPin(i64, i64, chrono::NaiveDateTime),
+    /// A choice from an appointment's right-click menu.
+    Menu(i64, MenuAction),
+}
+
+/// The appointment right-click menu (menuApt in 24.3) as far as it is built.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum MenuAction {
+    CopyToPinboard,
+    Unsched,
+    Break,
+    Complete,
+    Delete,
+    PatAppts,
+}
+
+/// What a pinboard item carries while dragged.
+#[derive(Clone, Copy)]
+pub(super) struct PinDrag {
+    pub apt_num: i64,
+    pub minutes: i64,
 }
 
 /// An appointment being dragged: which, where the pointer grabbed it, and whether by its bottom edge.
@@ -122,7 +147,51 @@ impl Main {
         }
         let scroll_to = (self.schedule.scrolled != Some(day.date)).then(|| y_of(day, day.scroll_start));
         self.schedule.scrolled = Some(day.date);
-        let (picked, drawn) = draw_day(ui, day, self.schedule.selected_apt, scroll_to);
+        let mut pin_clear = false;
+        let mut pin_pick: Option<usize> = None;
+        let pins = self.schedule.pinboard.clone();
+        let pin_selected = self.schedule.pin_selected;
+        let (picked, drawn) = ui
+            .horizontal_top(|ui| {
+                let book_w = (ui.available_width() - 190.0).max(300.0);
+                let out = ui.allocate_ui_with_layout(vec2(book_w, ui.available_height()), egui::Layout::top_down(egui::Align::Min), |ui| draw_day(ui, day, self.schedule.selected_apt, scroll_to)).inner;
+                ui.vertical(|ui| {
+                    ui.set_width(180.0);
+                    ui.label(RichText::new("Pinboard").strong());
+                    for (i, item) in pins.iter().enumerate() {
+                        let id = egui::Id::unique(("pin", item.apt_num));
+                        let selected = pin_selected == Some(i);
+                        let r = ui.dnd_drag_source(id, PinDrag { apt_num: item.apt_num, minutes: item.minutes }, |ui| {
+                            egui::Frame::new()
+                                .fill(rgb(item.color))
+                                .stroke(Stroke::new(if selected { 2.0 } else { 1.0 }, Color32::from_gray(if selected { 20 } else { 120 })))
+                                .inner_margin(4)
+                                .show(ui, |ui| {
+                                    ui.set_width(168.0);
+                                    ui.label(RichText::new(&item.patient).strong().color(Color32::BLACK));
+                                    ui.label(RichText::new(&item.procs).small().color(Color32::BLACK));
+                                    ui.label(RichText::new(format!("{} min", item.minutes)).small().color(Color32::BLACK));
+                                });
+                        });
+                        if r.response.clicked() {
+                            pin_pick = Some(i);
+                        }
+                    }
+                    if pins.is_empty() {
+                        ui.label(RichText::new("Drag an appointment here with Copy to Pinboard (right-click it).").small());
+                    }
+                    ui.add_space(4.0);
+                    pin_clear = ui.button("Clear").on_hover_text("Clear the selected appointment off the pinboard").clicked();
+                });
+                out
+            })
+            .inner;
+        if let Some(i) = pin_pick {
+            self.schedule.pin_selected = Some(i);
+        }
+        if pin_clear {
+            self.clear_pin()?;
+        }
         self.schedule.drawn = drawn;
         match picked {
             None => Ok(()),
@@ -140,8 +209,16 @@ impl Main {
             Some(Picked::Empty(op_num, at)) => self.start_appointment_at(op_num, at),
             Some(Picked::Move(apt_num, op_num, at)) => {
                 self.schedule.selected_apt = apt_num;
-                self.move_flow = Some(super::appt_toolbar::MoveFlow { apt_num, op_num, at, answers: Default::default(), asking: None });
+                self.move_flow = Some(super::appt_toolbar::MoveFlow { apt_num, op_num, at, answers: Default::default(), asking: None, from_pin: false });
                 self.step_move()
+            }
+            Some(Picked::FromPin(apt_num, op_num, at)) => {
+                self.move_flow = Some(super::appt_toolbar::MoveFlow { apt_num, op_num, at, answers: Default::default(), asking: None, from_pin: true });
+                self.step_move()
+            }
+            Some(Picked::Menu(apt_num, action)) => {
+                self.schedule.selected_apt = apt_num;
+                self.menu_action(apt_num, action)
             }
             Some(Picked::Resize(apt_num, minutes)) => {
                 self.session.db.ensure_connected().map_err(|e| e.to_string())?;
@@ -349,6 +426,50 @@ fn draw_day(ui: &mut egui::Ui, day: &Day, selected: i64, scroll_to: Option<f32>)
                     }
                 }
             }
+            // A pinboard appointment dragged over the book: its outline where it would go, then the drop.
+            if let (Some(pin), Some(pos)) = (response.dnd_hover_payload::<PinDrag>(), ui.input(|i| i.pointer.latest_pos())) {
+                let rows = pin.minutes as f32 / day.increment.max(1) as f32 * day.rows_per_incr.max(1) as f32;
+                p.rect_stroke(Rect::from_min_size(pos, vec2(column - 2.0, rows * ROW)), 2.0, Stroke::new(2.0, Color32::from_rgb(37, 99, 235)), StrokeKind::Outside);
+            }
+            if let (Some(pin), Some(pos)) = (response.dnd_release_payload::<PinDrag>(), ui.input(|i| i.pointer.latest_pos())) {
+                let index = if pos.x < x_ops { 0 } else { (((pos.x + column / 2.0 - x_ops) / column) as usize).min(day.columns.len().saturating_sub(1)) };
+                let minute = round(to_minute(pos.y.max(top))).clamp(0, 24 * 60 - day.increment);
+                if let Some(c) = day.columns.get(index) {
+                    picked = Some(Picked::FromPin(pin.apt_num, c.op_num, day.date.and_time(chrono::NaiveTime::MIN) + chrono::TimeDelta::minutes(minute)));
+                }
+            }
+            let menu_id = egui::Id::unique("book_menu_apt");
+            if response.secondary_clicked() {
+                let apt = hovered.map(|(b, _)| (b.apt_num, b.pat_num));
+                ui.data_mut(|d| d.insert_temp(menu_id, apt));
+                if let Some((apt_num, pat_num)) = apt {
+                    picked = Some(Picked::Select(pat_num, apt_num));
+                }
+            }
+            let menu_apt: Option<(i64, i64)> = ui.data(|d| d.get_temp(menu_id)).flatten();
+            response.context_menu(|ui| {
+                let Some((apt_num, _)) = menu_apt else {
+                    ui.label("Right-click an appointment.");
+                    return;
+                };
+                for (label, action) in [
+                    ("Copy to Pinboard", MenuAction::CopyToPinboard),
+                    ("Send to Unscheduled List", MenuAction::Unsched),
+                    ("Break Appointment", MenuAction::Break),
+                    ("Set Complete", MenuAction::Complete),
+                    ("Delete", MenuAction::Delete),
+                    ("Patient Appointments", MenuAction::PatAppts),
+                ] {
+                    if ui.button(label).clicked() {
+                        picked = Some(Picked::Menu(apt_num, action));
+                        ui.close();
+                    }
+                }
+                ui.separator();
+                for label in ["Mark as ASAP", "Copy Appointment Structure", "Print Label", "Print Card", "Routing Slip", "Show eClipboard QR"] {
+                    ui.add_enabled(false, egui::Button::new(label)).on_disabled_hover_text("Not built yet in this program.");
+                }
+            });
             if picked.is_some() {
             } else if let Some((b, _)) = hovered {
                 if response.double_clicked() {
