@@ -168,6 +168,11 @@ pub fn period_rate(apr: f64, frequency: i64) -> f64 {
     }
 }
 
+/// DateTime.AddMonths.
+pub fn add_months_pub(d: NaiveDate, months: i32) -> NaiveDate {
+    add_months(d, months)
+}
+
 fn add_months(d: NaiveDate, months: i32) -> NaiveDate {
     // DateTime.AddMonths: the day is clipped to the month's length.
     let total = d.year() * 12 + d.month0() as i32 + months;
@@ -891,6 +896,10 @@ impl Session {
             return Ok(());
         }
         self.pay_plan_delete_row(&v.plan)
+    }
+
+    pub(crate) fn pay_plan_delete_row_pub(&mut self, plan: &PayPlan) -> Result<()> {
+        self.pay_plan_delete_row(plan)
     }
 
     /// PayPlans.Delete.

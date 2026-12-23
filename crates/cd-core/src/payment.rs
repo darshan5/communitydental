@@ -317,6 +317,12 @@ fn balance(entries: &mut [PayEntry], idx: &[usize]) {
 impl Session {
     /// Procedures.GetCompleteForPats.
     pub fn complete_procs_for_pats(&mut self, pats: &[i64]) -> Result<Vec<Procedure>> {
+        self.procs_for_status(pats, ProcStat::C)
+    }
+
+    /// Procedures.GetProceduresForStatusHelper: the family's procedures with this status, and those on their
+    /// guarantors' payment plans.
+    pub(crate) fn procs_for_status(&mut self, pats: &[i64], status: ProcStat) -> Result<Vec<Procedure>> {
         let list = pats.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(",");
         let mut filter = format!("procedurelog.PatNum IN ({list})");
         let plans: Vec<i64> = self.db.rows(&format!("SELECT PayPlanNum FROM payplan WHERE Guarantor IN ({list})"), ())?.iter().map(|r| r[0].as_i64()).collect();
@@ -331,7 +337,7 @@ impl Session {
                 filter += &format!(" OR procedurelog.ProcNum IN({})", procs.join(","));
             }
         }
-        let mut procs = self.db.query::<Procedure>(&format!(" SELECT procedurelog.* FROM procedurelog WHERE ProcStatus = {} AND ({filter}) ORDER BY ProcDate ", ProcStat::C.0), ())?;
+        let mut procs = self.db.query::<Procedure>(&format!(" SELECT procedurelog.* FROM procedurelog WHERE ProcStatus = {} AND ({filter}) ORDER BY ProcDate ", status.0), ())?;
         let order: std::collections::HashMap<i64, i32> = self.db.select::<Def>("WHERE Category = ?", (DefCat::TxPriorities.0,))?.into_iter().map(|d| (d.def_num, d.item_order)).collect();
         let codes: std::collections::HashMap<i64, String> = self.db.select::<ProcedureCode>("", ())?.into_iter().map(|c| (c.code_num, c.proc_code)).collect();
         procs.sort_by(|x, y| crate::treat_plan::compare_procedures(x, y, &order, &codes));
@@ -622,51 +628,17 @@ impl Session {
             return Ok(None);
         }
         let fam = self.family_of(pat_num)?;
-        // GetConstructChargesData with isIncomeTransfer.
-        let mut data = self.charges_data(pat_num, &fam, 0, &[])?;
-        data.ins_pay_as_total.clear();
-        let proc_set: Vec<i64> = data.procs.iter().map(|p| p.proc_num).collect();
-        data.splits.retain(|x| !(x.unearned_type != 0 && x.proc_num != 0 && !proc_set.contains(&x.proc_num)));
-        if data.pay_plans.iter().any(|p| p.is_dynamic) {
-            return Err(crate::Error("Receiving a claim for a family with dynamic payment plans (the automatic income transfer) is not built yet in this program. Use the original program for this claim.".into()));
-        }
-        if data.pay_plans.iter().any(|p| !fam.contains(&p.pat_num) || (p.plan_num == 0 && !fam.contains(&p.guarantor))) {
-            return Err(crate::Error("Receiving a claim when a payment plan's patient or guarantor is outside the family (the automatic income transfer) is not built yet in this program. Use the original program for this claim.".into()));
-        }
-        // ConstructAndLinkChargeCredits(isIncomeTxfr): the charges and explicit linking only.
-        let include_estimates = self.db.pref("BalancesDontSubtractIns")?.as_deref() != Some("1");
-        let mut entries: Vec<PayEntry> = data.procs.iter().map(PayEntry::from_proc).collect();
-        for e in entries.iter_mut() {
-            let PayKind::Proc(p) = &e.kind else { continue };
-            let p = p.clone();
-            let mine: Vec<&ClaimProc> = data.claim_procs.iter().filter(|c| c.proc_num == p.proc_num).collect();
-            if mine.iter().all(|c| c.no_bill_ins) {
-                e.amount_end = crate::appt_edit::quantity(&p) * p.proc_fee;
-            } else {
-                let (ins, port) = ins_pay_and_portion(&p, &mine, include_estimates);
-                e.ins_pay_amt = ins;
-                e.amount_end = port;
+        {
+            let list = fam.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(",");
+            let plans = self.db.query::<PayPlan>(&format!("SELECT * FROM payplan WHERE Guarantor={pat_num} OR PatNum IN({list})"), ())?;
+            if plans.iter().any(|p| p.is_dynamic) {
+                return Err(crate::Error("Receiving a claim for a family with dynamic payment plans (the automatic income transfer) is not built yet in this program. Use the original program for this claim.".into()));
+            }
+            if plans.iter().any(|p| !fam.contains(&p.pat_num) || (p.plan_num == 0 && !fam.contains(&p.guarantor))) {
+                return Err(crate::Error("Receiving a claim when a payment plan's patient or guarantor is outside the family (the automatic income transfer) is not built yet in this program. Use the original program for this claim.".into()));
             }
         }
-        entries.extend(data.adjustments.iter().map(PayEntry::from_adj));
-        let version: i64 = self.db.pref("PayPlansVersion")?.and_then(|v| v.parse().ok()).unwrap_or(1);
-        let use_guar = version != 4;
-        if !data.pay_plan_charges.is_empty() {
-            let today = self.today();
-            let faux = build_faux(&mut entries, &data.pay_plan_charges, today);
-            entries.extend(faux);
-        }
-        self.distribute_ins_pay_plans(&mut entries, &data)?;
-        crate::dotnet_sort::sort_by(&mut entries, entry_sort);
-        let mut current: Vec<PaySplit> = data.splits.clone();
-        let mut order: Vec<usize> = (0..current.len()).collect();
-        order.sort_by(|&a, &b| (current[a].split_num > 0).cmp(&(current[b].split_num > 0)).then(current[a].date_pay.cmp(&current[b].date_pay)));
-        let zzzfix = self.db.select::<ProcedureCode>("WHERE ProcCode = 'ZZZFIX'", ())?.first().map(|c| c.code_num);
-        let offset_adjs = self.db.pref("AdjustmentsOffsetEachOther")?.as_deref() == Some("1");
-        explicitly_link(&mut entries, &mut current, &order, zzzfix, offset_adjs, use_guar);
-        for e in entries.iter_mut() {
-            e.income_amt = e.splits.iter().map(|s| s.split_amt).sum();
-        }
+        let (entries, data) = self.construct_explicit(pat_num, &fam, false, true)?;
         let procs: Vec<TxEntry> = entries
             .iter()
             .filter(|e| e.is_proc() && proc_nums.contains(&e.proc_num))
@@ -725,6 +697,63 @@ impl Session {
         let user = self.user.clone();
         crate::security_log::write(&mut self.db, &user, EnumPermType::PaymentCreate, pat_num, "Income transfer automatically created upon claim received.", 0)?;
         Ok(Some(payment.pay_num))
+    }
+
+    /// ConstructAndLinkChargeCredits(isIncomeTxfr): the family's charges (with treatment-planned procedures when
+    /// asked) and explicit linking only. `offset_adjs` is hasOffsettingAdjustmets (with AdjustmentsOffsetEachOther).
+    pub(crate) fn construct_explicit(&mut self, pat_num: i64, fam: &[i64], include_tp: bool, offset_adjs: bool) -> Result<(Vec<PayEntry>, ChargesData)> {
+        let fam = fam.to_vec();
+        // GetConstructChargesData with isIncomeTransfer.
+        let mut data = self.charges_data(pat_num, &fam, 0, &[])?;
+        if include_tp {
+            let tp = self.procs_for_status(&fam, ProcStat::TP)?;
+            data.procs.extend(tp);
+        }
+        data.ins_pay_as_total.clear();
+        let proc_set: Vec<i64> = data.procs.iter().map(|p| p.proc_num).collect();
+        data.splits.retain(|x| !(x.unearned_type != 0 && x.proc_num != 0 && !proc_set.contains(&x.proc_num)));
+        // Dynamic plans' charges are not patient plan charges (their production is handled by the caller).
+        let dynamic: Vec<i64> = data.pay_plans.iter().filter(|p| p.is_dynamic).map(|p| p.pay_plan_num).collect();
+        data.pay_plan_charges.retain(|c| !dynamic.contains(&c.pay_plan_num));
+        // ConstructAndLinkChargeCredits(isIncomeTxfr): the charges and explicit linking only.
+        let include_estimates = self.db.pref("BalancesDontSubtractIns")?.as_deref() != Some("1");
+        let mut entries: Vec<PayEntry> = data.procs.iter().map(PayEntry::from_proc).collect();
+        for e in entries.iter_mut() {
+            let PayKind::Proc(p) = &e.kind else { continue };
+            let p = p.clone();
+            let mine: Vec<&ClaimProc> = data.claim_procs.iter().filter(|c| c.proc_num == p.proc_num).collect();
+            if mine.iter().all(|c| c.no_bill_ins) {
+                e.amount_end = crate::appt_edit::quantity(&p) * p.proc_fee;
+            } else {
+                let (ins, port) = ins_pay_and_portion(&p, &mine, include_estimates);
+                e.ins_pay_amt = ins;
+                e.amount_end = port;
+            }
+            if p.proc_status == ProcStat::TP {
+                e.amount_end -= p.discount_plan_amt;
+                e.amount_end -= p.discount;
+            }
+        }
+        entries.extend(data.adjustments.iter().map(PayEntry::from_adj));
+        let version: i64 = self.db.pref("PayPlansVersion")?.and_then(|v| v.parse().ok()).unwrap_or(1);
+        let use_guar = version != 4;
+        if !data.pay_plan_charges.is_empty() {
+            let today = self.today();
+            let faux = build_faux(&mut entries, &data.pay_plan_charges, today);
+            entries.extend(faux);
+        }
+        self.distribute_ins_pay_plans(&mut entries, &data)?;
+        crate::dotnet_sort::sort_by(&mut entries, entry_sort);
+        let mut current: Vec<PaySplit> = data.splits.clone();
+        let mut order: Vec<usize> = (0..current.len()).collect();
+        order.sort_by(|&a, &b| (current[a].split_num > 0).cmp(&(current[b].split_num > 0)).then(current[a].date_pay.cmp(&current[b].date_pay)));
+        let zzzfix = self.db.select::<ProcedureCode>("WHERE ProcCode = 'ZZZFIX'", ())?.first().map(|c| c.code_num);
+        let offset_adjs = offset_adjs && self.db.pref("AdjustmentsOffsetEachOther")?.as_deref() == Some("1");
+        explicitly_link(&mut entries, &mut current, &order, zzzfix, offset_adjs, use_guar);
+        for e in entries.iter_mut() {
+            e.income_amt = e.splits.iter().map(|s| s.split_amt).sum();
+        }
+        Ok((entries, data))
     }
 
     /// TryCreateIncomeTransfer for the procedure entries of a received claim (its splits, empty when 24.3 makes none).
