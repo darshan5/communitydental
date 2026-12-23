@@ -24,6 +24,23 @@ fn lt_zero(x: f64) -> bool {
 pub enum PayKind {
     Proc(Procedure),
     Adj(Adjustment),
+    /// A payment plan charge as the window works with it (FauxAccountEntry).
+    Faux(Box<Faux>),
+}
+
+/// FauxAccountEntry's own fields.
+#[derive(Clone, Debug)]
+pub struct Faux {
+    pub guarantor: i64,
+    pub charge_type: PayPlanChargeType,
+    pub is_adjustment: bool,
+    pub principal: f64,
+    pub principal_adjusted: f64,
+    pub interest: f64,
+    /// AccountEntryProc: the procedure the credit pays (as an index while charges are built, then its procedure).
+    pub proc_entry: Option<usize>,
+    pub proc: Option<Procedure>,
+    pub is_offset: bool,
 }
 
 /// One charge in the payment window (AccountEntry).
@@ -43,6 +60,11 @@ pub struct PayEntry {
     pub ins_pay_amt: f64,
     pub adjusted_amt: f64,
     pub income_amt: f64,
+    pub pay_plan_num: i64,
+    pub pay_plan_charge_num: i64,
+    pub pay_plan_debit_type: PayPlanDebitTypes,
+    /// ListPayPlanPrincipalApplieds, summed.
+    pub principal_applied: f64,
     /// SplitCollection: the splits explicitly attached to it.
     pub splits: Vec<PaySplit>,
     pub warning: String,
@@ -57,6 +79,83 @@ impl PayEntry {
     }
     fn is_tp(&self) -> bool {
         matches!(&self.kind, PayKind::Proc(p) if p.proc_status == ProcStat::TP)
+    }
+    pub fn faux(&self) -> Option<&Faux> {
+        match &self.kind {
+            PayKind::Faux(f) => Some(f),
+            _ => None,
+        }
+    }
+    fn faux_mut(&mut self) -> Option<&mut Faux> {
+        match &mut self.kind {
+            PayKind::Faux(f) => Some(f),
+            _ => None,
+        }
+    }
+    /// A pay plan credit whose procedure is treatment planned (never implicitly paid or auto split).
+    fn is_faux_on_tp(&self) -> bool {
+        self.faux().is_some_and(|f| f.proc.as_ref().is_some_and(|p| p.proc_status == ProcStat::TP))
+    }
+
+    /// FauxAccountEntry(PayPlanCharge, isPrincipal).
+    fn from_charge(c: &PayPlanCharge, is_principal: bool) -> PayEntry {
+        let is_adjustment = (c.charge_type == PayPlanChargeType::Credit && c.link_type == PayPlanLinkType::None && c.principal < -EPS)
+            || (c.charge_type == PayPlanChargeType::Credit && c.link_type == PayPlanLinkType::Adjustment)
+            || (c.charge_type == PayPlanChargeType::Debit && c.link_type == PayPlanLinkType::None && c.principal < -EPS)
+            || (c.charge_type == PayPlanChargeType::Debit && c.link_type == PayPlanLinkType::Adjustment);
+        let (mut proc_num, mut adj_num, amount, principal, interest) = if is_principal {
+            let (p, a) = match c.link_type {
+                PayPlanLinkType::Adjustment => (0, c.f_key),
+                PayPlanLinkType::Procedure => (c.f_key, 0),
+                PayPlanLinkType::OrthoCase => (0, 0),
+                _ => (c.proc_num, if is_adjustment { c.f_key } else { 0 }),
+            };
+            (p, a, c.principal, c.principal, 0.0)
+        } else {
+            (0, 0, c.interest, 0.0, c.interest)
+        };
+        let mut debit_type = PayPlanDebitTypes::Unknown;
+        if c.charge_type == PayPlanChargeType::Debit {
+            if is_principal {
+                debit_type = PayPlanDebitTypes::Principal;
+            } else {
+                debit_type = PayPlanDebitTypes::Interest;
+                proc_num = 0;
+                adj_num = 0;
+            }
+        }
+        PayEntry {
+            date: c.charge_date,
+            pri_key: c.pay_plan_charge_num,
+            pat_num: c.pat_num,
+            prov_num: c.prov_num,
+            clinic_num: c.clinic_num,
+            proc_num,
+            adj_num,
+            amount_original: amount,
+            amount_available: amount,
+            amount_end: amount,
+            ins_pay_amt: 0.0,
+            adjusted_amt: 0.0,
+            income_amt: 0.0,
+            pay_plan_num: c.pay_plan_num,
+            pay_plan_charge_num: if c.charge_type == PayPlanChargeType::Credit { 0 } else { c.pay_plan_charge_num },
+            pay_plan_debit_type: debit_type,
+            principal_applied: 0.0,
+            splits: vec![],
+            warning: String::new(),
+            kind: PayKind::Faux(Box::new(Faux {
+                guarantor: c.guarantor,
+                charge_type: c.charge_type,
+                is_adjustment,
+                principal,
+                principal_adjusted: principal,
+                interest,
+                proc_entry: None,
+                proc: None,
+                is_offset: c.is_offset,
+            })),
+        }
     }
 
     fn from_proc(p: &Procedure) -> PayEntry {
@@ -75,6 +174,10 @@ impl PayEntry {
             ins_pay_amt: 0.0,
             adjusted_amt: 0.0,
             income_amt: 0.0,
+            pay_plan_num: 0,
+            pay_plan_charge_num: 0,
+            pay_plan_debit_type: PayPlanDebitTypes::Unknown,
+            principal_applied: 0.0,
             splits: vec![],
             warning: String::new(),
             kind: PayKind::Proc(p.clone()),
@@ -96,6 +199,10 @@ impl PayEntry {
             ins_pay_amt: 0.0,
             adjusted_amt: 0.0,
             income_amt: 0.0,
+            pay_plan_num: 0,
+            pay_plan_charge_num: 0,
+            pay_plan_debit_type: PayPlanDebitTypes::Unknown,
+            principal_applied: 0.0,
             splits: vec![],
             warning: String::new(),
             kind: PayKind::Adj(a.clone()),
@@ -138,6 +245,8 @@ pub struct ChargesData {
     pub ins_pay_as_total: Vec<PayAsTotal>,
     pub adjustments: Vec<Adjustment>,
     pub claim_procs: Vec<ClaimProc>,
+    pub pay_plans: Vec<PayPlan>,
+    pub pay_plan_charges: Vec<PayPlanCharge>,
 }
 
 /// Groups in order of first appearance, as LINQ's GroupBy does.
@@ -166,6 +275,18 @@ fn entry_sort(x: &PayEntry, y: &PayEntry) -> Ordering {
         }
         if !x.is_adj() && y.is_adj() {
             return Ordering::Greater;
+        }
+        if let (Some(a), Some(b)) = (x.faux(), y.faux()) {
+            if gt_zero(a.interest) && b.interest.abs() <= EPS {
+                return Ordering::Less;
+            }
+            if a.interest.abs() <= EPS && gt_zero(b.interest) {
+                return Ordering::Greater;
+            }
+            if gt_zero(a.interest) && gt_zero(b.interest) {
+                return a.interest.partial_cmp(&b.interest).unwrap_or(Ordering::Equal);
+            }
+            return a.principal.partial_cmp(&b.principal).unwrap_or(Ordering::Equal);
         }
     }
     x.date.cmp(&y.date)
@@ -220,8 +341,15 @@ impl Session {
     /// What the payment window can't handle yet, checked before it opens.
     pub fn payment_refusals(&mut self, pat_num: i64, pats: &[i64]) -> Result<()> {
         let list = pats.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(",");
-        if !self.db.rows(&format!("SELECT PayPlanNum FROM payplan WHERE Guarantor={pat_num} OR PatNum IN({list})"), ())?.is_empty() {
-            return not_built("Payments for a family with payment plans");
+        let plans = self.db.query::<PayPlan>(&format!("SELECT * FROM payplan WHERE Guarantor={pat_num} OR PatNum IN({list})"), ())?;
+        if plans.iter().any(|p| p.is_dynamic) {
+            return not_built("Payments for a family with dynamic payment plans");
+        }
+        if plans.iter().any(|p| p.plan_num > 0) {
+            return not_built("Payments for a family with insurance payment plans");
+        }
+        if plans.iter().any(|p| !pats.contains(&p.pat_num) || !pats.contains(&p.guarantor)) {
+            return not_built("Payments when a payment plan's patient or guarantor is outside the family");
         }
         if self.db.pref("PrePayAllowedForTpProcs")?.as_deref() == Some("1") {
             return not_built("Prepayments on treatment-planned procedures (PrePayAllowedForTpProcs)");
@@ -267,21 +395,38 @@ impl Session {
         Ok(out)
     }
 
-    /// PaymentEdit.GetConstructChargesData (no payment plans, no income transfer).
-    pub fn charges_data(&mut self, pats: &[i64], pay_num: i64, splits_for_payment: &[PaySplit]) -> Result<ChargesData> {
+    /// PaymentEdit.GetConstructChargesData (no income transfer). `pat_num` is the current patient, whose payment plans
+    /// as guarantor count too.
+    pub fn charges_data(&mut self, pat_num: i64, pats: &[i64], pay_num: i64, splits_for_payment: &[PaySplit]) -> Result<ChargesData> {
         let list = pats.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(", ");
         let mut splits = self.db.query::<PaySplit>(&format!("SELECT * FROM paysplit WHERE PatNum IN({list})"), ())?;
         let procs = self.complete_procs_for_pats(pats)?;
         let ins_pay_as_total = self.outstanding_pay_as_total(pats)?;
+        let list2 = pats.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(",");
+        let pay_plans = self.db.query::<PayPlan>(&format!("SELECT * FROM payplan WHERE Guarantor={pat_num} OR PatNum IN({list2})"), ())?;
+        let mut pay_plan_charges = vec![];
+        if !pay_plans.is_empty() {
+            let nums = pay_plans.iter().map(|p| p.pay_plan_num.to_string()).collect::<Vec<_>>();
+            let plan_splits = self.db.query::<PaySplit>(&format!("SELECT paysplit.* FROM paysplit WHERE paysplit.PayPlanNum IN ({}) ORDER BY DatePay", nums.join(",")), ())?;
+            pay_plan_charges = self.db.query::<PayPlanCharge>(
+                &format!(
+                    "SELECT payplancharge.* FROM payplan INNER JOIN payplancharge ON payplancharge.PayPlanNum = payplan.PayPlanNum \
+                     WHERE (payplan.PatNum IN({list2}) OR payplan.Guarantor IN({list2})) AND payplan.PayPlanNum IN({}) AND payplan.PlanNum = 0 ",
+                    nums.join(", ")
+                ),
+                (),
+            )?;
+            let have: Vec<i64> = splits.iter().map(|x| x.split_num).collect();
+            splits.extend(plan_splits.into_iter().filter(|x| !have.contains(&x.split_num)));
+        }
         if pay_num > 0 {
             let showing: Vec<i64> = splits_for_payment.iter().filter(|s| s.pay_num == pay_num && s.split_num > 0).map(|s| s.split_num).collect();
             splits.retain(|s| !(s.pay_num == pay_num && s.split_num > 0 && !showing.contains(&s.split_num)));
         }
         let adjustments = self.db.query::<Adjustment>(&format!("SELECT * FROM adjustment WHERE PatNum IN({list}) "), ())?;
-        let list2 = pats.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(",");
         let mut claim_procs = self.db.query::<ClaimProc>(&format!("SELECT * FROM claimproc WHERE PatNum IN({list2})"), ())?;
         claim_procs.retain(|c| c.proc_num != 0);
-        Ok(ChargesData { splits, procs, ins_pay_as_total, adjustments, claim_procs })
+        Ok(ChargesData { splits, procs, ins_pay_as_total, adjustments, claim_procs, pay_plans, pay_plan_charges })
     }
 
     /// The hidden unearned types ("do not show on account"), which implicit linking leaves alone.
@@ -320,6 +465,13 @@ impl Session {
             }
         }
         entries.extend(data.adjustments.iter().map(PayEntry::from_adj));
+        let version: i64 = self.db.pref("PayPlansVersion")?.and_then(|v| v.parse().ok()).unwrap_or(1);
+        let use_guar = version != 4;
+        if !data.pay_plan_charges.is_empty() {
+            let today = self.today();
+            let faux = build_faux(&mut entries, &data.pay_plan_charges, today);
+            entries.extend(faux);
+        }
         crate::dotnet_sort::sort_by(&mut entries, entry_sort);
         // Explicit linking.
         let mut current: Vec<PaySplit> = splits_for_payment.iter().filter(|s| s.split_num == 0).cloned().collect();
@@ -330,7 +482,7 @@ impl Session {
         order.sort_by(|&a, &b| (current[a].split_num > 0).cmp(&(current[b].split_num > 0)).then(current[a].date_pay.cmp(&current[b].date_pay)));
         let zzzfix = self.db.select::<ProcedureCode>("WHERE ProcCode = 'ZZZFIX'", ())?.first().map(|c| c.code_num);
         let offset_adjs = self.db.pref("AdjustmentsOffsetEachOther")?.as_deref() == Some("1");
-        explicitly_link(&mut entries, &mut current, &order, zzzfix, offset_adjs);
+        explicitly_link(&mut entries, &mut current, &order, zzzfix, offset_adjs, use_guar);
         // Pay Selected Entries First.
         let mut suggested = vec![];
         let is_first = |e: &PayEntry| pay_first.iter().any(|f| f.matches(e));
@@ -346,7 +498,7 @@ impl Session {
                     continue;
                 }
                 let split_amt = amt.min(entries[i].amount_end);
-                let sp = split_for_entry(&entries[i], split_amt, pay_date, pay_num);
+                let sp = split_for_entry_v(&entries[i], split_amt, pay_date, pay_num, use_guar);
                 entries[i].amount_end -= split_amt;
                 amt -= split_amt;
                 entries[i].splits.push(sp.clone());
@@ -359,7 +511,7 @@ impl Session {
         let last: Vec<bool> = entries.iter().map(|e| is_first(e)).collect();
         implicitly_link(&mut entries, &mut historic, &mut data.ins_pay_as_total, &hidden, &last);
         // AmountAvailable and IncomeAmt.
-        for e in entries.iter_mut() {
+        for e in entries.iter_mut().filter(|e| e.pay_plan_charge_num == 0) {
             let used: f64 = e.splits.iter().filter(|s| s.split_num > 0 && s.pay_num != pay_num).map(|s| s.split_amt).sum();
             e.amount_available = (e.amount_original + e.adjusted_amt) - used;
             if e.is_tp() {
@@ -367,6 +519,25 @@ impl Session {
                     e.amount_available -= p.discount;
                 }
             }
+        }
+        // Payment plan charges: one charge can be several entries; its splits fill them in order.
+        for (_, group) in group_by((0..entries.len()).filter(|&i| entries[i].pay_plan_charge_num > 0).map(|i| (i, entries[i].pay_plan_charge_num))) {
+            let mut used: Vec<PaySplit> = vec![];
+            for &i in &group {
+                for sp in entries[i].splits.iter().filter(|x| x.split_num > 0 && x.pay_num != pay_num) {
+                    if !used.iter().any(|u| u.split_num == sp.split_num) {
+                        used.push(sp.clone());
+                    }
+                }
+            }
+            let mut amt: f64 = used.iter().map(|x| x.split_amt).sum();
+            for &i in &group {
+                let take = amt.min(entries[i].amount_original);
+                entries[i].amount_available = entries[i].amount_original - take;
+                amt -= take;
+            }
+        }
+        for e in entries.iter_mut() {
             e.income_amt = e.splits.iter().map(|s| s.split_amt).sum();
         }
         // AutoSplitForPayment.
@@ -374,7 +545,7 @@ impl Session {
         if !do_auto_split || rigorous == 2 {
             return Ok((entries, suggested));
         }
-        let mut candidates: Vec<usize> = (0..entries.len()).filter(|&i| gt_zero(entries[i].amount_end) && !entries[i].is_tp()).collect();
+        let mut candidates: Vec<usize> = (0..entries.len()).filter(|&i| gt_zero(entries[i].amount_end) && !entries[i].is_tp() && !entries[i].is_faux_on_tp()).collect();
         if !pay_first.is_empty() {
             candidates.sort_by_key(|&i| !is_first(&entries[i]));
         }
@@ -390,7 +561,7 @@ impl Session {
                 continue;
             }
             let split_amt = amt.min(entries[i].amount_end);
-            let s = split_for_entry(&entries[i], split_amt, pay_date, pay_num);
+            let s = split_for_entry_v(&entries[i], split_amt, pay_date, pay_num, use_guar);
             entries[i].amount_end -= split_amt;
             amt -= split_amt;
             entries[i].splits.push(s.clone());
@@ -427,17 +598,280 @@ fn ins_pay_and_portion(p: &Procedure, cps: &[&ClaimProc], include_estimates: boo
     (ins_all, port)
 }
 
-/// CreatePaySplitHelper for a procedure or adjustment.
-pub fn split_for_entry(e: &PayEntry, amt: f64, date: NaiveDate, pay_num: i64) -> PaySplit {
+/// CreatePaySplitHelper, with payment plan splits on the guarantor (PayPlansVersion other than NoCharges).
+pub fn split_for_entry_v(e: &PayEntry, amt: f64, date: NaiveDate, pay_num: i64, use_guar: bool) -> PaySplit {
     let (proc_num, adj_num) = match e.kind {
         PayKind::Adj(_) => (0, e.adj_num),
         PayKind::Proc(_) => (e.proc_num, 0),
+        PayKind::Faux(_) if e.pay_plan_debit_type == PayPlanDebitTypes::Interest => (0, 0),
+        PayKind::Faux(_) => (e.proc_num, e.adj_num),
     };
-    PaySplit { adj_num, proc_num, clinic_num: e.clinic_num, date_pay: date, pat_num: e.pat_num, pay_num, prov_num: e.prov_num, split_amt: amt, ..Default::default() }
+    let pat_num = match e.faux() {
+        Some(f) if use_guar => f.guarantor,
+        _ => e.pat_num,
+    };
+    PaySplit {
+        adj_num,
+        proc_num,
+        clinic_num: e.clinic_num,
+        date_pay: date,
+        pat_num,
+        pay_plan_charge_num: e.pay_plan_charge_num,
+        pay_plan_debit_type: e.pay_plan_debit_type,
+        pay_plan_num: e.pay_plan_num,
+        pay_num,
+        prov_num: e.prov_num,
+        split_amt: amt,
+        ..Default::default()
+    }
+}
+
+/// CreatePaySplitHelper for a procedure or adjustment.
+pub fn split_for_entry(e: &PayEntry, amt: f64, date: NaiveDate, pay_num: i64) -> PaySplit {
+    split_for_entry_v(e, amt, date, pay_num, true)
+}
+
+/// PaymentEdit.GetFauxEntriesForPayPlans for patient payment plans: the plans' credits tied to their procedures, then the
+/// debits allocated to the credits (AllocatePatientPayPlanDebitsToCredits). Returns the allocated debits.
+fn build_faux(entries: &mut [PayEntry], charges: &[PayPlanCharge], today: NaiveDate) -> Vec<PayEntry> {
+    let n0 = entries.len();
+    let mut list: Vec<PayEntry> = vec![];
+    for c in charges.iter().filter(|c| c.charge_type == PayPlanChargeType::Credit) {
+        let mut f = PayEntry::from_charge(c, true);
+        if c.proc_num > 0 {
+            if let Some(pi) = (0..n0).find(|&i| entries[i].proc_num > 0 && entries[i].proc_num == c.proc_num) {
+                link_positive_adjustments(entries, pi);
+                f.pat_num = entries[pi].pat_num;
+                f.prov_num = entries[pi].prov_num;
+                f.clinic_num = entries[pi].clinic_num;
+                if let Some(x) = f.faux_mut() {
+                    x.proc_entry = Some(pi);
+                }
+            }
+        }
+        list.push(f);
+    }
+    for c in charges.iter().filter(|c| c.charge_type == PayPlanChargeType::Debit) {
+        if c.principal.abs() > EPS {
+            list.push(PayEntry::from_charge(c, true));
+        }
+        if c.interest.abs() > EPS {
+            list.push(PayEntry::from_charge(c, false));
+        }
+    }
+    // Offsetting debits take value from the debits for the same production.
+    let offsets: Vec<usize> = (0..list.len()).filter(|&i| list[i].faux().is_some_and(|f| f.is_offset)).collect();
+    for o in offsets {
+        let (adj, ct, pn, an, plan) = { let f = list[o].faux().unwrap(); (f.is_adjustment, f.charge_type, list[o].proc_num, list[o].adj_num, list[o].pay_plan_num) };
+        let related: Vec<usize> = (0..list.len())
+            .filter(|&j| list[j].faux().is_some_and(|f| !f.is_offset && f.is_adjustment == adj && f.charge_type == ct) && list[j].proc_num == pn && list[j].adj_num == an && list[j].pay_plan_num == plan)
+            .collect();
+        for j in related {
+            if list[o].amount_end >= 0.0 {
+                break;
+            }
+            if list[j].amount_end <= 0.0 {
+                continue;
+            }
+            let amt = list[o].amount_end.abs().min(list[j].amount_end.abs());
+            list[o].amount_end += amt;
+            list[j].amount_end -= amt;
+        }
+    }
+    let mut allocated = vec![];
+    for (_, group) in group_by((0..list.len()).map(|i| (i, list[i].pay_plan_num))) {
+        let credits: Vec<usize> = group.iter().copied().filter(|&i| list[i].faux().unwrap().charge_type == PayPlanChargeType::Credit).collect();
+        let debits: Vec<usize> = group.iter().copied().filter(|&i| list[i].faux().unwrap().charge_type == PayPlanChargeType::Debit).collect();
+        allocated.extend(allocate_patient_plan(entries, &mut list, &credits, &debits));
+    }
+    for a in allocated.iter_mut() {
+        if a.date > today {
+            a.amount_end = 0.0;
+        }
+        // Keep the procedure itself for later (TP checks, descriptions); indices change when the list is sorted.
+        let pi = a.faux().and_then(|f| f.proc_entry);
+        if let Some(pi) = pi {
+            let proc = match &entries[pi].kind {
+                PayKind::Proc(p) => Some(p.clone()),
+                _ => None,
+            };
+            if let Some(f) = a.faux_mut() {
+                f.proc = proc;
+            }
+        }
+    }
+    allocated
+}
+
+/// ExplicitlyLinkPositiveAdjustmentsToProcedure.
+fn link_positive_adjustments(entries: &mut [PayEntry], pi: usize) {
+    if !entries[pi].is_proc() {
+        return;
+    }
+    let adjs: Vec<usize> = (0..entries.len())
+        .filter(|&i| entries[i].is_adj() && gt_zero(entries[i].amount_end) && entries[i].proc_num == entries[pi].proc_num && entries[i].pat_num == entries[pi].pat_num && entries[i].prov_num == entries[pi].prov_num && entries[i].clinic_num == entries[pi].clinic_num)
+        .collect();
+    for a in adjs {
+        entries[pi].amount_end += entries[a].amount_end;
+        entries[a].amount_end = 0.0;
+    }
+}
+
+/// GetAllocatedDebit.
+fn allocated_debit(amt: f64, credit: &PayEntry, debit: &PayEntry) -> PayEntry {
+    let mut d = debit.clone();
+    let (proc_entry, is_adjustment) = credit.faux().map_or((None, false), |f| (f.proc_entry, f.is_adjustment));
+    d.amount_end = amt;
+    d.prov_num = credit.prov_num;
+    d.clinic_num = credit.clinic_num;
+    d.adj_num = credit.adj_num;
+    d.proc_num = credit.proc_num;
+    if let Some(f) = d.faux_mut() {
+        f.proc_entry = proc_entry;
+        f.principal_adjusted = amt;
+        f.is_adjustment = is_adjustment;
+    }
+    d
+}
+
+/// AllocatePatientPayPlanDebitsToCredits.
+fn allocate_patient_plan(entries: &mut [PayEntry], list: &mut [PayEntry], credits: &[usize], debits: &[usize]) -> Vec<PayEntry> {
+    let mut out = vec![];
+    let fx = |list: &[PayEntry], i: usize| list[i].faux().unwrap().clone();
+    // Procedure credits take value from their procedures.
+    let proc_credits: Vec<usize> = credits.iter().copied().filter(|&i| { let f = fx(list, i); f.proc_entry.is_some() && !f.is_adjustment && gt_zero(list[i].amount_end) }).collect();
+    for &i in &proc_credits {
+        let pi = fx(list, i).proc_entry.unwrap();
+        let for_proc = entries[pi].amount_end + entries[pi].ins_pay_amt;
+        let take = for_proc.min(list[i].amount_end);
+        list[i].amount_end -= take;
+        entries[pi].amount_end -= take;
+        entries[pi].principal_applied += take;
+    }
+    // Adjustment credits on procedures give value back to them.
+    let proc_adj_credits: Vec<usize> = credits.iter().copied().filter(|&i| { let f = fx(list, i); f.proc_entry.is_some() && f.is_adjustment }).collect();
+    for &i in &proc_adj_credits {
+        let pi = fx(list, i).proc_entry;
+        let for_proc: Vec<usize> = proc_credits.iter().copied().filter(|&j| fx(list, j).proc_entry == pi).collect();
+        for j in for_proc {
+            if list[i].amount_end >= -EPS {
+                break;
+            }
+            let pa = fx(list, j).principal_adjusted;
+            if pa <= EPS {
+                continue;
+            }
+            let amt = pa.min(list[i].amount_end.abs());
+            list[i].amount_end += amt;
+            list[j].faux_mut().unwrap().principal_adjusted -= amt;
+            let pj = fx(list, j).proc_entry.unwrap();
+            entries[pj].amount_end += amt;
+            entries[pj].principal_applied -= amt;
+        }
+    }
+    // Remaining adjustment credits.
+    let adj_credits: Vec<usize> = credits.iter().copied().filter(|&i| fx(list, i).is_adjustment && lt_zero(list[i].amount_end)).collect();
+    for &i in &adj_credits {
+        let non_proc: Vec<usize> = credits.iter().copied().filter(|&j| { let f = fx(list, j); !f.is_adjustment && f.proc_entry.is_none() && gt_zero(f.principal_adjusted) }).collect();
+        for j in non_proc {
+            if list[i].amount_end >= -EPS {
+                break;
+            }
+            let pa = fx(list, j).principal_adjusted;
+            if pa <= EPS {
+                continue;
+            }
+            let amt = pa.min(list[i].amount_end.abs());
+            list[j].faux_mut().unwrap().principal_adjusted -= amt;
+            list[i].amount_end += amt;
+        }
+        if list[i].amount_end >= -EPS {
+            continue;
+        }
+        let rest: Vec<usize> = credits.iter().copied().filter(|&j| { let f = fx(list, j); !f.is_adjustment && f.proc_entry.is_some() && gt_zero(f.principal_adjusted) }).collect();
+        for j in rest {
+            if list[i].amount_end >= -EPS {
+                break;
+            }
+            let pa = fx(list, j).principal_adjusted;
+            if pa <= EPS {
+                continue;
+            }
+            let amt = pa.min(list[i].amount_end.abs());
+            list[i].amount_end += amt;
+            list[j].faux_mut().unwrap().principal_adjusted -= amt;
+            let pj = fx(list, j).proc_entry.unwrap();
+            entries[pj].amount_end += amt;
+            entries[pj].principal_applied -= amt;
+        }
+    }
+    for &i in credits {
+        list[i].amount_end = 0.0;
+    }
+    // Debits.
+    let mut total: f64 = debits.iter().map(|&i| list[i].amount_end).sum();
+    for &d in debits {
+        let f = fx(list, d);
+        if f.is_adjustment {
+            list[d].amount_end = 0.0;
+            out.push(list[d].clone());
+            continue;
+        }
+        if gt_zero(f.interest) {
+            out.push(list[d].clone());
+            continue;
+        }
+        let mut added = false;
+        let mut avail = total.min(list[d].amount_end);
+        if avail < -EPS {
+            avail = 0.0;
+        }
+        let open: Vec<usize> = credits.iter().copied().filter(|&j| { let c = fx(list, j); !c.is_adjustment && c.principal_adjusted - list[j].amount_end > EPS }).collect();
+        for j in open {
+            if avail <= EPS {
+                break;
+            }
+            let can = (fx(list, j).principal_adjusted - list[j].amount_end).min(avail);
+            if can <= EPS {
+                continue;
+            }
+            let amt = can.min(total);
+            list[j].amount_end += amt;
+            total -= amt;
+            avail -= amt;
+            list[d].amount_end -= amt;
+            let mut a = allocated_debit(amt, &list[j], &list[d]);
+            let cf = fx(list, j);
+            let credit_tp = cf.proc_entry.is_some_and(|pi| matches!(&entries[pi].kind, PayKind::Proc(p) if p.proc_status == ProcStat::TP));
+            if (cf.proc_entry.is_none() && list[j].proc_num > 0) || credit_tp {
+                a.proc_num = 0;
+                a.pat_num = list[d].pat_num;
+                a.prov_num = list[d].prov_num;
+                a.clinic_num = list[d].clinic_num;
+            }
+            out.push(a);
+            added = true;
+        }
+        if added && avail <= EPS {
+            continue;
+        }
+        if credits.is_empty() {
+            total -= avail;
+            list[d].amount_end = avail;
+            out.push(list[d].clone());
+        } else {
+            total -= avail;
+            list[d].amount_end -= avail;
+            let first = credits[0];
+            list[first].amount_end += avail;
+            out.push(allocated_debit(avail, &list[first], &list[d]));
+        }
+    }
+    out
 }
 
 /// ExplicitlyLinkCredits (no payment plan entries). `splits` are the current and historic splits, visited in `order`.
-fn explicitly_link(entries: &mut [PayEntry], splits: &mut [PaySplit], order: &[usize], zzzfix: Option<i64>, offset_adjs: bool) {
+fn explicitly_link(entries: &mut [PayEntry], splits: &mut [PaySplit], order: &[usize], zzzfix: Option<i64>, offset_adjs: bool, use_guar: bool) {
     let n = entries.len();
     // Adjustments attached to a procedure of the same patient, provider and clinic.
     for p in 0..n {
@@ -478,6 +912,79 @@ fn explicitly_link(entries: &mut [PayEntry], splits: &mut [PaySplit], order: &[u
                 splits[s].split_amt -= amt;
             }
         }
+        // Payment plan charges (FauxAccountEntry): by guarantor unless the plans don't make charges.
+        let plan_entries: Vec<usize> = (0..n)
+            .filter(|&i| entries[i].prov_num == prov && entries[i].clinic_num == clinic && entries[i].faux().is_some_and(|f| if use_guar { f.guarantor == pat } else { entries[i].pat_num == pat }))
+            .collect();
+        let negatives: Vec<usize> = group.iter().copied().filter(|&s| lt_zero(splits[s].split_amt) && splits[s].unearned_type == 0 && splits[s].pay_plan_num > 0).collect();
+        for &ng in &negatives {
+            if splits[ng].split_amt >= -EPS {
+                continue;
+            }
+            let mut pos: Vec<usize> = group
+                .iter()
+                .copied()
+                .filter(|&s| gt_zero(splits[s].split_amt) && splits[s].unearned_type == splits[ng].unearned_type && splits[s].pay_plan_num == splits[ng].pay_plan_num && splits[s].adj_num == splits[ng].adj_num && splits[s].proc_num == splits[ng].proc_num)
+                .collect();
+            let neg = splits[ng].clone();
+            pos.sort_by(|&a, &b| {
+                let (x, y) = (&splits[a], &splits[b]);
+                (y.pay_plan_charge_num == neg.pay_plan_charge_num)
+                    .cmp(&(x.pay_plan_charge_num == neg.pay_plan_charge_num))
+                    .then((y.pay_plan_debit_type == neg.pay_plan_debit_type).cmp(&(x.pay_plan_debit_type == neg.pay_plan_debit_type)))
+                    .then((y.pay_plan_debit_type == PayPlanDebitTypes::Principal).cmp(&(x.pay_plan_debit_type == PayPlanDebitTypes::Principal)))
+                    .then(y.date_pay.cmp(&x.date_pay))
+                    .then(((y.split_amt.abs() - neg.split_amt.abs()).abs() <= EPS).cmp(&((x.split_amt.abs() - neg.split_amt.abs()).abs() <= EPS)))
+            });
+            for ps in pos {
+                if splits[ps].split_amt <= EPS {
+                    break;
+                }
+                if splits[ng].split_amt >= -EPS {
+                    continue;
+                }
+                let amt = splits[ng].split_amt.abs().min(splits[ps].split_amt);
+                splits[ng].split_amt += amt;
+                splits[ps].split_amt -= amt;
+            }
+        }
+        for &e in &plan_entries {
+            let (pn, an) = (entries[e].proc_num, entries[e].adj_num);
+            let mut mine: Vec<usize> = group
+                .iter()
+                .copied()
+                .filter(|&s| gt_zero(splits[s].split_amt) && splits[s].unearned_type == 0 && splits[s].pay_plan_num == entries[e].pay_plan_num && splits[s].pay_plan_charge_num == entries[e].pay_plan_charge_num)
+                .collect();
+            mine.sort_by_key(|&s| !(splits[s].proc_num == pn && splits[s].adj_num == an));
+            for sidx in mine {
+                let sp = &splits[sidx];
+                if ((sp.proc_num > 0 || sp.adj_num > 0) && (sp.proc_num != pn || sp.adj_num != an)) || (sp.proc_num == 0 && sp.adj_num == 0 && (sp.proc_num != pn || sp.adj_num != an)) {
+                    continue;
+                }
+                let amt = splits[sidx].split_amt.min(entries[e].amount_end);
+                entries[e].amount_end -= amt;
+                entries[e].splits.push(splits[sidx].clone());
+                splits[sidx].split_amt -= amt;
+            }
+        }
+        let still: Vec<usize> = plan_entries.iter().copied().filter(|&e| gt_zero(entries[e].amount_end)).collect();
+        for e in still {
+            let (pn, an) = (entries[e].proc_num, entries[e].adj_num);
+            let mine: Vec<usize> = group.iter().copied().filter(|&s| gt_zero(splits[s].split_amt) && splits[s].unearned_type == 0 && splits[s].pay_plan_num == entries[e].pay_plan_num).collect();
+            for sidx in mine {
+                let amt = splits[sidx].split_amt.min(entries[e].amount_end);
+                if amt.abs() <= EPS {
+                    break;
+                }
+                let sp = &splits[sidx];
+                if (sp.proc_num > 0 || sp.adj_num > 0) && (sp.proc_num != pn || sp.adj_num != an) {
+                    continue;
+                }
+                entries[e].amount_end -= amt;
+                entries[e].splits.push(splits[sidx].clone());
+                splits[sidx].split_amt -= amt;
+            }
+        }
         // Adjustments: splits on the adjustment, or on its procedure.
         let live: Vec<usize> = group.iter().copied().filter(|&s| splits[s].pay_plan_num == 0 && splits[s].split_amt.abs() > EPS).collect();
         let by_adj = group_by(live.iter().copied().filter(|&s| splits[s].adj_num > 0).map(|s| (s, splits[s].adj_num)));
@@ -510,7 +1017,7 @@ fn explicitly_link(entries: &mut [PayEntry], splits: &mut [PaySplit], order: &[u
         if entries[e].ins_pay_amt <= 0.0 || Some(p.code_num) == zzzfix {
             continue;
         }
-        let after_ins = crate::appt_edit::quantity(p) * p.proc_fee + entries[e].adjusted_amt - entries[e].ins_pay_amt;
+        let after_ins = crate::appt_edit::quantity(p) * p.proc_fee + entries[e].adjusted_amt - entries[e].principal_applied - entries[e].ins_pay_amt;
         if after_ins >= 0.0 {
             continue;
         }
@@ -543,14 +1050,43 @@ fn explicitly_link(entries: &mut [PayEntry], splits: &mut [PaySplit], order: &[u
     }
 }
 
+/// BalancePaymentPlanSplits: negative and positive splits on the same payment plan offset each other.
+fn balance_plan_splits(splits: &mut [PaySplit]) {
+    for (_, group) in group_by((0..splits.len()).filter(|&i| splits[i].pay_plan_num > 0).map(|i| (i, splits[i].pay_plan_num))) {
+        let order_key = |s: &PaySplit| (s.pay_plan_debit_type == PayPlanDebitTypes::Unknown, s.pay_plan_debit_type == PayPlanDebitTypes::Principal, s.pay_plan_debit_type == PayPlanDebitTypes::Interest);
+        let mut pos: Vec<usize> = group.iter().copied().filter(|&i| gt_zero(splits[i].split_amt)).collect();
+        let mut neg: Vec<usize> = group.iter().copied().filter(|&i| lt_zero(splits[i].split_amt)).collect();
+        // Three chained OrderBy calls: the last one wins, with the earlier ones breaking its ties (stable sorts).
+        pos.sort_by_key(|&i| order_key(&splits[i]));
+        neg.sort_by_key(|&i| order_key(&splits[i]));
+        for &p in &pos {
+            if le_zero(splits[p].split_amt) {
+                continue;
+            }
+            for &q in &neg {
+                if le_zero(splits[p].split_amt) {
+                    break;
+                }
+                if splits[q].split_amt >= -EPS {
+                    continue;
+                }
+                let amt = splits[p].split_amt.abs().min(splits[q].split_amt.abs());
+                splits[p].split_amt -= amt;
+                splits[q].split_amt += amt;
+            }
+        }
+    }
+}
+
 /// ImplicitlyLinkCredits: unattached money applied layer by layer, most specific bucket first.
 fn implicitly_link(entries: &mut [PayEntry], historic: &mut [PaySplit], totals: &mut [PayAsTotal], hidden: &[i64], last: &[bool]) {
-    let mut charges: Vec<usize> = (0..entries.len()).filter(|&i| !entries[i].is_tp()).collect();
+    let mut charges: Vec<usize> = (0..entries.len()).filter(|&i| !entries[i].is_tp() && !entries[i].is_faux_on_tp()).collect();
     // The entries to be paid first go to the end, so unattached money prefers the others.
     if last.iter().any(|x| *x) {
         charges.sort_by_key(|&i| last[i]);
     }
     let mut splits: Vec<PaySplit> = historic.to_vec();
+    balance_plan_splits(&mut splits);
     type Key = (i64, i64, i64);
     let layers: [fn(i64, i64, i64) -> Key; 8] = [
         |p, a, c| (p, a, c),
@@ -582,7 +1118,7 @@ fn process_bucket(entries: &mut [PayEntry], bucket: &[usize], splits: &mut [PayS
             if totals[t].summed == 0.0 {
                 break;
             }
-            if entries[e].amount_end == 0.0 {
+            if entries[e].amount_end == 0.0 || entries[e].faux().is_some() {
                 continue;
             }
             let amt = entries[e].amount_end.min(totals[t].summed);
@@ -593,6 +1129,20 @@ fn process_bucket(entries: &mut [PayEntry], bucket: &[usize], splits: &mut [PayS
     let linkable: Vec<usize> = sidx.iter().copied().filter(|&s| !hidden.contains(&splits[s].unearned_type)).collect();
     let pos: Vec<usize> = linkable.iter().copied().filter(|&s| gt_zero(splits[s].split_amt)).collect();
     let neg: Vec<usize> = linkable.iter().copied().filter(|&s| lt_zero(splits[s].split_amt)).collect();
+    for &p in pos.iter().filter(|&&s| splits[s].pay_plan_num > 0).collect::<Vec<_>>() {
+        let plan_entries: Vec<usize> = bucket.iter().copied().filter(|&e| entries[e].pay_plan_num == splits[p].pay_plan_num).collect();
+        for e in plan_entries {
+            if splits[p].split_amt.abs() <= EPS {
+                break;
+            }
+            if entries[e].amount_end.abs() <= EPS || entries[e].is_tp() {
+                continue;
+            }
+            let amt = entries[e].amount_end.min(splits[p].split_amt);
+            entries[e].amount_end -= amt;
+            splits[p].split_amt -= amt;
+        }
+    }
     let pos_np: Vec<usize> = pos.iter().copied().filter(|&s| splits[s].pay_plan_num == 0).collect();
     let neg_np: Vec<usize> = neg.iter().copied().filter(|&s| splits[s].pay_plan_num == 0).collect();
     for &p in &pos_np {
@@ -647,6 +1197,13 @@ fn process_bucket(entries: &mut [PayEntry], bucket: &[usize], splits: &mut [PayS
     let mut group: Vec<usize> = bucket.iter().copied().filter(|&e| entries[e].is_adj() && entries[e].proc_num == 0 && lt_zero(entries[e].amount_end)).collect();
     group.extend(bucket.iter().copied().filter(|&e| entries[e].is_proc() && gt_zero(entries[e].amount_end)));
     balance(entries, &group);
+    // Payment plan adjustments take value from the plan's other charges.
+    let neg_plan_adjs = group_by(bucket.iter().copied().filter(|&e| entries[e].faux().is_some_and(|f| f.is_adjustment) && lt_zero(entries[e].amount_end)).map(|e| (e, entries[e].pay_plan_num)));
+    for (plan, negs) in neg_plan_adjs {
+        let mut g = negs.clone();
+        g.extend(bucket.iter().copied().filter(|&e| entries[e].faux().is_some() && gt_zero(entries[e].amount_end) && entries[e].pay_plan_num == plan));
+        balance(entries, &g);
+    }
     let _ = is_zero;
 }
 
@@ -678,7 +1235,7 @@ impl Session {
         let family = self.family_of(pat_num)?;
         self.payment_refusals(pat_num, &family)?;
         let saved = if payment.pay_num > 0 { self.db.select::<PaySplit>("WHERE PayNum = ?", (payment.pay_num,))? } else { vec![] };
-        let mut data = self.charges_data(&family, payment.pay_num, &saved)?;
+        let mut data = self.charges_data(pat_num, &family, payment.pay_num, &saved)?;
         let split_total_saved: f64 = saved.iter().map(|s| s.split_amt).sum();
         let pay_amt = ((payment.pay_amt - split_total_saved) * 1000.0).round() / 1000.0;
         let (entries, suggested) = self.link_and_auto_split(&mut data, pat_num, payment.pay_num, payment.clinic_num, pay_amt, payment.pay_date, &saved, is_new, pay_first)?;
@@ -851,7 +1408,7 @@ impl Session {
     /// Reinitialize: the charges again, with the window's splits linked (no auto split).
     pub fn payment_reinit(&mut self, f: &mut PaymentForm, refresh: bool) -> Result<()> {
         if refresh {
-            f.data = self.charges_data(&f.family, f.payment.pay_num, &f.splits)?;
+            f.data = self.charges_data(f.patient.pat_num, &f.family, f.payment.pay_num, &f.splits)?;
         }
         let splits = f.splits.clone();
         let (entries, _) = self.link_and_auto_split(&mut f.data, f.patient.pat_num, f.payment.pay_num, f.payment.clinic_num, 0.0, f.payment.pay_date, &splits, false, &[])?;
@@ -862,17 +1419,24 @@ impl Session {
     /// The rows the Outstanding Charges grid shows (grouped by nothing): (entry, cells). Show All keeps paid ones.
     pub fn payment_charge_rows(&mut self, f: &PaymentForm, show_all: bool) -> Result<Vec<(usize, Vec<String>)>> {
         let mut rows = vec![];
+        let today = self.today();
         for (i, e) in f.entries.iter().enumerate() {
-            if !f.family.contains(&e.pat_num) || e.is_tp() {
+            // DoShowAccountEntry.
+            if let Some(fx) = e.faux() {
+                if (is_zero(e.amount_end) && e.date > today) || fx.is_offset {
+                    continue;
+                }
+            } else if !f.family.contains(&e.pat_num) || e.is_tp() {
                 continue;
             }
             if !show_all && is_zero(e.amount_end) {
-                let paid_here = f.splits.iter().any(|s| e.splits.iter().any(|x| same_split(x, s)));
+                let paid_here = f.splits.iter().any(|s| e.splits.iter().any(|x| same_split(x, s)) && !(e.is_proc() && s.pay_plan_num != 0));
                 if !paid_here {
                     continue;
                 }
             }
             let pat = self.db.select_one::<Patient>(e.pat_num)?.unwrap_or_default();
+            let mut pat_name = crate::format::name_lf(&pat.l_name, &pat.f_name, "", &pat.middle_i);
             let prov = self.db.select_one::<Provider>(e.prov_num)?.map(|p| p.abbr).unwrap_or_default();
             let (code, tth, kind) = match &e.kind {
                 PayKind::Proc(p) => {
@@ -880,8 +1444,26 @@ impl Session {
                     (c.proc_code.clone(), if p.tooth_num.is_empty() { p.surf.clone() } else { p.tooth_num.clone() }, format!("Proc: {}", proc_description(&c, &p.surf, &p.tooth_num)))
                 }
                 PayKind::Adj(_) => (String::new(), String::new(), "Adjustment".to_string()),
+                PayKind::Faux(fx) => {
+                    if fx.guarantor > 0 && fx.guarantor != pat.pat_num {
+                        let g = self.db.select_one::<Patient>(fx.guarantor)?.unwrap_or_default();
+                        pat_name += &format!("\r\nGuar: {}", crate::format::name_lf(&g.l_name, &g.f_name, "", &g.middle_i));
+                    }
+                    let mut t = "PayPlanCharge".to_string();
+                    if let Some(p) = &fx.proc {
+                        let c = self.db.select_one::<ProcedureCode>(p.code_num)?.unwrap_or_default();
+                        t += &format!("\r\nProc: {}", proc_description(&c, &p.surf, &p.tooth_num));
+                    } else if fx.is_adjustment {
+                        t += "\r\nAdjustment";
+                    } else if gt_zero(fx.interest) {
+                        t += "\r\nInterest";
+                    } else if e.proc_num == 0 && e.adj_num == 0 {
+                        t += "\r\nUnattached";
+                    }
+                    (String::new(), String::new(), t)
+                }
             };
-            rows.push((i, vec![crate::format::short_date(e.date), crate::format::name_lf(&pat.l_name, &pat.f_name, "", &pat.middle_i), prov, code, tth, kind, f2(e.amount_original), f2(e.amount_end)]));
+            rows.push((i, vec![crate::format::short_date(e.date), pat_name, prov, code, tth, kind, f2(e.amount_original), f2(e.amount_end)]));
         }
         Ok(rows)
     }

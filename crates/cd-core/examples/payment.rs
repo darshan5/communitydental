@@ -41,6 +41,7 @@ fn main() {
             let t = match e.kind {
                 PayKind::Proc(_) => "Procedure",
                 PayKind::Adj(_) => "Adjustment",
+                PayKind::Faux(_) => "FauxAccountEntry",
             };
             println!("{key}|E|{t}|{}|{}|{}|{}|{}|{:.4}|{:.4}|{:.4}", e.pri_key, e.pat_num, e.prov_num, e.clinic_num, e.date.format("%Y-%m-%d"), e.amount_original, e.amount_available, e.amount_end);
         }
