@@ -1,9 +1,14 @@
 //! The program's screens: connect, log on, and the main window.
+mod account;
+mod adjust;
+mod appt_break;
 mod appt_edit;
+mod appt_toolbar;
 mod appts;
 mod appts_other;
 mod chart;
 mod family;
+mod treat_plan;
 mod shell;
 mod widgets;
 

@@ -1,0 +1,566 @@
+//! The Treatment Plan module: the patient's plans, the selected plan's procedures with estimates, the Show options,
+//! Set Priority and the plan's note. Laid out as 24.3's module: plans top left, options beside them, the procedure grid
+//! below with priorities on its right, the note under it.
+use super::shell::Main;
+use super::widgets::{grid, grid_with};
+use super::Outcome;
+use cd_core::treat_plan::{note_read_only, plans_grid, rows_grid, TpModule, TpRow, TpShow};
+use cd_core::Session;
+use cd_model::*;
+use chrono::NaiveDate;
+use eframe::egui::{self, vec2, RichText};
+use std::collections::{BTreeSet, HashMap};
+
+pub(super) struct TreatPlanView {
+    pub pat_num: i64,
+    pub module: TpModule,
+    pub selected_plan: usize,
+    pub rows: Vec<TpRow>,
+    pub selected_rows: BTreeSet<usize>,
+    pub show: TpShow,
+    pub show_fees: bool,
+    pub show_ins: bool,
+    /// "Estimates as of": the date frequency limits are checked on.
+    pub date_tp: NaiveDate,
+    pub date_text: String,
+    pub note: String,
+    pub note_changed: bool,
+    pub party_names: HashMap<i64, String>,
+    /// "Save Treatment Plan as": the heading being typed.
+    pub save_as: Option<String>,
+    /// The plan edit window, when open.
+    pub edit: Option<Box<EditWindow>>,
+}
+
+/// The plan edit window (FormTreatPlanCurEdit) and what is typed in it.
+pub(super) struct EditWindow {
+    pub data: cd_core::treat_plan::TpEdit,
+    pub heading: String,
+    pub note: String,
+    pub tp_type: TreatPlanType,
+    pub on_selected: BTreeSet<usize>,
+    pub avail_selected: BTreeSet<usize>,
+}
+
+enum EditClosed {
+    Saved(i64),
+    Deleted,
+}
+
+/// Hover text for what this program doesn't do yet.
+const NOT_BUILT: &str = "Not built yet in this program.";
+
+impl TreatPlanView {
+    pub fn open(s: &mut Session, pat_num: i64) -> cd_core::Result<TreatPlanView> {
+        let module = s.tp_module(pat_num)?;
+        let today = s.today();
+        let mut party_names = HashMap::new();
+        for p in module.plans.iter().filter(|p| p.respons_party != 0) {
+            if let Some(pat) = s.db.select_one::<Patient>(p.respons_party)? {
+                party_names.insert(p.respons_party, cd_core::format::patient_lf(&pat));
+            }
+        }
+        let has_ins = !module.ins.pat_plans.is_empty();
+        let mut v = TreatPlanView {
+            pat_num,
+            module,
+            selected_plan: 0,
+            rows: vec![],
+            selected_rows: BTreeSet::new(),
+            show: TpShow::default(),
+            show_fees: true,
+            show_ins: has_ins,
+            date_tp: today,
+            date_text: cd_core::format::short_date(today),
+            note: String::new(),
+            note_changed: false,
+            party_names,
+            save_as: None,
+            edit: None,
+        };
+        v.fill(s)?;
+        Ok(v)
+    }
+
+    fn plan(&self) -> Option<&TreatPlan> {
+        self.module.plans.get(self.selected_plan)
+    }
+
+    /// FillMain: the selected plan's rows and note.
+    pub fn fill(&mut self, s: &mut Session) -> cd_core::Result<()> {
+        self.rows.clear();
+        self.selected_rows.clear();
+        let Some(plan) = self.plan().cloned() else {
+            self.note.clear();
+            return Ok(());
+        };
+        self.rows = if plan.tp_status == TreatPlanStatus::Saved {
+            s.saved_plan_rows(&self.module, &plan, self.show)
+        } else {
+            s.current_plan_rows(&self.module, &plan, self.date_tp, self.show)?
+        };
+        // As 24.3 does, the Discount box clears itself when the plan has no discount.
+        if self.show.discount && self.rows.iter().map(|r| r.discount).sum::<f64>().abs() < 0.000_001 {
+            self.show.discount = false;
+        }
+        self.note = plan.note.clone();
+        self.note_changed = false;
+        Ok(())
+    }
+
+    /// Reloads everything (ModuleSelected), keeping the selected plan.
+    fn reload(&mut self, s: &mut Session) -> cd_core::Result<()> {
+        let keep = self.plan().map(|p| p.treat_plan_num);
+        self.module = s.tp_module(self.pat_num)?;
+        self.selected_plan = keep.and_then(|n| self.module.plans.iter().position(|p| p.treat_plan_num == n)).unwrap_or(0);
+        self.fill(s)
+    }
+
+    /// Saves the note when it changed (on leaving the box, changing plans or leaving the module).
+    pub fn save_note(&mut self, s: &mut Session) -> cd_core::Result<()> {
+        if !self.note_changed {
+            return Ok(());
+        }
+        self.note_changed = false;
+        let Some(plan) = self.plan().cloned() else { return Ok(()) };
+        if note_read_only(&plan) {
+            return Ok(());
+        }
+        let saved = s.save_tp_note(&plan, &self.note)?;
+        self.module.plans[self.selected_plan] = saved;
+        Ok(())
+    }
+
+    /// Save TP: asks for the heading when the practice wants it (TreatPlanPromptSave), else saves at once.
+    fn start_save(&mut self, s: &mut Session) -> cd_core::Result<()> {
+        let Some(plan) = self.plan().cloned() else { return Ok(()) };
+        if !matches!(plan.tp_status, TreatPlanStatus::Active | TreatPlanStatus::Inactive) {
+            return Err(cd_core::Error("An Active or Inactive TP must be selected before saving a TP.  You can highlight some procedures in the TP to save a TP with only those procedures in it.".into()));
+        }
+        if s.db.pref("TreatPlanPromptSave")?.as_deref() == Some("1") {
+            self.save_as = Some(cd_core::treat_plan::unique_saved_heading(&self.module.plans, &plan.heading));
+            return Ok(());
+        }
+        self.finish_save(s, &plan.heading)
+    }
+
+    /// Saves the selected procedure rows (all of them when none is selected) as a dated plan and shows it.
+    fn finish_save(&mut self, s: &mut Session, heading: &str) -> cd_core::Result<()> {
+        let Some(plan) = self.plan().cloned() else { return Ok(()) };
+        let rows: Vec<&TpRow> = if self.selected_rows.is_empty() { self.rows.iter().collect() } else { self.selected_rows.iter().filter_map(|i| self.rows.get(*i)).collect() };
+        let num = s.save_tp(&self.module, &plan, &rows, heading)?;
+        self.module = s.tp_module(self.pat_num)?;
+        self.selected_plan = self.module.plans.iter().position(|p| p.treat_plan_num == num).unwrap_or(0);
+        self.fill(s)
+    }
+
+    fn open_edit(&mut self, s: &mut Session, plan: TreatPlan) -> cd_core::Result<()> {
+        let data = s.tp_edit(plan)?;
+        self.edit = Some(Box::new(EditWindow { heading: data.plan.heading.clone(), note: data.plan.note.clone(), tp_type: data.plan.tp_type, data, on_selected: BTreeSet::new(), avail_selected: BTreeSet::new() }));
+        Ok(())
+    }
+
+    /// Draws the plan edit window; returns what closed it.
+    fn show_edit(&mut self, ui: &mut egui::Ui, s: &mut Session, info: &mut Option<String>) -> cd_core::Result<Option<EditClosed>> {
+        let Some(mut w) = self.edit.take() else { return Ok(None) };
+        let codes = self.module.ins.codes.clone();
+        let mut closed: Option<EditClosed> = None;
+        let mut cancel = false;
+        let mut err: Option<cd_core::Error> = None;
+        let unassigned = w.data.is_unassigned();
+        egui::Modal::new(egui::Id::unique("tp_edit")).show(ui.ctx(), |ui| {
+            ui.set_width(930.0);
+            ui.heading(w.data.title());
+            ui.add_space(4.0);
+            if !unassigned {
+                egui::Grid::new("tp_edit_fields").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+                    ui.label("Heading");
+                    ui.add(egui::TextEdit::singleline(&mut w.heading).desired_width(360.0));
+                    ui.end_row();
+                    ui.label("Plan Type");
+                    egui::ComboBox::from_id_salt("tp_edit_type")
+                        .selected_text(if w.tp_type == TreatPlanType::Discount { "Discount" } else { "Insurance" })
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut w.tp_type, TreatPlanType::Insurance, "Insurance");
+                            ui.selectable_value(&mut w.tp_type, TreatPlanType::Discount, "Discount");
+                        });
+                    ui.end_row();
+                    ui.label("Note");
+                    ui.add(egui::TextEdit::multiline(&mut w.note).desired_rows(3).desired_width(800.0));
+                    ui.end_row();
+                });
+            }
+            ui.add_space(4.0);
+            let h = 440.0;
+            ui.horizontal(|ui| {
+                let select = |set: &mut BTreeSet<usize>, i: usize, mods: egui::Modifiers| {
+                    if mods.command || mods.ctrl {
+                        if !set.remove(&i) {
+                            set.insert(i);
+                        }
+                    } else {
+                        *set = [i].into_iter().collect();
+                    }
+                };
+                let mods = ui.input(|i| i.modifiers);
+                let on_grid = w.data.grid(true, &codes);
+                ui.allocate_ui(vec2(430.0, h), |ui| {
+                    let sel = w.on_selected.clone();
+                    if let Some(i) = grid_with(ui, "tp_edit_on", &on_grid, |i| sel.contains(&i)).clicked {
+                        select(&mut w.on_selected, i, mods);
+                    }
+                });
+                if !unassigned {
+                    let avail_grid = w.data.grid(false, &codes);
+                    ui.vertical(|ui| {
+                        ui.add_space(90.0);
+                        if ui.button("< Add").on_hover_text("Add the selected procedures to this plan").clicked() {
+                            let procs: Vec<i64> = w.avail_selected.iter().filter_map(|i| avail_grid.rows.get(*i)).map(|r| r.key).collect();
+                            w.data.add(&procs);
+                            w.avail_selected.clear();
+                        }
+                        if ui.button("Remove >").on_hover_text("Take the selected procedures off this plan").clicked() {
+                            let procs: Vec<i64> = w.on_selected.iter().filter_map(|i| on_grid.rows.get(*i)).map(|r| r.key).collect();
+                            if let Some(m) = w.data.remove(&procs) {
+                                *info = Some(m);
+                            }
+                            w.on_selected.clear();
+                        }
+                    });
+                    ui.allocate_ui(vec2(430.0, h), |ui| {
+                        let sel = w.avail_selected.clone();
+                        if let Some(i) = grid_with(ui, "tp_edit_avail", &avail_grid, |i| sel.contains(&i)).clicked {
+                            select(&mut w.avail_selected, i, mods);
+                        }
+                    });
+                }
+            });
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                let active = w.data.plan.tp_status == TreatPlanStatus::Active;
+                if !unassigned || w.data.make_active {
+                    if ui.add_enabled(!active, egui::Button::new("Delete")).clicked() {
+                        match s.delete_tp(&w.data.plan) {
+                            Ok(()) => closed = Some(EditClosed::Deleted),
+                            Err(e) => err = Some(e),
+                        }
+                    }
+                }
+                if ui.add_enabled(!active, egui::Button::new("Make Active Treatment Plan")).clicked() {
+                    w.data.make_active();
+                    w.heading = w.data.plan.heading.clone();
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                    if ui.add_enabled(!unassigned || w.data.make_active, egui::Button::new("Save")).clicked() {
+                        let (heading, note, tp_type) = (w.heading.clone(), w.note.clone(), w.tp_type);
+                        match s.save_tp_edit(&mut w.data, &heading, &note, tp_type) {
+                            Ok(n) => closed = Some(EditClosed::Saved(n)),
+                            Err(e) => err = Some(e),
+                        }
+                    }
+                });
+            });
+        });
+        if let Some(e) = err {
+            *info = Some(e.to_string());
+        }
+        if closed.is_none() && !cancel {
+            self.edit = Some(w);
+        }
+        Ok(closed)
+    }
+
+    fn set_priority(&mut self, s: &mut Session, priority: i64) -> cd_core::Result<()> {
+        let Some(plan) = self.plan().cloned() else { return Ok(()) };
+        let procs: Vec<i64> = self.selected_rows.iter().filter_map(|i| self.rows.get(*i)).filter(|r| r.proc_num != 0).map(|r| r.proc_num).collect();
+        s.set_tp_priority(&plan, priority, &procs, self.module.plans.len())?;
+        self.reload(s)?;
+        // Reselect the procedures.
+        self.selected_rows = self.rows.iter().enumerate().filter(|(_, r)| r.proc_num != 0 && procs.contains(&r.proc_num)).map(|(i, _)| i).collect();
+        Ok(())
+    }
+}
+
+impl Main {
+    pub(super) fn show_treat_plan(&mut self, ui: &mut egui::Ui) -> Outcome<()> {
+        let Some(patient) = self.patient.clone() else {
+            ui.vertical_centered(|ui| {
+                ui.add_space(120.0);
+                ui.label("Select a patient to see their treatment plans.");
+            });
+            return Ok(());
+        };
+        if self.treat_plan.as_ref().is_none_or(|t| t.pat_num != patient.pat_num) {
+            self.session.db.ensure_connected().map_err(|e| e.to_string())?;
+            match TreatPlanView::open(&mut self.session, patient.pat_num) {
+                Ok(v) => self.treat_plan = Some(Box::new(v)),
+                Err(e) => {
+                    self.module = super::shell::Module::Appointments;
+                    return Err(e.to_string());
+                }
+            }
+        }
+        let session = &mut self.session;
+        let Some(v) = self.treat_plan.as_mut() else { return Ok(()) };
+        let mut result: Outcome<()> = Ok(());
+        let mut refill = false;
+        let mut info: Option<String> = None;
+        let mut save_clicked = false;
+        let mut new_clicked = false;
+        let mut edit_plan: Option<TreatPlan> = None;
+        let has_plans = !v.module.plans.is_empty();
+        let checks_frequency = session.db.pref("InsChecksFrequency").ok().flatten().as_deref() == Some("1");
+        // Toolbar, as in 24.3; the buttons that aren't built say so.
+        ui.horizontal(|ui| {
+            for name in ["PreAuth", "Discount", "Update Fees", "Save TP", "Print TP", "Email TP", "Sign TP"] {
+                let r = ui.add_enabled(has_plans, egui::Button::new(name).small());
+                if name == "Save TP" {
+                    if r.on_hover_text("Save the selected procedures, or all of them, as a dated plan").clicked() {
+                        save_clicked = true;
+                    }
+                } else {
+                    r.on_hover_text(NOT_BUILT);
+                }
+            }
+        });
+        ui.add_space(2.0);
+        let top = 151.0;
+        ui.allocate_ui_with_layout(vec2(ui.available_width(), top), egui::Layout::left_to_right(egui::Align::Min), |ui| {
+            // The plans.
+            ui.allocate_ui(vec2(426.0, top), |ui| {
+                let g = plans_grid(&v.module.plans, &v.party_names);
+                let r = grid(ui, "tp_plans", &g, has_plans.then_some(v.selected_plan));
+                if let Some(i) = r.clicked.or(r.double_clicked) {
+                    if i != v.selected_plan {
+                        if let Err(e) = v.save_note(session) {
+                            result = Err(e.to_string());
+                        }
+                        v.selected_plan = i;
+                        // As 24.3: a plan with amounts shows them.
+                        refill = true;
+                    }
+                }
+                if let Some(i) = r.double_clicked {
+                    edit_plan = v.module.plans.get(i).cloned();
+                }
+            });
+            // The buttons beside them.
+            ui.allocate_ui(vec2(94.0, top), |ui| {
+                ui.vertical(|ui| {
+                    let b = |t: &str| egui::Button::new(t).min_size(vec2(90.0, 23.0));
+                    if ui.add(b("New TP")).clicked() {
+                        new_clicked = true;
+                    }
+                    if ui.add_enabled(has_plans, b("Save TP")).clicked() {
+                        save_clicked = true;
+                    }
+                    ui.add(b("eClipboard")).on_hover_text(NOT_BUILT);
+                    if checks_frequency && ui.add(b("Refresh")).on_hover_text("Estimate again as of the date on the right").clicked() {
+                        match cd_core::format::parse_short_date(&v.date_text) {
+                            Some(d) => {
+                                v.date_tp = d;
+                                refill = true;
+                            }
+                            None => info = Some("Please enter a valid date.".into()),
+                        }
+                    }
+                    ui.add(b("Plan Appt")).on_hover_text(NOT_BUILT);
+                });
+            });
+            // Show options.
+            ui.allocate_ui(vec2(166.0, top), |ui| {
+                egui::Frame::group(ui.style()).show(ui, |ui| {
+                    ui.set_width(150.0);
+                    ui.vertical(|ui| ui.add_enabled_ui(has_plans, |ui| {
+                        ui.label(RichText::new("Show").strong());
+                        if !v.module.ins.pat_plans.is_empty() {
+                            refill |= ui.checkbox(&mut v.show.max_deductions, "Use Ins Max and Deduct").changed();
+                        }
+                        if ui.checkbox(&mut v.show_fees, "Fees").changed() && !v.show_fees {
+                            v.show_ins = false;
+                            v.show.discount = false;
+                        }
+                        ui.indent("tp_show", |ui| {
+                            ui.add_enabled_ui(v.show_fees, |ui| {
+                                ui.checkbox(&mut v.show_ins, "Insurance Estimates");
+                                refill |= ui.checkbox(&mut v.show.discount, "Discount").changed();
+                                refill |= ui.checkbox(&mut v.show.subtotals, "Subtotals").changed();
+                                refill |= ui.checkbox(&mut v.show.totals, "Totals").changed();
+                            });
+                        });
+                    }));
+                });
+            });
+            // Preauthorizations.
+            ui.allocate_ui(vec2(ui.available_width().min(299.0), top), |ui| {
+                let mut g = cd_core::grid::Grid::new("Pre Authorizations", &[("Date Sent", 70.0), ("Carrier", 100.0), ("Status", 53.0)]);
+                g.rows.clear();
+                grid(ui, "tp_preauth", &g, None);
+            });
+        });
+        ui.add_space(4.0);
+        let note_h = 56.0;
+        let side = 200.0;
+        let main_h = (ui.available_height() - note_h - 6.0).max(120.0);
+        ui.allocate_ui_with_layout(vec2(ui.available_width(), main_h), egui::Layout::left_to_right(egui::Align::Min), |ui| {
+            let w = (ui.available_width() - side - 8.0).max(300.0);
+            ui.allocate_ui(vec2(w, main_h), |ui| {
+                let g = rows_grid(&v.rows, v.show_fees, v.show_ins && v.show_fees, v.show.discount && v.show_fees);
+                let sel = v.selected_rows.clone();
+                let r = grid_with(ui, "tp_main", &g, |i| sel.contains(&i));
+                let mods = ui.input(|i| i.modifiers);
+                if let Some(i) = r.clicked {
+                    if mods.command || mods.ctrl {
+                        if !v.selected_rows.remove(&i) {
+                            v.selected_rows.insert(i);
+                        }
+                    } else if mods.shift {
+                        let from = v.selected_rows.iter().next().copied().unwrap_or(i);
+                        let (a, b) = if from <= i { (from, i) } else { (i, from) };
+                        v.selected_rows = (a..=b).collect();
+                    } else {
+                        v.selected_rows = [i].into_iter().collect();
+                    }
+                }
+                if let Some(i) = r.double_clicked {
+                    if v.rows.get(i).is_some_and(|r| r.proc_num != 0) {
+                        info = Some(format!("The Edit Procedure window is {}", NOT_BUILT.to_lowercase()));
+                    }
+                }
+            });
+            ui.allocate_ui(vec2(side, main_h), |ui| {
+                ui.vertical(|ui| {
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.label("Set Priority");
+                            let signed = v.plan().is_some_and(|p| !p.signature.is_empty());
+                            let enabled = has_plans && !signed;
+                            let mut list: Vec<(i64, String)> = vec![(0, "no priority".into())];
+                            list.extend(v.module.priorities.iter().filter(|d| !d.is_hidden).map(|d| (d.def_num, d.item_name.clone())));
+                            egui::Frame::new().stroke(egui::Stroke::new(1.0, egui::Color32::from_gray(200))).corner_radius(4).inner_margin(2).show(ui, |ui| {
+                                ui.set_width(92.0);
+                                egui::ScrollArea::vertical().id_salt("tp_priorities").max_height(199.0).show(ui, |ui| {
+                                    for (num, name) in &list {
+                                        if ui.add_enabled(enabled, egui::Button::selectable(false, name.as_str()).min_size(vec2(86.0, 0.0))).clicked() {
+                                            if let Err(e) = v.set_priority(session, *num) {
+                                                result = Err(e.to_string());
+                                            }
+                                        }
+                                    }
+                                });
+                            });
+                        });
+                        if checks_frequency {
+                            ui.vertical(|ui| {
+                                ui.label("Estimates as of:");
+                                let r = ui.add(egui::TextEdit::singleline(&mut v.date_text).desired_width(81.0));
+                                if r.lost_focus() {
+                                    if let Some(d) = cd_core::format::parse_short_date(&v.date_text) {
+                                        if d != v.date_tp {
+                                            v.date_tp = d;
+                                            refill = true;
+                                        }
+                                    }
+                                }
+                            });
+                        }
+                    });
+                    ui.add_space(6.0);
+                    ui.add(egui::Button::new("Ins Rem").small()).on_hover_text(NOT_BUILT);
+                    ui.weak("Family and individual insurance benefits: not built yet.");
+                });
+            });
+        });
+        // The note.
+        let read_only = v.plan().is_none_or(note_read_only);
+        let r = ui.add_enabled(!read_only, egui::TextEdit::multiline(&mut v.note).desired_rows(3).desired_width(ui.available_width() - side - 8.0));
+        if r.changed() {
+            v.note_changed = true;
+        }
+        if r.lost_focus() {
+            if let Err(e) = v.save_note(session) {
+                result = Err(e.to_string());
+            }
+        }
+        if new_clicked {
+            let note = session.db.pref("TreatmentPlanNote").ok().flatten().unwrap_or_default();
+            let plan = session.new_tp(v.pat_num, note);
+            if let Err(e) = v.open_edit(session, plan) {
+                info = Some(e.to_string());
+            }
+        }
+        if let Some(plan) = edit_plan {
+            if plan.tp_status == TreatPlanStatus::Saved {
+                info = Some(format!("Editing a saved treatment plan is {}", NOT_BUILT.to_lowercase()));
+            } else if let Err(e) = v.open_edit(session, plan) {
+                info = Some(e.to_string());
+            }
+        }
+        match v.show_edit(ui, session, &mut info) {
+            Ok(Some(closed)) => {
+                let keep = match closed {
+                    EditClosed::Saved(n) => Some(n),
+                    EditClosed::Deleted => None,
+                };
+                match session.tp_module(v.pat_num) {
+                    Ok(m) => {
+                        v.module = m;
+                        v.selected_plan = keep.and_then(|n| v.module.plans.iter().position(|p| p.treat_plan_num == n)).unwrap_or(0);
+                        refill = true;
+                    }
+                    Err(e) => result = Err(e.to_string()),
+                }
+            }
+            Ok(None) => {}
+            Err(e) => result = Err(e.to_string()),
+        }
+        if save_clicked {
+            if let Err(e) = v.start_save(session) {
+                info = Some(e.to_string());
+            }
+        }
+        // "Save Treatment Plan as".
+        if let Some(mut text) = v.save_as.take() {
+            let mut done: Option<bool> = None;
+            egui::Modal::new(egui::Id::unique("tp_save_as")).show(ui.ctx(), |ui| {
+                ui.set_width(360.0);
+                ui.heading("Save Treatment Plan as");
+                let r = ui.add(egui::TextEdit::singleline(&mut text).desired_width(340.0));
+                if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    done = Some(true);
+                }
+                ui.horizontal(|ui| {
+                    if ui.button("OK").clicked() {
+                        done = Some(true);
+                    }
+                    if ui.button("Cancel").clicked() {
+                        done = Some(false);
+                    }
+                });
+            });
+            match done {
+                None => v.save_as = Some(text),
+                Some(false) => {}
+                Some(true) => {
+                    if text.trim().is_empty() {
+                        info = Some("Heading Name cannot be empty.".into());
+                    } else if let Err(e) = v.finish_save(session, &text) {
+                        result = Err(e.to_string());
+                    }
+                }
+            }
+        }
+        if refill {
+            if let Err(e) = v.fill(session) {
+                result = Err(e.to_string());
+            }
+        }
+        if let Some(i) = info {
+            self.info = Some(i);
+        }
+        result
+    }
+}

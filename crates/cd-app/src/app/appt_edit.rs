@@ -1,5 +1,6 @@
 //! The Edit Appointment window, laid out at the original's positions (FormApptEdit in 24.3: 1230 by 698).
 use super::widgets::{self, rgb};
+use cd_core::appt_break::BreakTo;
 use cd_core::appt_edit::{ApptChanges, ApptEdit};
 use cd_core::grid::Grid;
 use cd_core::Session;
@@ -24,6 +25,18 @@ pub(super) struct ApptEditForm {
     /// One of the window's own message boxes, over it.
     question: Option<Question>,
     info: Option<String>,
+    /// FormApptBreak, open over the window after Broken was chosen.
+    breaking: Option<BreakDialog>,
+    /// The status as last seen, to notice the user choosing Broken.
+    last_status: ApptStatus,
+}
+
+/// FormApptBreak ("Broken Appt Options"): which broken procedure to chart and where the appointment goes.
+struct BreakDialog {
+    missed_ok: bool,
+    cancelled_ok: bool,
+    /// The radio chosen: Some(true) Missed, Some(false) Cancelled.
+    missed: Option<bool>,
 }
 
 /// The window's message boxes (MsgBox in 24.3), and what each leads to.
@@ -39,6 +52,8 @@ enum Question {
 
 pub(super) enum Closed {
     Saved(i64),
+    /// Broken with a charted procedure: what follows it (FormProcBroken, the commlog, the unscheduled list).
+    Broken { apt_num: i64, pat_num: i64, proc: Option<i64>, to: BreakTo, previous: chrono::NaiveDateTime },
     Cancelled,
     Deleted,
 }
@@ -52,7 +67,8 @@ impl ApptEditForm {
     }
 
     fn with(edit: ApptEdit, changes: ApptChanges) -> ApptEditForm {
-        ApptEditForm { edit, changes, show_auto_comm: true, audit: None, wants_commlog: false, schedule_into: None, saved_new: None, question: None, info: None }
+        let last_status = changes.status;
+        ApptEditForm { edit, changes, show_auto_comm: true, audit: None, wants_commlog: false, schedule_into: None, saved_new: None, question: None, info: None, breaking: None, last_status }
     }
 
     fn is_new(&self) -> bool {
@@ -70,7 +86,12 @@ impl ApptEditForm {
                 return Ok(None);
             }
         }
-        let num = session.save_appt(&self.edit, &self.changes).map_err(|e| e.to_string())?;
+        let out = session.save_appt_full(&self.edit, &self.changes).map_err(|e| e.to_string())?;
+        let num = out.apt_num;
+        if self.changes.broken_code != 0 && self.edit.appt.apt_status != ApptStatus::Broken {
+            let (pat_num, previous) = (self.edit.appt.pat_num, self.edit.appt.date_t_stamp);
+            return Ok(Some(Closed::Broken { apt_num: num, pat_num, proc: out.broken_proc, to: self.changes.break_to, previous }));
+        }
         if session.needs_a_procedure(self.changes.status, self.changes.attached.len()).map_err(|e| e.to_string())? {
             // 24.3 has saved by now and keeps the window open; a new one becomes the saved one.
             if self.edit.is_new {
@@ -86,6 +107,7 @@ impl ApptEditForm {
             self.info = Some("At least one procedure must be attached to the appointment.".into());
             return Ok(None);
         }
+        session.after_appt_window(self.edit.appt.pat_num).map_err(|e| e.to_string())?;
         Ok(Some(Closed::Saved(num)))
     }
 
@@ -100,6 +122,7 @@ impl ApptEditForm {
         if self.is_new() {
             session.cancel_new_appt(&self.edit, self.saved_new).map_err(|e| e.to_string())?;
         }
+        session.after_appt_window(self.edit.appt.pat_num).map_err(|e| e.to_string())?;
         Ok(Some(Closed::Cancelled))
     }
 
@@ -109,6 +132,7 @@ impl ApptEditForm {
         if self.edit.is_new {
             let descript = self.edit.appt.proc_descript.clone();
             session.delete_unsaved_appt(&self.edit, &self.changes.note, &descript, keep_note).map_err(|e| e.to_string())?;
+            session.after_appt_window(self.edit.appt.pat_num).map_err(|e| e.to_string())?;
             return Ok(Some(Closed::Cancelled));
         }
         let num = self.edit.appt.apt_num;
@@ -117,6 +141,7 @@ impl ApptEditForm {
             session.db.execute("UPDATE appointment SET Note = ? WHERE AptNum = ?", (self.changes.note.clone(), num)).map_err(|e| e.to_string())?;
         }
         session.delete_appt(num, keep_note).map_err(|e| e.to_string())?;
+        session.after_appt_window(self.edit.appt.pat_num).map_err(|e| e.to_string())?;
         if self.saved_new.is_some() {
             session.cancel_new_appt(&self.edit, None).map_err(|e| e.to_string())?;
             return Ok(Some(Closed::Cancelled));
@@ -137,6 +162,79 @@ impl ApptEditForm {
     fn after_confirm(&mut self, _session: &mut Session) -> Result<(), String> {
         self.question = if self.changes.note.is_empty() { None } else { Some(Question::KeepNote) };
         Ok(())
+    }
+
+    /// FormApptBreak. Cancel puts the status back as it was when the window opened.
+    fn show_break(&mut self, ctx: &egui::Context, session: &mut Session) -> (Option<Closed>, Result<(), String>) {
+        if self.question.is_some() || self.info.is_some() {
+            return (None, Ok(()));
+        }
+        let Some(d) = &mut self.breaking else { return (None, Ok(())) };
+        let mut choice: Option<BreakTo> = None;
+        let mut cancel = false;
+        egui::Modal::new(egui::Id::unique("ae_break")).show(ctx, |ui| {
+            ui.set_width(206.0);
+            ui.label(RichText::new("Broken Appt Options").strong());
+            ui.add_space(4.0);
+            ui.group(|ui| {
+                ui.set_width(191.0);
+                ui.label(RichText::new("Broken Procedure Type").small());
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(d.missed_ok, egui::RadioButton::new(d.missed == Some(true), "Missed")).clicked() {
+                        d.missed = Some(true);
+                    }
+                    if ui.add_enabled(d.cancelled_ok, egui::RadioButton::new(d.missed == Some(false), "Cancelled")).clicked() {
+                        d.missed = Some(false);
+                    }
+                });
+            });
+            ui.add_space(4.0);
+            let size = vec2(160.0, 23.0);
+            if ui.add_sized(size, Button::new("Send to Unscheduled List")).clicked() {
+                choice = Some(BreakTo::Unsched);
+            }
+            ui.add_enabled(false, Button::new("Copy to Pinboard").min_size(size)).on_disabled_hover_text(NOT_BUILT);
+            if ui.add_sized(size, Button::new("Leave in Appt Module")).clicked() {
+                choice = Some(BreakTo::ApptBook);
+            }
+            ui.add_space(4.0);
+            cancel = ui.button("Cancel").clicked();
+        });
+        if cancel {
+            self.breaking = None;
+            self.changes.status = self.edit.appt.apt_status;
+            self.last_status = self.changes.status;
+            return (None, Ok(()));
+        }
+        let Some(to) = choice else { return (None, Ok(())) };
+        let Some(missed) = d.missed else {
+            self.info = Some("Please select a broken procedure type.".into());
+            return (None, Ok(()));
+        };
+        if to == BreakTo::Unsched {
+            let attached = self.edit.attached_start.clone();
+            match session.is_recall_appointment(&self.edit.appt, &attached) {
+                Ok(true) => {
+                    // "Delete appointment instead?": either way the status goes back.
+                    self.breaking = None;
+                    self.changes.status = self.edit.appt.apt_status;
+                    self.last_status = self.changes.status;
+                    self.question = Some(Question::RecallDelete);
+                    return (None, Ok(()));
+                }
+                Ok(false) => {}
+                Err(e) => return (None, Err(e.to_string())),
+            }
+        }
+        match session.break_code(missed) {
+            Ok(code) => {
+                self.changes.broken_code = code.code_num;
+                self.changes.break_to = to;
+                self.breaking = None;
+                (None, Ok(()))
+            }
+            Err(e) => (None, Err(e.to_string())),
+        }
     }
 
     /// The window's message boxes. Returns how the window closed, when an answer closed it.
@@ -347,6 +445,29 @@ impl ApptEditForm {
         });
         // As in the original, the window closes only by its own buttons, never by a click beside it.
         let _ = modal;
+        if self.changes.status != self.last_status {
+            self.last_status = self.changes.status;
+            self.changes.broken_code = 0;
+            self.changes.break_to = BreakTo::None;
+            // comboStatus_SelectionChangeCommitted: Broken opens FormApptBreak when a broken procedure is charted.
+            if self.changes.status == ApptStatus::Broken && self.edit.appt.apt_status != ApptStatus::Broken {
+                match session.break_choices(&self.edit.appt) {
+                    Ok(Some((missed_ok, cancelled_ok))) => {
+                        let missed = if !missed_ok && cancelled_ok { Some(false) } else { None };
+                        self.breaking = Some(BreakDialog { missed_ok, cancelled_ok, missed });
+                    }
+                    Ok(None) => {}
+                    Err(e) => result = Err(e.to_string()),
+                }
+            }
+        }
+        if closed.is_none() {
+            let (c, r) = self.show_break(ctx, session);
+            closed = c;
+            if r.is_err() {
+                result = r;
+            }
+        }
         self.show_audit(ctx);
         if closed.is_none() {
             let (c, r) = self.show_question(ctx, session);

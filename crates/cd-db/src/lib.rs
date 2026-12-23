@@ -143,6 +143,12 @@ impl Db {
             .collect())
     }
 
+    /// Rows of any query as plain values, for sums, counts and grouped dates.
+    pub fn rows(&mut self, sql: &str, params: impl Into<Params>) -> Result<Vec<Vec<Val>>> {
+        let rows: Vec<Row> = self.conn.exec(sql, params.into())?;
+        Ok(rows.iter().map(|r| (0..r.len()).map(|i| from_sql(r.as_ref(i))).collect()).collect())
+    }
+
     /// Inserts the row, sets its primary key and returns it.
     pub fn insert<T: Table>(&mut self, item: &mut T) -> Result<i64> {
         self.check_writable::<T>()?;

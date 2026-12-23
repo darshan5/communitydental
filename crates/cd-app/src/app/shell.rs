@@ -63,9 +63,19 @@ pub(super) struct Main {
     pub schedule: Schedule,
     pub chart: Option<Box<Chart>>,
     pub family: Option<FamilyModule>,
+    pub treat_plan: Option<Box<super::treat_plan::TreatPlanView>>,
+    pub account: Option<Box<super::account::AccountView>>,
     pub commlog: Option<CommlogForm>,
     pub appt_edit: Option<Box<super::appt_edit::ApptEditForm>>,
     pub others: Option<Box<super::appts_other::OthersForm>>,
+    /// The steps after breaking an appointment with a charted procedure.
+    pub break_flow: Option<super::appt_break::BreakFlow>,
+    /// The Edit Adjustment window.
+    pub adjust: Option<Box<super::adjust::AdjustForm>>,
+    /// A message box from the Appointments toolbar.
+    pub book_question: Option<super::appt_toolbar::BookQuestion>,
+    /// FormApptBreak opened from the Appointments toolbar.
+    pub book_break: Option<super::appt_toolbar::BookBreakDialog>,
     /// A slot double-clicked on the book, waiting for the patient to be chosen.
     pub pending_slot: Option<(i64, chrono::NaiveDateTime)>,
     pub ask: Option<Ask>,
@@ -108,6 +118,8 @@ pub(super) struct CommlogForm {
     pub mode: CommItemMode,
     pub sent: CommSentOrReceived,
     pub note: String,
+    /// The patient it is for, when not the current patient (the commlog after breaking an appointment).
+    pub patient: Option<Patient>,
 }
 
 impl Main {
@@ -123,9 +135,15 @@ impl Main {
             find: None,
             schedule: Schedule::new(),
             family: None,
+            treat_plan: None,
+            account: None,
             commlog: None,
             appt_edit: None,
             others: None,
+            break_flow: None,
+            adjust: None,
+            book_question: None,
+            book_break: None,
             pending_slot: None,
             ask: None,
             info: None,
@@ -150,6 +168,13 @@ impl Main {
             self.chart = None;
         }
         self.family = None;
+        if let Some(mut t) = self.treat_plan.take() {
+            // A note typed and not yet saved is kept, as leaving the box would.
+            let _ = t.save_note(&mut self.session);
+        }
+        if let Some(mut a) = self.account.take() {
+            let _ = a.save_notes(&mut self.session);
+        }
         self.patient = Some(patient);
         Ok(())
     }
@@ -186,6 +211,9 @@ impl Main {
         result = result.and(self.show_find(ui.ctx()));
         result = result.and(self.show_others(ui.ctx()));
         result = result.and(self.show_appt_edit(ui.ctx()));
+        result = result.and(self.show_book_dialogs(ui.ctx()));
+        result = result.and(self.show_break_flow(ui.ctx()));
+        result = result.and(self.show_adjust(ui.ctx()));
         result = result.and(self.show_commlog(ui.ctx()));
         result = result.and(self.show_ask(ui.ctx()));
         self.show_info(ui.ctx());
@@ -276,6 +304,8 @@ impl Main {
         match self.module {
             Module::Appointments => self.show_schedule(ui),
             Module::Family => self.show_family(ui),
+            Module::TreatPlan => self.show_treat_plan(ui),
+            Module::Account => self.show_account(ui),
             Module::Chart => {
                 let Some(patient) = self.patient.clone() else {
                     ui.vertical_centered(|ui| {
@@ -298,8 +328,6 @@ impl Main {
             }
             m => {
                 widgets::not_built(ui, match m {
-                    Module::Account => "Account",
-                    Module::TreatPlan => "Treatment Plan",
                     Module::Images => "Images",
                     _ => "Manage",
                 });
@@ -377,7 +405,10 @@ impl Main {
 
     /// The Commlog window (FrmCommItem), for a new entry.
     fn show_commlog(&mut self, ctx: &egui::Context) -> Outcome<()> {
-        let (Some(form), Some(patient)) = (&mut self.commlog, &self.patient) else { return Ok(()) };
+        let Some(form) = &mut self.commlog else { return Ok(()) };
+        let Some(patient) = form.patient.as_ref().or(self.patient.as_ref()) else { return Ok(()) };
+        let patient = patient.clone();
+        let patient = &patient;
         let mut save = false;
         let mut close = false;
         let modal = egui::Modal::new(Id::unique("commlog")).show(ctx, |ui| {
@@ -461,6 +492,10 @@ impl Main {
                     others.refresh(&mut self.session).map_err(|e| e.to_string())?;
                 }
                 self.after_change()?;
+            }
+            Some(super::appt_edit::Closed::Broken { apt_num, pat_num, proc, to, previous }) => {
+                self.appt_edit = None;
+                self.start_break_flow(apt_num, pat_num, proc, to, previous)?;
             }
             Some(super::appt_edit::Closed::Cancelled) => self.appt_edit = None,
             Some(super::appt_edit::Closed::Deleted) => {
@@ -632,6 +667,8 @@ impl Main {
     pub fn after_change(&mut self) -> Outcome<()> {
         self.schedule.day = None;
         self.family = None;
+        self.treat_plan = None;
+        self.account = None;
         if let Some(chart) = &mut self.chart {
             let pat = chart.patient.pat_num;
             chart.lines = self.session.progress_notes(pat).map_err(|e| e.to_string())?;
@@ -642,7 +679,7 @@ impl Main {
     pub fn open_commlog(&mut self) {
         let types = self.session.comm_types(false).unwrap_or_default();
         let comm_type = self.session.default_comm_type().unwrap_or(0);
-        self.commlog = Some(CommlogForm { types, comm_type, mode: CommItemMode::None, sent: CommSentOrReceived::Neither, note: String::new() });
+        self.commlog = Some(CommlogForm { types, comm_type, mode: CommItemMode::None, sent: CommSentOrReceived::Neither, note: String::new(), patient: None });
     }
 
     fn show_about(&mut self, ctx: &egui::Context) {

@@ -45,6 +45,7 @@ const TIMEBAR: Color32 = Color32::from_rgb(236, 238, 242);
 
 impl Main {
     pub(super) fn show_schedule(&mut self, ui: &mut egui::Ui) -> Outcome<()> {
+        self.show_appt_toolbar(ui)?;
         let mut refresh = false;
         let mut date = self.schedule.date;
         let mut view = self.schedule.view;

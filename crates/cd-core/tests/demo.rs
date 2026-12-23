@@ -160,6 +160,8 @@ fn appointment_edit_window() {
 #[test]
 fn appointment_save_writes_history_and_audit() {
     let mut s = session();
+    // Unconfirmed (19), as the demo has it, in case an earlier run stopped partway.
+    s.db.execute("UPDATE appointment SET Confirmed = 19, Note = '' WHERE AptNum = 27", ()).unwrap();
     let e = s.appt_edit(27).unwrap();
     let before_hist = s.db.select::<HistAppointment>("WHERE AptNum = 27", ()).unwrap().len();
     let confirmed_other = e.confirmed.iter().find(|d| d.def_num != e.appt.confirmed).unwrap().def_num;
@@ -175,11 +177,12 @@ fn appointment_save_writes_history_and_audit() {
     assert!(logs[0].log_text.starts_with("1/13/2026, "), "{}", logs[0].log_text);
     assert_eq!(logs[1].perm_type, EnumPermType::ApptConfirmStatusEdit);
     assert!(logs[1].log_text.starts_with("Appointment confirmation status changed from Unconfirmed to "), "{}", logs[1].log_text);
-    // A status change is refused, not half done.
+    // Broken needs the broken procedure type first (FormApptBreak); without it nothing is written.
     let e = s.appt_edit(27).unwrap();
     let mut c = e.changes();
     c.status = ApptStatus::Broken;
-    assert!(s.save_appt(&e, &c).unwrap_err().0.contains("not built yet"));
+    assert_eq!(s.save_appt(&e, &c).unwrap_err().0, "Please select a broken procedure type.");
+    assert_eq!(s.db.select_one::<Appointment>(27).unwrap().unwrap().apt_status, ApptStatus::Scheduled);
     // Put it back.
     let e = s.appt_edit(27).unwrap();
     let mut c = e.changes();
@@ -245,12 +248,12 @@ fn appointment_status_unscheduled_and_broken() {
     s.save_appt(&e, &c).unwrap();
     assert_eq!(s.db.select_one::<Appointment>(num).unwrap().unwrap().apt_status, ApptStatus::UnschedList);
     assert_eq!(count(&mut s, EnumPermType::AppointmentMove, "LogText = ', 1/13/2026 4:00:00 PM, Sent to Unscheduled List'", num), 1);
-    // Broken: the demo charts a Missed or Cancelled procedure, which is not built, so it says so and changes nothing.
+    // Broken: the demo charts a Missed or Cancelled procedure, so the type must be chosen first; nothing changes without it.
     let e = s.appt_edit(num).unwrap();
     let mut c = e.changes();
     c.status = ApptStatus::Broken;
     let err = s.save_appt(&e, &c).unwrap_err().to_string();
-    assert!(err.contains("not built yet"), "{err}");
+    assert_eq!(err, "Please select a broken procedure type.");
     assert_eq!(s.db.select_one::<Appointment>(num).unwrap().unwrap().apt_status, ApptStatus::UnschedList);
     // The delete keeps the note as a commlog when asked, as 24.3 does.
     s.db.execute("UPDATE appointment SET Note = 'Bring the x-rays.' WHERE AptNum = ?", (num,)).unwrap();

@@ -15,7 +15,7 @@ pub fn user_names(db: &mut Db) -> Result<Vec<String>> {
 
 pub fn log_on(mut db: Db, name: &str, password: &str) -> std::result::Result<Session, (Db, crate::Error)> {
     match check(&mut db, name, password) {
-        Ok((user, groups)) => Ok(Session { db, user, groups }),
+        Ok((user, groups)) => Ok(Session { db, user, groups, today_override: None }),
         Err(e) => Err((db, e)),
     }
 }

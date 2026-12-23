@@ -1,0 +1,235 @@
+//! The Appointments module's toolbar (ControlAppt.LayoutToolBar) and the questions its buttons ask: Unsched, Break,
+//! Complete and Delete on the appointment selected in the book, and Pat Appts.
+use super::appt_break::{BreakFlow, ProcBrokenForm};
+use super::shell::Main;
+use super::Outcome;
+use cd_core::appt_break::BreakTo;
+use cd_core::appt_toolbar::BookBreak;
+use cd_core::Session;
+use eframe::egui::{self, vec2, Button, Id, RichText};
+
+const NOT_BUILT: &str = "Not built yet in this program.";
+
+/// A message box one of the buttons shows, and what each answer leads to.
+pub(super) struct BookQuestion {
+    pub text: String,
+    /// "OK"/"Cancel" or "Yes"/"No", as 24.3's box has them.
+    pub ok_cancel: bool,
+    pub yes: BookAction,
+    pub no: BookAction,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum BookAction {
+    Nothing,
+    Unsched(i64),
+    /// Break with nothing charted ("Break appointment?").
+    BreakPlain(i64),
+    /// The delete was confirmed (or not asked): next, the note question when there is a note.
+    DeleteConfirmed(i64),
+    Delete(i64, bool),
+}
+
+/// FormApptBreak ("Broken Appt Options") opened from the toolbar.
+pub(super) struct BookBreakDialog {
+    pub apt_num: i64,
+    pub missed_ok: bool,
+    pub cancelled_ok: bool,
+    pub missed: Option<bool>,
+    pub error: Option<String>,
+}
+
+impl Main {
+    /// Whether the selected appointment is on the book shown (UpdateToolbarButtons).
+    fn selected_on_book(&self) -> bool {
+        let n = self.schedule.selected_apt;
+        n > 0 && self.schedule.day.as_ref().is_some_and(|d| d.blocks.iter().any(|b| b.apt_num == n))
+    }
+
+    pub(super) fn show_appt_toolbar(&mut self, ui: &mut egui::Ui) -> Outcome<()> {
+        let on = self.selected_on_book();
+        let mut clicked = None;
+        ui.horizontal(|ui| {
+            ui.add(Button::new("Print").small()).on_hover_text(NOT_BUILT);
+            ui.add(Button::new("Lists").small()).on_hover_text(format!("Appointment Lists. {NOT_BUILT}"));
+            ui.separator();
+            if ui.add_enabled(self.patient.is_some(), Button::new("Pat Appts").small()).on_hover_text("Patient Appointments").clicked() {
+                clicked = Some("PatAppts");
+            }
+            ui.add(Button::new("Make Appt").small()).on_hover_text(format!("Make Appointment. {NOT_BUILT}"));
+            ui.add(Button::new("Make Recall").small()).on_hover_text(format!("Make Recall. {NOT_BUILT}"));
+            ui.separator();
+            for (name, tip) in [("Unsched", "Send to Unscheduled List"), ("Break", "Break Appointment"), ("Complete", ""), ("Delete", "")] {
+                let r = ui.add_enabled(on, Button::new(name).small());
+                let r = if tip.is_empty() { r } else { r.on_hover_text(tip) };
+                if r.clicked() {
+                    clicked = Some(name);
+                }
+            }
+        });
+        let Some(name) = clicked else { return Ok(()) };
+        self.session.db.ensure_connected().map_err(|e| e.to_string())?;
+        let apt = self.schedule.selected_apt;
+        match name {
+            "PatAppts" => {
+                let Some(p) = &self.patient else { return Ok(()) };
+                let form = super::appts_other::OthersForm::open(&mut self.session, p.pat_num, None).map_err(|e| e.to_string())?;
+                self.others = Some(Box::new(form));
+                Ok(())
+            }
+            "Unsched" => {
+                let recall = self.session.book_unsched_check(apt).map_err(|e| e.to_string())?;
+                self.book_question = Some(if recall {
+                    BookQuestion { text: "Recall appointments cannot be sent to the Unscheduled List.\r\nDelete appointment instead?".into(), ok_cancel: false, yes: BookAction::DeleteConfirmed(apt), no: BookAction::Nothing }
+                } else {
+                    BookQuestion { text: "Send Appointment to Unscheduled List?".into(), ok_cancel: true, yes: BookAction::Unsched(apt), no: BookAction::Nothing }
+                });
+                Ok(())
+            }
+            "Break" => {
+                match self.session.book_break_start(apt).map_err(|e| e.to_string())? {
+                    BookBreak::Confirm => self.book_question = Some(BookQuestion { text: "Break appointment?".into(), ok_cancel: true, yes: BookAction::BreakPlain(apt), no: BookAction::Nothing }),
+                    BookBreak::Options { missed_ok, cancelled_ok } => {
+                        let missed = if !missed_ok && cancelled_ok { Some(false) } else { None };
+                        self.book_break = Some(BookBreakDialog { apt_num: apt, missed_ok, cancelled_ok, missed, error: None });
+                    }
+                }
+                Ok(())
+            }
+            "Complete" => {
+                self.session.book_complete(apt).map_err(|e| e.to_string())?;
+                self.after_change()
+            }
+            "Delete" => {
+                let a = self.session.book_delete_check(apt).map_err(|e| e.to_string())?;
+                let note = matches!(a.apt_status, cd_model::ApptStatus::PtNote | cd_model::ApptStatus::PtNoteCompleted);
+                let text = if note { "Delete Patient Note?" } else { "Delete Appointment?" };
+                self.book_question = Some(BookQuestion { text: text.into(), ok_cancel: true, yes: BookAction::DeleteConfirmed(apt), no: BookAction::Nothing });
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// The toolbar's message boxes and FormApptBreak.
+    pub(super) fn show_book_dialogs(&mut self, ctx: &egui::Context) -> Outcome<()> {
+        if let Some(q) = &self.book_question {
+            let mut answer = None;
+            egui::Modal::new(Id::unique("book_question")).show(ctx, |ui| {
+                ui.set_width(400.0);
+                ui.label(q.text.replace("\r\n", "\n"));
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    let (y, n) = if q.ok_cancel { ("OK", "Cancel") } else { ("Yes", "No") };
+                    if ui.add(Button::new(y).min_size(vec2(75.0, 24.0))).clicked() {
+                        answer = Some(q.yes);
+                    }
+                    if ui.add(Button::new(n).min_size(vec2(75.0, 24.0))).clicked() {
+                        answer = Some(q.no);
+                    }
+                });
+            });
+            let Some(action) = answer else { return Ok(()) };
+            self.book_question = None;
+            return self.book_act(action);
+        }
+        if self.book_break.is_some() {
+            return self.show_book_break(ctx);
+        }
+        Ok(())
+    }
+
+    fn book_act(&mut self, action: BookAction) -> Outcome<()> {
+        self.session.db.ensure_connected().map_err(|e| e.to_string())?;
+        match action {
+            BookAction::Nothing => Ok(()),
+            BookAction::Unsched(apt) => {
+                self.session.book_unsched(apt).map_err(|e| e.to_string())?;
+                self.after_change()
+            }
+            BookAction::BreakPlain(apt) => self.book_break_now(apt, None, BreakTo::None),
+            BookAction::DeleteConfirmed(apt) => {
+                let a = self.session.book_delete_check(apt).map_err(|e| e.to_string())?;
+                if a.note.is_empty() {
+                    return self.book_act(BookAction::Delete(apt, false));
+                }
+                let text = Session::delete_note_question(&a.note, a.apt_status);
+                self.book_question = Some(BookQuestion { text, ok_cancel: false, yes: BookAction::Delete(apt, true), no: BookAction::Delete(apt, false) });
+                Ok(())
+            }
+            BookAction::Delete(apt, keep) => {
+                self.session.book_delete(apt, keep).map_err(|e| e.to_string())?;
+                self.schedule.selected_apt = 0;
+                self.after_change()
+            }
+        }
+    }
+
+    /// BreakApptHelper: the status and the charted procedure now, then FormProcBroken, the commlog and the choice.
+    fn book_break_now(&mut self, apt: i64, code: Option<cd_model::ProcedureCode>, to: BreakTo) -> Outcome<()> {
+        let (appt, proc) = self.session.book_break(apt, code.as_ref(), to).map_err(|e| e.to_string())?;
+        let proc = match proc {
+            Some(p) => Some(ProcBrokenForm::new(self.session.proc_broken_view(p).map_err(|e| e.to_string())?)),
+            None => None,
+        };
+        self.break_flow = Some(BreakFlow { apt_num: apt, pat_num: appt.pat_num, to, previous: appt.date_t_stamp, proc, commlog_done: false, adjust_offered: false, adjust_done: false, from_book: Some(appt) });
+        Ok(())
+    }
+
+    fn show_book_break(&mut self, ctx: &egui::Context) -> Outcome<()> {
+        let Some(d) = &mut self.book_break else { return Ok(()) };
+        let mut choice: Option<BreakTo> = None;
+        let mut cancel = false;
+        egui::Modal::new(Id::unique("book_break")).show(ctx, |ui| {
+            ui.set_width(206.0);
+            ui.label(RichText::new("Broken Appt Options").strong());
+            ui.add_space(4.0);
+            ui.group(|ui| {
+                ui.set_width(191.0);
+                ui.label(RichText::new("Broken Procedure Type").small());
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(d.missed_ok, egui::RadioButton::new(d.missed == Some(true), "Missed")).clicked() {
+                        d.missed = Some(true);
+                    }
+                    if ui.add_enabled(d.cancelled_ok, egui::RadioButton::new(d.missed == Some(false), "Cancelled")).clicked() {
+                        d.missed = Some(false);
+                    }
+                });
+            });
+            if let Some(e) = &d.error {
+                ui.colored_label(egui::Color32::DARK_RED, e);
+            }
+            ui.add_space(4.0);
+            let size = vec2(160.0, 23.0);
+            if ui.add_sized(size, Button::new("Send to Unscheduled List")).clicked() {
+                choice = Some(BreakTo::Unsched);
+            }
+            ui.add_enabled(false, Button::new("Copy to Pinboard").min_size(size)).on_disabled_hover_text(NOT_BUILT);
+            if ui.add_sized(size, Button::new("Leave in Appt Module")).clicked() {
+                choice = Some(BreakTo::ApptBook);
+            }
+            ui.add_space(4.0);
+            cancel = ui.button("Cancel").clicked();
+        });
+        if cancel {
+            self.book_break = None;
+            return Ok(());
+        }
+        let Some(to) = choice else { return Ok(()) };
+        let Some(missed) = d.missed else {
+            d.error = Some("Please select a broken procedure type.".into());
+            return Ok(());
+        };
+        let apt = d.apt_num;
+        self.session.db.ensure_connected().map_err(|e| e.to_string())?;
+        if to == BreakTo::Unsched && self.session.book_break_recall_refused(apt).map_err(|e| e.to_string())? {
+            // "Delete appointment instead?": Yes deletes without asking again.
+            self.book_break = None;
+            self.book_question = Some(BookQuestion { text: "Recall appointments cannot be sent to the Unscheduled List.\r\nDelete appointment instead?".into(), ok_cancel: false, yes: BookAction::DeleteConfirmed(apt), no: BookAction::Nothing });
+            return Ok(());
+        }
+        let code = self.session.break_code(missed).map_err(|e| e.to_string())?;
+        self.book_break = None;
+        self.book_break_now(apt, Some(code), to)
+    }
+}

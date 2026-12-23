@@ -223,7 +223,7 @@ fn family_module_and_member_click() {
     assert_eq!(main(&mut h).patient.as_ref().unwrap().pat_num, 20);
     assert_eq!(main(&mut h).family.as_ref().unwrap().patient.pat_num, 20);
     // Modules not built yet say so.
-    click(&mut h, "Account");
+    click(&mut h, "Images");
     h.get_by_label("Not built yet. It comes in a later version.");
 }
 
@@ -411,4 +411,320 @@ fn delete_appointment_keeps_the_note() {
     let kept = s.db.select::<cd_model::Commlog>("WHERE PatNum = 17 AND Note = 'Deleted Appt. & saved note: Patient asked to be called first, before any work begins.'", ()).unwrap();
     assert_eq!(kept.len(), 1);
     s.db.execute("DELETE FROM commlog WHERE CommlogNum = ?", (kept[0].commlog_num,)).unwrap();
+}
+
+#[test]
+fn treatment_plan_module_and_set_priority() {
+    let mut h = started("cd-test-tp");
+    click(&mut h, "Select Patient");
+    h.get_by_role(Role::TextInput).type_text("Zarren, Bob");
+    h.run_steps(4);
+    click(&mut h, "OK");
+    click(&mut h, "Tx Plan");
+    h.run_steps(4);
+    let (plan, first) = {
+        let v = main(&mut h).treat_plan.as_ref().expect("the module opened");
+        assert_eq!(v.pat_num, 21);
+        assert!(!v.module.plans.is_empty(), "the patient has an active plan");
+        let first = v.rows.iter().position(|r| r.proc_num != 0).expect("procedure rows");
+        assert!(v.rows.iter().any(|r| r.description == "Total"), "totals shown");
+        (v.module.plans[v.selected_plan].treat_plan_num, v.rows[first].proc_num)
+    };
+    let priority_now = |h: &mut Ui| -> i64 {
+        main(h).session.db.select::<cd_model::TreatPlanAttach>("WHERE TreatPlanNum = ? AND ProcNum = ?", (plan, first)).unwrap()[0].priority
+    };
+    let before = priority_now(&mut h);
+    // Select the procedure, then a priority.
+    let row_text = main(&mut h).treat_plan.as_ref().unwrap().rows.iter().find(|r| r.proc_num == first).unwrap().description.replace("\r\n", "\n");
+    h.get_all_by_label(&row_text).next().unwrap().click();
+    h.run_steps(3);
+    assert!(!main(&mut h).treat_plan.as_ref().unwrap().selected_rows.is_empty(), "the row is selected");
+    // "2" and "3" are near the top of the list, in view.
+    let target = if before == 147 { "3" } else { "2" };
+    h.get_by_role_and_label(Role::Button, target).click();
+    h.run_steps(4);
+    let after = priority_now(&mut h);
+    assert_eq!(after, if before == 147 { 153 } else { 147 });
+    // Put it back.
+    main(&mut h).session.db.execute("UPDATE treatplanattach SET Priority = ? WHERE TreatPlanNum = ? AND ProcNum = ?", (before, plan, first)).unwrap();
+}
+
+#[test]
+fn save_treatment_plan() {
+    let mut h = started("cd-test-tp-save");
+    click(&mut h, "Select Patient");
+    h.get_by_role(Role::TextInput).type_text("Zarren, Bob");
+    h.run_steps(4);
+    click(&mut h, "OK");
+    click(&mut h, "Tx Plan");
+    h.run_steps(4);
+    let (procs, heading) = {
+        let v = main(&mut h).treat_plan.as_ref().unwrap();
+        let plan = &v.module.plans[v.selected_plan];
+        assert_eq!(plan.tp_status, cd_model::TreatPlanStatus::Active);
+        (v.rows.iter().filter(|r| r.proc_num != 0).count(), plan.heading.clone())
+    };
+    // The toolbar button and the one beside the plans both save; the prompt asks for the heading.
+    h.get_all_by_label("Save TP").next().unwrap().click();
+    h.run_steps(4);
+    let suggested = main(&mut h).treat_plan.as_ref().unwrap().save_as.clone().expect("asks for the heading");
+    assert!(suggested.starts_with(&heading));
+    h.get_by_role_and_label(Role::Button, "OK").click();
+    h.run_steps(4);
+    let (num, lines, shown) = {
+        let v = main(&mut h).treat_plan.as_ref().unwrap();
+        let plan = v.module.plans[v.selected_plan].clone();
+        (plan.treat_plan_num, plan.tp_status, v.rows.iter().filter(|r| r.proc_num != 0).count())
+    };
+    assert_eq!(lines, cd_model::TreatPlanStatus::Saved, "the saved copy is shown");
+    assert_eq!(shown, procs, "with every procedure, none being selected");
+    let db = &mut main(&mut h).session.db;
+    let saved = db.select::<cd_model::ProcTP>("WHERE TreatPlanNum = ?", (num,)).unwrap();
+    assert_eq!(saved.len(), procs);
+    assert_eq!(db.select_one::<cd_model::TreatPlan>(num).unwrap().unwrap().heading, suggested);
+    db.execute("DELETE FROM proctp WHERE TreatPlanNum = ?", (num,)).unwrap();
+    db.execute("DELETE FROM treatplan WHERE TreatPlanNum = ?", (num,)).unwrap();
+}
+
+#[test]
+fn new_treatment_plan_with_a_procedure() {
+    let mut h = started("cd-test-tp-new");
+    click(&mut h, "Select Patient");
+    h.get_by_role(Role::TextInput).type_text("Zarren, Bob");
+    h.run_steps(4);
+    click(&mut h, "OK");
+    click(&mut h, "Tx Plan");
+    h.run_steps(4);
+    let plans_before = main(&mut h).treat_plan.as_ref().unwrap().module.plans.len();
+    click(&mut h, "New TP");
+    h.run_steps(3);
+    let first_available = {
+        let v = main(&mut h).treat_plan.as_mut().unwrap();
+        let w = v.edit.as_mut().expect("the edit window opened");
+        assert_eq!(w.heading, "Inactive Treatment Plan");
+        assert!(w.data.on_plan.is_empty(), "a new plan starts empty");
+        let g = w.data.grid(false, &v.module.ins.codes);
+        assert!(!g.rows.is_empty(), "the patient's planned procedures are available");
+        // Select the first available procedure, as a click would.
+        w.avail_selected.insert(0);
+        g.rows[0].key
+    };
+    h.get_by_label("< Add").click();
+    h.run_steps(3);
+    assert_eq!(main(&mut h).treat_plan.as_ref().unwrap().edit.as_ref().unwrap().data.on_plan, vec![first_available]);
+    h.get_by_role_and_label(Role::Button, "Save").click();
+    h.run_steps(4);
+    let (num, status) = {
+        let v = main(&mut h).treat_plan.as_ref().unwrap();
+        assert!(v.edit.is_none(), "the window closed");
+        assert_eq!(v.module.plans.len(), plans_before + 1);
+        let p = &v.module.plans[v.selected_plan];
+        (p.treat_plan_num, p.tp_status)
+    };
+    assert_eq!(status, cd_model::TreatPlanStatus::Inactive);
+    let db = &mut main(&mut h).session.db;
+    let attached = db.select::<cd_model::TreatPlanAttach>("WHERE TreatPlanNum = ?", (num,)).unwrap();
+    assert_eq!(attached.iter().map(|a| a.proc_num).collect::<Vec<_>>(), vec![first_available]);
+    db.execute("DELETE FROM treatplanattach WHERE TreatPlanNum = ?", (num,)).unwrap();
+    db.execute("DELETE FROM treatplan WHERE TreatPlanNum = ?", (num,)).unwrap();
+}
+
+#[test]
+fn break_appointment_with_a_missed_procedure() {
+    let mut h = started("cd-test-break");
+    show_demo_day(&mut h);
+    // Appointment 41 (patient 14, Amalgam-1) on the demo day; cdtest charts a broken procedure (BrokenApptProcedure Both).
+    let before = main(&mut h).session.db.select_one::<cd_model::Appointment>(41).unwrap().unwrap();
+    assert_eq!(before.apt_status, cd_model::ApptStatus::Scheduled, "left broken by an earlier run that stopped partway?");
+    let form = super::appt_edit::ApptEditForm::open(&mut main(&mut h).session, 41).unwrap();
+    main(&mut h).appt_edit = Some(Box::new(form));
+    h.run_steps(3);
+    main(&mut h).appt_edit.as_mut().unwrap().changes.status = cd_model::ApptStatus::Broken;
+    h.run_steps(3);
+    assert!(h.query_by_label("Broken Appt Options").is_some(), "FormApptBreak opens");
+    // A place without a type is refused.
+    click(&mut h, "Leave in Appt Module");
+    assert!(h.query_by_label("Please select a broken procedure type.").is_some());
+    click(&mut h, "OK");
+    click(&mut h, "Missed");
+    click(&mut h, "Leave in Appt Module");
+    assert!(h.query_by_label("Broken Appt Options").is_none());
+    h.get_by_label("Save").click();
+    h.run_steps(4);
+    assert!(h.query_by_label("Broken Appointment Procedure").is_some(), "FormProcBroken opens");
+    let proc_num = main(&mut h).break_flow.as_ref().and_then(|f| f.proc.as_ref()).map(|p| p.view.proc.proc_num).expect("the broken procedure");
+    h.query_all_by_label("Save").last().unwrap().click();
+    h.run_steps(4);
+    assert!(main(&mut h).break_flow.is_none(), "finished");
+    let s = &mut main(&mut h).session;
+    let after = s.db.select_one::<cd_model::Appointment>(41).unwrap().unwrap();
+    assert_eq!(after.apt_status, cd_model::ApptStatus::Broken);
+    let p = s.db.select_one::<cd_model::Procedure>(proc_num).unwrap().unwrap();
+    assert_eq!((p.pat_num, p.proc_status, p.proc_fee), (14, cd_model::ProcStat::C, 50.0));
+    let hist = s.db.select::<cd_model::HistAppointment>("WHERE AptNum = 41 ORDER BY HistApptNum DESC LIMIT 1", ()).unwrap();
+    assert_eq!(hist[0].hist_appt_action, cd_model::HistAppointmentAction::Missed);
+    // Put cdtest back.
+    for t in ["claimproc", "procnote", "procedurelog"] {
+        s.db.execute(&format!("DELETE FROM {t} WHERE ProcNum = ?"), (proc_num,)).unwrap();
+    }
+    s.db.update(&before, &after).unwrap();
+}
+
+#[test]
+fn account_module() {
+    let mut h = started("cd-test-account");
+    {
+        let s = &mut main(&mut h).session;
+        // The made-up Ledger family the core tests compare with 24.3.
+        for statement in include_str!("../../../cd-core/tests/fixtures/account_scenarios.sql").lines().filter(|l| !l.starts_with("--") && !l.trim().is_empty()) {
+            s.db.execute(statement.trim_end_matches(';'), ()).unwrap();
+        }
+    }
+    main(&mut h).select_patient_num(9021).unwrap();
+    click(&mut h, "Account");
+    h.run_steps(4);
+    {
+        let v = main(&mut h).account.as_ref().expect("the module opened");
+        assert_eq!(v.pat_num, 9021);
+        assert_eq!(v.data.rows.len(), 15, "Lana's own rows");
+        assert_eq!(v.panel.total, 420.0);
+        assert_eq!(v.panel.b31_60 + v.panel.b0_30 + v.panel.b61_90 + v.panel.over90, 420.0);
+        assert_eq!(v.panel.unearned, 30.0, "the prepayment less the transfer; the hidden kind is left out");
+        assert_eq!(v.fam_grid.rows.last().unwrap().cells[1].text, "420.00");
+    }
+    assert!(h.query_by_label("Fam Urgent Fin Note").is_some());
+    // Entire Family shows everyone's rows in one ledger.
+    h.get_by_label("Entire Family").click();
+    h.run_steps(4);
+    {
+        let v = main(&mut h).account.as_ref().unwrap();
+        assert!(v.intermingled);
+        assert_eq!(v.data.rows.len(), 24, "as 24.3 shows the family (account_rows.txt)");
+        assert_eq!(v.data.rows.iter().rev().find(|r| r.statement_num == 0).unwrap().balance, "420.00", "statements show no balance");
+    }
+    // The financial note is kept for the guarantor.
+    {
+        let m = main(&mut h);
+        let v = m.account.as_mut().unwrap();
+        v.fin = "Pays on the 1st.".into();
+        v.save_notes(&mut m.session).unwrap();
+        assert_eq!(m.session.fin_notes(9021).unwrap().1, "Pays on the 1st.");
+        m.session.save_fin_note(9021, "").unwrap();
+    }
+}
+
+#[test]
+fn appointment_toolbar_break_and_unsched() {
+    let mut h = started("cd-test-toolbar");
+    show_demo_day(&mut h);
+    // An appointment of the test's own on the demo day (a copy of 39 without procedures), so the demo's stay as they are.
+    let apt = {
+        let s = &mut main(&mut h).session;
+        let mut a = s.db.select_one::<cd_model::Appointment>(39).unwrap().unwrap();
+        a.apt_date_time = a.apt_date_time.date().and_hms_opt(16, 0, 0).unwrap();
+        a.proc_descript = "Toolbar test".into();
+        a.note = "Toolbar test note".into();
+        s.db.insert(&mut a).unwrap();
+        a
+    };
+    let n = apt.apt_num;
+    main(&mut h).after_change().unwrap();
+    h.run_steps(3);
+    // Nothing selected: the four buttons are greyed out, as in 24.3.
+    main(&mut h).schedule.selected_apt = 0;
+    h.run_steps(2);
+    click(&mut h, "Break");
+    assert!(h.query_by_label("Broken Appt Options").is_none() && main(&mut h).book_question.is_none(), "disabled");
+    main(&mut h).schedule.selected_apt = n;
+    h.run_steps(2);
+    click(&mut h, "Break");
+    assert!(h.query_by_label("Broken Appt Options").is_some(), "FormApptBreak opens from the toolbar");
+    click(&mut h, "Leave in Appt Module");
+    assert!(h.query_by_label("Please select a broken procedure type.").is_some());
+    click(&mut h, "Cancelled");
+    click(&mut h, "Leave in Appt Module");
+    h.run_steps(4);
+    assert!(h.query_by_label("Broken Appointment Procedure").is_some(), "FormProcBroken opens");
+    let proc_num = main(&mut h).break_flow.as_ref().and_then(|f| f.proc.as_ref()).map(|p| p.view.proc.proc_num).expect("the broken procedure");
+    h.query_all_by_label("Save").last().unwrap().click();
+    h.run_steps(4);
+    assert!(main(&mut h).break_flow.is_none(), "finished");
+    {
+        let s = &mut main(&mut h).session;
+        let after = s.db.select_one::<cd_model::Appointment>(n).unwrap().unwrap();
+        assert_eq!(after.apt_status, cd_model::ApptStatus::Broken);
+        let p = s.db.select_one::<cd_model::Procedure>(proc_num).unwrap().unwrap();
+        assert_eq!((p.pat_num, p.proc_status, p.code_num), (10, cd_model::ProcStat::C, 82), "D9987 charted");
+        let log = s.db.select::<cd_model::SecurityLog>("WHERE FKey = ? ORDER BY SecurityLogNum DESC LIMIT 1", (n,)).unwrap();
+        assert_eq!(log[0].log_text, "Toolbar test, 1/13/2026 4:00:00 PM, Broken from the Appts module.");
+        for t in ["claimproc", "procnote", "procedurelog"] {
+            s.db.execute(&format!("DELETE FROM {t} WHERE ProcNum = ?"), (proc_num,)).unwrap();
+        }
+        s.db.execute("UPDATE appointment SET AptStatus = 1 WHERE AptNum = ?", (n,)).unwrap();
+    }
+    // Unsched asks first; Cancel leaves it, OK sends it.
+    main(&mut h).after_change().unwrap();
+    h.run_steps(3);
+    click(&mut h, "Unsched");
+    assert!(h.query_by_label("Send Appointment to Unscheduled List?").is_some());
+    click(&mut h, "Cancel");
+    assert_eq!(main(&mut h).session.db.select_one::<cd_model::Appointment>(n).unwrap().unwrap().apt_status, cd_model::ApptStatus::Scheduled);
+    click(&mut h, "Unsched");
+    click(&mut h, "OK");
+    let after = main(&mut h).session.db.select_one::<cd_model::Appointment>(n).unwrap().unwrap();
+    assert_eq!((after.apt_status, after.op), (cd_model::ApptStatus::UnschedList, 0));
+    // Back on the book, then Delete: "Delete Appointment?", then whether to keep the note.
+    main(&mut h).session.db.update(&apt, &after).unwrap();
+    main(&mut h).after_change().unwrap();
+    h.run_steps(3);
+    click(&mut h, "Delete");
+    assert!(h.query_by_label("Delete Appointment?").is_some());
+    click(&mut h, "OK");
+    assert!(h.query_by_label_contains("Save appointment note in CommLog?").is_some());
+    click(&mut h, "No");
+    let s = &mut main(&mut h).session;
+    assert!(s.db.select_one::<cd_model::Appointment>(n).unwrap().is_none(), "deleted");
+    assert_eq!(main(&mut h).schedule.selected_apt, 0);
+}
+
+#[test]
+fn account_adjustment_window() {
+    let mut h = started("cd-test-adjust");
+    main(&mut h).select_patient_num(15).unwrap();
+    click(&mut h, "Account");
+    h.run_steps(4);
+    let (i, proc_num) = {
+        let v = main(&mut h).account.as_ref().expect("the module opened");
+        let i = v.data.rows.iter().position(|r| r.proc_num != 0).expect("a procedure in John's ledger");
+        (i, v.data.rows[i].proc_num)
+    };
+    main(&mut h).account.as_mut().unwrap().selected = vec![i];
+    click(&mut h, "Adjustment");
+    assert!(h.query_by_label("Edit Adjustment").is_some(), "FormAdjust opens");
+    assert_eq!(main(&mut h).adjust.as_ref().unwrap().input.proc_num, proc_num, "the selected procedure is attached");
+    h.query_all_by_label("Save").last().unwrap().click();
+    h.run_steps(4);
+    assert!(h.query_by_label("Please enter an amount.").is_some(), "the amount is checked before the type, as in 24.3");
+    main(&mut h).adjust.as_mut().unwrap().input.amount = "15".into();
+    h.query_all_by_label("Save").last().unwrap().click();
+    h.run_steps(4);
+    assert!(h.query_by_label("Please select a type first.").is_some());
+    click(&mut h, "Misc Pos Adjustment");
+    h.query_all_by_label("Save").last().unwrap().click();
+    h.run_steps(4);
+    assert!(main(&mut h).adjust.is_none(), "saved and closed");
+    let adj = main(&mut h).session.db.select::<cd_model::Adjustment>("WHERE PatNum = 15 AND ProcNum = ? AND AdjAmt = 15 ORDER BY AdjNum DESC LIMIT 1", (proc_num,)).unwrap().pop().expect("saved");
+    assert_eq!(adj.adj_type, 2);
+    let log = main(&mut h).session.db.select::<cd_model::SecurityLog>("WHERE PatNum = 15 AND PermType = ? ORDER BY SecurityLogNum DESC LIMIT 1", (cd_model::EnumPermType::AdjustmentCreate.0,)).unwrap();
+    assert_eq!(log[0].log_text, "Smith, John, $15.00");
+    // A double click on it in the ledger opens it again; Delete takes it away.
+    h.run_steps(4);
+    let row = main(&mut h).account.as_ref().unwrap().data.rows.iter().position(|r| r.adj_num == adj.adj_num).expect("in the ledger");
+    let _ = row;
+    main(&mut h).edit_adjustment(adj.adj_num, 15).unwrap();
+    h.run_steps(3);
+    assert_eq!(main(&mut h).adjust.as_ref().unwrap().input.amount, "15.00");
+    click(&mut h, "Delete");
+    assert!(main(&mut h).adjust.is_none());
+    assert!(main(&mut h).session.db.select_one::<cd_model::Adjustment>(adj.adj_num).unwrap().is_none(), "deleted");
 }

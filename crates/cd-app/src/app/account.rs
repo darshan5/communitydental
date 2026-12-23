@@ -1,0 +1,271 @@
+//! The Account module (ControlAccount in 24.3): the aging panel, the ledger, the family's balances, the financial
+//! notes, the date range and proc breakdown options. Adjustments open the Edit Adjustment window; the other toolbar
+//! windows (payments, claims, payment plans, statements) are not built yet and say so.
+use super::shell::Main;
+use super::widgets;
+use super::Outcome;
+use cd_core::account::{account_grid, family_grid, AccountData, AgingPanel};
+use cd_core::format::parse_short_date;
+use cd_core::grid::Grid;
+use cd_core::Session;
+use eframe::egui::{self, vec2, Button, Color32, RichText, TextEdit};
+
+const NOT_BUILT: &str = "Not built yet in this program.";
+
+pub(super) struct AccountView {
+    pub pat_num: i64,
+    /// The whole family in one ledger ("Entire Family" chosen).
+    pub intermingled: bool,
+    pub show_detail: bool,
+    pub date_start: String,
+    pub date_end: String,
+    pub data: AccountData,
+    pub panel: AgingPanel,
+    pub grid: Grid,
+    pub fam_grid: Grid,
+    pub selected: Vec<usize>,
+    pub urgent: String,
+    pub urgent_saved: String,
+    pub fin: String,
+    pub fin_saved: String,
+    pub error: Option<String>,
+}
+
+impl AccountView {
+    pub fn open(s: &mut Session, pat_num: i64) -> cd_core::Result<AccountView> {
+        let mut v = AccountView {
+            pat_num,
+            intermingled: false,
+            show_detail: true,
+            date_start: String::new(),
+            date_end: String::new(),
+            data: AccountData { family: vec![], rows: vec![], patients: vec![] },
+            panel: AgingPanel::default(),
+            grid: Grid::default(),
+            fam_grid: Grid::default(),
+            selected: vec![],
+            urgent: String::new(),
+            urgent_saved: String::new(),
+            fin: String::new(),
+            fin_saved: String::new(),
+            error: None,
+        };
+        v.fill(s)?;
+        // Opening the module is logged as 24.3 does when the patient changes.
+        let user = s.user.clone();
+        cd_core::security_log::write(&mut s.db, &user, cd_model::EnumPermType::AccountModule, pat_num, "", 0)?;
+        Ok(v)
+    }
+
+    /// RefreshModuleData and the Fill methods.
+    pub fn fill(&mut self, s: &mut Session) -> cd_core::Result<()> {
+        let date = |t: &str| if t.trim().is_empty() { None } else { parse_short_date(t) };
+        self.data = s.account(self.pat_num, self.intermingled, self.show_detail, date(&self.date_start), date(&self.date_end))?;
+        self.panel = s.aging_panel(&self.data, self.pat_num, self.intermingled)?;
+        let columns = s.account_columns()?;
+        self.grid = account_grid(&self.data.rows, &columns);
+        self.fam_grid = family_grid(&self.data.patients);
+        let guarantor = self.data.family[0].pat_num;
+        let (urgent, fin) = s.fin_notes(guarantor)?;
+        self.urgent = urgent.replace("\r\n", "\n");
+        self.urgent_saved = self.urgent.clone();
+        self.fin = fin.replace("\r\n", "\n");
+        self.fin_saved = self.fin.clone();
+        self.selected.clear();
+        Ok(())
+    }
+
+    /// The notes are saved as their boxes are left (UpdateUrgFinNote, UpdateFinNote).
+    pub fn save_notes(&mut self, s: &mut Session) -> cd_core::Result<()> {
+        let Some(g) = self.data.family.first().map(|p| p.pat_num) else { return Ok(()) };
+        if self.urgent != self.urgent_saved {
+            s.save_urgent_fin_note(g, &self.urgent)?;
+            self.urgent_saved = self.urgent.clone();
+        }
+        if self.fin != self.fin_saved {
+            s.save_fin_note(g, &self.fin)?;
+            self.fin_saved = self.fin.clone();
+        }
+        Ok(())
+    }
+}
+
+fn money(x: f64) -> String {
+    cd_core::account::f2(x)
+}
+
+impl Main {
+    pub(super) fn show_account(&mut self, ui: &mut egui::Ui) -> Outcome<()> {
+        let Some(patient) = self.patient.clone() else {
+            ui.vertical_centered(|ui| {
+                ui.add_space(120.0);
+                ui.label("Select a patient to see their account.");
+            });
+            return Ok(());
+        };
+        if self.account.as_ref().is_none_or(|a| a.data.family.iter().all(|p| p.pat_num != patient.pat_num) || (!a.intermingled && a.pat_num != patient.pat_num)) {
+            self.session.db.ensure_connected().map_err(|e| e.to_string())?;
+            match AccountView::open(&mut self.session, patient.pat_num) {
+                Ok(v) => self.account = Some(Box::new(v)),
+                Err(e) => {
+                    self.module = super::shell::Module::Appointments;
+                    return Err(e.to_string());
+                }
+            }
+        }
+        let session = &mut self.session;
+        let Some(v) = self.account.as_mut() else { return Ok(()) };
+        let mut refill = false;
+        let mut choose: Option<(i64, bool)> = None;
+        let mut adjustment = false;
+        let mut edit_adj: Option<i64> = None;
+        // Toolbar, as in 24.3.
+        ui.horizontal(|ui| {
+            ui.add(Button::new("Payment").small()).on_hover_text(NOT_BUILT);
+            adjustment = ui.add(Button::new("Adjustment").small()).on_hover_text("Add Adjustment").clicked();
+            for name in ["New Claim", "Payment Plan", "Installment Plan", "Repeating Charge", "Statement", "Quick Procs"] {
+                ui.add(Button::new(name).small()).on_hover_text(NOT_BUILT);
+            }
+        });
+        ui.add_space(2.0);
+        // The aging panel.
+        let p = v.panel.clone();
+        egui::Frame::new().fill(Color32::WHITE).stroke(egui::Stroke::new(1.0, widgets::BORDER)).corner_radius(8).inner_margin(6).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let cell = |ui: &mut egui::Ui, label: &str, value: String, strong: bool| {
+                    ui.vertical(|ui| {
+                        ui.set_width(66.0);
+                        ui.label(RichText::new(label).small());
+                        let t = RichText::new(value);
+                        ui.label(if strong { t.strong().color(Color32::from_rgb(0xB2, 0x22, 0x22)).size(15.0) } else { t });
+                    });
+                };
+                cell(ui, "0-30", money(p.b0_30), false);
+                cell(ui, "31-60", money(p.b31_60), false);
+                cell(ui, "61-90", money(p.b61_90), false);
+                cell(ui, "over 90", money(p.over90), false);
+                ui.separator();
+                if p.dont_subtract_ins {
+                    cell(ui, "Balance", money(p.total), true);
+                    cell(ui, "Ins Pending", money(p.ins_est), false);
+                    cell(ui, "After Ins", money(p.balance), false);
+                } else {
+                    cell(ui, "Total", money(p.total), false);
+                    cell(ui, "- InsEst", money(p.ins_est), false);
+                    cell(ui, "= Balance", money(p.balance), true);
+                }
+                cell(ui, "Pat Est Bal", p.pat_est_bal.map(money).unwrap_or_default(), false);
+                ui.vertical(|ui| {
+                    ui.set_width(66.0);
+                    ui.label(RichText::new("Unearned").small());
+                    let t = RichText::new(money(p.unearned));
+                    ui.label(if p.unearned > 0.0 { t.strong().color(Color32::from_rgb(0xB2, 0x22, 0x22)) } else { t });
+                });
+            });
+        });
+        ui.add_space(4.0);
+        let avail = ui.available_size();
+        let side = 196.0;
+        ui.horizontal_top(|ui| {
+            // The ledger.
+            ui.allocate_ui(vec2(avail.x - side - 10.0, avail.y), |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Date range");
+                    let r1 = ui.add(TextEdit::singleline(&mut v.date_start).desired_width(80.0).hint_text("start"));
+                    ui.label("to");
+                    let r2 = ui.add(TextEdit::singleline(&mut v.date_end).desired_width(80.0).hint_text("end"));
+                    if ui.button("Refresh").clicked() || ((r1.lost_focus() || r2.lost_focus()) && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
+                        refill = true;
+                    }
+                    if ui.checkbox(&mut v.show_detail, "Show Proc Breakdowns").changed() {
+                        refill = true;
+                    }
+                });
+                let r = widgets::grid_with(ui, "acct_main", &v.grid, |i| v.selected.contains(&i));
+                if let Some(i) = r.clicked {
+                    let ctrl = ui.input(|x| x.modifiers.command);
+                    if ctrl {
+                        match v.selected.iter().position(|x| *x == i) {
+                            Some(k) => {
+                                v.selected.remove(k);
+                            }
+                            None => v.selected.push(i),
+                        }
+                    } else {
+                        v.selected = vec![i];
+                    }
+                }
+                if let Some(i) = r.double_clicked {
+                    let row = &v.data.rows[i];
+                    if row.proc_num == 0 && row.adj_num != 0 {
+                        edit_adj = Some(row.adj_num);
+                    } else {
+                        v.error = Some("The window for this entry is not built yet in this program.".to_string());
+                    }
+                }
+            });
+            // The family, then the notes.
+            ui.vertical(|ui| {
+                ui.set_width(side);
+                ui.label(RichText::new("Fam Urgent Fin Note").small().strong());
+                let r = ui.add(TextEdit::multiline(&mut v.urgent).desired_rows(4).desired_width(side).text_color(Color32::from_rgb(0xB2, 0x22, 0x22)));
+                if r.lost_focus() {
+                    if let Err(e) = v.save_notes(session) {
+                        v.error = Some(e.to_string());
+                    }
+                }
+                ui.add_space(4.0);
+                ui.allocate_ui(vec2(side, 200.0), |ui| {
+                    let selected = if v.intermingled { v.fam_grid.rows.len().checked_sub(1) } else { v.fam_grid.rows.iter().position(|r| r.key == v.pat_num) };
+                    let r = widgets::grid(ui, "acct_fam", &v.fam_grid, selected);
+                    if let Some(i) = r.clicked {
+                        let last = v.fam_grid.rows.len() - 1;
+                        choose = Some((v.fam_grid.rows[i].key, i == last));
+                    }
+                });
+                ui.add_space(4.0);
+                ui.label(RichText::new("Fin Note").small().strong());
+                let r = ui.add(TextEdit::multiline(&mut v.fin).desired_rows(6).desired_width(side));
+                if r.lost_focus() {
+                    if let Err(e) = v.save_notes(session) {
+                        v.error = Some(e.to_string());
+                    }
+                }
+            });
+        });
+        if let Some(e) = v.error.take() {
+            return Err(e);
+        }
+        if adjustment {
+            let procs: Vec<i64> = v.selected.iter().map(|&i| v.data.rows[i].proc_num).collect();
+            return self.start_adjustment(patient.pat_num, &procs);
+        }
+        if let Some(adj_num) = edit_adj {
+            return self.edit_adjustment(adj_num, patient.pat_num);
+        }
+        if let Some((pat_num, family)) = choose {
+            v.save_notes(session).map_err(|e| e.to_string())?;
+            v.intermingled = family;
+            v.pat_num = pat_num;
+            refill = true;
+            if !family {
+                let pat = session.db.select_one::<cd_model::Patient>(pat_num).map_err(|e| e.to_string())?;
+                if let Some(pat) = pat {
+                    // Choosing a family member makes them the current patient, as in 24.3.
+                    let v = self.account.take();
+                    let r = self.select_patient(pat);
+                    self.account = v;
+                    r?;
+                }
+            }
+        }
+        if refill {
+            let session = &mut self.session;
+            if let Some(v) = self.account.as_mut() {
+                session.db.ensure_connected().map_err(|e| e.to_string())?;
+                v.fill(session).map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(())
+    }
+}

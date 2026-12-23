@@ -4,11 +4,24 @@ pub mod appts_other;
 pub mod auth;
 pub mod chart;
 pub mod config;
+pub mod estimates;
+pub mod ins_hist;
+pub mod treat_plan;
 pub mod family;
 pub mod format;
 pub mod grid;
 pub mod notes;
 pub mod perm;
+pub mod recall;
+pub mod appt_complete;
+pub mod appt_break;
+pub mod appt_toolbar;
+pub mod aging;
+pub mod account;
+pub mod account_entries;
+pub mod adjust;
+pub mod payment;
+pub mod dotnet_sort;
 pub mod recordings;
 pub mod schedule;
 pub mod security_log;
@@ -42,6 +55,15 @@ pub struct Session {
     pub db: Db,
     pub user: Userod,
     pub groups: Vec<i64>,
+    /// Today's date for insurance estimates, fixed by tests that compare with results saved on another day.
+    pub today_override: Option<chrono::NaiveDate>,
+}
+
+impl Session {
+    /// Today, or the date a test fixed.
+    pub fn today(&self) -> chrono::NaiveDate {
+        self.today_override.unwrap_or_else(|| chrono::Local::now().date_naive())
+    }
 }
 
 const OLDEST: (u32, u32) = (24, 3);

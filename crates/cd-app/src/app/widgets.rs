@@ -46,6 +46,11 @@ pub struct GridResponse {
 
 /// Draws a grid in a white card with its title. The last column takes the width that is left.
 pub fn grid(ui: &mut egui::Ui, id: &str, g: &Grid, selected: Option<usize>) -> GridResponse {
+    grid_with(ui, id, g, |i| selected == Some(i))
+}
+
+/// As [`grid`], with any number of rows selected.
+pub fn grid_with(ui: &mut egui::Ui, id: &str, g: &Grid, is_selected: impl Fn(usize) -> bool) -> GridResponse {
     let mut out = GridResponse::default();
     let size = ui.available_size();
     egui::Frame::new().fill(Color32::WHITE).stroke(Stroke::new(1.0, BORDER)).corner_radius(8).inner_margin(6).show(ui, |ui| {
@@ -92,12 +97,13 @@ pub fn grid(ui: &mut egui::Ui, id: &str, g: &Grid, selected: Option<usize>) -> G
                 body.heterogeneous_rows(heights.into_iter(), |mut row| {
                     let i = row.index();
                     let r = &g.rows[i];
-                    row.set_selected(selected == Some(i));
+                    let sel = is_selected(i);
+                    row.set_selected(sel);
                     for j in 0..g.columns.len() {
                         let cell = r.cells.get(j);
                         row.col(|ui| {
                             let rect = ui.max_rect().expand2(Vec2::new(ui.spacing().item_spacing.x / 2.0, 1.0));
-                            if let Some(back) = r.back_color.filter(|_| selected != Some(i)) {
+                            if let Some(back) = r.back_color.filter(|_| !sel) {
                                 ui.painter().rect_filled(rect, 0.0, rgb(back).gamma_multiply(0.55));
                             }
                             if r.line_below {

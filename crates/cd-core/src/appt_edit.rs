@@ -66,6 +66,18 @@ pub struct ApptChanges {
     pub pattern: String,
     /// The procedures selected (attached) in the grid.
     pub attached: Vec<i64>,
+    /// Breaking with a charted procedure: the Missed or Cancelled code chosen in FormApptBreak (0 for none), and where
+    /// the appointment goes after.
+    pub broken_code: i64,
+    pub break_to: crate::appt_break::BreakTo,
+}
+
+/// What Save did, for what the window does next.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SaveOutcome {
+    pub apt_num: i64,
+    /// The broken procedure just charted, for FormProcBroken.
+    pub broken_proc: Option<i64>,
 }
 
 impl ApptEdit {
@@ -91,6 +103,8 @@ impl ApptEdit {
             note: a.note.clone(),
             pattern: a.pattern.clone(),
             attached: self.attached_start.clone(),
+            broken_code: 0,
+            break_to: Default::default(),
         }
     }
 }
@@ -615,6 +629,11 @@ impl Session {
     /// never saved half right.
     /// Returns the appointment's number (new for a new one).
     pub fn save_appt(&mut self, edit: &ApptEdit, c: &ApptChanges) -> Result<i64> {
+        Ok(self.save_appt_full(edit, c)?.apt_num)
+    }
+
+    /// Save, with what follows it (a broken procedure to edit).
+    pub fn save_appt_full(&mut self, edit: &ApptEdit, c: &ApptChanges) -> Result<SaveOutcome> {
         let old = if edit.is_new {
             self.require(EnumPermType::AppointmentCreate)?;
             edit.appt.clone()
@@ -635,11 +654,23 @@ impl Session {
         if status_changed {
             self.check_status_change(&old, c)?;
         }
+        let attached_procs: Vec<Procedure> = edit.procs.iter().filter(|p| c.attached.contains(&p.proc_num)).cloned().collect();
+        if c.status == ApptStatus::Complete {
+            self.check_complete(&old, &attached_procs)?;
+        }
         if !edit.is_new && c.pattern.chars().count() != old.pattern.chars().count() && !self.has_permission(EnumPermType::AppointmentResize)? {
             return fail(format!("Not authorized for AppointmentResize\nThe appointment length needs to be {}:{:02}", old.pattern.len() * 5 / 60, old.pattern.len() * 5 % 60));
         }
         if !edit.is_new && c.confirmed != old.confirmed && !edit.can_confirm {
             return fail("Not authorized.\nA user with the SecurityAdmin permission must grant you access for:\nApptConfirmStatusEdit");
+        }
+        if !matches!(c.status, ApptStatus::UnschedList | ApptStatus::Planned) {
+            let check = Appointment { prov_num: c.prov_num, prov_hyg: c.prov_hyg, ..old.clone() };
+            self.check_term_dates(&check, false)?;
+        }
+        if c.status == ApptStatus::Complete {
+            let check = Appointment { prov_num: c.prov_num, prov_hyg: c.prov_hyg, clinic_num: old.clinic_num, apt_status: ApptStatus::Complete, ..old.clone() };
+            self.check_complete_late(&check, &attached_procs)?;
         }
         let date = old.apt_date_time.date();
         let parse_time = |text: &str, label: &str| -> Result<NaiveDateTime> {
@@ -686,7 +717,6 @@ impl Session {
         appt.ins_plan1 = edit.appt.ins_plan1;
         appt.ins_plan2 = edit.appt.ins_plan2;
         // ProcDescript and ProcsColored from the procedures that will be attached.
-        let attached_procs: Vec<Procedure> = edit.procs.iter().filter(|p| c.attached.contains(&p.proc_num)).cloned().collect();
         self.set_proc_descript(&mut appt, &attached_procs)?;
         // NextAptNum: the newest planned appointment the attached procedures come from.
         let planned_nums: Vec<i64> = attached_procs.iter().filter(|p| p.planned_apt_num != 0).map(|p| p.planned_apt_num).collect();
@@ -706,10 +736,20 @@ impl Session {
                 appt.prov_num = self.db.select::<Provider>("WHERE IsHidden = 0 ORDER BY ItemOrder LIMIT 1", ())?.first().map_or(0, |p| p.prov_num);
             }
             appt.sec_user_num_entry = self.user.user_num;
+        }
+        // 24.3 writes the appointment before it works out NextAptNum, and the history entry shows it so; the new value
+        // is written when the window closes (Appointments.Sync), without a history entry.
+        let next_apt_num = appt.next_apt_num;
+        appt.next_apt_num = if edit.is_new { edit.appt.next_apt_num } else { old.next_apt_num };
+        if edit.is_new {
             self.db.insert(&mut appt)?;
             self.history_entry(&appt, HistAppointmentAction::Created)?;
         } else if self.db.update(&appt, &old)? {
             self.history_entry(&appt, HistAppointmentAction::Changed)?;
+        }
+        if appt.next_apt_num != next_apt_num {
+            self.db.execute("UPDATE appointment SET NextAptNum = ? WHERE AptNum = ?", (next_apt_num, appt.apt_num))?;
+            appt.next_apt_num = next_apt_num;
         }
         // Procedures.ProcsAptNumHelper: attach and detach.
         for p in &edit.procs {
@@ -724,8 +764,20 @@ impl Session {
             }
             self.db.update(&new, p)?;
         }
-        // Procedures.UpdateProcsInApptHelper: provider, clinic and date of the attached procedures (ChangeProcInAppointment).
+        // Appointments.Update: a callback request is over once the appointment is no longer scheduled.
+        if !edit.is_new && appt.apt_status != ApptStatus::Scheduled {
+            self.delete_callback_alerts(appt.apt_num)?;
+        }
+        // Procedures.UpdateProcsInApptHelper: for a completed appointment the procedures are completed; otherwise the
+        // provider, clinic and date of the attached procedures follow it (ChangeProcInAppointment).
+        let complete = appt.apt_status == ApptStatus::Complete;
+        if complete && attached_procs.iter().any(|p| p.proc_status != ProcStat::C) {
+            self.complete_procs_in_appt(&appt, &old)?;
+        }
         for p in self.db.select::<Procedure>("WHERE AptNum = ? AND ProcStatus <> ?", (appt.apt_num, ProcStat::D.0))? {
+            if complete {
+                break;
+            }
             if matches!(p.proc_status, ProcStat::C | ProcStat::EO | ProcStat::EC) {
                 continue; // needs ProcCompleteEdit, and the original leaves them as they are without it
             }
@@ -748,7 +800,7 @@ impl Session {
         if edit.is_new {
             let text = format!("{}, {}", appt.apt_date_time.format("%-m/%-d/%Y %-I:%M:%S %p"), appt.proc_descript);
             security_log::write_full(&mut self.db, &user, EnumPermType::AppointmentCreate, appt.pat_num, &text, appt.apt_num, previous)?;
-            return Ok(appt.apt_num);
+            return Ok(SaveOutcome { apt_num: appt.apt_num, broken_proc: None });
         }
         if c.confirmed != old.confirmed {
             let name = |s: &mut Session, n: i64| -> Result<String> { Ok(s.db.select_one::<Def>(n)?.map(|d| d.item_name).unwrap_or_default()) };
@@ -756,13 +808,27 @@ impl Session {
             security_log::write_full(&mut self.db, &user, EnumPermType::ApptConfirmStatusEdit, appt.pat_num, &text, appt.apt_num, previous)?;
         }
         let perm = if old.apt_status == ApptStatus::Complete { EnumPermType::AppointmentCompleteEdit } else { EnumPermType::AppointmentEdit };
-        let text = format!("{}, {}", short_date(appt.apt_date_time.date()), appt.proc_descript);
+        let mut text = format!("{}, {}", short_date(appt.apt_date_time.date()), appt.proc_descript);
+        if complete && old.apt_status != ApptStatus::Complete {
+            text += ", Set Complete";
+        }
+        if complete {
+            text += &self.ins_plan_changes(&old, &appt)?;
+        }
         security_log::write_full(&mut self.db, &user, perm, appt.pat_num, &text, appt.apt_num, previous)?;
-        // AppointmentL.BreakApptHelper, without a broken procedure to chart (refused above when one would be).
+        // AppointmentL.BreakApptHelper: the status (with its own history entry for a Missed or Cancelled code), the entry,
+        // and the broken procedure charted.
+        let mut broken_proc = None;
         if appt.apt_status == ApptStatus::Broken && old.apt_status != ApptStatus::Broken {
-            self.history_entry(&appt, HistAppointmentAction::Changed)?;
+            let code = if c.broken_code != 0 { self.db.select_one::<ProcedureCode>(c.broken_code)? } else { None };
+            if !code.as_ref().is_some_and(|x| x.proc_code == "D9986" || x.proc_code == "D9987") {
+                self.history_entry(&appt, HistAppointmentAction::Changed)?;
+            }
             let text = format!("{}, {}, Broken from the Appts module.", appt.proc_descript, appt.apt_date_time.format("%-m/%-d/%Y %-I:%M:%S %p"));
             security_log::write_full(&mut self.db, &user, perm, appt.pat_num, &text, appt.apt_num, previous)?;
+            if let Some(code) = code {
+                broken_proc = Some(self.chart_broken_proc(&appt, &code)?);
+            }
         }
         // Save's extra entry for an appointment sent to the unscheduled list.
         if appt.apt_status == ApptStatus::UnschedList && old.apt_status != ApptStatus::UnschedList {
@@ -770,7 +836,7 @@ impl Session {
             let text = format!("{}, {}, Sent to Unscheduled List", appt.proc_descript, appt.apt_date_time.format("%-m/%-d/%Y %-I:%M:%S %p"));
             security_log::write_full(&mut self.db, &user, perm, appt.pat_num, &text, appt.apt_num, previous)?;
         }
-        Ok(appt.apt_num)
+        Ok(SaveOutcome { apt_num: appt.apt_num, broken_proc })
     }
 
     /// Appointments.SetProcDescript: "#12-MOD-Comp, Pro" and the same with each procedure's color.
@@ -827,7 +893,7 @@ impl Session {
     }
 
     /// HistAppointments.CreateHistoryEntry: a copy of the appointment as it now is, with who changed it.
-    fn history_entry(&mut self, appt: &Appointment, action: HistAppointmentAction) -> Result<()> {
+    pub(crate) fn history_entry(&mut self, appt: &Appointment, action: HistAppointmentAction) -> Result<()> {
         let mut h = HistAppointment::default();
         // HistAppointment.SetAppt copies every field the two tables share.
         for (i, col) in <HistAppointment as cd_model::table::Table>::COLS.iter().enumerate() {
@@ -959,12 +1025,10 @@ impl Session {
 }
 
 impl Session {
-    /// The status changes Save can make so far, with 24.3's checks; the rest say they are not built.
+    /// The status changes Save can make so far, with 24.3's checks; the rest say they are not built. Complete has its own
+    /// checks (check_complete).
     fn check_status_change(&mut self, old: &Appointment, c: &ApptChanges) -> Result<()> {
         let not_built = |what: &str| fail(format!("{what} is not built yet in this program. Use the original program for that, or keep the status."));
-        if c.status == ApptStatus::Complete {
-            return not_built("Setting an appointment complete");
-        }
         if old.apt_status == ApptStatus::Complete {
             return not_built("Changing the status of a completed appointment");
         }
@@ -982,14 +1046,10 @@ impl Session {
             }
         }
         if c.status == ApptStatus::Broken && !matches!(old.apt_status, ApptStatus::PtNote | ApptStatus::PtNoteCompleted) {
-            if self.db.pref("BrokenApptProcedure")?.and_then(|v| v.parse::<i64>().ok()).unwrap_or(0) > 0 {
-                return not_built("Breaking an appointment with a Missed or Cancelled procedure charted (Setup, Appointments, Broken appointment procedure)");
+            if self.break_choices(old)?.is_some() && c.broken_code == 0 {
+                return fail("Please select a broken procedure type.");
             }
-            for (pref, what) in [("BrokenApptAdjustment", "an adjustment"), ("BrokenApptCommLog", "a commlog")] {
-                if self.db.pref(pref)?.as_deref() == Some("1") {
-                    return not_built(&format!("Breaking an appointment with {what} made for it"));
-                }
-            }
+            self.check_break(old, c.break_to, c.broken_code != 0)?;
         }
         if self.db.pref("BrokenApptRequiredOnMove")?.as_deref() == Some("1") && old.apt_status == ApptStatus::Scheduled && c.status == ApptStatus::UnschedList {
             return not_built("Sending to the unscheduled list when it must be broken first (Setup, Appointments)");
@@ -1092,7 +1152,7 @@ impl Session {
     }
 
     /// Appointments.Delete.
-    fn remove_appt(&mut self, a: &Appointment) -> Result<()> {
+    pub(crate) fn remove_appt(&mut self, a: &Appointment) -> Result<()> {
         let n = a.apt_num;
         if a.is_new_patient {
             // Procedures.SetDateFirstVisit, situation 3: cleared unless there are completed procedures.
@@ -1117,7 +1177,7 @@ impl Session {
         }
         self.db.execute("DELETE FROM apptfield WHERE AptNum = ?", (n,))?;
         self.history_entry(a, HistAppointmentAction::Deleted)?;
-        self.db.execute("DELETE FROM alertitem WHERE Type = ? AND FKey = ?", (AlertType::CallbackRequested.0, n))?;
+        self.delete_callback_alerts(n)?;
         // Appointments.ClearFkey: the audit entries keep their text but no longer point at the row.
         self.db.execute("UPDATE securitylog SET FKey = 0 WHERE FKey = ? AND PermType IN (96,25,27,26,237,238)", (n,))?;
         self.db.execute("DELETE FROM appointment WHERE AptNum = ?", (n,))?;
@@ -1156,5 +1216,18 @@ impl Session {
         let text = format!("Delete for date/time: {}", a.apt_date_time.format("%-m/%-d/%Y %-I:%M:%S %p"));
         security_log::write_full(&mut self.db, &user, EnumPermType::AppointmentDelete, a.pat_num, &text, 0, a.date_t_stamp)?;
         self.cancel_new_appt(edit, None)
+    }
+}
+
+#[cfg(test)]
+mod money_tests {
+    use crate::format::round_money;
+    #[test]
+    fn rounds_as_decimal() {
+        assert_eq!(round_money(2.675), 2.68, "2.675 is 2.675 as a decimal, half to even");
+        assert_eq!(round_money(2.665), 2.66);
+        assert_eq!(round_money(10.0 / 3.0), 3.33);
+        assert_eq!(round_money(-1.005), -1.0);
+        assert_eq!(round_money(123456.789), 123456.79);
     }
 }

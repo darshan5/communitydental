@@ -1,0 +1,8 @@
+# FormAdjust.FillProcedure from the compiled 24.3 program (Oracle adjinfo proc:adj:cur) for the Ledger family
+991001:0|7/10/2026|DOC1||Amalgam-4 Surf or More Surfaces|60.00||-48.00|||-12.00|25.00|$25.00
+991002:9901|9/15/2026|DOC1|3|Composite-1 Surf, Posterior|130.00|-20.00|-72.00|||||$38.00
+991003:0|11/20/2026|DOC1|1|Extraction|150.00|-10.00||-90.00|||-12.50|$47.50
+991004:0|12/20/2026|DOC1|30|Amalgam-1 Surf|70.00||||||25.00|$60.00
+991005:0|10/5/2026|DOC1||Prophy, Adult|70.00|||||-20.00||$50.00
+991006:0|12/1/2026|DOC1||missed appointment|50.00||||||-12.50|$37.50
+991007:0|12/15/2026|DOC1|19|Composite-1 Surf, Posterior|260.00||||||25.00|$285.00

@@ -1,0 +1,101 @@
+//! The payment window's charges and splits on cdtest, printed as the reference program's payinit mode prints them:
+//! payment payinit pat:amount[:payNum]...
+use cd_core::payment::PayKind;
+use cd_core::{auth, open};
+use cd_db::Settings;
+
+fn main() {
+    let settings = Settings { server: "127.0.0.1".into(), database: "cdtest".into(), user: "root".into(), password: String::new() };
+    let mut s = auth::log_on(open(&settings).unwrap(), "admin", "").map_err(|e| e.1).unwrap();
+    let mut args = std::env::args().skip(1);
+    let mode = args.next().expect("mode");
+    if mode != "payinit" {
+        for a in args {
+            let f: Vec<&str> = a.split(':').collect();
+            if let Err(e) = write_mode(&mut s, &mode, &f) {
+                println!("refused {a}: {}", e.0);
+            }
+        }
+        return;
+    }
+    for a in args {
+        let f: Vec<&str> = a.split(':').collect();
+        let pat: i64 = f[0].parse().unwrap();
+        let amount: f64 = f[1].parse().unwrap();
+        let pay_num: i64 = f.get(2).map_or(0, |x| x.parse().unwrap());
+        let payment = if pay_num == 0 {
+            cd_model::Payment { pay_date: s.today(), pat_num: pat, pay_amt: amount, ..Default::default() }
+        } else {
+            s.db.select_one::<cd_model::Payment>(pay_num).unwrap().unwrap()
+        };
+        let init = match s.payment_init(pat, &payment, pay_num == 0) {
+            Ok(i) => i,
+            Err(e) => {
+                println!("refused {a}: {}", e.0);
+                continue;
+            }
+        };
+        let key = format!("{pat}:{}:{pay_num}", f[1]);
+        for e in &init.entries {
+            let t = match e.kind {
+                PayKind::Proc(_) => "Procedure",
+                PayKind::Adj(_) => "Adjustment",
+            };
+            println!("{key}|E|{t}|{}|{}|{}|{}|{}|{:.4}|{:.4}|{:.4}", e.pri_key, e.pat_num, e.prov_num, e.clinic_num, e.date.format("%Y-%m-%d"), e.amount_original, e.amount_available, e.amount_end);
+        }
+        for sp in &init.splits {
+            println!("{key}|S|{}|{}|{}|{}|{}|{}|{}|{:.4}", sp.split_num, sp.pat_num, sp.prov_num, sp.clinic_num, sp.proc_num, sp.adj_num, sp.unearned_type, sp.split_amt);
+        }
+    }
+}
+
+fn write_mode(s: &mut cd_core::Session, mode: &str, f: &[&str]) -> cd_core::Result<()> {
+    use cd_core::payment::{PayInput, PaySave};
+    let answer_all = |s: &mut cd_core::Session, form: &mut cd_core::payment::PaymentForm, inp: &PayInput| -> cd_core::Result<()> {
+        let mut answered = vec![];
+        loop {
+            match s.payment_save(form, inp, &answered)? {
+                PaySave::Saved => return Ok(()),
+                PaySave::Ask(q) => answered.push(q),
+            }
+        }
+    };
+    match mode {
+        "paynew" | "paycancel" => {
+            let pat: i64 = f[0].parse().unwrap();
+            let mut form = s.new_payment(pat, f[1].parse().unwrap())?;
+            if mode == "paycancel" {
+                return s.payment_cancel(&form);
+            }
+            if let Some(procs) = f.get(3).filter(|x| !x.is_empty()) {
+                let all: Vec<usize> = (0..form.splits.len()).collect();
+                s.payment_delete_splits(&mut form, &all)?;
+                let nums: Vec<i64> = procs.split('+').map(|x| x.parse().unwrap()).collect();
+                let sel: Vec<usize> = nums.iter().map(|n| form.entries.iter().position(|e| matches!(e.kind, cd_core::payment::PayKind::Proc(_)) && e.proc_num == *n).unwrap()).collect();
+                s.payment_pay(&mut form, &sel, f[1])?;
+            }
+            let inp = PayInput { date: cd_core::format::short_date(s.today()), amount: f[1].into(), check_num: String::new(), bank_branch: String::new(), note: f[2].into(), pay_type: Some(0) };
+            answer_all(s, &mut form, &inp)
+        }
+        "payedit" => {
+            let mut form = s.open_payment(f[0].parse().unwrap(), f[1].parse().unwrap())?;
+            let all: Vec<usize> = (0..form.splits.len()).collect();
+            s.payment_delete_splits(&mut form, &all)?;
+            let inp = PayInput {
+                date: cd_core::format::short_date(form.payment.pay_date),
+                amount: f[2].into(),
+                check_num: form.payment.check_num.clone(),
+                bank_branch: form.payment.bank_branch.clone(),
+                note: form.payment.pay_note.clone(),
+                pay_type: form.pay_type,
+            };
+            answer_all(s, &mut form, &inp)
+        }
+        "paydel" => {
+            let p = s.db.select_one::<cd_model::Payment>(f[0].parse().unwrap())?.unwrap();
+            let form = s.open_payment(p.pay_num, p.pat_num)?;
+            s.payment_delete(&form)
+        }
+        _ => panic!("unknown mode"),
+    }
+}

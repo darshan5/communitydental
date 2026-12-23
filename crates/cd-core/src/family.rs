@@ -965,10 +965,10 @@ fn is_frequency_limitation(b: &Benefit) -> bool {
 }
 
 /// The order of benefits (Benefit.CompareTo) and the names used to describe them.
-struct BenefitOrder {
-    cov_cats: Vec<CovCat>,
-    code_groups: HashMap<i64, CodeGroup>,
-    codes: HashMap<i64, ProcedureCode>,
+pub(crate) struct BenefitOrder {
+    pub(crate) cov_cats: Vec<CovCat>,
+    pub(crate) code_groups: HashMap<i64, CodeGroup>,
+    pub(crate) codes: HashMap<i64, ProcedureCode>,
 }
 
 impl BenefitOrder {
@@ -982,7 +982,7 @@ impl BenefitOrder {
         self.codes.get(&num).map_or("", |c| &c.proc_code)
     }
 
-    fn compare(&self, a: &Benefit, b: &Benefit) -> Ordering {
+    pub(crate) fn compare(&self, a: &Benefit, b: &Benefit) -> Ordering {
         if a.coverage_level != b.coverage_level {
             return a.coverage_level.cmp(&b.coverage_level);
         }

@@ -32,6 +32,50 @@ impl Session {
         Err(Error(format!("Not authorized for\n{}\nDate limitation", perm.name())))
     }
 
+    /// Security.IsAuthorized with a date (ProcComplCreate and the other completed-procedure permissions): the permission,
+    /// the global lock date, then the group's own date limit. `code_num` and `fee` let a code marked BypassIfZero past
+    /// the global lock when its fee is zero (0 and -1 for none).
+    pub fn require_dated(&mut self, perm: EnumPermType, date: NaiveDate, code_num: i64, fee: f64) -> Result<()> {
+        let rows = self.permissions(perm)?;
+        if rows.is_empty() {
+            return Err(not_authorized(perm));
+        }
+        self.global_date_lock_with(perm, date, code_num, fee)?;
+        let today = self.db.now()?.date();
+        let limit = date_limit(&rows, today);
+        if date > limit || (date.year() < 1880 && limit.year() < 1880) {
+            return Ok(());
+        }
+        Err(Error(format!("Not authorized for\n{}\nDate limitation", perm.name())))
+    }
+
+    /// Security.IsGlobalDateLock.
+    pub fn global_date_lock(&mut self, perm: EnumPermType, date: NaiveDate) -> Result<()> {
+        self.global_date_lock_with(perm, date, 0, -1.0)
+    }
+
+    fn global_date_lock_with(&mut self, perm: EnumPermType, date: NaiveDate, code_num: i64, fee: f64) -> Result<()> {
+        use EnumPermType as P;
+        let global = [P::AdjustmentCreate, P::AdjustmentEdit, P::PaymentCreate, P::PaymentEdit, P::ProcComplCreate, P::ProcCompleteEdit, P::ProcCompleteStatusEdit, P::InsPayCreate, P::InsPayEdit, P::SheetEdit, P::SheetDelete, P::CommlogEdit, P::PayPlanEdit];
+        if global.contains(&perm) && date.year() != 1 {
+            let admin_exempt = self.db.pref("SecurityLockIncludesAdmin")?.as_deref() != Some("1") && self.has_permission(P::SecurityAdmin)?;
+            let bypass = [P::ProcCompleteEdit, P::ProcCompleteAddAdj, P::ProcCompleteEditMisc, P::ProcCompleteStatusEdit, P::ProcCompleteNote, P::ProcComplCreate, P::ProcExistingEdit].contains(&perm)
+                && fee.abs() < 0.0000001
+                && self.db.select_one::<cd_model::ProcedureCode>(code_num)?.is_some_and(|c| c.bypass_global_lock == cd_model::BypassLockStatus::BypassIfZero);
+            if !admin_exempt && !bypass {
+                let lock_date = self.db.pref("SecurityLockDate")?.and_then(|v| crate::format::parse_db_date(&v)).unwrap_or(MIN_DATE);
+                if date <= lock_date {
+                    return Err(Error(format!("Locked by Administrator before {}", crate::format::short_date(lock_date))));
+                }
+                let days: i64 = self.db.pref("SecurityLockDays")?.and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+                if days > 0 && date <= self.today() - TimeDelta::days(days) {
+                    return Err(Error(format!("Locked by Administrator before {days} days.")));
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn permissions(&mut self, perm: EnumPermType) -> Result<Vec<GroupPermission>> {
         let rows = self.db.select::<GroupPermission>("WHERE PermType = ? AND FKey = 0", (perm.0,))?;
         Ok(rows.into_iter().filter(|x| self.groups.contains(&x.user_group_num)).collect())

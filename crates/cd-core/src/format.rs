@@ -10,6 +10,29 @@ pub fn short_date(d: NaiveDate) -> String {
     d.format("%-m/%-d/%Y").to_string()
 }
 
+/// Reads a short date as typed: 12/23/2026, 12-23-2026 or 12/23/26.
+pub fn parse_short_date(text: &str) -> Option<NaiveDate> {
+    let t = text.trim().replace('-', "/");
+    let parts: Vec<&str> = t.split('/').collect();
+    if parts.len() != 3 {
+        return None;
+    }
+    let (m, d, mut y): (u32, u32, i32) = (parts[0].parse().ok()?, parts[1].parse().ok()?, parts[2].parse().ok()?);
+    if parts[2].len() <= 2 {
+        y += 2000;
+    }
+    NaiveDate::from_ymd_opt(y, m, d)
+}
+
+/// A date as the database or a preference keeps it (PIn.Date): 2026-12-23, with or without a time, or a short date.
+pub fn parse_db_date(text: &str) -> Option<NaiveDate> {
+    let t = text.trim();
+    NaiveDate::parse_from_str(t, "%Y-%m-%d")
+        .ok()
+        .or_else(|| NaiveDateTime::parse_from_str(t, "%Y-%m-%d %H:%M:%S").ok().map(|d| d.date()))
+        .or_else(|| parse_short_date(t.split(' ').next().unwrap_or("")))
+}
+
 /// ToShortTimeString: 5:31 PM.
 pub fn short_time(t: NaiveDateTime) -> String {
     t.format("%-I:%M %p").to_string()
@@ -216,4 +239,36 @@ mod tests {
         assert_eq!(age_string(d(2010, 1, 1), d(2015, 3, 1), today), "5y 2m");
         assert_eq!(age_string(MIN_DATE, MIN_DATE, today), "");
     }
+}
+
+/// Math.Round((decimal)value, 2): the double first becomes a decimal of 15 significant digits, then rounds half to even.
+pub fn round_money(value: f64) -> f64 {
+    if !value.is_finite() || value == 0.0 {
+        // Never -0: decimal has no negative zero.
+        return value + 0.0;
+    }
+    // 15 significant digits, as the conversion to decimal keeps.
+    let s = format!("{:.14e}", value.abs());
+    let (mantissa, exp) = s.split_once('e').unwrap_or((&s, "0"));
+    let exp: i32 = exp.parse().unwrap_or(0);
+    let digits: i128 = mantissa.replace('.', "").parse().unwrap_or(0); // 15 digits, value = digits * 10^(exp-14)
+    // Cents = digits * 10^(exp-14+2).
+    let shift = exp - 14 + 2;
+    let cents = if shift >= 0 {
+        digits * 10i128.pow(shift as u32)
+    } else if shift < -30 {
+        0
+    } else {
+        let div = 10i128.pow((-shift) as u32);
+        let (q, r) = (digits / div, digits % div);
+        let twice = r * 2;
+        if twice > div || (twice == div && q % 2 == 1) { q + 1 } else { q }
+    };
+    let out = cents as f64 / 100.0;
+    (if value < 0.0 { -out } else { out }) + 0.0
+}
+
+/// C#'s String.Compare for procedure codes (culture-aware): letters compare without case first.
+pub fn compare_codes(a: &str, b: &str) -> std::cmp::Ordering {
+    a.to_lowercase().cmp(&b.to_lowercase()).then_with(|| b.cmp(a))
 }
