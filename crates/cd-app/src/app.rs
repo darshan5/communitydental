@@ -8,6 +8,7 @@ mod appts;
 mod appts_other;
 mod chart;
 mod family;
+mod payment;
 mod treat_plan;
 mod shell;
 mod widgets;

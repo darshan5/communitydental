@@ -103,6 +103,23 @@ impl PayEntry {
     }
 }
 
+/// A ledger entry selected before Payment was clicked (ListAccountEntriesPayFirst): a procedure or an adjustment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PayFirst {
+    Proc(i64),
+    Adj(i64),
+}
+
+impl PayFirst {
+    fn matches(&self, e: &PayEntry) -> bool {
+        match (self, &e.kind) {
+            (PayFirst::Proc(n), PayKind::Proc(_)) => e.pri_key == *n,
+            (PayFirst::Adj(n), PayKind::Adj(_)) => e.pri_key == *n,
+            _ => false,
+        }
+    }
+}
+
 /// An insurance payment made "as total" on a claim, not yet transferred (PayAsTotal).
 #[derive(Clone, Debug)]
 pub struct PayAsTotal {
@@ -285,6 +302,7 @@ impl Session {
         pay_date: NaiveDate,
         splits_for_payment: &[PaySplit],
         do_auto_split: bool,
+        pay_first: &[PayFirst],
     ) -> Result<(Vec<PayEntry>, Vec<PaySplit>)> {
         // ConstructListCharges.
         let include_estimates = self.db.pref("BalancesDontSubtractIns")?.as_deref() != Some("1");
@@ -313,10 +331,33 @@ impl Session {
         let zzzfix = self.db.select::<ProcedureCode>("WHERE ProcCode = 'ZZZFIX'", ())?.first().map(|c| c.code_num);
         let offset_adjs = self.db.pref("AdjustmentsOffsetEachOther")?.as_deref() == Some("1");
         explicitly_link(&mut entries, &mut current, &order, zzzfix, offset_adjs);
+        // Pay Selected Entries First.
+        let mut suggested = vec![];
+        let is_first = |e: &PayEntry| pay_first.iter().any(|f| f.matches(e));
+        if !pay_first.is_empty() {
+            let mut related: Vec<usize> = (0..entries.len()).filter(|&i| gt_zero(entries[i].amount_end) && is_first(&entries[i])).collect();
+            crate::dotnet_sort::sort_by(&mut related, |&a, &b| entry_sort(&entries[a], &entries[b]));
+            let mut amt = pay_amt;
+            for i in related {
+                if amt <= EPS {
+                    break;
+                }
+                if le_zero(entries[i].amount_end) {
+                    continue;
+                }
+                let split_amt = amt.min(entries[i].amount_end);
+                let sp = split_for_entry(&entries[i], split_amt, pay_date, pay_num);
+                entries[i].amount_end -= split_amt;
+                amt -= split_amt;
+                entries[i].splits.push(sp.clone());
+                suggested.push(sp);
+            }
+        }
         // Implicit linking, with the historic splits as explicit linking left them.
         let mut historic: Vec<PaySplit> = current[historic_start..].to_vec();
         let hidden = self.hidden_unearned()?;
-        implicitly_link(&mut entries, &mut historic, &mut data.ins_pay_as_total, &hidden);
+        let last: Vec<bool> = entries.iter().map(|e| is_first(e)).collect();
+        implicitly_link(&mut entries, &mut historic, &mut data.ins_pay_as_total, &hidden, &last);
         // AmountAvailable and IncomeAmt.
         for e in entries.iter_mut() {
             let used: f64 = e.splits.iter().filter(|s| s.split_num > 0 && s.pay_num != pay_num).map(|s| s.split_amt).sum();
@@ -329,13 +370,15 @@ impl Session {
             e.income_amt = e.splits.iter().map(|s| s.split_amt).sum();
         }
         // AutoSplitForPayment.
-        let mut suggested = vec![];
         let rigorous: i64 = self.db.pref("RigorousAccounting")?.and_then(|v| v.parse().ok()).unwrap_or(0);
         if !do_auto_split || rigorous == 2 {
             return Ok((entries, suggested));
         }
-        let candidates: Vec<usize> = (0..entries.len()).filter(|&i| gt_zero(entries[i].amount_end) && !entries[i].is_tp()).collect();
-        let mut amt = pay_amt;
+        let mut candidates: Vec<usize> = (0..entries.len()).filter(|&i| gt_zero(entries[i].amount_end) && !entries[i].is_tp()).collect();
+        if !pay_first.is_empty() {
+            candidates.sort_by_key(|&i| !is_first(&entries[i]));
+        }
+        let mut amt = pay_amt - suggested.iter().map(|x: &PaySplit| x.split_amt).sum::<f64>();
         for i in candidates {
             if amt.abs() <= EPS {
                 break;
@@ -501,8 +544,12 @@ fn explicitly_link(entries: &mut [PayEntry], splits: &mut [PaySplit], order: &[u
 }
 
 /// ImplicitlyLinkCredits: unattached money applied layer by layer, most specific bucket first.
-fn implicitly_link(entries: &mut [PayEntry], historic: &mut [PaySplit], totals: &mut [PayAsTotal], hidden: &[i64]) {
-    let charges: Vec<usize> = (0..entries.len()).filter(|&i| !entries[i].is_tp()).collect();
+fn implicitly_link(entries: &mut [PayEntry], historic: &mut [PaySplit], totals: &mut [PayAsTotal], hidden: &[i64], last: &[bool]) {
+    let mut charges: Vec<usize> = (0..entries.len()).filter(|&i| !entries[i].is_tp()).collect();
+    // The entries to be paid first go to the end, so unattached money prefers the others.
+    if last.iter().any(|x| *x) {
+        charges.sort_by_key(|&i| last[i]);
+    }
     let mut splits: Vec<PaySplit> = historic.to_vec();
     type Key = (i64, i64, i64);
     let layers: [fn(i64, i64, i64) -> Key; 8] = [
@@ -627,14 +674,14 @@ impl Session {
     }
 
     /// PaymentEdit.GetLoadData and Init for the payment window (auto split for a new payment).
-    pub fn payment_init(&mut self, pat_num: i64, payment: &Payment, is_new: bool) -> Result<PaymentInit> {
+    pub fn payment_init(&mut self, pat_num: i64, payment: &Payment, is_new: bool, pay_first: &[PayFirst]) -> Result<PaymentInit> {
         let family = self.family_of(pat_num)?;
         self.payment_refusals(pat_num, &family)?;
         let saved = if payment.pay_num > 0 { self.db.select::<PaySplit>("WHERE PayNum = ?", (payment.pay_num,))? } else { vec![] };
         let mut data = self.charges_data(&family, payment.pay_num, &saved)?;
         let split_total_saved: f64 = saved.iter().map(|s| s.split_amt).sum();
         let pay_amt = ((payment.pay_amt - split_total_saved) * 1000.0).round() / 1000.0;
-        let (entries, suggested) = self.link_and_auto_split(&mut data, pat_num, payment.pay_num, payment.clinic_num, pay_amt, payment.pay_date, &saved, is_new)?;
+        let (entries, suggested) = self.link_and_auto_split(&mut data, pat_num, payment.pay_num, payment.clinic_num, pay_amt, payment.pay_date, &saved, is_new, pay_first)?;
         let mut splits = saved;
         splits.extend(suggested);
         Ok(PaymentInit { family, data, entries, splits, split_total_saved })
@@ -665,6 +712,7 @@ pub struct PaymentForm {
     pub deposit: Option<String>,
     pub date_entry: String,
     pub paid_by: String,
+    pub pay_first: Vec<PayFirst>,
 }
 
 /// The questions Save and Delete can ask.
@@ -733,7 +781,7 @@ impl Session {
 
     /// The Account module's Payment button after "Please enter an amount": the payment is inserted, then the window
     /// opens with its auto split.
-    pub fn new_payment(&mut self, pat_num: i64, amount: f64) -> Result<PaymentForm> {
+    pub fn new_payment(&mut self, pat_num: i64, amount: f64, pay_first: Vec<PayFirst>) -> Result<PaymentForm> {
         let family = self.family_of(pat_num)?;
         self.payment_refusals(pat_num, &family)?;
         self.accounting_refusal()?;
@@ -752,7 +800,7 @@ impl Session {
         p.sec_user_num_entry = self.user.user_num;
         self.db.insert(&mut p)?;
         let p = self.db.select_one::<Payment>(p.pay_num)?.unwrap_or(p);
-        self.payment_form(patient, family, p, true, pay_types)
+        self.payment_form(patient, family, p, true, pay_types, pay_first)
     }
 
     /// A double click on a payment in the ledger.
@@ -769,17 +817,18 @@ impl Session {
         self.accounting_refusal()?;
         let patient = self.db.select_one::<Patient>(current_pat)?.unwrap_or_default();
         let pay_types = self.pay_types()?;
-        self.payment_form(patient, family, p, false, pay_types)
+        self.payment_form(patient, family, p, false, pay_types, vec![])
     }
 
-    fn payment_form(&mut self, patient: Patient, family: Vec<i64>, payment: Payment, is_new: bool, pay_types: Vec<Def>) -> Result<PaymentForm> {
+    fn payment_form(&mut self, patient: Patient, family: Vec<i64>, payment: Payment, is_new: bool, pay_types: Vec<Def>, pay_first: Vec<PayFirst>) -> Result<PaymentForm> {
         let can_edit = if is_new { true } else { self.require_dated(EnumPermType::PaymentEdit, payment.pay_date, 0, -1.0).is_ok() };
-        let init = self.payment_init(patient.pat_num, &payment, is_new)?;
+        let init = self.payment_init(patient.pat_num, &payment, is_new, &pay_first)?;
         let deposit = if payment.deposit_num != 0 { self.db.select_one::<Deposit>(payment.deposit_num)?.map(|d| crate::format::short_date(d.date_deposit)) } else { None };
         let prompt = is_new && self.db.pref("PaymentsPromptForPayType")?.as_deref() == Some("1");
         let pay_type = if prompt { None } else { pay_types.iter().position(|d| d.def_num == payment.pay_type) };
         let splits_old: Vec<PaySplit> = init.splits.iter().filter(|s| s.split_num > 0).cloned().collect();
         Ok(PaymentForm {
+            pay_first,
             paid_by: self.paid_by(payment.pat_num)?,
             date_entry: crate::format::short_date(payment.date_entry),
             patient,
@@ -805,7 +854,7 @@ impl Session {
             f.data = self.charges_data(&f.family, f.payment.pay_num, &f.splits)?;
         }
         let splits = f.splits.clone();
-        let (entries, _) = self.link_and_auto_split(&mut f.data, f.patient.pat_num, f.payment.pay_num, f.payment.clinic_num, 0.0, f.payment.pay_date, &splits, false)?;
+        let (entries, _) = self.link_and_auto_split(&mut f.data, f.patient.pat_num, f.payment.pay_num, f.payment.clinic_num, 0.0, f.payment.pay_date, &splits, false, &[])?;
         f.entries = entries;
         Ok(())
     }
@@ -1013,7 +1062,7 @@ impl Session {
         if f.splits.is_empty() {
             if rigorous != 2 {
                 let payment = f.payment.clone();
-                let (_, suggested) = self.link_and_auto_split(&mut f.data, f.patient.pat_num, payment.pay_num, payment.clinic_num, payment.pay_amt, payment.pay_date, &[], true)?;
+                let (_, suggested) = self.link_and_auto_split(&mut f.data, f.patient.pat_num, payment.pay_num, payment.clinic_num, payment.pay_amt, payment.pay_date, &[], true, &f.pay_first)?;
                 f.splits = suggested;
             } else {
                 return not_built("Saving a payment without splits when RigorousAccounting is Don't Enforce");

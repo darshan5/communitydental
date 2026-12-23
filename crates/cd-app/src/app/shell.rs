@@ -70,6 +70,9 @@ pub(super) struct Main {
     pub others: Option<Box<super::appts_other::OthersForm>>,
     /// The steps after breaking an appointment with a charted procedure.
     pub break_flow: Option<super::appt_break::BreakFlow>,
+    /// The Payment button's amount box, and the Payment window.
+    pub pay_amount: Option<super::payment::PayAmountBox>,
+    pub payment: Option<Box<super::payment::PaymentWindow>>,
     /// The Edit Adjustment window.
     pub adjust: Option<Box<super::adjust::AdjustForm>>,
     /// A message box from the Appointments toolbar.
@@ -142,6 +145,8 @@ impl Main {
             others: None,
             break_flow: None,
             adjust: None,
+            pay_amount: None,
+            payment: None,
             book_question: None,
             book_break: None,
             pending_slot: None,
@@ -214,6 +219,7 @@ impl Main {
         result = result.and(self.show_book_dialogs(ui.ctx()));
         result = result.and(self.show_break_flow(ui.ctx()));
         result = result.and(self.show_adjust(ui.ctx()));
+        result = result.and(self.show_payment(ui.ctx()));
         result = result.and(self.show_commlog(ui.ctx()));
         result = result.and(self.show_ask(ui.ctx()));
         self.show_info(ui.ctx());

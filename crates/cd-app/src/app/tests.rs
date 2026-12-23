@@ -728,3 +728,44 @@ fn account_adjustment_window() {
     assert!(main(&mut h).adjust.is_none());
     assert!(main(&mut h).session.db.select_one::<cd_model::Adjustment>(adj.adj_num).unwrap().is_none(), "deleted");
 }
+
+#[test]
+fn account_payment_window() {
+    let mut h = started("cd-test-payment");
+    main(&mut h).select_patient_num(20).unwrap();
+    click(&mut h, "Account");
+    h.run_steps(4);
+    assert!(main(&mut h).account.is_some());
+    main(&mut h).account.as_mut().unwrap().selected.clear();
+    click(&mut h, "Payment");
+    assert!(h.query_by_label("Please enter an amount: ").is_some(), "the amount box opens");
+    main(&mut h).pay_amount.as_mut().unwrap().amount = "25".into();
+    click(&mut h, "OK");
+    h.run_steps(4);
+    let pay_num = {
+        let w = main(&mut h).payment.as_ref().expect("the Payment window opens");
+        assert_eq!(w.form.splits.iter().map(|s| s.split_amt).sum::<f64>(), 25.0, "auto split for the whole amount");
+        w.form.payment.pay_num
+    };
+    assert!(h.query_by_label("Outstanding Charges").is_some());
+    h.query_all_by_label("Save").last().unwrap().click();
+    h.run_steps(4);
+    assert!(main(&mut h).payment.is_none(), "saved and closed");
+    let s = &mut main(&mut h).session;
+    let p = s.db.select_one::<cd_model::Payment>(pay_num).unwrap().expect("saved");
+    assert_eq!(p.pay_amt, 25.0);
+    let splits = s.db.select::<cd_model::PaySplit>("WHERE PayNum = ?", (pay_num,)).unwrap();
+    assert_eq!(splits.iter().map(|x| x.split_amt).sum::<f64>(), 25.0);
+    let log = s.db.select::<cd_model::SecurityLog>("WHERE PermType = ? AND PatNum = 20 ORDER BY SecurityLogNum DESC LIMIT 1", (cd_model::EnumPermType::PaymentCreate.0,)).unwrap();
+    assert!(log[0].log_text.starts_with("Payment created for Zarren, Amy with payment type '"), "{}", log[0].log_text);
+    // Open it again and delete it.
+    main(&mut h).edit_payment(pay_num, 20).unwrap();
+    h.run_steps(3);
+    h.query_all_by_label("Delete").next().unwrap().click();
+    h.run_steps(4);
+    assert!(h.query_by_label("This will delete the entire payment and all splits.").is_some());
+    click(&mut h, "OK");
+    assert!(main(&mut h).payment.is_none());
+    assert!(main(&mut h).session.db.select_one::<cd_model::Payment>(pay_num).unwrap().is_none(), "deleted");
+    assert!(main(&mut h).session.db.select::<cd_model::PaySplit>("WHERE PayNum = ?", (pay_num,)).unwrap().is_empty());
+}

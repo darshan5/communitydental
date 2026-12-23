@@ -28,14 +28,15 @@ fn main() {
         } else {
             s.db.select_one::<cd_model::Payment>(pay_num).unwrap().unwrap()
         };
-        let init = match s.payment_init(pat, &payment, pay_num == 0) {
+        let first: Vec<cd_core::payment::PayFirst> = f.get(3).filter(|x| !x.is_empty()).map_or(vec![], |x| x.split('+').map(|n| cd_core::payment::PayFirst::Proc(n.parse().unwrap())).collect());
+        let init = match s.payment_init(pat, &payment, pay_num == 0, &first) {
             Ok(i) => i,
             Err(e) => {
                 println!("refused {a}: {}", e.0);
                 continue;
             }
         };
-        let key = format!("{pat}:{}:{pay_num}", f[1]);
+        let key = format!("{pat}:{}:{pay_num}{}", f[1], f.get(3).filter(|x| !x.is_empty()).map_or(String::new(), |x| format!(":{x}")));
         for e in &init.entries {
             let t = match e.kind {
                 PayKind::Proc(_) => "Procedure",
@@ -63,7 +64,8 @@ fn write_mode(s: &mut cd_core::Session, mode: &str, f: &[&str]) -> cd_core::Resu
     match mode {
         "paynew" | "paycancel" => {
             let pat: i64 = f[0].parse().unwrap();
-            let mut form = s.new_payment(pat, f[1].parse().unwrap())?;
+            let first: Vec<cd_core::payment::PayFirst> = f.get(4).filter(|x| !x.is_empty()).map_or(vec![], |x| x.split('+').map(|n| cd_core::payment::PayFirst::Proc(n.parse().unwrap())).collect());
+            let mut form = s.new_payment(pat, f[1].parse().unwrap(), first)?;
             if mode == "paycancel" {
                 return s.payment_cancel(&form);
             }

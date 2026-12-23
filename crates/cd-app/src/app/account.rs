@@ -118,10 +118,12 @@ impl Main {
         let mut refill = false;
         let mut choose: Option<(i64, bool)> = None;
         let mut adjustment = false;
+        let mut payment = false;
+        let mut edit_pay: Option<i64> = None;
         let mut edit_adj: Option<i64> = None;
         // Toolbar, as in 24.3.
         ui.horizontal(|ui| {
-            ui.add(Button::new("Payment").small()).on_hover_text(NOT_BUILT);
+            payment = ui.add(Button::new("Payment").small()).on_hover_text("Make Payment").clicked();
             adjustment = ui.add(Button::new("Adjustment").small()).on_hover_text("Add Adjustment").clicked();
             for name in ["New Claim", "Payment Plan", "Installment Plan", "Repeating Charge", "Statement", "Quick Procs"] {
                 ui.add(Button::new(name).small()).on_hover_text(NOT_BUILT);
@@ -199,6 +201,8 @@ impl Main {
                     let row = &v.data.rows[i];
                     if row.proc_num == 0 && row.adj_num != 0 {
                         edit_adj = Some(row.adj_num);
+                    } else if row.proc_num == 0 && row.pay_num != 0 {
+                        edit_pay = Some(row.pay_num);
                     } else {
                         v.error = Some("The window for this entry is not built yet in this program.".to_string());
                     }
@@ -239,6 +243,13 @@ impl Main {
         if adjustment {
             let procs: Vec<i64> = v.selected.iter().map(|&i| v.data.rows[i].proc_num).collect();
             return self.start_adjustment(patient.pat_num, &procs);
+        }
+        if payment {
+            let rows: Vec<(i64, i64)> = v.selected.iter().map(|&i| (v.data.rows[i].proc_num, v.data.rows[i].adj_num)).collect();
+            return self.start_payment(patient.pat_num, rows);
+        }
+        if let Some(pay_num) = edit_pay {
+            return self.edit_payment(pay_num, patient.pat_num);
         }
         if let Some(adj_num) = edit_adj {
             return self.edit_adjustment(adj_num, patient.pat_num);
