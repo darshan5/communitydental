@@ -22,6 +22,7 @@ pub mod account;
 pub mod account_entries;
 pub mod adjust;
 pub mod payment;
+pub mod paysplit_edit;
 pub mod dotnet_sort;
 pub mod recordings;
 pub mod schedule;

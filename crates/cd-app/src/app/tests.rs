@@ -901,3 +901,40 @@ fn make_appt_goes_to_the_pinboard() {
     click(&mut h, "Clear");
     assert!(main(&mut h).session.db.select_one::<cd_model::Appointment>(item.apt_num).unwrap().is_none(), "deleted");
 }
+
+#[test]
+fn payment_manual_split() {
+    let mut h = started("cd-test-paysplit");
+    main(&mut h).select_patient_num(20).unwrap();
+    click(&mut h, "Account");
+    h.run_steps(4);
+    main(&mut h).account.as_mut().unwrap().selected.clear();
+    click(&mut h, "Payment");
+    main(&mut h).pay_amount.as_mut().unwrap().amount = "25".into();
+    click(&mut h, "OK");
+    h.run_steps(3);
+    click(&mut h, "Delete All");
+    assert!(main(&mut h).payment.as_ref().unwrap().form.splits.is_empty());
+    click(&mut h, "Add Manual");
+    assert!(h.query_by_label("Edit Payment Split").is_some(), "the Pay Split window opens");
+    main(&mut h).payment.as_mut().unwrap().split.as_mut().unwrap().0.amount = "25".into();
+    h.query_all_by_label("Save").last().unwrap().click();
+    h.run_steps(4);
+    let pay_num = {
+        let w = main(&mut h).payment.as_ref().unwrap();
+        assert!(w.split.is_none(), "split saved");
+        assert_eq!(w.form.splits.iter().map(|s| s.split_amt).collect::<Vec<_>>(), vec![25.0]);
+        w.form.payment.pay_num
+    };
+    h.query_all_by_label("Save").last().unwrap().click();
+    h.run_steps(4);
+    assert!(main(&mut h).payment.is_none(), "payment saved");
+    let s = &mut main(&mut h).session;
+    let splits = s.db.select::<cd_model::PaySplit>("WHERE PayNum = ?", (pay_num,)).unwrap();
+    assert_eq!(splits.len(), 1);
+    assert_eq!((splits[0].split_amt, splits[0].proc_num, splits[0].pat_num), (25.0, 0, 20));
+    let log = s.db.select::<cd_model::SecurityLog>("WHERE PatNum = 20 AND LogText LIKE 'Paysplit created%' ORDER BY SecurityLogNum DESC LIMIT 1", ()).unwrap();
+    assert!(log[0].log_text.ends_with(", amount 25.00"), "{}", log[0].log_text);
+    s.db.execute("DELETE FROM paysplit WHERE PayNum = ?", (pay_num,)).unwrap();
+    s.db.execute("DELETE FROM payment WHERE PayNum = ?", (pay_num,)).unwrap();
+}

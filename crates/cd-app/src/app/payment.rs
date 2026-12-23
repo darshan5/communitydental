@@ -37,6 +37,20 @@ pub(super) struct PaymentWindow {
     /// "One or more Outstanding Charges will be negative.  Continue?"
     pub partial_over: Option<(Vec<usize>, f64)>,
     pub error: Option<String>,
+    /// The Pay Split window, and which split it edits (None for Add Manual).
+    pub split: Option<(SplitWindow, Option<usize>)>,
+}
+
+/// FormPaySplitEdit.
+pub(super) struct SplitWindow {
+    pub edit: cd_core::paysplit_edit::SplitEdit,
+    pub amount: String,
+    pub date: String,
+    pub question: Option<cd_core::paysplit_edit::SplitQuestion>,
+    pub answered: Vec<cd_core::paysplit_edit::SplitQuestion>,
+    pub confirm_delete: bool,
+    pub picker: Option<(cd_core::adjust::ProcPicker, Option<usize>)>,
+    pub error: Option<String>,
 }
 
 impl PaymentWindow {
@@ -63,6 +77,7 @@ impl PaymentWindow {
             partial: None,
             partial_over: None,
             error: None,
+            split: None,
         };
         w.fill(s)?;
         Ok(w)
@@ -87,6 +102,9 @@ impl PaymentWindow {
 
     /// True when the window closed.
     pub fn show(&mut self, ctx: &egui::Context, s: &mut Session) -> Result<bool, String> {
+        if self.split.is_some() {
+            return self.show_split(ctx, s).map(|_| false);
+        }
         if let Some(q) = self.question {
             let mut answer = None;
             egui::Modal::new(egui::Id::unique("pay_question")).show(ctx, |ui| {
@@ -209,6 +227,7 @@ impl PaymentWindow {
         let mut delete_splits = false;
         let mut delete_all = false;
         let mut refill = false;
+        let mut open_split: Option<Option<usize>> = None;
         let editable = self.form.can_edit;
         egui::Modal::new(egui::Id::unique("payment")).show(ctx, |ui| {
             ui.set_width(1100.0);
@@ -314,13 +333,15 @@ impl PaymentWindow {
                                 self.sel_splits = vec![i];
                             }
                         }
-                        if r.double_clicked.is_some() {
-                            self.error = Some(format!("Editing a split (Pay Split window). {NOT_BUILT}"));
+                        if let Some(i) = r.double_clicked {
+                            open_split = Some(Some(self.split_rows[i].0));
                         }
                     });
                     let split_total: f64 = self.form.splits.iter().map(|s| s.split_amt).sum();
                     ui.horizontal(|ui| {
-                        ui.add_enabled(false, Button::new("Add Manual").min_size(vec2(85.0, 24.0))).on_disabled_hover_text(NOT_BUILT);
+                        if ui.add_enabled(editable, Button::new("Add Manual").min_size(vec2(85.0, 24.0))).clicked() {
+                            open_split = Some(None);
+                        }
                         delete_splits = ui.add_enabled(editable && !self.sel_splits.is_empty(), Button::new("Delete Splits").min_size(vec2(90.0, 24.0))).clicked();
                         delete_all = ui.add_enabled(editable && !self.split_rows.is_empty(), Button::new("Delete All").min_size(vec2(80.0, 24.0))).clicked();
                         ui.label(format!("Split Total: {}", cd_core::account::f2(split_total)));
@@ -340,6 +361,46 @@ impl PaymentWindow {
             });
         });
         s.db.ensure_connected().map_err(|e| e.to_string())?;
+        if let Some(which) = open_split {
+            let split = match which {
+                Some(i) => {
+                    let sp = self.form.splits[i].clone();
+                    if sp.date_entry.format("%Y").to_string() != "0001" {
+                        if let Err(e) = s.require_dated(cd_model::EnumPermType::PaymentEdit, sp.date_pay, 0, -1.0) {
+                            self.error = Some(e.0);
+                            return Ok(false);
+                        }
+                    }
+                    sp
+                }
+                None => cd_model::PaySplit {
+                    date_pay: self.form.payment.pay_date,
+                    pay_num: self.form.payment.pay_num,
+                    prov_num: s.pat_prov_num(self.form.patient.pat_num).map_err(|e| e.to_string())?,
+                    clinic_num: self.form.payment.clinic_num,
+                    ..Default::default()
+                },
+            };
+            match s.split_edit_open(&self.form, split, which.is_none()) {
+                Ok(edit) => {
+                    self.split = Some((
+                        SplitWindow {
+                            amount: cd_core::account::f2(edit.split.split_amt),
+                            date: short_date(edit.split.date_pay),
+                            edit,
+                            question: None,
+                            answered: vec![],
+                            confirm_delete: false,
+                            picker: None,
+                            error: None,
+                        },
+                        which,
+                    ));
+                }
+                Err(e) => self.error = Some(e.0),
+            }
+            return Ok(false);
+        }
         if refill {
             self.fill(s).map_err(|e| e.to_string())?;
         }
@@ -478,5 +539,304 @@ impl Main {
             self.account = None;
         }
         closed.map(|_| ())
+    }
+}
+
+impl PaymentWindow {
+    /// The Pay Split window, then the payment window takes the split back (gridSplits_CellDoubleClick, butAddManualSplit_Click).
+    fn show_split(&mut self, ctx: &egui::Context, s: &mut Session) -> Result<(), String> {
+        let Some((w, which)) = &mut self.split else { return Ok(()) };
+        let which = *which;
+        let mut outcome: Option<Option<cd_model::PaySplit>> = None;
+        let mut cancel = false;
+        if let Some((picker, sel)) = &mut w.picker {
+            let mut ok = false;
+            let mut close = false;
+            egui::Modal::new(egui::Id::unique("split_proc_select")).show(ctx, |ui| {
+                ui.set_width(640.0);
+                ui.label(RichText::new("Select Procedure").strong().size(15.0));
+                let mut g = cd_core::grid::Grid::new("Procedures", &picker.columns.iter().map(|(n, w)| (n.as_str(), *w)).collect::<Vec<_>>());
+                for r in &picker.rows {
+                    g.add(cd_core::grid::cells(r.cells.clone()));
+                }
+                ui.allocate_ui(vec2(640.0, 340.0), |ui| {
+                    let r = widgets::grid(ui, "split_proc_grid", &g, *sel);
+                    if let Some(i) = r.clicked {
+                        *sel = Some(i);
+                    }
+                    if let Some(i) = r.double_clicked {
+                        *sel = Some(i);
+                        ok = true;
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ok |= ui.button("OK").clicked();
+                    close = ui.button("Cancel").clicked();
+                });
+            });
+            if close {
+                w.picker = None;
+            } else if ok {
+                match *sel {
+                    None => w.error = Some("Please select an item first.".into()),
+                    Some(i) => {
+                        let proc = picker.rows[i].proc.clone();
+                        w.picker = None;
+                        s.split_attach_proc(&mut w.edit, proc, &self.form.splits).map_err(|e| e.to_string())?;
+                    }
+                }
+            }
+            return Ok(());
+        }
+        if let Some(q) = w.question {
+            let mut answer = None;
+            egui::Modal::new(egui::Id::unique("split_question")).show(ctx, |ui| {
+                ui.label(q.text());
+                ui.horizontal(|ui| {
+                    let (y, n) = if q == cd_core::paysplit_edit::SplitQuestion::NegativeRemaining { ("OK", "Cancel") } else { ("Yes", "No") };
+                    if ui.button(y).clicked() {
+                        answer = Some(true);
+                    }
+                    if ui.button(n).clicked() {
+                        answer = Some(false);
+                    }
+                });
+            });
+            match answer {
+                None => return Ok(()),
+                Some(false) => {
+                    w.question = None;
+                    w.answered.clear();
+                    return Ok(());
+                }
+                Some(true) => {
+                    w.question = None;
+                    w.answered.push(q);
+                    match s.split_save(&mut w.edit, &w.amount, &w.date, &w.answered) {
+                        Ok(cd_core::paysplit_edit::SplitSave::Done(x)) => outcome = Some(x),
+                        Ok(cd_core::paysplit_edit::SplitSave::Ask(q2)) => w.question = Some(q2),
+                        Err(e) => w.error = Some(e.0),
+                    }
+                }
+            }
+        } else if w.confirm_delete {
+            let mut answer = None;
+            egui::Modal::new(egui::Id::unique("split_delete")).show(ctx, |ui| {
+                ui.label("Delete Item?");
+                ui.horizontal(|ui| {
+                    if ui.button("OK").clicked() {
+                        answer = Some(true);
+                    }
+                    if ui.button("Cancel").clicked() {
+                        answer = Some(false);
+                    }
+                });
+            });
+            match answer {
+                None => return Ok(()),
+                Some(false) => w.confirm_delete = false,
+                Some(true) => {
+                    w.confirm_delete = false;
+                    if w.edit.is_new {
+                        cancel = true;
+                    } else {
+                        let desc = s.db.select_one::<cd_model::Def>(self.form.payment.pay_type).map_err(|e| e.to_string())?.map(|d| d.item_name).unwrap_or_else(|| "Income Transfer".into());
+                        s.split_delete(&w.edit, &desc).map_err(|e| e.to_string())?;
+                        outcome = Some(None);
+                    }
+                }
+            }
+        } else {
+            let info = s.split_info(&w.edit, &w.amount).map_err(|e| e.to_string())?;
+            let mut save = false;
+            let mut delete = false;
+            let mut attach = false;
+            let mut detach = false;
+            let mut plan_click = None;
+            let locked = w.edit.locked();
+            let e = &mut w.edit;
+            egui::Modal::new(egui::Id::unique("split_edit")).show(ctx, |ui| {
+                ui.set_width(760.0);
+                ui.label(RichText::new("Edit Payment Split").strong().size(15.0));
+                ui.horizontal_top(|ui| {
+                    ui.vertical(|ui| {
+                        ui.set_width(330.0);
+                        egui::Grid::new("split_fields").num_columns(2).spacing([8.0, 5.0]).show(ui, |ui| {
+                            ui.label("Entry Date");
+                            ui.label(if e.split.date_entry.format("%Y").to_string() == "0001" { String::new() } else { short_date(e.split.date_entry) });
+                            ui.end_row();
+                            ui.label("Date");
+                            ui.add(TextEdit::singleline(&mut w.date).desired_width(90.0));
+                            ui.end_row();
+                            ui.label("Amount");
+                            ui.add(TextEdit::singleline(&mut w.amount).desired_width(90.0));
+                            ui.end_row();
+                            ui.label("Provider");
+                            let name = if e.split.prov_num == 0 { "None".to_string() } else { e.providers.iter().find(|p| p.prov_num == e.split.prov_num).map_or(String::new(), |p| p.abbr.clone()) };
+                            ui.add_enabled_ui(!locked, |ui| {
+                                egui::ComboBox::from_id_salt("split_prov").width(140.0).selected_text(name).show_ui(ui, |ui| {
+                                    let mut pick = None;
+                                    if ui.selectable_label(e.split.prov_num == 0, "None").clicked() {
+                                        pick = Some(0);
+                                    }
+                                    for p in &e.providers {
+                                        if ui.selectable_label(e.split.prov_num == p.prov_num, &p.abbr).clicked() {
+                                            pick = Some(p.prov_num);
+                                        }
+                                    }
+                                    if let Some(n) = pick {
+                                        e.set_provider(n);
+                                    }
+                                });
+                            });
+                            ui.end_row();
+                            ui.label("Unearned Type");
+                            let name = if e.split.unearned_type == 0 { "None".to_string() } else { e.unearned_types.iter().find(|d| d.def_num == e.split.unearned_type).map_or(String::new(), |d| d.item_name.clone()) };
+                            let completed = e.proc.as_ref().is_some_and(|p| p.proc_status == cd_model::ProcStat::C) || e.adj.is_some();
+                            ui.add_enabled_ui(!completed, |ui| {
+                                egui::ComboBox::from_id_salt("split_unearned").width(140.0).selected_text(name).show_ui(ui, |ui| {
+                                    let mut pick = None;
+                                    if ui.selectable_label(e.split.unearned_type == 0, "None").clicked() {
+                                        pick = Some(0);
+                                    }
+                                    for d in &e.unearned_types {
+                                        if ui.selectable_label(e.split.unearned_type == d.def_num, &d.item_name).clicked() {
+                                            pick = Some(d.def_num);
+                                        }
+                                    }
+                                    if let Some(n) = pick {
+                                        e.set_unearned(n);
+                                    }
+                                });
+                            });
+                            ui.end_row();
+                        });
+                        ui.label(RichText::new("Patient").strong());
+                        ui.add_enabled_ui(!locked && e.proc.is_none() && e.adj.is_none(), |ui| {
+                            for (n, name) in &e.family {
+                                if ui.selectable_label(e.split.pat_num == *n, name).clicked() {
+                                    e.split.pat_num = *n;
+                                }
+                            }
+                        });
+                        ui.add_enabled(false, egui::Checkbox::new(&mut false, "Is from another family")).on_disabled_hover_text(NOT_BUILT);
+                        let mut on_plan = e.split.pay_plan_num != 0;
+                        if ui.checkbox(&mut on_plan, "Attached to Payment Plan").changed() {
+                            plan_click = Some(on_plan);
+                        }
+                        if locked && !e.edit_anyway {
+                            if ui.button("Edit Anyway").clicked() {
+                                e.edit_anyway = true;
+                            }
+                        }
+                    });
+                    ui.vertical(|ui| {
+                        ui.group(|ui| {
+                            ui.set_width(380.0);
+                            ui.label(RichText::new("Procedure").strong());
+                            ui.horizontal(|ui| {
+                                attach = ui.add_enabled(e.proc.is_none() && e.adj.is_none(), Button::new("Attach")).clicked();
+                                detach = ui.add_enabled(e.proc.is_some(), Button::new("Detach")).clicked();
+                            });
+                            egui::Grid::new("split_proc").num_columns(2).show(ui, |ui| {
+                                for (l, v) in [("Date", &info.proc_date), ("Provider", &info.proc_prov), ("Tooth", &info.proc_tooth), ("Description", &info.proc_descript), ("Fee", &info.proc_fee), ("Write-off", &info.proc_writeoff), ("Ins Paid", &info.proc_ins_paid), ("Ins Est", &info.proc_ins_est), ("Adjustments", &info.proc_adj), ("Prev Paid", &info.proc_prev_paid), ("Paid Here", &info.proc_paid_here)] {
+                                    ui.label(l);
+                                    ui.label(v.as_str());
+                                    ui.end_row();
+                                }
+                                ui.label(RichText::new("Remaining").strong());
+                                ui.label(RichText::new(&info.proc_remain).strong());
+                                ui.end_row();
+                            });
+                        });
+                        ui.group(|ui| {
+                            ui.set_width(380.0);
+                            ui.label(RichText::new("Adjustment").strong());
+                            ui.horizontal(|ui| {
+                                ui.add_enabled(false, Button::new("Attach")).on_disabled_hover_text(NOT_BUILT);
+                                if ui.add_enabled(e.adj.is_some(), Button::new("Detach")).clicked() {
+                                    e.adj = None;
+                                    e.split.pay_plan_num = 0;
+                                    e.split.pay_plan_charge_num = 0;
+                                }
+                            });
+                            if e.adj.is_some() {
+                                ui.label(format!("{}  {}  {}  used {}  remaining {}", info.adj_date, info.adj_prov, info.adj_amt, info.adj_prev_used, info.adj_remain));
+                            }
+                        });
+                    });
+                });
+                if let Some(err) = &w.error {
+                    ui.colored_label(Color32::DARK_RED, err);
+                }
+                ui.horizontal(|ui| {
+                    delete = ui.add(Button::new("Delete").min_size(vec2(75.0, 24.0))).clicked();
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        cancel = ui.add(Button::new("Cancel").min_size(vec2(75.0, 24.0))).clicked();
+                        save = ui.add(Button::new(RichText::new("Save").strong()).fill(widgets::ACCENT.gamma_multiply(0.25)).min_size(vec2(75.0, 24.0))).clicked();
+                    });
+                });
+            });
+            if attach {
+                let pat = w.edit.split.pat_num;
+                match s.proc_picker_cur(pat, None, &self.form.splits) {
+                    Ok(p) => w.picker = Some((p, None)),
+                    Err(e) => w.error = Some(e.0),
+                }
+            }
+            if detach {
+                w.edit.proc = None;
+                w.edit.split.pay_plan_num = 0;
+                w.edit.split.pay_plan_charge_num = 0;
+                s.split_refresh(&mut w.edit, &self.form.splits).map_err(|e| e.to_string())?;
+            }
+            if let Some(on) = plan_click {
+                if on {
+                    if let Err(e) = s.split_attach_plan(&mut w.edit) {
+                        w.error = Some(e.0);
+                    }
+                } else {
+                    w.edit.split.pay_plan_num = 0;
+                    w.edit.split.pay_plan_charge_num = 0;
+                }
+            }
+            if delete {
+                w.confirm_delete = true;
+            }
+            if save {
+                w.answered.clear();
+                match s.split_save(&mut w.edit, &w.amount, &w.date, &w.answered) {
+                    Ok(cd_core::paysplit_edit::SplitSave::Done(x)) => outcome = Some(x),
+                    Ok(cd_core::paysplit_edit::SplitSave::Ask(q)) => w.question = Some(q),
+                    Err(e) => w.error = Some(e.0),
+                }
+            }
+        }
+        if cancel {
+            self.split = None;
+            return Ok(());
+        }
+        let Some(result) = outcome else { return Ok(()) };
+        self.split = None;
+        match which {
+            None => {
+                // Add Manual: the new split joins the payment.
+                if let Some(sp) = result {
+                    self.form.splits.push(sp);
+                    s.payment_reinit(&mut self.form, false).map_err(|e| e.to_string())?;
+                }
+            }
+            Some(i) => {
+                // The old split goes (without its own deleted entry); the edited one takes its place.
+                let old = self.form.splits.remove(i);
+                let _ = old;
+                s.payment_reinit(&mut self.form, true).map_err(|e| e.to_string())?;
+                if let Some(sp) = result {
+                    self.form.splits.push(sp);
+                    s.payment_reinit(&mut self.form, false).map_err(|e| e.to_string())?;
+                }
+            }
+        }
+        self.fill(s).map_err(|e| e.to_string())
     }
 }

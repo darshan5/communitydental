@@ -516,7 +516,22 @@ impl Session {
 
     /// FormProcSelect as the adjustment window opens it (not the simple view, no treatment-planned procedures).
     pub fn proc_picker(&mut self, pat_num: i64, calc: Option<CreditCalc>) -> Result<ProcPicker> {
-        let data = self.charge_data(pat_num)?;
+        self.proc_picker_cur(pat_num, calc, &[])
+    }
+
+    /// FormProcSelect with the splits of a payment being edited (ListPaySplits): new ones count, changed ones count as
+    /// changed.
+    pub fn proc_picker_cur(&mut self, pat_num: i64, calc: Option<CreditCalc>, splits_cur: &[PaySplit]) -> Result<ProcPicker> {
+        let mut data = self.charge_data(pat_num)?;
+        for c in splits_cur {
+            match data.splits.iter_mut().find(|x| c.split_num > 0 && x.split_num == c.split_num) {
+                Some(x) => {
+                    x.proc_num = c.proc_num;
+                    x.split_amt = c.split_amt;
+                }
+                None => data.splits.push(c.clone()),
+            }
+        }
         let rigorous: i64 = self.db.pref("RigorousAdjustments")?.and_then(|v| v.parse().ok()).unwrap_or(0);
         let calc = calc.unwrap_or(if rigorous == RIGOROUS_DONT_ENFORCE { CreditCalc::IncludeAll } else { CreditCalc::AllocatedOnly });
         let entries = unpaid_charges(&data, calc);
