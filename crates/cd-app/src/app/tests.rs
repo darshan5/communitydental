@@ -36,7 +36,12 @@ fn open_zarren(h: &mut Ui) {
     assert_eq!(chart(h).patient.pat_num, 21);
 }
 fn click(h: &mut Ui, label: &str) {
-    h.get_by_label(label).click();
+    // A button first: the Chart's Show checkboxes share some labels with buttons (Family).
+    if h.query_all_by_label(label).count() > 1 {
+        h.get_by_role_and_label(Role::Button, label).click();
+    } else {
+        h.get_by_label(label).click();
+    }
     h.run_steps(4);
 }
 fn type_note(h: &mut Ui, text: &str) {
@@ -80,7 +85,7 @@ fn save_procedure_note() {
     click(&mut h, "Procedure note");
     click(&mut h, "Save note"); // disabled: no procedure chosen
     assert!(chart(&mut h).is_busy());
-    let i = chart(&mut h).lines.iter().position(|l| matches!(l.source, Source::Procedure { proc_num: 104, .. })).unwrap();
+    let i = chart(&mut h).rows.iter().position(|r| r.proc_num == 104).unwrap();
     chart(&mut h).selected = Some(i);
     h.run_steps(2);
     click(&mut h, "Save note");
@@ -296,7 +301,7 @@ fn pictures() {
     open_zarren(&mut h);
     type_note(&mut h, "Half a note");
     click(&mut h, "Procedure note");
-    chart(&mut h).selected = chart(&mut h).lines.iter().position(|l| matches!(l.source, Source::Procedure { proc_num: 104, .. }));
+    chart(&mut h).selected = chart(&mut h).rows.iter().position(|r| r.proc_num == 104);
     let filled = h.into_state();
     let mut out = started("cd-test-6");
     main(&mut out).log_off_after = Some(Duration::ZERO);

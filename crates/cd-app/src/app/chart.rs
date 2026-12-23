@@ -1,7 +1,7 @@
 //! The Chart module: progress notes, and new notes typed or written from a recorded visit.
 use super::{Outcome, FINISH_FIRST, RED};
 use crate::recorder::Recorder;
-use cd_core::chart::{status_name, Line, Source};
+use cd_core::chart::Line;
 use cd_core::format::short_date;
 use cd_core::wave::{self, Audio};
 use cd_core::Session;
@@ -16,6 +16,10 @@ use std::time::Duration;
 pub(super) struct Chart {
     pub patient: Patient,
     pub lines: Vec<Line>,
+    /// The progress notes as 24.3 builds them, the chart view's columns, and the Show checkboxes.
+    pub rows: Vec<cd_core::prog_notes::ProgRow>,
+    pub columns: Vec<cd_core::prog_notes::ProgColumn>,
+    pub show: cd_core::prog_notes::ProgShow,
     pub selected: Option<usize>,
     pub comm_types: Vec<Def>,
     pub comm_type: i64,
@@ -73,10 +77,6 @@ impl Drop for CancelOnDrop {
     }
 }
 
-fn note_text(l: &Line) -> String {
-    let note = l.note.trim_end();
-    if l.is_signed { format!("{note}\n(signed)") } else { note.to_string() }
-}
 
 pub(super) fn stop_recording(chart: &mut Chart) -> Result<(), String> {
     if let Visit::Recording(r) = std::mem::replace(&mut chart.visit, Visit::Idle) {
@@ -93,6 +93,9 @@ impl Chart {
         session.db.ensure_connected()?;
         Ok(Chart {
             lines: session.open_chart(patient.pat_num)?,
+            rows: session.prog_notes(patient.pat_num, &cd_core::prog_notes::ProgShow::default().filters())?,
+            columns: session.prog_columns()?,
+            show: Default::default(),
             selected: None,
             comm_types: session.comm_types(false)?,
             comm_type: session.default_comm_type()?,
@@ -111,15 +114,25 @@ impl Chart {
             button_run: None,
         })
     }
+    /// The progress notes again (after a change), without the module's audit entry.
+    pub fn refresh(&mut self, session: &mut Session) -> cd_core::Result<()> {
+        self.lines = session.progress_notes(self.patient.pat_num)?;
+        self.rows = session.prog_notes(self.patient.pat_num, &self.show.filters())?;
+        if self.selected.is_some_and(|i| i >= self.rows.len()) {
+            self.selected = None;
+        }
+        Ok(())
+    }
+
     pub fn is_busy(&self) -> bool {
         !self.draft.trim().is_empty() || !matches!(self.visit, Visit::Idle)
     }
     fn target(&self) -> Option<(i64, String)> {
-        let line = &self.lines[self.selected?];
-        match line.source {
-            Source::Procedure { proc_num, .. } => Some((proc_num, format!("{} {} ({})", line.code, line.description, short_date(line.date.date())))),
-            Source::Commlog => None,
+        let r = self.rows.get(self.selected?)?;
+        if r.proc_num == 0 {
+            return None;
         }
+        Some((r.proc_num, format!("{} {} ({})", r.proc_code, r.description, short_date(r.proc_date.date()))))
     }
     /// Ends the visit. The recording is patient data, so it goes as soon as it is no longer needed.
     pub fn end_visit(&mut self) {
@@ -149,73 +162,117 @@ impl Chart {
             return Err(e);
         }
         let result = egui::Panel::bottom("note").resizable(true).default_size(300.0).show(ui, |ui| self.show_note(ui, session, folder)).inner;
-        egui::CentralPanel::default().show(ui, |ui| self.show_lines(ui));
+        let mut refill = false;
+        egui::CentralPanel::default().show(ui, |ui| refill = self.show_lines(ui));
+        if refill {
+            session.db.ensure_connected().map_err(|e| e.to_string())?;
+            self.refresh(session).map_err(|e| e.to_string())?;
+        }
         result
     }
 
-    fn show_lines(&mut self, ui: &mut egui::Ui) {
-        const FIXED: [f32; 7] = [80.0, 50.0, 60.0, 230.0, 150.0, 80.0, 60.0];
-        let [day, tooth, code, description, status, user, fee] = FIXED;
-        let gaps = 7.0 * ui.spacing().item_spacing.x + ui.spacing().scroll.allocated_width();
-        let note = (ui.available_width() - FIXED.iter().sum::<f32>() - gaps).max(100.0);
-        // The table needs each row's height beforehand: that of its longest cell.
+    /// The progress notes grid (gridProg): the Show checkboxes, the chart view's columns, rows in 24.3's colors with
+    /// their notes underneath. True when a checkbox changed and the rows must be built again.
+    fn show_lines(&mut self, ui: &mut egui::Ui) -> bool {
+        let mut refill = false;
+        ui.horizontal_wrapped(|ui| {
+            let s = &mut self.show;
+            ui.label("Show:");
+            for (v, t) in [(&mut s.tp, "TP"), (&mut s.completed, "Complete"), (&mut s.existing, "Existing"), (&mut s.referred, "Referred"), (&mut s.conditions, "Conditions")] {
+                refill |= ui.checkbox(v, t).changed();
+            }
+            ui.separator();
+            for (v, t) in [(&mut s.appointments, "Appointments"), (&mut s.commlog, "Comm Log"), (&mut s.commlog_auto, "Auto"), (&mut s.family, "Family"), (&mut s.lab_cases, "Lab Cases")] {
+                refill |= ui.checkbox(v, t).changed();
+            }
+            ui.separator();
+            refill |= ui.checkbox(&mut s.notes, "Proc Notes").changed();
+        });
+        let visible: Vec<usize> = (0..self.rows.len()).filter(|i| self.show.keeps(&self.rows[*i], self.patient.pat_num)).collect();
+        let cols = self.columns.clone();
+        // Columns keep 24.3's widths; the description takes what is left over.
+        let fixed: f32 = cols.iter().filter(|c| c.internal != "Description").map(|c| c.width).sum();
+        let gaps = cols.len() as f32 * ui.spacing().item_spacing.x + ui.spacing().scroll.allocated_width();
+        let desc_w = (ui.available_width() - fixed - gaps).max(cols.iter().find(|c| c.internal == "Description").map_or(200.0, |c| c.width));
+        let widths: Vec<f32> = cols.iter().map(|c| if c.internal == "Description" { desc_w } else { c.width }).collect();
+        // The note spans columns 2 to 7 (NoteSpanStart and NoteSpanStop), under the row.
+        let (span_a, span_b) = if cols.len() < 3 { (0, cols.len().saturating_sub(1)) } else { (2, (cols.len() - 1).min(7)) };
+        let note_w: f32 = widths[span_a..=span_b].iter().sum::<f32>() + (span_b - span_a) as f32 * ui.spacing().item_spacing.x;
         let font = egui::TextStyle::Body.resolve(ui.style());
-        let tall = |text: String, width: f32| ui.painter().layout(text, font.clone(), Color32::BLACK, width).size().y;
-        let heights: Vec<f32> = self.lines.iter().map(|l| tall(note_text(l), note).max(tall(l.description.clone(), description)) + 6.0).collect();
-        let table = TableBuilder::new(ui)
-            .striped(true)
-            .sense(Sense::click())
-            .cell_layout(Layout::left_to_right(Align::Min))
-            .column(Column::exact(day))
-            .column(Column::exact(tooth))
-            .column(Column::exact(code))
-            .column(Column::exact(description))
-            .column(Column::exact(status))
-            .column(Column::exact(note))
-            .column(Column::exact(user))
-            .column(Column::exact(fee));
+        let small = egui::FontId::proportional(font.size - 1.0);
+        let layout = |text: String, f: egui::FontId, w: f32, c: Color32| ui.painter().layout(text, f, c, w);
+        let argb = |s: &str| -> Option<Color32> {
+            let v: i64 = s.parse().ok()?;
+            let u = v as i32 as u32;
+            Some(Color32::from_rgb((u >> 16) as u8, (u >> 8) as u8, u as u8))
+        };
+        let shown_notes: Vec<String> = visible.iter().map(|i| self.rows[*i].grid_note(&self.show)).collect();
+        let heights: Vec<f32> = visible
+            .iter()
+            .zip(&shown_notes)
+            .map(|(i, note)| {
+                let r = &self.rows[*i];
+                let main = cols.iter().zip(&widths).map(|(c, w)| layout(r.cell(&c.internal), font.clone(), (*w - 4.0).max(10.0), Color32::BLACK).size().y).fold(14.0, f32::max);
+                let n = if note.is_empty() { 0.0 } else { layout(note.clone(), small.clone(), note_w - 6.0, Color32::BLACK).size().y + 2.0 };
+                main + n + 4.0
+            })
+            .collect();
+        let mut table = TableBuilder::new(ui).striped(false).sense(Sense::click()).cell_layout(Layout::left_to_right(Align::Min)).auto_shrink([false, false]);
+        for w in &widths {
+            table = table.column(Column::exact(*w).clip(false));
+        }
         table
             .header(22.0, |mut h| {
-                for t in ["Date", "Tooth", "Code", "Description", "Status", "Note", "User", "Fee"] {
+                for c in &cols {
                     h.col(|ui| {
-                        ui.strong(t);
+                        ui.strong(&c.title);
                     });
                 }
             })
             .body(|body| {
                 body.heterogeneous_rows(heights.into_iter(), |mut row| {
-                    let i = row.index();
-                    let l = &self.lines[i];
+                    let vi = row.index();
+                    let i = visible[vi];
+                    let r = &self.rows[i];
+                    let text_color = argb(&r.color_text).unwrap_or(Color32::BLACK);
+                    let back = argb(&r.color_back).filter(|c| *c != Color32::WHITE);
                     row.set_selected(self.selected == Some(i));
-                    let status = match &l.source {
-                        Source::Procedure { status, .. } => status_name(*status),
-                        Source::Commlog => "",
-                    };
-                    let mut cell = |text: String| {
+                    let note = &shown_notes[vi];
+                    for (ci, c) in cols.iter().enumerate() {
+                        let w = widths[ci];
                         row.col(|ui| {
-                            ui.add(egui::Label::new(text).wrap().selectable(false));
+                            let rect = ui.max_rect();
+                            if let Some(b) = back {
+                                ui.painter().rect_filled(rect.expand2(egui::vec2(ui.spacing().item_spacing.x / 2.0, 1.0)), 0.0, b);
+                            }
+                            let g = ui.painter().layout(r.cell(&c.internal), font.clone(), text_color, (w - 4.0).max(10.0));
+                            let main_h = g.size().y;
+                            let x = match c.internal.as_str() {
+                                "Amount" => rect.right() - g.size().x - 2.0,
+                                "Proc Code" | "User" | "Signed" | "Locked" => rect.center().x - g.size().x / 2.0,
+                                _ => rect.left() + 2.0,
+                            };
+                            ui.painter().galley(egui::pos2(x, rect.top() + 2.0), g, text_color);
+                            if ci == span_a && !note.is_empty() {
+                                // The note under the row, across the note columns (24.3 draws it in the row's color).
+                                let row_h = cols.iter().zip(&widths).map(|(c2, w2)| ui.painter().layout(r.cell(&c2.internal), font.clone(), Color32::BLACK, (*w2 - 4.0).max(10.0)).size().y).fold(14.0, f32::max).max(main_h);
+                                let ng = ui.painter().layout(note.clone(), small.clone(), text_color, note_w - 6.0);
+                                let clip = egui::Rect::from_min_size(egui::pos2(rect.left(), rect.top()), egui::vec2(note_w, rect.height() + 2.0));
+                                ui.painter().with_clip_rect(clip).galley(egui::pos2(rect.left() + 4.0, rect.top() + row_h + 3.0), ng, text_color);
+                            }
                         });
-                    };
-                    cell(short_date(l.date.date()));
-                    cell(l.tooth.clone());
-                    cell(l.code.clone());
-                    cell(l.description.clone());
-                    cell(status.into());
-                    cell(note_text(l));
-                    cell(l.user.clone());
-                    cell(l.fee.map(|f| format!("{f:.2}")).unwrap_or_default());
+                    }
                     let resp = row.response();
                     if resp.clicked() {
                         self.selected = Some(i);
-                        self.to_procedure = matches!(l.source, Source::Procedure { .. });
+                        self.to_procedure = r.proc_num != 0;
                     }
-                    if resp.double_clicked() {
-                        if let Source::Procedure { proc_num, .. } = l.source {
-                            self.open_proc = Some(proc_num);
-                        }
+                    if resp.double_clicked() && r.proc_num != 0 {
+                        self.open_proc = Some(r.proc_num);
                     }
                 });
             });
+        refill
     }
 
     fn show_note(&mut self, ui: &mut egui::Ui, session: &mut Session, folder: &Path) -> Outcome<()> {
@@ -274,7 +331,7 @@ impl Chart {
         self.end_visit();
         self.selected = None;
         self.to_procedure = false;
-        self.lines = session.progress_notes(self.patient.pat_num)?;
+        self.refresh(session)?;
         Ok(())
     }
 
@@ -521,7 +578,7 @@ impl Chart {
                     self.pending_tx = Some(tx.clone());
                     // ClearButtons, and the chart refills without the selection.
                     *e = Entry { status: e.status, ..Entry::default() };
-                    self.lines = session.open_chart(self.patient.pat_num).map_err(|x| x.to_string())?;
+                    self.refresh(session).map_err(|x| x.to_string())?;
                 }
                 Err(x) => e.error = Some(x.0),
             }

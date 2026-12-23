@@ -412,8 +412,8 @@ impl Main {
                 let changed = changed || w.new_from.is_some();
                 if changed {
                     // The modules showing procedures fill again.
-                    if let (Some(c), Some(p)) = (&mut self.chart, &self.patient) {
-                        c.lines = self.session.open_chart(p.pat_num).map_err(|e| e.to_string())?;
+                    if let Some(c) = &mut self.chart {
+                        c.refresh(&mut self.session).map_err(|e| e.to_string())?;
                     }
                     self.treat_plan = None;
                     self.account = None;

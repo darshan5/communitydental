@@ -363,7 +363,7 @@ impl Main {
                                 if let Some(c) = &mut self.chart {
                                     // ClearButtons, and the chart fills again without the selection.
                                     c.entry = super::chart::Entry { status: c.entry.status, ..Default::default() };
-                                    c.lines = self.session.open_chart(pat).map_err(|e| e.to_string())?;
+                                    c.refresh(&mut self.session).map_err(|e| e.to_string())?;
                                 }
                                 if !run.messages.is_empty() {
                                     self.info = Some(run.messages.join("\n"));
@@ -372,7 +372,7 @@ impl Main {
                             Err(e) => {
                                 self.info = Some(e.0);
                                 if let Some(c) = &mut self.chart {
-                                    c.lines = self.session.open_chart(pat).map_err(|e| e.to_string())?;
+                                    c.refresh(&mut self.session).map_err(|e| e.to_string())?;
                                 }
                             }
                         }
@@ -521,7 +521,7 @@ impl Main {
             self.session.save_commlog_as(pat_num, form.comm_type, form.mode, form.sent, form.note.trim()).map_err(|e| e.to_string())?;
             self.commlog = None;
             if let Some(chart) = self.chart.as_mut().filter(|c| c.patient.pat_num == pat_num) {
-                chart.lines = self.session.progress_notes(pat_num).map_err(|e| e.to_string())?;
+                chart.refresh(&mut self.session).map_err(|e| e.to_string())?;
             }
             // An open Edit Appointment window lists the new commlog.
             if let Some(form) = &mut self.appt_edit {
@@ -761,8 +761,7 @@ impl Main {
         self.treat_plan = None;
         self.account = None;
         if let Some(chart) = &mut self.chart {
-            let pat = chart.patient.pat_num;
-            chart.lines = self.session.progress_notes(pat).map_err(|e| e.to_string())?;
+            chart.refresh(&mut self.session).map_err(|e| e.to_string())?;
         }
         Ok(())
     }
