@@ -39,6 +39,11 @@ pub fn short_time(t: NaiveDateTime) -> String {
 }
 
 /// ToString("c"): $1,234.56, negative ($1,234.56).
+/// DateTime.ToString() in en-US: "12/23/2026 6:32:16 PM".
+pub fn date_time(t: NaiveDateTime) -> String {
+    format!("{} {}", t.format("%-m/%-d/%Y"), t.format("%-I:%M:%S %p"))
+}
+
 pub fn currency(x: f64) -> String {
     money(x, 2)
 }

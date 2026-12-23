@@ -292,7 +292,7 @@ impl Main {
                 }
             }
         } else {
-            let (mut save, mut delete, mut cancel, mut by_proc, mut finalize, mut by_total, mut supp) = (false, false, false, false, false, false, false);
+            let (mut save, mut delete, mut cancel, mut by_proc, mut finalize, mut by_total, mut supp, mut split) = (false, false, false, false, false, false, false, false);
             let v = &w.view;
             let f = &mut w.fields;
             egui::Modal::new(egui::Id::unique("claim_edit")).show(ctx, |ui| {
@@ -395,12 +395,13 @@ impl Main {
                 ui.horizontal(|ui| {
                     by_proc = ui.add(Button::new("By Procedure").min_size(vec2(95.0, 22.0))).on_hover_text("Receive the payment line by line").clicked();
                     by_total = ui.add(Button::new("By Total").min_size(vec2(95.0, 22.0))).on_hover_text("Receive one amount, spread over the procedures").clicked();
+                    split = ui.add(Button::new("Split Claim").min_size(vec2(95.0, 22.0))).on_hover_text("Move the selected procedures to a new claim").clicked();
                     supp = ui.add(Button::new("Supplemental").min_size(vec2(95.0, 22.0))).on_hover_text("An additional payment on the selected received procedures").clicked();
                     ui.separator();
                     finalize = ui.add(Button::new("Finalize Payment - This Claim Only")).clicked();
                     ui.add_enabled(false, Button::new("Batch")).on_disabled_hover_text("Batch insurance is not built yet in this program.");
                 });
-                ui.weak("Batch insurance, split claims, sending, printing, attachments and the other tabs are not built yet. Electronic claim data checks are not run.");
+                ui.weak("Batch insurance, sending, printing, attachments and the other tabs are not built yet. Electronic claim data checks are not run.");
                 if let Some(e) = &w.error {
                     ui.colored_label(Color32::DARK_RED, e);
                 }
@@ -420,6 +421,18 @@ impl Main {
                     Ok(c) => {
                         let f = s.check_fields(&c);
                         w.check = Some((c, f, false));
+                    }
+                    Err(e) => w.error = Some(e.0),
+                }
+            }
+            if split {
+                w.error = None;
+                s.db.ensure_connected().map_err(|e| e.to_string())?;
+                let picked = w.picked.clone();
+                match s.claim_split(&mut w.view, &w.fields, &picked) {
+                    Ok(_) => {
+                        w.picked.clear();
+                        w.fields = s.claim_fields(&w.view);
                     }
                     Err(e) => w.error = Some(e.0),
                 }

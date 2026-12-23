@@ -1849,6 +1849,82 @@ impl Session {
         Ok(())
     }
 
+    /// Split (butSplit_Click): the claim updated, then the selected lines moved to a new claim
+    /// (Claims.InsertSplitClaim) with its own totals and a copy of the tracking. Returns the new claim's number.
+    pub fn claim_split(&mut self, v: &mut ClaimView, f: &ClaimFields, selected: &[usize]) -> Result<i64> {
+        self.claim_update_only(v, f)?;
+        v.claim_procs = self.db.select::<ClaimProc>("WHERE ClaimNum = ? ORDER BY LineNumber", (v.claim.claim_num,))?;
+        if selected.is_empty() {
+            return fail("Please highlight procedures first.");
+        }
+        let cps = v.claim_procs.clone();
+        let sel: Vec<ClaimProc> = selected.iter().filter_map(|i| cps.get(*i).cloned()).collect();
+        if sel.iter().any(|c| c.proc_num == 0) {
+            return fail("Only procedures can be selected.");
+        }
+        if sel.iter().any(|c| c.ins_pay_amt != 0.0) {
+            return fail("All selected procedures must have zero insurance payment amounts.");
+        }
+        let nums: Vec<i64> = sel.iter().map(|c| c.proc_num).collect();
+        if cps.iter().all(|c| nums.contains(&c.proc_num)) {
+            return fail("At least one procedure needs to remain on this claim in order to split it.");
+        }
+        for c in &cps {
+            if c.proc_num != 0 && !self.db.select::<ProcMultiVisit>("WHERE ProcNum = ?", (c.proc_num,))?.is_empty() {
+                return not_built("Splitting claims with multiple-visit procedures");
+            }
+        }
+        // Claims.InsertSplitClaim.
+        let orig = self.db.select_one::<Claim>(v.claim.claim_num)?.unwrap_or_else(|| v.claim.clone());
+        let mut n = orig.clone();
+        n.claim_num = 0;
+        n.claim_fee = 0.0;
+        n.ded_applied = 0.0;
+        n.ins_pay_est = 0.0;
+        n.ins_pay_amt = 0.0;
+        n.write_off = 0.0;
+        n.custom_tracking = 0;
+        n.sec_user_num_entry = self.user.user_num;
+        self.db.insert(&mut n)?;
+        let after_insert = self.db.select_one::<Claim>(n.claim_num)?.unwrap_or_else(|| n.clone());
+        let mut n = after_insert.clone();
+        n.claim_identifier = format!("{}{}", replace_patient(&self.db.pref("ClaimIdPrefix")?.unwrap_or_default(), &v.patient), n.claim_num);
+        for c in &sel {
+            let mut m = c.clone();
+            m.claim_num = n.claim_num;
+            m.pay_plan_num = 0;
+            self.cp_update(&mut m, c, true)?;
+            n.claim_fee += m.fee_billed;
+            n.ded_applied += m.ded_applied;
+            n.ins_pay_est += m.ins_pay_est;
+            n.ins_pay_amt += m.ins_pay_amt;
+            n.write_off += m.write_off;
+        }
+        self.db.update(&n, &after_insert)?;
+        // ClaimTrackings.CopyToClaim, newest first.
+        let mut tracks = self.db.select::<ClaimTracking>("WHERE ClaimNum = ?", (orig.claim_num,))?;
+        tracks.sort_by(|a, b| b.date_time_entry.cmp(&a.date_time_entry));
+        for t in tracks {
+            let mut c = t.clone();
+            c.claim_tracking_num = 0;
+            c.claim_num = n.claim_num;
+            c.note = format!("Split claim original entry timestamp: {}\r\n{}", crate::format::date_time(t.date_time_entry), t.note);
+            self.db.insert(&mut c)?;
+        }
+        let mut o = orig.clone();
+        o.claim_fee -= n.claim_fee;
+        o.ded_applied -= n.ded_applied;
+        o.ins_pay_est -= n.ins_pay_est;
+        o.ins_pay_amt -= n.ins_pay_amt;
+        o.write_off -= n.write_off;
+        self.db.update(&o, &orig)?;
+        self.db.execute("DELETE FROM claimproc WHERE ClaimNum = ? AND IsTransfer != 0", (o.claim_num,))?;
+        v.claim = self.db.select_one::<Claim>(o.claim_num)?.unwrap_or(o);
+        v.claim_procs = self.db.select::<ClaimProc>("WHERE ClaimNum = ? ORDER BY LineNumber", (v.claim.claim_num,))?;
+        self.refresh_claim_rows(v)?;
+        Ok(n.claim_num)
+    }
+
     /// UpdateClaim alone (as Finalize Payment runs it before attaching), with its entry for sent or received claims.
     fn claim_update_only(&mut self, v: &mut ClaimView, f: &ClaimFields) -> Result<()> {
         let parse = |t: &str| -> Result<Option<chrono::NaiveDate>> {
@@ -1864,6 +1940,9 @@ impl Session {
             return fail("Please enter date sent.");
         }
         let drec = parse(&f.date_received)?;
+        if self.db.pref("ClaimsValidateACN")?.as_deref() == Some("1") {
+            return not_built("Checking ADDP claims for an ACN number");
+        }
         let mut c = self.db.select_one::<Claim>(v.claim.claim_num)?.unwrap_or_else(|| v.claim.clone());
         let before = c.clone();
         c.date_service = ds;

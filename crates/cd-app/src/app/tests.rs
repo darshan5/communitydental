@@ -1384,3 +1384,41 @@ fn claim_receive_by_total() {
     s.db.execute("DELETE FROM treatplanattach WHERE ProcNum = ?", (n,)).unwrap();
     s.db.execute("DELETE FROM procedurelog WHERE ProcNum = ?", (n,)).unwrap();
 }
+
+#[test]
+fn claim_split() {
+    let mut h = started("cd-test-claimsplit");
+    let tx = cd_core::chart_entry::EnterTx { status: cd_model::ProcStat::TP, date: String::new(), priority: 0, dx: 0, prognosis: 0, teeth: vec![], surf: String::new() };
+    let a = main(&mut h).session.enter_typed_code(9001, "T1698", &tx).unwrap().added[0];
+    let b = main(&mut h).session.enter_typed_code(9001, "T1356", &tx).unwrap().added[0];
+    main(&mut h).session.db.execute("UPDATE procedurelog SET ProcStatus = 2, DateComplete = CURDATE() WHERE ProcNum IN (?, ?)", (a, b)).unwrap();
+    let (made, _) = main(&mut h).session.claims_create(9001, &[a, b], false).unwrap();
+    main(&mut h).select_patient_num(9001).unwrap();
+    main(&mut h).edit_claim(made[0]).unwrap();
+    h.run_steps(8);
+    assert_eq!(main(&mut h).claim.as_ref().unwrap().view.claim_procs.len(), 2);
+    main(&mut h).claim.as_mut().unwrap().picked = vec![1];
+    h.get_by_label("Split Claim").click();
+    h.run_steps(6);
+    let w = main(&mut h).claim.as_ref().unwrap();
+    assert!(w.error.is_none(), "{:?}", w.error);
+    assert_eq!(w.view.claim_procs.len(), 1, "one line stays");
+    let moved = w.view.claim_procs[0].proc_num;
+    let other = if moved == a { b } else { a };
+    let s = &mut main(&mut h).session;
+    let new_claim = s.db.select::<cd_model::ClaimProc>("WHERE ProcNum = ? AND ClaimNum NOT IN (?, ?) AND ClaimNum != 0", (other, made[0], made.get(1).copied().unwrap_or(0))).unwrap();
+    assert_eq!(new_claim.len(), 1, "the other line is on a new claim");
+    let n = new_claim[0].claim_num;
+    let c = s.db.select_one::<cd_model::Claim>(n).unwrap().unwrap();
+    assert_eq!(c.claim_fee, new_claim[0].fee_billed);
+    for k in made.iter().chain([n].iter()) {
+        s.db.execute("DELETE FROM claim WHERE ClaimNum = ?", (*k,)).unwrap();
+        s.db.execute("DELETE FROM claimtracking WHERE ClaimNum = ?", (*k,)).unwrap();
+    }
+    for p in [a, b] {
+        s.db.execute("DELETE FROM claimsnapshot WHERE ProcNum = ?", (p,)).unwrap();
+        s.db.execute("DELETE FROM claimproc WHERE ProcNum = ?", (p,)).unwrap();
+        s.db.execute("DELETE FROM treatplanattach WHERE ProcNum = ?", (p,)).unwrap();
+        s.db.execute("DELETE FROM procedurelog WHERE ProcNum = ?", (p,)).unwrap();
+    }
+}
