@@ -647,6 +647,12 @@ impl Session {
 
     /// Save (butSave_Click): ClaimIsValid, the status rules and questions, UpdateClaim, SaveCleanup.
     pub fn claim_save(&mut self, v: &mut ClaimView, f: &ClaimFields, answered: &[ClaimQuestion]) -> Result<ClaimSave> {
+        self.claim_save_as(v, f, answered, false)
+    }
+
+    /// As `claim_save`; `payment_entered` after By Procedure in this window (24.3's _isPaymentEntered), so a received
+    /// claim then offers its unsent secondary claims (`claim_secondaries_waiting`) and figures them again.
+    pub fn claim_save_as(&mut self, v: &mut ClaimView, f: &ClaimFields, answered: &[ClaimQuestion], payment_entered: bool) -> Result<ClaimSave> {
         let parse = |t: &str| -> Result<Option<chrono::NaiveDate>> {
             if t.trim().is_empty() {
                 return Ok(None);
@@ -757,6 +763,7 @@ impl Session {
         let text = if v.is_new { format!("New claim created for {},{}", pat.l_name, pat.f_name) } else { format!("Claim saved for {},{}", pat.l_name, pat.f_name) };
         security_log::write_full(&mut self.db, &user, EnumPermType::ClaimEdit, pat.pat_num, &text, c.claim_num, stamp)?;
         // Claims.ReceiveAsNoPaymentIfNeeded, when the claim just became Sent.
+        let _ = payment_entered;
         if v.old.claim_status != "S" && c.claim_status == "S" {
             if self.receive_as_no_payment_if_needed(c.claim_num)? {
                 v.claim_procs = self.db.select::<ClaimProc>("WHERE ClaimNum = ? ORDER BY LineNumber", (c.claim_num,))?;
@@ -1084,4 +1091,377 @@ fn claim_rows(v: &ClaimView, codes: &HashMap<i64, ProcedureCode>, provs: &HashMa
             ]
         })
         .collect()
+}
+
+/// One line of the insurance payment window (FormClaimPayTotal) as the user fills it.
+#[derive(Clone, Debug)]
+pub struct PayLine {
+    pub cp: ClaimProc,
+    pub old: ClaimProc,
+    pub fee_total: f64,
+    pub code: String,
+    pub tooth: String,
+    pub descript: String,
+    /// What the boxes hold.
+    pub ded: String,
+    pub allowed: String,
+    pub ins_pay: String,
+    pub write_off: String,
+    pub remarks: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PaySave {
+    /// Saved; whether some lines are still not received (24.3 asks to mark them all).
+    Done { not_all_received: bool },
+    /// "Remaining amount is negative for the following procedures ... Continue?" (OK/Cancel).
+    AskCredits(String),
+}
+
+impl Session {
+    /// By Procedure (butPayProc_Click): the lines to receive, each set received with its estimate as the payment.
+    pub fn claim_pay_by_proc(&mut self, v: &ClaimView, selected: &[usize]) -> Result<Vec<PayLine>> {
+        self.require(EnumPermType::InsPayCreate)?;
+        if v.claim.claim_status == "I" {
+            return fail("Cannot receive a claim with a status of 'Hold for In Process'.");
+        }
+        if self.db.pref("OrthoInsPayConsolidated")?.as_deref() == Some("1") {
+            return not_built("Consolidated ortho insurance payments");
+        }
+        let cps = &v.claim_procs;
+        let mut sel: Vec<usize> = selected.to_vec();
+        if sel.is_empty() {
+            sel = (0..cps.len()).filter(|i| cps[*i].status == ClaimProcStatus::NotReceived && cps[*i].proc_num > 0).collect();
+        }
+        if sel.is_empty() {
+            sel = (0..cps.len()).filter(|i| cps[*i].claim_payment_num == 0 && cps[*i].proc_num > 0).collect();
+        }
+        sel.retain(|i| !cps[*i].is_overpay);
+        if sel.is_empty() {
+            return fail("All procedures in the list have already been paid.");
+        }
+        if sel.iter().any(|i| cps[*i].proc_num == 0) {
+            return fail("You can only select procedures.");
+        }
+        if sel.iter().any(|i| cps[*i].claim_payment_num != 0) {
+            return fail("Procedures that are attached to checks cannot be included.");
+        }
+        if sel.iter().any(|i| matches!(cps[*i].status, ClaimProcStatus::Received | ClaimProcStatus::Supplemental | ClaimProcStatus::CapComplete)) {
+            return fail("Procedures that are already received cannot be included.");
+        }
+        let now = self.db.now()?;
+        let today = self.today();
+        let codes: HashMap<i64, ProcedureCode> = self.db.select::<ProcedureCode>("", ())?.into_iter().map(|c| (c.code_num, c)).collect();
+        let mut out = vec![];
+        for (k, i) in sel.iter().enumerate() {
+            let old = cps[*i].clone();
+            let mut c = old.clone();
+            if v.claim.claim_type != "Cap" {
+                c.status = ClaimProcStatus::Received;
+                c.date_entry = now.date();
+                c.ins_pay_amt = c.ins_pay_est;
+                c.pay_plan_num = 0;
+                if k == 0 {
+                    let plans = self.db.select::<PayPlan>("WHERE PatNum = ? AND PlanNum = ? AND InsSubNum = ?", (c.pat_num, c.plan_num, c.ins_sub_num))?;
+                    if !plans.is_empty() {
+                        return not_built("Insurance payment plans when receiving a claim");
+                    }
+                }
+            }
+            c.date_cp = today;
+            let p = v.procs.iter().find(|p| p.proc_num == c.proc_num).cloned().unwrap_or_default();
+            let code = codes.get(&p.code_num).cloned().unwrap_or_default();
+            out.push(PayLine {
+                ded: format!("{:.2}", c.ded_applied),
+                allowed: if c.allowed_override == -1.0 { String::new() } else { format!("{:.2}", c.allowed_override) },
+                ins_pay: format!("{:.2}", c.ins_pay_amt),
+                write_off: format!("{:.2}", c.write_off),
+                remarks: c.remarks.clone(),
+                fee_total: p.proc_fee * (p.base_units + p.unit_qty).max(1) as f64,
+                code: code.proc_code.clone(),
+                tooth: p.tooth_num.clone(),
+                descript: code.descript.clone(),
+                old: c.clone(),
+                cp: c,
+            });
+            let _ = old;
+        }
+        Ok(out)
+    }
+
+    /// FormClaimPayTotal's Save, then the rest of By Procedure: the lines saved, supplemental transfers removed.
+    /// `credits_ok`: the user answered OK to the negative remaining warning.
+    pub fn claim_pay_save(&mut self, v: &mut ClaimView, lines: &mut [PayLine], credits_ok: bool) -> Result<PaySave> {
+        // SaveGridChanges.
+        let num = |t: &str| -> Option<f64> { if t.trim().is_empty() { Some(0.0) } else { t.trim().parse().ok() } };
+        for (i, l) in lines.iter().enumerate() {
+            if num(&l.ded).is_none() || num(&l.allowed).is_none() || num(&l.ins_pay).is_none() || num(&l.write_off).is_none() {
+                return fail("Invalid number.  It needs to be in 0.00 form.");
+            }
+            let wo = num(&l.write_off).unwrap();
+            if !l.write_off.trim().is_empty() {
+                if wo < 0.0 && l.cp.status != ClaimProcStatus::Supplemental {
+                    return fail("Only supplemental payments can have a negative write-off.");
+                }
+                let others: f64 = self
+                    .db
+                    .select::<ClaimProc>("WHERE ClaimNum = ? AND ProcNum = ? AND Status IN (?, ?)", (l.cp.claim_num, l.cp.proc_num, ClaimProcStatus::Received.0, ClaimProcStatus::Supplemental.0))?
+                    .iter()
+                    .filter(|c| !lines.iter().any(|x| x.cp.claim_proc_num == c.claim_proc_num))
+                    .map(|c| c.write_off)
+                    .sum();
+                if others + wo < 0.0 {
+                    return fail(format!("The current write-off value for supplemental payment {} will cause the procedure's total write-off to be negative.  Please change it to be at least {} to continue.", i + 1, wo - (others + wo)));
+                }
+            }
+        }
+        // AreCreditsGreaterThanProcFee with the amounts typed.
+        let hypo: Vec<ClaimProc> = lines
+            .iter()
+            .map(|l| {
+                let mut c = l.cp.clone();
+                c.ins_pay_amt = num(&l.ins_pay).unwrap();
+                c.write_off = num(&l.write_off).unwrap();
+                c
+            })
+            .collect();
+        if let Some(m) = self.credits_check(&hypo, credits_ok)? {
+            return Ok(m);
+        }
+        for l in lines.iter_mut() {
+            l.cp.ded_applied = num(&l.ded).unwrap();
+            l.cp.allowed_override = if l.allowed.trim().is_empty() { -1.0 } else { num(&l.allowed).unwrap() };
+            l.cp.ins_pay_amt = num(&l.ins_pay).unwrap();
+            l.cp.write_off = num(&l.write_off).unwrap();
+            l.cp.remarks = l.remarks.clone();
+        }
+        if self.db.pref("ClaimEditShowPayTracking")?.as_deref() == Some("1") {
+            return not_built("Claim payment tracking on insurance payments");
+        }
+        // FeeL.SaveAllowedFeesFromClaimPayment asks to save allowed amounts to the plan's allowed fee schedule.
+        let plan = self.db.select_one::<InsPlan>(lines[0].cp.plan_num)?.unwrap_or_default();
+        if plan.allowed_fee_sched != 0 && lines.iter().any(|l| l.cp.allowed_override != -1.0) {
+            return not_built("Saving allowed amounts to the allowed fee schedule");
+        }
+        // The automatic income transfer on receiving (IncomeTransfersMadeUponClaimReceived) is not ported; refuse
+        // only when it could move money: a family payment plan, or a procedure ending overpaid.
+        if self.income_transfer_on_receive()? {
+            let fam = self.db.select_one::<Patient>(v.claim.pat_num)?.map_or(0, |p| p.guarantor);
+            if !self.db.select::<PayPlan>("WHERE Guarantor = ? OR PatNum IN (SELECT PatNum FROM patient WHERE Guarantor = ?)", (fam, fam))?.is_empty() {
+                return not_built("Receiving a claim for a family with payment plans (the automatic income transfer)");
+            }
+            for l in lines.iter() {
+                if self.proc_overpaid_after(&l.cp)? {
+                    return not_built("Receiving a claim that overpays a procedure (the automatic income transfer)");
+                }
+            }
+        }
+        // Snapshots on insurance payment.
+        if self.db.pref("ClaimSnapshotEnabled")?.as_deref() == Some("1") && self.db.pref("ClaimSnapshotTriggerType")?.as_deref() == Some("InsPayment") {
+            return not_built("Claim snapshots taken on insurance payment");
+        }
+        // ClaimTrackings.InsertClaimProcReceived.
+        let user = self.user.clone();
+        let claim_num = lines[0].cp.claim_num;
+        let exists = self.db.rows("SELECT COUNT(*) FROM claimtracking WHERE TrackingType = 'ClaimProcReceived' AND ClaimNum = ? AND UserNum = ?", (claim_num, user.user_num))?;
+        if exists.first().map_or(0, |r| r[0].as_i64()) == 0 {
+            let mut t = ClaimTracking { tracking_type: "ClaimProcReceived".into(), claim_num, user_num: user.user_num, ..Default::default() };
+            self.db.insert(&mut t)?;
+        }
+        for l in lines.iter() {
+            self.audit_ins_pay(&l.cp, &l.old, true)?;
+        }
+        // butPayProc_Click: each line saved.
+        for l in lines.iter_mut() {
+            let db_old = self.db.select_one::<ClaimProc>(l.cp.claim_proc_num)?.unwrap_or_else(|| l.old.clone());
+            self.cp_update(&mut l.cp, &db_old, false)?;
+        }
+        self.db.execute("DELETE FROM claimproc WHERE ClaimNum = ? AND IsTransfer != 0", (claim_num,))?;
+        v.claim_procs = self.db.select::<ClaimProc>("WHERE ClaimNum = ? ORDER BY LineNumber", (claim_num,))?;
+        let not_all = v.claim_procs.iter().any(|c| c.status == ClaimProcStatus::NotReceived && !c.is_overpay);
+        self.refresh_claim_rows(v)?;
+        Ok(PaySave::Done { not_all_received: not_all })
+    }
+
+    /// "Not all claim procedures on the claim are marked received..." answered Yes (MarkAllReceived).
+    pub fn claim_mark_all_received(&mut self, v: &mut ClaimView) -> Result<()> {
+        let now = self.db.now()?;
+        for c in v.claim_procs.clone() {
+            if c.is_overpay || c.status != ClaimProcStatus::NotReceived {
+                continue;
+            }
+            let mut n = c.clone();
+            n.status = ClaimProcStatus::Received;
+            n.date_cp = self.today();
+            n.date_entry = now.date();
+            self.cp_update(&mut n, &c, false)?;
+        }
+        v.claim_procs = self.db.select::<ClaimProc>("WHERE ClaimNum = ? ORDER BY LineNumber", (v.claim.claim_num,))?;
+        self.refresh_claim_rows(v)
+    }
+
+    fn refresh_claim_rows(&mut self, v: &mut ClaimView) -> Result<()> {
+        let codes: HashMap<i64, ProcedureCode> = self.db.select::<ProcedureCode>("", ())?.into_iter().map(|c| (c.code_num, c)).collect();
+        let provs: HashMap<i64, String> = self.db.select::<Provider>("", ())?.into_iter().map(|p| (p.prov_num, p.abbr)).collect();
+        v.rows = claim_rows(v, &codes, &provs);
+        Ok(())
+    }
+
+    /// PrefC.MakeIncomeTransferOnClaimReceived.
+    fn income_transfer_on_receive(&mut self) -> Result<bool> {
+        let v: i64 = self.db.pref("IncomeTransfersMadeUponClaimReceived")?.and_then(|x| x.parse().ok()).unwrap_or(0);
+        if v == 0 {
+            return Ok(self.db.pref("RigorousAccounting")?.and_then(|x| x.parse::<i64>().ok()).unwrap_or(0) == 0);
+        }
+        Ok(v == 1)
+    }
+
+    /// Whether a procedure's credits would pass its fee once this line is paid (with or without the other estimates).
+    fn proc_overpaid_after(&mut self, line: &ClaimProc) -> Result<bool> {
+        let Some(p) = self.db.select_one::<Procedure>(line.proc_num)? else { return Ok(false) };
+        let fee = p.proc_fee * (p.base_units + p.unit_qty).max(1) as f64;
+        let adj: f64 = self.db.select::<Adjustment>("WHERE ProcNum = ?", (p.proc_num,))?.iter().map(|a| a.adj_amt).sum();
+        let pat: f64 = self.db.select::<PaySplit>("WHERE ProcNum = ?", (p.proc_num,))?.iter().map(|s| s.split_amt).sum();
+        let mut paid = 0.0;
+        let mut est = 0.0;
+        for c in self.db.select::<ClaimProc>("WHERE ProcNum = ?", (p.proc_num,))? {
+            let c = if c.claim_proc_num == line.claim_proc_num { line.clone() } else { c };
+            match c.status {
+                ClaimProcStatus::Received | ClaimProcStatus::Supplemental | ClaimProcStatus::CapClaim => paid += c.ins_pay_amt + c.write_off,
+                ClaimProcStatus::NotReceived => est += c.ins_pay_est + crate::estimates::write_off_estimate(&c),
+                _ => {}
+            }
+        }
+        Ok(fee + adj - pat - paid < -0.005 || fee + adj - pat - paid - est < -0.005)
+    }
+
+    /// ClaimL.AreCreditsGreaterThanProcFee: Some(answer) when 24.3 stops or asks.
+    fn credits_check(&mut self, hypo: &[ClaimProc], credits_ok: bool) -> Result<Option<PaySave>> {
+        let mut initial = vec![];
+        let mut wos = vec![];
+        let mut all = vec![];
+        for c in hypo {
+            let Some(p) = self.db.select_one::<Procedure>(c.proc_num)? else { continue };
+            let code = self.db.select_one::<ProcedureCode>(p.code_num)?.map(|x| x.proc_code).unwrap_or_default();
+            let fee = p.proc_fee * (p.base_units + p.unit_qty).max(1) as f64;
+            let others = self.db.select::<ClaimProc>("WHERE ProcNum = ? AND ClaimProcNum != ?", (p.proc_num, c.claim_proc_num))?;
+            let counts = |x: &ClaimProc| !matches!(x.status, ClaimProcStatus::Preauth | ClaimProcStatus::CapEstimate | ClaimProcStatus::CapComplete | ClaimProcStatus::Estimate | ClaimProcStatus::InsHist);
+            let ins: f64 = others.iter().filter(|x| counts(x)).map(|x| x.ins_pay_amt).sum::<f64>() + c.ins_pay_amt;
+            let wo: f64 = others.iter().filter(|x| counts(x)).map(|x| x.write_off).sum::<f64>() + c.write_off;
+            let adj: f64 = self.db.select::<Adjustment>("WHERE ProcNum = ?", (p.proc_num,))?.iter().map(|a| a.adj_amt).sum::<f64>() + 0.0;
+            let adj = if adj == 0.0 { 0.0 } else { adj };
+            let pat: f64 = self.db.select::<PaySplit>("WHERE ProcNum = ?", (p.proc_num,))?.iter().map(|s| s.split_amt).sum();
+            let claim_is_primary = self.db.select_one::<Claim>(c.claim_num)?.is_some_and(|x| x.claim_type == "P");
+            if claim_is_primary && c.status == ClaimProcStatus::Received {
+                let init = c.write_off + c.ins_pay_amt;
+                let rem = fee - init + adj;
+                if rem < -0.0000001 && init > 0.0000001 {
+                    initial.push(format!("{code}\tFee: {fee:.2}\tAdjustments: {adj:.2}\tInitial Primary Ins Credits: {:.2}\tRemaining: ({:.2})", init.abs(), rem.abs()));
+                }
+            }
+            let rem_wo = fee - wo + adj;
+            if rem_wo < -0.0000001 && wo > 0.0000001 {
+                wos.push(format!("{code}\tFee: {fee:.2}\tAdjustments: {adj:.2}\tWrite-off: {:.2}\tRemaining: ({:.2})", wo.abs(), rem_wo.abs()));
+            }
+            let rem = fee - pat - ins - wo + adj;
+            if rem < -0.0000001 {
+                all.push(format!("{code}\tFee: {fee:.2}\tCredits: {:.2}\tRemaining: ({:.2})", (-pat - ins - wo + adj).abs(), rem.abs()));
+            }
+        }
+        if self.db.pref("InsPayNoInitialPrimaryMoreThanProc")?.as_deref() == Some("1") && !initial.is_empty() {
+            return fail(format!("The sum of the initial primary insurance payment and write-off is greater than the adjusted procedure fee for the following procedure(s):\r\n{}\r\nNot allowed to continue.", initial.join("\r\n")));
+        }
+        if self.db.pref("InsPayNoWriteoffMoreThanProc")?.as_deref() == Some("1") && !wos.is_empty() {
+            return fail(format!("Write-off amount is greater than the adjusted procedure fee for the following procedure(s):\r\n{}\r\nNot allowed to continue.", wos.join("\r\n")));
+        }
+        match self.db.pref("ClaimProcAllowCreditsGreaterThanProcFee")?.and_then(|x| x.parse::<i64>().ok()).unwrap_or(0) {
+            0 => Ok(None),
+            _ if all.is_empty() => Ok(None),
+            2 => fail(format!("Remaining amount is negative for the following procedures:\r\n{}\r\nNot allowed to continue.", all.join("\r\n"))),
+            _ if credits_ok => Ok(None),
+            _ => {
+                let more = if all.len() > 10 { "...\r\n" } else { "" };
+                Ok(Some(PaySave::AskCredits(format!("Remaining amount is negative for the following procedures:\r\n{}\r\n{more}Continue?", all.iter().take(10).cloned().collect::<Vec<_>>().join("\r\n")))))
+            }
+        }
+    }
+
+    /// ClaimProcs.CreateAuditTrailEntryForClaimProcPayment.
+    fn audit_ins_pay(&mut self, n: &ClaimProc, o: &ClaimProc, is_create: bool) -> Result<()> {
+        let user = self.user.clone();
+        let code = match self.db.select_one::<Procedure>(n.proc_num)? {
+            Some(p) => self.db.select_one::<ProcedureCode>(p.code_num)?.map(|c| c.proc_code).unwrap_or_default(),
+            None => String::new(),
+        };
+        let mut proc_log = if code.is_empty() { String::new() } else { format!("amount for procedure {code}, ") };
+        let perm = if is_create { EnumPermType::InsPayCreate } else { EnumPermType::InsPayEdit };
+        if n.write_off != o.write_off {
+            let text = format!("Write-off {proc_log}changed from {} to {}", crate::format::currency(o.write_off), crate::format::currency(n.write_off));
+            security_log::write(&mut self.db, &user, EnumPermType::InsWriteOffEdit, n.pat_num, &text, 0)?;
+        }
+        if n.ins_pay_amt == o.ins_pay_amt && is_create {
+            if !proc_log.is_empty() {
+                proc_log = format!("Insurance payment {proc_log}");
+            }
+            let text = format!("{proc_log}Insurance payment amount {}", crate::format::currency(n.ins_pay_amt));
+            security_log::write(&mut self.db, &user, perm, n.pat_num, &text, 0)?;
+        } else if n.ins_pay_amt != o.ins_pay_amt {
+            let text = format!("Insurance payment {proc_log}changed from {} to {}", crate::format::currency(o.ins_pay_amt), crate::format::currency(n.ins_pay_amt));
+            security_log::write(&mut self.db, &user, perm, n.pat_num, &text, 0)?;
+        }
+        Ok(())
+    }
+}
+
+impl Session {
+    /// Claims.GetPrimaryOrSecondaryClaimsNotReceived for the secondaries: unsent or held secondary claims with lines
+    /// not received for this claim's procedures (24.3 offers to set them waiting to send).
+    pub fn claim_secondaries_waiting(&mut self, claim_num: i64) -> Result<Vec<Claim>> {
+        let cps = self.db.select::<ClaimProc>("WHERE ClaimNum = ?", (claim_num,))?;
+        let procs: Vec<String> = cps.iter().filter(|c| c.proc_num > 0).map(|c| c.proc_num.to_string()).collect();
+        if procs.is_empty() {
+            return Ok(vec![]);
+        }
+        let others = self.db.select::<ClaimProc>(&format!("WHERE ProcNum IN ({}) AND Status = ? AND ClaimNum != 0", procs.join(",")), (ClaimProcStatus::NotReceived.0,))?;
+        let mut nums: Vec<i64> = others.iter().map(|c| c.claim_num).collect();
+        nums.sort();
+        nums.dedup();
+        let mut out = vec![];
+        for n in nums {
+            if let Some(c) = self.db.select_one::<Claim>(n)? {
+                if (c.claim_status == "U" || c.claim_status == "H") && c.claim_type == "S" {
+                    out.push(c);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// SaveCleanup after a received claim with a payment entered: the secondary claims set waiting to send when
+    /// chosen (PromptForPrimaryOrSecondaryClaim), then those still unsent or held figured again
+    /// (ClaimPrimaryReceivedRecalcSecondary).
+    pub fn claim_received_followup(&mut self, v: &ClaimView, set_waiting: bool) -> Result<()> {
+        let recalc = self.db.pref("ClaimPrimaryReceivedRecalcSecondary")?.as_deref() == Some("1");
+        if set_waiting {
+            let list = self.claim_secondaries_waiting(v.claim.claim_num)?;
+            for mut c in list.clone() {
+                let old = c.clone();
+                c.claim_status = "W".into();
+                if !recalc {
+                    self.db.update(&c, &old)?;
+                    self.db.execute("DELETE FROM claimattach WHERE ClaimNum = ?", (c.claim_num,))?;
+                } else {
+                    // CalculateAndUpdateSecondaries saves the claim with its new status.
+                    self.db.update(&c, &old)?;
+                    self.db.execute("DELETE FROM claimattach WHERE ClaimNum = ?", (c.claim_num,))?;
+                    let data = self.ins_data(c.pat_num)?;
+                    self.claim_calculate_and_update(c.claim_num, &data)?;
+                }
+            }
+        }
+        if recalc && v.claim.claim_type == "P" {
+            self.recalc_secondaries_of(v.claim.claim_num)?;
+        }
+        Ok(())
+    }
 }

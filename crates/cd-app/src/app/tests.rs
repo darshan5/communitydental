@@ -1263,3 +1263,46 @@ fn account_new_claim_and_save() {
     s.db.execute("DELETE FROM treatplanattach WHERE ProcNum = ?", (n,)).unwrap();
     s.db.execute("DELETE FROM procedurelog WHERE ProcNum = ?", (n,)).unwrap();
 }
+
+#[test]
+fn claim_receive_by_procedure() {
+    let mut h = started("cd-test-claimpay");
+    let tx = cd_core::chart_entry::EnterTx { status: cd_model::ProcStat::TP, date: String::new(), priority: 0, dx: 0, prognosis: 0, teeth: vec![], surf: String::new() };
+    let n = main(&mut h).session.enter_typed_code(9004, "T1698", &tx).unwrap().added[0];
+    main(&mut h).session.db.execute("UPDATE procedurelog SET ProcStatus = 2, DateComplete = CURDATE() WHERE ProcNum = ?", (n,)).unwrap();
+    let (made, _) = main(&mut h).session.claims_create(9004, &[n], false).unwrap();
+    main(&mut h).select_patient_num(9004).unwrap();
+    main(&mut h).edit_claim(made[0]).unwrap();
+    h.run_steps(8);
+    h.get_by_label("By Procedure").click();
+    h.run_steps(6);
+    assert!(main(&mut h).claim.as_ref().unwrap().pay.is_some(), "the payment window opens");
+    main(&mut h).claim.as_mut().unwrap().pay.as_mut().unwrap().0[0].ins_pay = "12.50".into();
+    h.run_steps(2);
+    h.query_all_by_label("Save").next().unwrap().click();
+    h.run_steps(6);
+    {
+        let w = main(&mut h).claim.as_ref().unwrap();
+        assert!(w.pay.is_none() && w.payment_entered && w.fields.status == "R", "{:?}", w.error);
+    }
+    h.query_all_by_label("Save").next().unwrap().click();
+    h.run_steps(6);
+    if main(&mut h).claim.as_ref().is_some_and(|w| w.secondary_prompt) {
+        h.get_by_label("Do nothing").click();
+        h.run_steps(4);
+    }
+    assert!(main(&mut h).claim.is_none(), "saved");
+    let s = &mut main(&mut h).session;
+    let c = s.db.select_one::<cd_model::Claim>(made[0]).unwrap().unwrap();
+    assert_eq!(c.claim_status, "R");
+    let cp = s.db.select::<cd_model::ClaimProc>("WHERE ClaimNum = ? AND ProcNum = ?", (made[0], n)).unwrap();
+    assert_eq!((cp[0].status, cp[0].ins_pay_amt), (cd_model::ClaimProcStatus::Received, 12.5));
+    for k in &made {
+        s.db.execute("DELETE FROM claim WHERE ClaimNum = ?", (*k,)).unwrap();
+        s.db.execute("DELETE FROM claimtracking WHERE ClaimNum = ?", (*k,)).unwrap();
+    }
+    s.db.execute("DELETE FROM claimsnapshot WHERE ProcNum = ?", (n,)).unwrap();
+    s.db.execute("DELETE FROM claimproc WHERE ProcNum = ?", (n,)).unwrap();
+    s.db.execute("DELETE FROM treatplanattach WHERE ProcNum = ?", (n,)).unwrap();
+    s.db.execute("DELETE FROM procedurelog WHERE ProcNum = ?", (n,)).unwrap();
+}
