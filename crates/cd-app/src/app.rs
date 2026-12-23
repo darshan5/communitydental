@@ -13,6 +13,7 @@ mod proc_edit;
 mod group_note;
 mod claim;
 mod pay_plan;
+mod dyn_plan;
 mod treat_plan;
 mod shell;
 mod widgets;

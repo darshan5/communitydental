@@ -45,6 +45,10 @@ impl Main {
 
     pub(super) fn edit_pay_plan(&mut self, pay_plan_num: i64) -> Outcome<()> {
         self.session.db.ensure_connected().map_err(|e| e.to_string())?;
+        let dynamic = self.session.db.select_one::<cd_model::PayPlan>(pay_plan_num).map_err(|e| e.to_string())?.is_some_and(|p| p.is_dynamic);
+        if dynamic {
+            return self.edit_dyn_plan(pay_plan_num);
+        }
         let (view, fields) = self.session.pay_plan_open(pay_plan_num).map_err(|e| e.0)?;
         self.open_pay_plan(view, fields)
     }

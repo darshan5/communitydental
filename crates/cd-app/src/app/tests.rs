@@ -1538,3 +1538,63 @@ fn insurance_payment_plan() {
     assert!(db.select_one::<cd_model::PayPlan>(num).unwrap().is_none());
     assert!(db.select::<cd_model::PayPlanCharge>("WHERE PayPlanNum = ?", (num,)).unwrap().is_empty());
 }
+
+#[test]
+fn dynamic_payment_plan() {
+    // Patient 13 is outside the families the claim tests receive payments for.
+    let mut h = started("cd-test-dynplan");
+    main(&mut h).select_patient_num(13).unwrap();
+    main(&mut h).new_dyn_plan(13).unwrap();
+    h.run_steps(6);
+    assert!(main(&mut h).dyn_plan.as_ref().unwrap().view.is_new);
+    // Attached Production > Add: pick the treatment-planned procedure 45.
+    h.query_all_by_label("Add").last().unwrap().click();
+    h.run_steps(4);
+    {
+        let w = main(&mut h).dyn_plan.as_mut().unwrap();
+        let (choices, picked) = w.picker.as_mut().expect("the production picker");
+        let i = choices.iter().position(|c| c.proc.as_ref().is_some_and(|p| p.proc_num == 45)).expect("procedure 45 offered");
+        *picked = vec![i];
+    }
+    h.get_by_label("OK").click();
+    h.run_steps(4);
+    {
+        let w = main(&mut h).dyn_plan.as_mut().unwrap();
+        assert_eq!(w.view.prod.len(), 1, "{:?}", w.error);
+        w.fields.period_payment = "50".into();
+        w.fields.tp_option = 2;
+    }
+    h.run_steps(2);
+    h.get_by_label("Create Schedule").click();
+    h.run_steps(6);
+    {
+        let w = main(&mut h).dyn_plan.as_ref().unwrap();
+        assert!(w.error.is_none(), "{:?}", w.error);
+        assert!(!w.totals.rows.is_empty(), "the schedule shows");
+    }
+    h.query_all_by_label("Save").last().unwrap().click();
+    h.run_steps(6);
+    assert!(main(&mut h).dyn_plan.is_none(), "saved: {:?}", main(&mut h).dyn_plan.as_ref().map(|w| w.error.clone()));
+    let num = {
+        let db = &mut main(&mut h).session.db;
+        let p = db.select::<cd_model::PayPlan>("WHERE PatNum = 13 AND IsDynamic = 1 ORDER BY PayPlanNum DESC", ()).unwrap();
+        let p = p.first().expect("the plan is saved").clone();
+        assert_eq!(p.pay_amt, 50.0);
+        let links = db.select::<cd_model::PayPlanLink>("WHERE PayPlanNum = ?", (p.pay_plan_num,)).unwrap();
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].f_key, 45);
+        p.pay_plan_num
+    };
+    // Opened again, then deleted.
+    main(&mut h).edit_pay_plan(num).unwrap();
+    h.run_steps(6);
+    assert!(main(&mut h).dyn_plan.as_ref().is_some_and(|w| !w.view.is_new));
+    h.query_all_by_label("Delete").last().unwrap().click();
+    h.run_steps(4);
+    click(&mut h, "OK");
+    h.run_steps(6);
+    assert!(main(&mut h).dyn_plan.is_none());
+    let db = &mut main(&mut h).session.db;
+    assert!(db.select_one::<cd_model::PayPlan>(num).unwrap().is_none());
+    assert!(db.select::<cd_model::PayPlanLink>("WHERE PayPlanNum = ?", (num,)).unwrap().is_empty());
+}

@@ -156,6 +156,7 @@ pub struct ProdChoice {
     pub adj: Option<Adjustment>,
     pub date: NaiveDate,
     pub prov_num: i64,
+    pub prov_abbr: String,
     pub clinic_num: i64,
     pub status: String,
     pub description: String,
@@ -673,6 +674,7 @@ impl Session {
         }
         let codes: std::collections::HashMap<i64, ProcedureCode> = self.db.select::<ProcedureCode>("", ())?.into_iter().map(|c| (c.code_num, c)).collect();
         let adj_types: std::collections::HashMap<i64, String> = self.db.select::<Def>("WHERE Category = ?", (DefCat::AdjTypes.0,))?.into_iter().map(|d| (d.def_num, d.item_name)).collect();
+        let provs: std::collections::HashMap<i64, String> = self.db.select::<Provider>("", ())?.into_iter().map(|p| (p.prov_num, p.abbr)).collect();
         let mut out = vec![];
         for e in entries.iter() {
             if e.pat_num != pat_num || e.amount_end == 0.0 {
@@ -688,6 +690,7 @@ impl Session {
                         adj: Some(a.clone()),
                         date: e.date,
                         prov_num: e.prov_num,
+                        prov_abbr: provs.get(&e.prov_num).cloned().unwrap_or_default(),
                         clinic_num: e.clinic_num,
                         status: "Adjustment".into(),
                         description: adj_types.get(&a.adj_type).cloned().unwrap_or_default(),
@@ -709,6 +712,7 @@ impl Session {
                         adj: None,
                         date: e.date,
                         prov_num: e.prov_num,
+                        prov_abbr: provs.get(&e.prov_num).cloned().unwrap_or_default(),
                         clinic_num: e.clinic_num,
                         status: match p.proc_status {
                             ProcStat::TP => "Treatment Planned".into(),

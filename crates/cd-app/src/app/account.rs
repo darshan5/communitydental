@@ -124,6 +124,7 @@ impl Main {
         let mut new_claim = false;
         let mut edit_claim: Option<i64> = None;
         let mut new_ins_plan = false;
+        let mut new_dyn_plan = false;
         let mut edit_plan: Option<i64> = None;
         // Toolbar, as in 24.3.
         ui.horizontal(|ui| {
@@ -131,7 +132,10 @@ impl Main {
             adjustment = ui.add(Button::new("Adjustment").small()).on_hover_text("Add Adjustment").clicked();
             new_claim = ui.add(Button::new("New Claim").small()).on_hover_text("Create New Claim").clicked();
             ui.menu_button(RichText::new("Payment Plan").small(), |ui| {
-                ui.add_enabled(false, Button::new("Dynamic Payment Plan")).on_disabled_hover_text(NOT_BUILT);
+                if ui.button("Dynamic Payment Plan").clicked() {
+                    new_dyn_plan = true;
+                    ui.close();
+                }
                 if ui.button("Insurance Payment Plan").clicked() {
                     new_ins_plan = true;
                     ui.close();
@@ -273,6 +277,9 @@ impl Main {
         }
         if new_ins_plan {
             return self.new_ins_pay_plan(patient.pat_num);
+        }
+        if new_dyn_plan {
+            return self.new_dyn_plan(patient.pat_num);
         }
         if let Some(n) = edit_plan {
             return self.edit_pay_plan(n);
