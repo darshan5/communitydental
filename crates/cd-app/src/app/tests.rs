@@ -50,6 +50,13 @@ fn click(h: &mut Ui, label: &str) {
     }
     h.run_steps(4);
 }
+/// Clicks the last button with this label after scrolling it into view (windows taller than the test screen).
+fn press(h: &mut Ui, label: &str) {
+    h.query_all_by_role_and_label(Role::Button, label).last().expect("a button").scroll_to_me();
+    h.run_steps(2);
+    h.query_all_by_role_and_label(Role::Button, label).last().expect("a button").click();
+    h.run_steps(4);
+}
 fn type_note(h: &mut Ui, text: &str) {
     h.get_by_role(Role::MultilineTextInput).focus();
     h.run_steps(2);
@@ -3040,4 +3047,81 @@ fn setup_insurance_windows() {
     h.run_steps(2);
     assert!(!main(&mut h).setup_ins.codes_open());
     main(&mut h).session.db.execute("DELETE FROM insfilingcode WHERE Descript='Zztest code'", ()).unwrap();
+}
+
+#[test]
+fn setup_employees_and_practice() {
+    // Lists > Employees: an employee added and deleted again; Setup > Practice opens with the office's values and
+    // Cancel leaves them alone (only 24.3's "Practice Info" entry is written).
+    let mut h = started("cd-test-setupprovs");
+    main(&mut h).session.db.execute("DELETE FROM employee WHERE LName='Zztest'", ()).unwrap();
+    let v = main(&mut h).session.employees_open().unwrap();
+    main(&mut h).setup_provs.employees = Some(v);
+    h.run_steps(2);
+    h.get_by_role_and_label(Role::Button, "Add").click();
+    h.run_steps(3);
+    main(&mut h).setup_provs.employee.as_mut().expect("the Employee window").emp.l_name = "Zztest".into();
+    h.run_steps(2);
+    click(&mut h, "Save");
+    h.run_steps(3);
+    let num = main(&mut h).session.db.rows("SELECT EmployeeNum FROM employee WHERE LName='Zztest'", ()).unwrap()[0][0].as_i64();
+    assert!(main(&mut h).setup_provs.employee.is_none(), "saved");
+    main(&mut h).session.employee_delete(num).unwrap();
+    {
+        let m = main(&mut h);
+        let v = m.setup_provs.employees.as_mut().unwrap();
+        m.session.employees_refresh(v).unwrap();
+        assert!(v.all.iter().all(|e| e.employee_num != num));
+    }
+    click(&mut h, "Close");
+    h.run_steps(3);
+    assert!(main(&mut h).setup_provs.employees.is_none());
+    let title = main(&mut h).session.db.pref("PracticeTitle").unwrap().unwrap_or_default();
+    let p = main(&mut h).session.practice_open().unwrap();
+    assert_eq!(p.title, title);
+    main(&mut h).setup_provs.practice = Some(p);
+    h.run_steps(2);
+    click(&mut h, "Cancel");
+    h.run_steps(3);
+    assert!(main(&mut h).setup_provs.practice.is_none());
+    assert_eq!(main(&mut h).session.db.pref("PracticeTitle").unwrap().unwrap_or_default(), title);
+}
+
+#[test]
+fn setup_appointments_windows() {
+    // Setup > Appointments: Operatories, Appointment Types and Recall Types open with cdtest's rows and close without
+    // changing anything (closing the operatories writes only its signal, which is taken away again).
+    let mut h = started("cd-test-setupappts");
+    let max_sig = main(&mut h).session.db.rows("SELECT IFNULL(MAX(SignalNum),0) FROM signalod", ()).unwrap()[0][0].as_i64();
+    let before = main(&mut h).session.db.rows("SELECT OperatoryNum,ItemOrder,OpName FROM operatory ORDER BY 1", ()).unwrap().len();
+    {
+        let m = main(&mut h);
+        m.setup_appts.ops = Some(m.session.ops_setup_open().unwrap());
+        assert_eq!(m.setup_appts.ops.as_ref().unwrap().rows().len(), before);
+    }
+    h.run_steps(3);
+    press(&mut h, "Close");
+    h.run_steps(3);
+    assert!(main(&mut h).setup_appts.ops.is_none(), "closed; notice {:?}", main(&mut h).setup_appts.notice);
+    {
+        let m = main(&mut h);
+        m.setup_appts.types = Some(m.session.appt_types_open().unwrap());
+    }
+    h.run_steps(3);
+    press(&mut h, "Close");
+    h.run_steps(3);
+    assert!(main(&mut h).setup_appts.types.is_none());
+    {
+        let m = main(&mut h);
+        let v = m.session.recall_types_open().unwrap();
+        assert!(v.rows.iter().any(|r| r[1] == "Prophy"), "the special Prophy type");
+        m.setup_appts.recalls = Some(v);
+    }
+    h.run_steps(3);
+    press(&mut h, "Close");
+    h.run_steps(3);
+    assert!(main(&mut h).setup_appts.recalls.is_none(), "unchanged, so no synch question");
+    let after = main(&mut h).session.db.rows("SELECT OperatoryNum,ItemOrder,OpName FROM operatory ORDER BY 1", ()).unwrap().len();
+    assert_eq!(before, after);
+    main(&mut h).session.db.execute("DELETE FROM signalod WHERE SignalNum>? AND IType=27 AND FKey=0", (max_sig,)).unwrap();
 }
