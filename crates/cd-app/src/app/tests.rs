@@ -2426,3 +2426,60 @@ fn claims_send_window() {
         db.execute(q, ()).unwrap();
     }
 }
+
+#[test]
+fn email_window() {
+    // Manage > Emails: an address for the user and two messages (not attached to patients, so the chart tests don't
+    // see them). The unread one is bold, Mark Read clears that, and Delete removes it. Everything is taken away after.
+    let mut h = started("cd-test-email");
+    let clean = "DELETE FROM emailaddress WHERE EmailAddressNum=99821; DELETE FROM emailmessage WHERE EmailMessageNum IN (99821,99822)";
+    {
+        let db = &mut main(&mut h).session.db;
+        for q in clean.split("; ") {
+            db.execute(q, ()).unwrap();
+        }
+        db.execute("INSERT INTO emailaddress (EmailAddressNum,SMTPserver,EmailUsername,EmailPassword,ServerPort,UseSSL,SenderAddress,Pop3ServerIncoming,ServerPortIncoming,UserNum,AccessToken,RefreshToken,DownloadInbox,QueryString,AuthenticationType) VALUES (99821,'','zztest@office.test','',0,0,'','',0,1,'','',0,'',0)", ()).unwrap();
+        db.execute("INSERT INTO emailmessage (EmailMessageNum,PatNum,ToAddress,FromAddress,Subject,BodyText,MsgDateTime,SentOrReceived,RecipientAddress,RawEmailIn,ProvNumWebMail,PatNumSubj,CcAddress,BccAddress,HideIn,AptNum,UserNum,HtmlType,SecDateTEntry,MsgType,FailReason) VALUES (99821,0,'zztest@office.test','someone@mail.test','Zztest hello','Body',NOW()-INTERVAL 1 DAY,2,'zztest@office.test','',0,0,'','',0,0,0,0,NOW(),'Legacy',''),(99822,0,'someone@mail.test','zztest@office.test','Zztest sent','Body',NOW()-INTERVAL 1 DAY,1,'','',0,0,'','',0,0,1,0,NOW(),'Manual','')", ()).unwrap();
+    }
+    main(&mut h).switch_module(super::shell::Module::Manage).unwrap();
+    h.run_steps(4);
+    h.get_by_label("Emails").click();
+    h.run_steps(4);
+    {
+        let info = main(&mut h).info.clone();
+        let st = main(&mut h).email.as_mut().unwrap_or_else(|| panic!("email opened: {info:?}"));
+        let k = st.v.addresses.iter().position(|a| a.address.email_address_num == 99821).expect("the user's address");
+        assert_eq!(k, 0, "the user's own address comes first");
+        let rows = st.v.inbox_rows();
+        let r = rows.iter().find(|r| r.email_message_num == 99821).expect("in the inbox");
+        assert!(r.bold, "unread is bold");
+        st.selected = vec![99821];
+    }
+    h.run_steps(2);
+    h.get_by_label("Mark Read").click();
+    h.run_steps(4);
+    {
+        let st = main(&mut h).email.as_ref().unwrap();
+        assert!(st.notice.is_none(), "{:?}", st.notice);
+        assert!(!st.v.inbox_rows().iter().find(|r| r.email_message_num == 99821).unwrap().bold);
+    }
+    let status = main(&mut h).session.db.rows("SELECT SentOrReceived FROM emailmessage WHERE EmailMessageNum=99821", ()).unwrap()[0][0].as_i64();
+    assert_eq!(status, 3, "read");
+    h.get_by_label("Delete").click();
+    h.run_steps(4);
+    click(&mut h, "OK");
+    h.run_steps(4);
+    let left = main(&mut h).session.db.rows("SELECT COUNT(*) FROM emailmessage WHERE EmailMessageNum=99821", ()).unwrap()[0][0].as_i64();
+    assert_eq!(left, 0, "deleted");
+    // The sent list.
+    main(&mut h).email.as_mut().unwrap().v.sent_tab = true;
+    assert!(main(&mut h).email.as_ref().unwrap().v.sent_rows().iter().any(|r| r.email_message_num == 99822));
+    h.run_steps(2);
+    click(&mut h, "Close");
+    h.run_steps(4);
+    assert!(main(&mut h).email.is_none());
+    let db = &mut main(&mut h).session.db;
+    for q in clean.split("; ") {
+        db.execute(q, ()).unwrap();
+    }
+}

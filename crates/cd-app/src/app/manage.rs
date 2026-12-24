@@ -37,13 +37,14 @@ pub(super) struct BatchWin {
 
 /// The rest of 24.3's Daily group (Import Ins Plans shows only with public health on, Collections only while the
 /// Transworld program is offered; Daily Graph is for 24.3's own office and isn't shown).
-const BUTTONS: [&str; 3] = ["ERAs", "Emails", "Collections"];
+const BUTTONS: [&str; 2] = ["ERAs", "Collections"];
 
 impl Main {
     pub(super) fn show_manage(&mut self, ui: &mut egui::Ui) -> Outcome<()> {
         let (mut open_batch, mut open_deposits, mut open_supply, mut open_acct, mut open_backup, mut open_tasks) = (false, false, false, false, false, false);
         let mut open_bill = false;
         let mut open_send = false;
+        let mut open_email = false;
         if !self.manage_ui.loaded {
             self.session.db.ensure_connected().map_err(|e| e.to_string())?;
             self.manage_ui.reload(&mut self.session, true);
@@ -72,9 +73,10 @@ impl Main {
                     open_bill = ui.add(Button::new("Billing").min_size(vec2(130.0, 28.0))).on_hover_text("Billing list and statements").clicked();
                     ui.end_row();
                     open_send = ui.add(Button::new("Send Claims").min_size(vec2(130.0, 28.0))).on_hover_text("Claims waiting to be sent, and the history of claims sent").clicked();
+                    open_email = ui.add(Button::new("Emails").min_size(vec2(130.0, 28.0))).on_hover_text("The email inbox and sent messages").clicked();
                     for (i, b) in BUTTONS.iter().enumerate() {
                         ui.add_enabled(false, Button::new(*b).min_size(vec2(130.0, 28.0))).on_disabled_hover_text("Not built yet.");
-                        if i % 4 == 2 {
+                        if i % 4 == 1 {
                             ui.end_row();
                         }
                     }
@@ -213,6 +215,9 @@ impl Main {
         }
         if open_send {
             self.open_claims_send()?;
+        }
+        if open_email {
+            self.open_email()?;
         }
         if open_batch {
             self.session.db.ensure_connected().map_err(|e| e.to_string())?;

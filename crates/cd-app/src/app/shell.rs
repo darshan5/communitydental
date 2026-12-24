@@ -85,6 +85,7 @@ pub(super) struct Main {
     pub tasks: Option<Box<super::tasks::TasksState>>,
     pub billing: Option<Box<super::billing::BillingState>>,
     pub claims_send: Option<Box<super::claims_send::SendState>>,
+    pub email: Option<Box<super::email::EmailState>>,
     pub time_manage: Option<Box<super::time_card::TimeManageWindow>>,
     pub sched_win: Option<Box<super::schedule::ScheduleState>>,
     pub accounting: Option<Box<super::accounting::AcctState>>,
@@ -182,6 +183,7 @@ impl Main {
             tasks: None,
             billing: None,
             claims_send: None,
+            email: None,
             time_manage: None,
             sched_win: None,
             accounting: None,
@@ -281,6 +283,7 @@ impl Main {
         result = result.and(self.show_tasks(ui.ctx()));
         result = result.and(self.show_billing(ui.ctx()));
         result = result.and(self.show_claims_send(ui.ctx()));
+        result = result.and(self.show_email(ui.ctx()));
         result = result.and(self.show_commlog(ui.ctx()));
         result = result.and(self.show_ask(ui.ctx()));
         self.show_info(ui.ctx());

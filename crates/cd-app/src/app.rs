@@ -21,6 +21,7 @@ mod supplies;
 mod tasks;
 mod billing;
 mod claims_send;
+mod email;
 mod schedule;
 mod accounting;
 mod backup;

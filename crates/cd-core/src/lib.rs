@@ -21,6 +21,7 @@ pub mod accounting;
 pub mod backup;
 pub mod billing;
 pub mod claims_send;
+pub mod email;
 pub mod tasks;
 pub mod tasks_edit;
 pub mod tooth_chart;
