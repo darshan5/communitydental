@@ -2733,3 +2733,34 @@ fn rx_setup_window() {
     h.run_steps(2);
     assert!(main(&mut h).rx_setup.is_none());
 }
+
+#[test]
+fn recall_list_window() {
+    // Lists > Recall: the list opens with the default dates; a row chosen, Commlog makes the recall commlog window,
+    // Save writes it for that patient. The commlog and its audit row are taken away after.
+    let mut h = started("cd-test-recall-list");
+    let max = main(&mut h).session.db.rows("SELECT IFNULL(MAX(CommlogNum),0) FROM commlog", ()).unwrap()[0][0].as_i64();
+    main(&mut h).open_recall_list().unwrap();
+    h.run_steps(3);
+    let (i, pat) = {
+        let st = main(&mut h).recall_list.as_ref().expect("the recall list opened");
+        assert!(!st.v.rows.is_empty(), "recalls due in the default range");
+        (0usize, st.v.rows[0].pat_num)
+    };
+    main(&mut h).recall_list.as_mut().unwrap().selected = vec![i];
+    h.run_steps(2);
+    click(&mut h, "Commlog");
+    h.run_steps(3);
+    assert!(main(&mut h).recall_list.as_ref().unwrap().commlog.is_some(), "the commlog window");
+    click(&mut h, "Save");
+    h.run_steps(3);
+    let rows = main(&mut h).session.db.rows("SELECT CommlogNum,PatNum,Mode_ FROM commlog WHERE CommlogNum > ? AND CommType=(SELECT DefNum FROM definition WHERE Category=27 AND ItemValue='RECALL' LIMIT 1)", (max,)).unwrap();
+    assert_eq!(rows.len(), 1, "one commlog saved");
+    assert_eq!(rows[0][1].as_i64(), pat);
+    assert_eq!(rows[0][2].as_i64(), 3, "Phone");
+    let db = &mut main(&mut h).session.db;
+    db.execute("DELETE FROM securityloghash WHERE SecurityLogNum IN (SELECT SecurityLogNum FROM securitylog WHERE PermType=193 AND LogText='' AND PatNum=?)", (pat,)).unwrap();
+    db.execute("DELETE FROM securitylog WHERE PermType=193 AND LogText='' AND PatNum=?", (pat,)).unwrap();
+    db.execute("DELETE FROM commlog WHERE CommlogNum = ?", (rows[0][0].as_i64(),)).unwrap();
+    h.run_steps(2);
+}

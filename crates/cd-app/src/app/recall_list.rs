@@ -1,0 +1,529 @@
+//! Lists > Recall: the recall list (filters, sort, the display fields' grid with family members in red, Set Status,
+//! Commlog, Go To Family / Account, editing a recall with its commlog), Recently Contacted and the undo tool.
+//! Printing, e-mail, texting, Web Sched and scheduling the recall appointments are greyed out.
+use super::shell::{Main, Module};
+use super::widgets;
+use super::Outcome;
+use cd_core::grid::{cells, colors, Grid};
+use cd_core::recall_edit::RecallEdit;
+use cd_core::recall_list::{CommlogDraft, RecallListView, SHOW_REMINDERS, SORTS};
+use cd_core::Session;
+use cd_model::Recall;
+use eframe::egui::{self, vec2, Button, ComboBox, RichText, TextEdit};
+
+const MODES: [&str; 9] = ["None", "Email", "Mail", "Phone", "In Person", "Text", "Email and Text", "Phone and Text", "Fax"];
+
+#[derive(Clone, Copy, PartialEq)]
+enum Tab {
+    Recalls,
+    Recent,
+}
+
+/// The undo tool.
+#[derive(Default)]
+struct Undo {
+    date: String,
+    /// The questions after OK: 1 the week question, 2 "Delete all n commlog entries?".
+    step: u8,
+}
+
+pub(super) struct RecallListState {
+    pub(super) v: RecallListView,
+    tab: Tab,
+    /// Rows chosen (indexes into v.rows).
+    pub(super) selected: Vec<usize>,
+    /// The commlog window, and whether it follows an edit.
+    pub(super) commlog: Option<CommlogDraft>,
+    /// The Edit Recall window, with the recall as it was.
+    edit: Option<(RecallEdit, Recall)>,
+    undo: Option<Undo>,
+    notice: Option<String>,
+}
+
+impl Main {
+    pub(super) fn open_recall_list(&mut self) -> Outcome<()> {
+        if self.recall_list.is_some() {
+            return Ok(());
+        }
+        self.session.db.ensure_connected().map_err(|e| e.to_string())?;
+        let v = self.session.recall_list_open().map_err(|e| e.0)?;
+        self.recall_list = Some(Box::new(RecallListState { v, tab: Tab::Recalls, selected: vec![], commlog: None, edit: None, undo: None, notice: None }));
+        Ok(())
+    }
+
+    pub(super) fn show_recall_list(&mut self, ctx: &egui::Context) -> Outcome<()> {
+        let Some(st) = &mut self.recall_list else { return Ok(()) };
+        let s = &mut self.session;
+        if let Some(m) = st.notice.clone() {
+            egui::Modal::new(egui::Id::unique("rl_notice")).show(ctx, |ui| {
+                ui.set_max_width(420.0);
+                ui.label(&m);
+                if ui.button("OK").clicked() {
+                    st.notice = None;
+                }
+            });
+            return Ok(());
+        }
+        // The commlog window (FrmCommItem for the commlog the list made).
+        if let Some(d) = &mut st.commlog {
+            let mut answer = None;
+            egui::Modal::new(egui::Id::unique("rl_commlog")).show(ctx, |ui| {
+                ui.set_width(460.0);
+                ui.label(RichText::new("Communication Item").strong());
+                if d.pat_nums.len() > 1 {
+                    ui.weak(format!("Saved for each of the {} patients chosen.", d.pat_nums.len()));
+                }
+                ui.label(format!("Date / Time: {}", cd_core::format::date_time(d.commlog.comm_date_time)));
+                ui.horizontal(|ui| {
+                    ui.label("Mode");
+                    ComboBox::from_id_salt("rl_mode").selected_text(MODES.get(d.commlog.mode.0 as usize).copied().unwrap_or("")).show_ui(ui, |ui| {
+                        for (i, m) in MODES.iter().enumerate() {
+                            ui.selectable_value(&mut d.commlog.mode.0, i as i64, *m);
+                        }
+                    });
+                    ui.label("Sent / Received");
+                    ComboBox::from_id_salt("rl_sent").selected_text(["Neither", "Sent", "Received"].get(d.commlog.sent_or_received.0 as usize).copied().unwrap_or("")).show_ui(ui, |ui| {
+                        for (i, m) in ["Neither", "Sent", "Received"].iter().enumerate() {
+                            ui.selectable_value(&mut d.commlog.sent_or_received.0, i as i64, *m);
+                        }
+                    });
+                });
+                ui.label("Note");
+                super::spell::note(ui, &mut d.commlog.note, |t| t.desired_width(440.0).desired_rows(5));
+                ui.horizontal(|ui| {
+                    if ui.button("Save").clicked() {
+                        answer = Some(true);
+                    }
+                    if ui.button("Cancel").clicked() {
+                        answer = Some(false);
+                    }
+                });
+            });
+            if let Some(save) = answer {
+                let mut d = st.commlog.take().unwrap();
+                let r = if save { s.recall_list_commlog_save(&mut st.v, &mut d) } else { s.recall_list_fill(&mut st.v) };
+                if let Err(e) = r {
+                    st.notice = Some(e.0);
+                }
+                st.selected.retain(|i| *i < st.v.rows.len());
+            }
+            return Ok(());
+        }
+        // The undo tool.
+        if let Some(u) = &mut st.undo {
+            let mut close = false;
+            let mut run = false;
+            egui::Modal::new(egui::Id::unique("rl_undo")).show(ctx, |ui| {
+                ui.set_width(380.0);
+                ui.label(RichText::new("Recall List Undo").strong());
+                ui.label("Deletes the recall commlog entries made on a day, for example by printing postcards by mistake.");
+                ui.horizontal(|ui| {
+                    ui.label("Date");
+                    ui.add(TextEdit::singleline(&mut u.date).desired_width(100.0));
+                });
+                let count = cd_core::format::parse_short_date(&u.date).and_then(|d| s.recall_undo_count(d).ok());
+                ui.label(format!("Commlog entries: {}", count.map_or(String::new(), |c| c.to_string())));
+                match u.step {
+                    1 => {
+                        ui.colored_label(egui::Color32::DARK_RED, "Date is from more than one week ago.  Continue anyway?");
+                    }
+                    2 => {
+                        ui.colored_label(egui::Color32::DARK_RED, format!("Delete all {} commlog entries?", count.unwrap_or(0)));
+                    }
+                    _ => {}
+                }
+                ui.horizontal(|ui| {
+                    if ui.button("OK").clicked() {
+                        run = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        close = true;
+                    }
+                });
+            });
+            if run {
+                match s.recall_undo_check(&u.date.clone()) {
+                    Err(e) => st.notice = Some(e.0),
+                    Ok((d, old)) => {
+                        if u.step == 0 && old {
+                            u.step = 1;
+                        } else if u.step < 2 {
+                            u.step = 2;
+                        } else {
+                            match s.recall_undo(d) {
+                                Ok(()) => {
+                                    st.undo = None;
+                                    st.notice = Some("Done".into());
+                                    let _ = s.recall_list_fill(&mut st.v);
+                                    st.selected.clear();
+                                }
+                                Err(e) => st.notice = Some(e.0),
+                            }
+                        }
+                    }
+                }
+            } else if close {
+                st.undo = None;
+            }
+            return Ok(());
+        }
+        // The Edit Recall window opened from the list.
+        if let Some((e, old)) = &mut st.edit {
+            let mut open = true;
+            let (mut save, mut cancel) = (false, false);
+            let mut dis_changed = false;
+            egui::Window::new("Edit Recall").id(egui::Id::unique("rl_recall_edit")).default_size([460.0, 520.0]).open(&mut open).show(ctx, |ui| {
+                egui::Grid::new("rl_recall_fields").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+                    ui.label("Type");
+                    ui.label(e.type_index.and_then(|i| e.types.get(i)).map(|t| t.description.clone()).unwrap_or_default());
+                    ui.end_row();
+                    ui.label("");
+                    ui.checkbox(&mut e.asap, "ASAP");
+                    ui.end_row();
+                    ui.label("");
+                    dis_changed = ui.checkbox(&mut e.disabled, "Disabled").changed();
+                    ui.end_row();
+                    ui.label("Disable Until Balance Below");
+                    ui.add(TextEdit::singleline(&mut e.balance).desired_width(80.0));
+                    ui.end_row();
+                    ui.label("Disable Until Date");
+                    ui.add(TextEdit::singleline(&mut e.disable_date).desired_width(100.0));
+                    ui.end_row();
+                    ui.label("Previous Date");
+                    ui.label(&e.date_previous);
+                    ui.end_row();
+                    ui.label("Calculated Due Date");
+                    ui.label(&e.date_due_calc);
+                    ui.end_row();
+                    ui.label("Actual Due Date");
+                    ui.add_enabled(!e.disabled, TextEdit::singleline(&mut e.date_due).desired_width(100.0));
+                    ui.end_row();
+                    ui.label("Scheduled Date");
+                    ui.label(&e.date_scheduled);
+                    ui.end_row();
+                    ui.label("Recall Interval");
+                    ui.horizontal(|ui| {
+                        for (label, f) in [("Years", &mut e.years), ("Months", &mut e.months), ("Weeks", &mut e.weeks), ("Days", &mut e.days)] {
+                            ui.add(TextEdit::singleline(f).desired_width(32.0));
+                            ui.label(label);
+                        }
+                    });
+                    ui.end_row();
+                    ui.label("Time Pattern Override");
+                    ui.add(TextEdit::singleline(&mut e.pattern).desired_width(200.0));
+                    ui.end_row();
+                    ui.label("Status");
+                    let name = if e.status_index == 0 { "None".to_string() } else { e.statuses[e.status_index - 1].item_name.clone() };
+                    ComboBox::from_id_salt("rl_edit_status").selected_text(name).show_ui(ui, |ui| {
+                        ui.selectable_value(&mut e.status_index, 0, "None");
+                        for (i, d) in e.statuses.iter().enumerate() {
+                            ui.selectable_value(&mut e.status_index, i + 1, &d.item_name);
+                        }
+                    });
+                    ui.end_row();
+                    ui.label("Note");
+                    super::spell::note(ui, &mut e.note, |t| t.desired_width(280.0).desired_rows(3));
+                    ui.end_row();
+                });
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        cancel = ui.add(Button::new("Cancel").min_size(vec2(80.0, 26.0))).clicked();
+                        save = ui.add(Button::new(RichText::new("Save").strong()).min_size(vec2(90.0, 26.0))).clicked();
+                    });
+                });
+            });
+            if dis_changed {
+                Session::recall_edit_disabled(e);
+            }
+            if save {
+                match s.recall_edit_save(e) {
+                    Ok(()) => {
+                        let (old, new) = (old.clone(), e.recall.clone());
+                        st.edit = None;
+                        match s.recall_list_after_edit(&old, &new) {
+                            Ok(Some(d)) => st.commlog = Some(d),
+                            Ok(None) => {
+                                let _ = s.recall_list_fill(&mut st.v);
+                            }
+                            Err(err) => st.notice = Some(err.0),
+                        }
+                        // The patient's rows chosen again.
+                        st.selected = st.v.rows.iter().enumerate().filter(|(_, r)| r.pat_num == new.pat_num).map(|(i, _)| i).collect();
+                    }
+                    Err(err) => st.notice = Some(err.0),
+                }
+            } else if !open || cancel {
+                st.edit = None;
+            }
+            return Ok(());
+        }
+        let mut open = true;
+        let mut act = Act::None;
+        egui::Window::new("Recall List").id(egui::Id::unique("recall_list")).default_size([1180.0, 700.0]).open(&mut open).show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                if ui.selectable_label(st.tab == Tab::Recalls, RichText::new("Recalls").strong()).clicked() {
+                    st.tab = Tab::Recalls;
+                    st.selected.clear();
+                }
+                if ui.selectable_label(st.tab == Tab::Recent, RichText::new("Recently Contacted").strong()).clicked() && st.tab != Tab::Recent {
+                    st.tab = Tab::Recent;
+                    st.selected.clear();
+                    act = Act::FillRecent;
+                }
+                if st.v.show_reactivations {
+                    ui.add_enabled(false, Button::new("Reactivations")).on_disabled_hover_text("The reactivation list is not built yet in this program.");
+                }
+            });
+            ui.separator();
+            if st.tab == Tab::Recent {
+                ui.horizontal(|ui| {
+                    ui.label("Date Sent From");
+                    ui.add(TextEdit::singleline(&mut st.v.remind_from).desired_width(90.0));
+                    ui.label("To");
+                    ui.add(TextEdit::singleline(&mut st.v.remind_to).desired_width(90.0));
+                    if ui.button("Refresh").clicked() {
+                        act = Act::FillRecent;
+                    }
+                });
+                let mut g = Grid::new("", &[("Date Time Sent", 140.0), ("Patient", 200.0), ("Reminder Type", 180.0), ("Age", 50.0), ("Due Date", 100.0), ("Recall Type", 130.0), ("Recall Status", 130.0)]);
+                for r in &st.v.recent {
+                    g.add(cells(r.cells.clone()));
+                }
+                let sel = st.selected.clone();
+                let r = widgets::grid_with(ui, "rl_recent", &g, |i| sel.contains(&i));
+                if let Some(i) = r.clicked {
+                    st.selected = vec![i];
+                }
+                return;
+            }
+            // Filters.
+            let f = &mut st.v.filter;
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Due Dates");
+                ui.add(TextEdit::singleline(&mut f.date_from).desired_width(85.0));
+                ui.label("to");
+                ui.add(TextEdit::singleline(&mut f.date_to).desired_width(85.0));
+                ui.separator();
+                ui.label("Provider");
+                let pname = if f.prov_num == 0 { "All".to_string() } else { st.v.providers.iter().find(|p| p.0 == f.prov_num).map(|p| p.1.clone()).unwrap_or_default() };
+                ComboBox::from_id_salt("rl_prov").width(170.0).selected_text(pname).show_ui(ui, |ui| {
+                    ui.selectable_value(&mut f.prov_num, 0, "All");
+                    for (n, d) in &st.v.providers {
+                        ui.selectable_value(&mut f.prov_num, *n, d);
+                    }
+                });
+                if st.v.show_sites {
+                    ui.label("Site");
+                    let sname = if f.site_num == 0 { "All".to_string() } else { st.v.sites.iter().find(|p| p.0 == f.site_num).map(|p| p.1.clone()).unwrap_or_default() };
+                    ComboBox::from_id_salt("rl_site").selected_text(sname).show_ui(ui, |ui| {
+                        ui.selectable_value(&mut f.site_num, 0, "All");
+                        for (n, d) in &st.v.sites {
+                            ui.selectable_value(&mut f.site_num, *n, d);
+                        }
+                    });
+                }
+                ui.label("Sort");
+                ComboBox::from_id_salt("rl_sort").selected_text(SORTS[f.sort]).show_ui(ui, |ui| {
+                    for (i, n) in SORTS.iter().enumerate() {
+                        ui.selectable_value(&mut f.sort, i, *n);
+                    }
+                });
+                ui.label("Show Reminders");
+                let shown = if f.show_reminders == 0 { "All" } else { SHOW_REMINDERS[f.show_reminders - 1] };
+                ComboBox::from_id_salt("rl_show").width(50.0).selected_text(shown).show_ui(ui, |ui| {
+                    ui.selectable_value(&mut f.show_reminders, 0, "All");
+                    for (i, n) in SHOW_REMINDERS.iter().enumerate() {
+                        ui.selectable_value(&mut f.show_reminders, i + 1, *n);
+                    }
+                });
+                ui.label("Recall Types");
+                let tname = if f.recall_types.is_empty() { "All".to_string() } else { format!("{} chosen", f.recall_types.len()) };
+                ComboBox::from_id_salt("rl_types").selected_text(tname).show_ui(ui, |ui| {
+                    if ui.selectable_label(f.recall_types.is_empty(), "All").clicked() {
+                        f.recall_types.clear();
+                    }
+                    for t in &st.v.recall_types {
+                        let on = f.recall_types.contains(&t.recall_type_num);
+                        if ui.selectable_label(on, &t.description).clicked() {
+                            if on {
+                                f.recall_types.retain(|x| *x != t.recall_type_num);
+                            } else {
+                                f.recall_types.push(t.recall_type_num);
+                            }
+                        }
+                    }
+                });
+                if ui.checkbox(&mut f.group_families, "Group Families").changed() {
+                    act = Act::Fill;
+                }
+                ui.checkbox(&mut f.include_reminded, "Include Reminded");
+                if ui.checkbox(&mut f.show_conflicting, "Show Conflicting Types").changed() {
+                    act = Act::Fill;
+                }
+                if ui.button("Refresh").clicked() {
+                    act = Act::Refresh;
+                }
+            });
+            let cols: Vec<(&str, f32)> = st.v.fields.iter().map(|(_, h, w)| (h.as_str(), *w as f32)).collect();
+            let mut g = Grid::new("", &cols);
+            let red = st.v.family_red(&st.selected);
+            for (i, r) in st.v.rows.iter().enumerate() {
+                let row = g.add(cells(r.cells.clone()));
+                if red[i] {
+                    row.text_color = Some(colors::RED);
+                }
+            }
+            ui.horizontal_top(|ui| {
+                let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width() - 200.0, ui.available_height() - 24.0), egui::Sense::hover());
+                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::top_down(egui::Align::Min)));
+                let sel = st.selected.clone();
+                let r = widgets::grid_with(&mut child, "rl_rows", &g, |i| sel.contains(&i));
+                let ctrl = ui.input(|i| i.modifiers.ctrl || i.modifiers.shift);
+                if let Some(i) = r.double_clicked {
+                    act = Act::Edit(i);
+                } else if let Some(i) = r.clicked {
+                    if ctrl {
+                        if let Some(k) = st.selected.iter().position(|x| *x == i) {
+                            st.selected.remove(k);
+                        } else {
+                            st.selected.push(i);
+                        }
+                    } else {
+                        st.selected = vec![i];
+                    }
+                }
+                ui.vertical(|ui| {
+                    ui.set_width(190.0);
+                    let off = |ui: &mut egui::Ui, label: &str, why: &str| {
+                        ui.add_enabled(false, Button::new(label).min_size(vec2(180.0, 24.0))).on_disabled_hover_text(why);
+                    };
+                    ui.label(RichText::new("Set Status").strong());
+                    let name = if st.v.set_status == 0 { "None".to_string() } else { st.v.statuses[st.v.set_status - 1].item_name.clone() };
+                    ComboBox::from_id_salt("rl_set_status").width(180.0).selected_text(name).show_ui(ui, |ui| {
+                        ui.selectable_value(&mut st.v.set_status, 0, "None");
+                        for (i, d) in st.v.statuses.iter().enumerate() {
+                            ui.selectable_value(&mut st.v.set_status, i + 1, &d.item_name);
+                        }
+                    });
+                    if ui.add(Button::new("Set Status").min_size(vec2(180.0, 24.0))).clicked() {
+                        act = Act::SetStatus;
+                    }
+                    if ui.add(Button::new("Commlog").min_size(vec2(180.0, 24.0))).clicked() {
+                        act = Act::Commlog;
+                    }
+                    ui.add_space(6.0);
+                    if ui.add(Button::new("Go To Family").min_size(vec2(180.0, 24.0))).clicked() {
+                        act = Act::GoTo(Module::Family);
+                    }
+                    if ui.add(Button::new("Go To Account").min_size(vec2(180.0, 24.0))).clicked() {
+                        act = Act::GoTo(Module::Account);
+                    }
+                    ui.add_space(6.0);
+                    let sched = "Making recall appointments (AppointmentL.CreateRecallApt) is not built yet in this program.";
+                    off(ui, "Sched Patient", sched);
+                    off(ui, "Sched Family", sched);
+                    ui.add_space(6.0);
+                    let print = "Printing needs sheets and printers, which are not built yet in this program.";
+                    off(ui, "Print List", print);
+                    off(ui, "Labels", print);
+                    off(ui, "Single Labels", print);
+                    off(ui, "Postcards", print);
+                    let live = "Sending needs a live e-mail, text or Web Sched connection, which is not built in this program.";
+                    off(ui, "E-Mail", live);
+                    off(ui, "Text", live);
+                    off(ui, "Web Sched", live);
+                    ui.add_space(6.0);
+                    if ui.add(Button::new("Undo").min_size(vec2(180.0, 24.0))).on_hover_text("Delete the recall commlog entries made on a day").clicked() {
+                        act = Act::Undo;
+                    }
+                });
+            });
+            ui.label(format!("Patient Count: {}", st.v.rows.len()));
+        });
+        let chosen_pats: Vec<i64> = st.selected.iter().filter_map(|i| st.v.rows.get(*i)).map(|r| r.pat_num).collect();
+        let one = |st: &mut RecallListState| -> Option<i64> {
+            if st.selected.is_empty() {
+                st.notice = Some(if st.v.rows.is_empty() { "There are no Patients in the table.  Must have at least one." } else { "Please select a patient first." }.into());
+                None
+            } else if st.selected.len() > 1 {
+                st.notice = Some("Please select only one patient first.".into());
+                None
+            } else {
+                st.v.rows.get(st.selected[0]).map(|r| r.pat_num)
+            }
+        };
+        let mut goto: Option<(i64, Module)> = None;
+        match act {
+            Act::None => {}
+            Act::Fill | Act::Refresh => {
+                if act == Act::Refresh {
+                    st.selected.clear();
+                }
+                let keep: Vec<i64> = st.selected.iter().filter_map(|i| st.v.rows.get(*i)).map(|r| r.recall_num).collect();
+                match s.recall_list_fill(&mut st.v) {
+                    Ok(()) => st.selected = st.v.rows.iter().enumerate().filter(|(_, r)| keep.contains(&r.recall_num)).map(|(i, _)| i).collect(),
+                    Err(e) => st.notice = Some(e.0),
+                }
+            }
+            Act::FillRecent => {
+                if let Err(e) = s.recall_list_recent(&mut st.v) {
+                    st.notice = Some(e.0);
+                }
+            }
+            Act::SetStatus => {
+                let nums: Vec<i64> = st.selected.iter().filter_map(|i| st.v.rows.get(*i)).map(|r| r.recall_num).collect();
+                match s.recall_list_set_status(&mut st.v, &nums) {
+                    Ok(d) => st.commlog = Some(d),
+                    Err(e) => st.notice = Some(e.0),
+                }
+            }
+            Act::Commlog => match s.recall_list_commlog(&st.v, &chosen_pats, false) {
+                Ok(d) => st.commlog = Some(d),
+                Err(e) => st.notice = Some(e.0),
+            },
+            Act::GoTo(m) => {
+                if let Some(p) = one(st) {
+                    goto = Some((p, m));
+                }
+            }
+            Act::Edit(i) => {
+                if let Some(r) = st.v.rows.get(i).cloned() {
+                    match s.db.select_one::<Recall>(r.recall_num) {
+                        Ok(Some(old)) => match s.recall_edit_open(r.pat_num, Some(r.recall_num)) {
+                            Ok(e) => st.edit = Some((e, old)),
+                            Err(e) => st.notice = Some(e.0),
+                        },
+                        _ => {
+                            st.notice = Some("Recall for this patient has been removed.".into());
+                            let _ = s.recall_list_fill(&mut st.v);
+                            st.selected.clear();
+                        }
+                    }
+                }
+            }
+            Act::Undo => st.undo = Some(Undo { date: cd_core::format::short_date_raw(s.today()), step: 0 }),
+        }
+        if !open {
+            self.recall_list = None;
+        }
+        if let Some((p, m)) = goto {
+            self.select_patient_num(p)?;
+            self.switch_module(m)?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Act {
+    None,
+    Fill,
+    Refresh,
+    FillRecent,
+    SetStatus,
+    Commlog,
+    GoTo(Module),
+    Edit(usize),
+    Undo,
+}

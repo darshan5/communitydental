@@ -25,6 +25,7 @@ mod email;
 mod eras;
 mod rx;
 mod recall;
+mod recall_list;
 mod spell;
 mod schedule;
 mod accounting;
