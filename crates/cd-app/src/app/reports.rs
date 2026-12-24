@@ -17,7 +17,7 @@ pub(super) struct ReportsState {
     pub(super) list: ReportsMore,
     pub(super) dialog: Option<Box<dyn ReportDialog>>,
     pub(super) output: Option<ReportOutput>,
-    notice: Option<String>,
+    pub(super) notice: Option<String>,
 }
 
 impl Main {
@@ -114,8 +114,11 @@ impl Main {
             let mut open = true;
             let mut close = false;
             let mut result = None;
-            egui::Window::new(d.title()).id(egui::Id::unique("report_options")).default_size([520.0, 420.0]).open(&mut open).show(ctx, |ui| {
-                result = d.show(ui, s, &mut close);
+            let max_h = ctx.content_rect().height() - 120.0;
+            egui::Window::new(d.title()).id(egui::Id::unique("report_options")).resizable(false).anchor(egui::Align2::CENTER_TOP, [0.0, 40.0]).open(&mut open).show(ctx, |ui| {
+                egui::ScrollArea::vertical().max_height(max_h).show(ui, |ui| {
+                    result = d.show(ui, s, &mut close);
+                });
             });
             match result {
                 Some(Ok(out)) => {

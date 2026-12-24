@@ -2905,9 +2905,13 @@ fn report_lists_window() {
         m.reports.as_mut().unwrap().dialog = Some(d);
     }
     h.run_steps(2);
+    let n = h.query_all_by_label("OK").count();
+    let nb = h.query_all_by_role_and_label(Role::Button, "OK").count();
+    assert!(nb > 0, "OK nodes {n} buttons {nb}");
     click(&mut h, "OK");
     h.run_steps(3);
-    let out = main(&mut h).reports.as_ref().unwrap().output.clone().expect("the report");
+    let st = main(&mut h).reports.as_ref().unwrap();
+    let out = st.output.clone().unwrap_or_else(|| panic!("the report; dialog open: {}, notice {:?}, ok nodes {n}/{nb}", st.dialog.is_some(), st.notice));
     assert_eq!(out.title, "Insurance Plan List");
     assert!(out.footer.iter().any(|f| f.starts_with("Total: ")));
     // A Birthdays range over a year is refused with 24.3's message.
@@ -2952,4 +2956,88 @@ fn reports_daily_windows() {
     let db = &mut main(&mut h).session.db;
     db.execute("DELETE h FROM securityloghash h JOIN securitylog l ON l.SecurityLogNum=h.SecurityLogNum WHERE l.SecurityLogNum>? AND l.PermType=22 AND l.LogText IN ('Adjustments report run.','Production and Income report run for today.')", (max,)).unwrap();
     db.execute("DELETE FROM securitylog WHERE SecurityLogNum>? AND PermType=22 AND LogText IN ('Adjustments report run.','Production and Income report run for today.')", (max,)).unwrap();
+}
+
+#[test]
+fn report_monthly_window() {
+    // Reports > Standard > Aging of A/R: its options window, OK, and the report in the viewer.
+    let mut h = started("cd-test-reportmonthly");
+    main(&mut h).open_reports().unwrap();
+    {
+        let m = main(&mut h);
+        let d = super::reports_monthly::open("ODAgingAR", &mut m.session).expect("a Monthly report").unwrap();
+        m.reports.as_mut().unwrap().dialog = Some(d);
+    }
+    h.run_steps(3);
+    let nb = h.query_all_by_role_and_label(Role::Button, "OK").count();
+    h.query_all_by_role_and_label(Role::Button, "OK").last().expect("the OK button").scroll_to_me();
+    h.run_steps(3);
+    h.query_all_by_role_and_label(Role::Button, "OK").last().expect("the OK button").click();
+    h.run_steps(5);
+    let st = main(&mut h).reports.as_ref().unwrap();
+    let out = st.output.clone().unwrap_or_else(|| panic!("the report; dialog open: {}, notice {:?}, OK buttons {nb}", st.dialog.is_some(), st.notice));
+    assert_eq!(out.title, "AGING OF ACCOUNTS RECEIVABLE");
+    // Not built: no window.
+    assert!(super::reports_monthly::open("ODCustomAging", &mut main(&mut h).session).is_none());
+    // Capitation without a carrier is refused with 24.3's message.
+    let m = main(&mut h);
+    let mut o = m.session.rpt_capitation_defaults();
+    o.carrier.clear();
+    let e = m.session.rpt_capitation(&o).unwrap_err();
+    assert_eq!(e.0, "Carrier can not be blank. Please input a value for carrier.");
+}
+
+#[test]
+fn definitions_window() {
+    // Setup > Definitions: opens on Account Colors; an account quick charge (procedure T1356) is added through the edit window, then deleted.
+    let mut h = started("cd-test-defs");
+    main(&mut h).session.db.execute("DELETE FROM definition WHERE Category=37 AND ItemName LIKE 'Zztest%'", ()).unwrap();
+    {
+        let m = main(&mut h);
+        m.session.defs_open().unwrap();
+    }
+    h.run_steps(2);
+    let s = &mut main(&mut h).session;
+    let o = cd_core::setup_core::defs::cat_options(cd_model::DefCat(37));
+    let d = s.def_new(cd_model::DefCat(37)).unwrap();
+    let mut e = s.def_edit_open(d, &o, true).unwrap();
+    e.name = "Zztest supplies".into();
+    e.value = "T1356".into();
+    assert!(s.def_edit_save(&mut e, false).unwrap().is_empty());
+    let rows = s.defs_rows(&o).unwrap();
+    let r = rows.iter().find(|r| r.def.item_name == "Zztest supplies").expect("added");
+    let e = s.def_edit_open(r.def.clone(), &o, false).unwrap();
+    s.def_delete(&e).unwrap();
+    assert!(s.defs_rows(&o).unwrap().iter().all(|r| r.def.item_name != "Zztest supplies"));
+    s.db.execute("DELETE FROM definition WHERE Category=37 AND ItemName LIKE 'Zztest%'", ()).unwrap();
+}
+
+#[test]
+fn setup_insurance_windows() {
+    // Setup > Family / Insurance: the categories window opens; a filing code is added and deleted again.
+    let mut h = started("cd-test-setupins");
+    main(&mut h).session.db.execute("DELETE FROM insfilingcode WHERE Descript='Zztest code'", ()).unwrap();
+    main(&mut h).open_ins_cats();
+    h.run_steps(2);
+    assert!(main(&mut h).setup_ins.cats_open(), "{:?}", main(&mut h).setup_ins.notice);
+    click(&mut h, "Close");
+    h.run_steps(2);
+    assert!(!main(&mut h).setup_ins.cats_open());
+    main(&mut h).open_filing_codes();
+    h.run_steps(2);
+    h.get_by_role_and_label(Role::Button, "Add").click();
+    h.run_steps(2);
+    assert!(main(&mut h).setup_ins.code_edit_fields("Zztest code", "ZQ"));
+    h.run_steps(2);
+    click(&mut h, "Save");
+    h.run_steps(3);
+    assert!(!main(&mut h).setup_ins.code_edit_is_open(), "saved: {:?}", main(&mut h).setup_ins.notice);
+    let rows = main(&mut h).session.db.rows("SELECT InsFilingCodeNum,ItemOrder FROM insfilingcode WHERE Descript='Zztest code'", ()).unwrap();
+    assert_eq!(rows.len(), 1);
+    let n = main(&mut h).session.db.rows("SELECT COUNT(*) FROM insfilingcode", ()).unwrap()[0][0].as_i64();
+    assert_eq!(rows[0][1].as_i64(), n - 1, "added at the end");
+    click(&mut h, "Close");
+    h.run_steps(2);
+    assert!(!main(&mut h).setup_ins.codes_open());
+    main(&mut h).session.db.execute("DELETE FROM insfilingcode WHERE Descript='Zztest code'", ()).unwrap();
 }
