@@ -89,6 +89,7 @@ pub(super) struct Main {
     pub eras: Option<Box<super::eras::ErasState>>,
     pub rx: Option<Box<super::rx::RxState>>,
     pub recall: Option<Box<super::recall::RecallState>>,
+    pub rx_setup: Option<Box<super::rx::RxSetupState>>,
     pub spell_setup: Option<Box<super::spell::SpellSetupState>>,
     pub time_manage: Option<Box<super::time_card::TimeManageWindow>>,
     pub sched_win: Option<Box<super::schedule::ScheduleState>>,
@@ -192,6 +193,7 @@ impl Main {
             eras: None,
             rx: None,
             recall: None,
+            rx_setup: None,
             spell_setup: None,
             time_manage: None,
             sched_win: None,
@@ -296,6 +298,7 @@ impl Main {
         result = result.and(self.show_eras(ui.ctx()));
         result = result.and(self.show_rx(ui.ctx()));
         result = result.and(self.show_recalls(ui.ctx()));
+        result = result.and(self.show_rx_setup(ui.ctx()));
         self.show_spell(ui.ctx());
         self.show_spell_setup(ui.ctx());
         result = result.and(self.show_commlog(ui.ctx()));
@@ -317,6 +320,7 @@ impl Main {
         let busy = self.busy();
         let mut log_off = false;
         let mut open_spell = false;
+        let mut open_rx_setup = false;
         egui::Panel::top("menu").show(ui, |ui| {
             egui::MenuBar::new().ui(ui, |ui| {
                 log_off = ui.add_enabled(!busy, Button::new("Log Off")).on_disabled_hover_text(FINISH_FIRST).clicked();
@@ -326,6 +330,10 @@ impl Main {
                     }
                 });
                 ui.menu_button("Setup", |ui| {
+                    if ui.add_enabled(!busy, Button::new("Prescriptions")).clicked() {
+                        open_rx_setup = true;
+                        ui.close();
+                    }
                     if ui.add_enabled(!busy, Button::new("Spell Check")).clicked() {
                         open_spell = true;
                         ui.close();
@@ -341,6 +349,11 @@ impl Main {
                 });
             });
         });
+        if open_rx_setup {
+            if let Err(e) = self.open_rx_setup() {
+                self.info = Some(e);
+            }
+        }
         if open_spell {
             if let Err(e) = self.open_spell_setup() {
                 self.info = Some(e);

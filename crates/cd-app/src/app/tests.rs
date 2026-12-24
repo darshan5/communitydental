@@ -2702,3 +2702,34 @@ fn recalls_window() {
     h.run_steps(3);
     assert!(main(&mut h).recall.is_none());
 }
+
+#[test]
+fn rx_setup_window() {
+    // Setup > Prescriptions: a template added (saved after the RxNorm warning), then opened and deleted.
+    let mut h = started("cd-test-rxsetup");
+    main(&mut h).session.db.execute("DELETE FROM rxdef WHERE Drug='Zztest drug'", ()).unwrap();
+    main(&mut h).open_rx_setup().unwrap();
+    h.run_steps(2);
+    h.get_by_role_and_label(Role::Button, "Add").click();
+    h.run_steps(2);
+    main(&mut h).rx_setup.as_mut().unwrap().edit.as_mut().expect("the template window").def.drug = "Zztest drug".into();
+    h.run_steps(2);
+    click(&mut h, "Save");
+    h.run_steps(2);
+    click(&mut h, "OK");
+    h.run_steps(3);
+    let num = main(&mut h).session.db.rows("SELECT RxDefNum FROM rxdef WHERE Drug='Zztest drug'", ()).unwrap()[0][0].as_i64();
+    assert!(main(&mut h).rx_setup.as_ref().unwrap().edit.is_none(), "saved and closed");
+    let e = main(&mut h).session.rx_def_open(Some(num), None).unwrap();
+    main(&mut h).rx_setup.as_mut().unwrap().edit = Some(e);
+    h.run_steps(2);
+    click(&mut h, "Delete");
+    h.run_steps(2);
+    click(&mut h, "OK");
+    h.run_steps(3);
+    let left = main(&mut h).session.db.rows("SELECT COUNT(*) FROM rxdef WHERE RxDefNum=?", (num,)).unwrap()[0][0].as_i64();
+    assert_eq!(left, 0);
+    click(&mut h, "Close");
+    h.run_steps(2);
+    assert!(main(&mut h).rx_setup.is_none());
+}

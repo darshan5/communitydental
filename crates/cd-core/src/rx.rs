@@ -382,3 +382,192 @@ impl Session {
 }
 
 use chrono::Datelike;
+
+/// Setup > Prescriptions (FormRxSetup): the templates and the "procedure required" box.
+#[derive(Clone, Debug, Default)]
+pub struct RxSetup {
+    pub defs: Vec<RxDef>,
+    pub has_proc: bool,
+}
+
+impl RxSetup {
+    /// Drug, Controlled, Sig, Disp, Refills, Notes.
+    pub fn rows(&self) -> Vec<(i64, Vec<String>)> {
+        self.defs.iter().map(|d| (d.rx_def_num, vec![d.drug.clone(), if d.is_controlled { "X".into() } else { String::new() }, d.sig.clone(), d.disp.clone(), d.refills.clone(), d.notes.clone()])).collect()
+    }
+}
+
+/// A template being edited (FormRxDefEdit), with its alerts.
+#[derive(Clone, Debug, Default)]
+pub struct RxDefEdit {
+    pub def: RxDef,
+    pub is_new: bool,
+    pub has_proc: bool,
+    /// (alert, the problem, allergy or medication's name).
+    pub alerts: Vec<(RxAlert, String)>,
+    pub rx_norm: String,
+}
+
+impl Session {
+    pub fn rx_setup_open(&mut self) -> Result<RxSetup> {
+        self.require(EnumPermType::Setup)?;
+        Ok(RxSetup { defs: self.db.select::<RxDef>("ORDER BY Drug", ())?, has_proc: self.db.pref("RxHasProc")?.as_deref() == Some("1") })
+    }
+
+    pub fn rx_setup_refresh(&mut self, v: &mut RxSetup) -> Result<()> {
+        v.defs = self.db.select::<RxDef>("ORDER BY Drug", ())?;
+        Ok(())
+    }
+
+    /// The "Procedure code required on some prescriptions" box.
+    pub fn rx_setup_set_has_proc(&mut self, v: &mut RxSetup, on: bool) -> Result<()> {
+        if (self.db.pref("RxHasProc")?.as_deref() == Some("1")) != on {
+            self.db.execute(&format!("UPDATE preference SET ValueString='{}' WHERE PrefName='RxHasProc'", if on { 1 } else { 0 }), ())?;
+            let mut sig = Signalod { i_type: InvalidType::Prefs, f_key_type: "Undefined".into(), ..Default::default() };
+            self.db.insert(&mut sig)?;
+        }
+        v.has_proc = on;
+        Ok(())
+    }
+
+    fn rx_def_alerts(&mut self, num: i64) -> Result<Vec<(RxAlert, String)>> {
+        let mut out = vec![];
+        for a in self.db.select::<RxAlert>("WHERE RxDefNum = ?", (num,))? {
+            let name = if a.disease_def_num > 0 {
+                self.db.select_one::<DiseaseDef>(a.disease_def_num)?.map(|d| d.disease_name)
+            } else if a.allergy_def_num > 0 {
+                self.db.select_one::<AllergyDef>(a.allergy_def_num)?.map(|d| d.description)
+            } else if a.medication_num > 0 {
+                self.db.select_one::<Medication>(a.medication_num)?.map(|m| m.med_name)
+            } else {
+                None
+            };
+            if let Some(n) = name {
+                out.push((a, n));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Double-click (existing), Add (a blank template saved at once) or Add Copy (a copy of the one selected).
+    pub fn rx_def_open(&mut self, num: Option<i64>, copy_of: Option<i64>) -> Result<RxDefEdit> {
+        let (def, is_new) = match (num, copy_of) {
+            (Some(n), _) => (self.db.select_one::<RxDef>(n)?.ok_or_else(|| crate::Error("The prescription was deleted.".into()))?, false),
+            (None, Some(c)) => {
+                let mut d = self.db.select_one::<RxDef>(c)?.ok_or_else(|| crate::Error("The prescription was deleted.".into()))?;
+                d.rx_def_num = 0;
+                self.db.insert(&mut d)?;
+                (d, true)
+            }
+            (None, None) => {
+                let mut d = RxDef::default();
+                self.db.insert(&mut d)?;
+                (d, true)
+            }
+        };
+        let has_proc = self.db.pref("RxHasProc")?.as_deref() == Some("1");
+        let alerts = self.rx_def_alerts(def.rx_def_num)?;
+        let rx_norm = if def.rx_cui == 0 {
+            String::new()
+        } else {
+            let desc = self.db.rows("SELECT Description FROM rxnorm WHERE RxCui=? LIMIT 1", (def.rx_cui.to_string(),))?.first().map(|r| r[0].as_str()).unwrap_or_default();
+            format!("{} - {desc}", def.rx_cui)
+        };
+        Ok(RxDefEdit { def, is_new, has_proc, alerts, rx_norm })
+    }
+
+    /// The problems, allergies and medications to pick an alert from (visible ones, by name).
+    pub fn rx_alert_choices(&mut self) -> Result<(Vec<(i64, String)>, Vec<(i64, String)>, Vec<(i64, String)>)> {
+        let d = self.db.select::<DiseaseDef>("WHERE IsHidden = 0 ORDER BY ItemOrder", ())?.into_iter().map(|x| (x.disease_def_num, x.disease_name)).collect();
+        let a = self.db.select::<AllergyDef>("WHERE IsHidden = 0 ORDER BY Description", ())?.into_iter().map(|x| (x.allergy_def_num, x.description)).collect();
+        let m = self.db.select::<Medication>("ORDER BY MedName", ())?.into_iter().map(|x| (x.medication_num, x.med_name)).collect();
+        Ok((d, a, m))
+    }
+
+    /// Add Problem / Add Allergy / Add Medication: kind 0, 1, 2.
+    pub fn rx_alert_add(&mut self, e: &mut RxDefEdit, kind: u8, num: i64) -> Result<()> {
+        let mut a = RxAlert { rx_def_num: e.def.rx_def_num, ..Default::default() };
+        match kind {
+            0 => a.disease_def_num = num,
+            1 => a.allergy_def_num = num,
+            _ => a.medication_num = num,
+        }
+        self.db.insert(&mut a)?;
+        e.alerts = self.rx_def_alerts(e.def.rx_def_num)?;
+        Ok(())
+    }
+
+    /// The alert window's Save (message and high significance) or Delete.
+    pub fn rx_alert_save(&mut self, e: &mut RxDefEdit, alert: &RxAlert, delete: bool) -> Result<()> {
+        if delete {
+            self.db.execute("DELETE FROM rxalert WHERE RxAlertNum = ?", (alert.rx_alert_num,))?;
+        } else if let Some(old) = self.db.select_one::<RxAlert>(alert.rx_alert_num)? {
+            self.db.update(alert, &old)?;
+        }
+        e.alerts = self.rx_def_alerts(e.def.rx_def_num)?;
+        Ok(())
+    }
+
+    /// Save (after the RxNorm warning, which the caller asks when the RxCui is 0).
+    pub fn rx_def_save(&mut self, e: &mut RxDefEdit) -> Result<()> {
+        if !e.has_proc {
+            // The box is disabled; 24.3 still saves its unchecked state.
+            e.def.is_proc_required = false;
+        }
+        let old = self.db.select_one::<RxDef>(e.def.rx_def_num)?.unwrap_or_default();
+        self.db.update(&e.def, &old)?;
+        e.is_new = false;
+        Ok(())
+    }
+
+    /// Delete (after "Delete this prescription template?"), or Cancel on a new one: the template and its alerts.
+    pub fn rx_def_delete(&mut self, num: i64) -> Result<()> {
+        self.db.execute("DELETE FROM rxalert WHERE RxDefNum = ?", (num,))?;
+        self.db.execute("DELETE FROM rxdef WHERE RxDefNum = ?", (num,))?;
+        Ok(())
+    }
+
+    /// RxDefs.Combine for the one kept: the others' alerts moved to it and the others deleted, with an RxMerge entry
+    /// for each. Returns 24.3's mismatch warning when the kept one differs from the others (asked first, Yes/No).
+    pub fn rx_combine_warning(&self, v: &RxSetup, nums: &[i64], keep: i64) -> Option<String> {
+        let list: Vec<&RxDef> = v.defs.iter().filter(|d| nums.contains(&d.rx_def_num)).collect();
+        let k = list.iter().find(|d| d.rx_def_num == keep)?;
+        let mut w = vec![];
+        if list.iter().any(|x| x.drug != k.drug && !x.drug.trim().is_empty()) {
+            w.push("Prescription Drug Name");
+        }
+        if list.iter().any(|x| x.sig != k.sig && !x.sig.trim().is_empty()) {
+            w.push("Prescription Pharmacist Directions");
+        }
+        if list.iter().any(|x| x.disp != k.disp && !x.disp.trim().is_empty()) {
+            w.push("Prescription Amount to Dispense");
+        }
+        if list.iter().any(|x| x.refills != k.refills && !x.refills.trim().is_empty()) {
+            w.push("Prescription Number of Refills");
+        }
+        if w.is_empty() {
+            return None;
+        }
+        Some(format!("WARNING! Mismatched data has been detected between selected prescriptions:\r\n\r\n{}\r\n\r\nWould you like to continue combining prescriptions anyway?", w.join("\r\n")))
+    }
+
+    pub fn rx_combine(&mut self, v: &mut RxSetup, nums: &[i64], keep: i64) -> Result<()> {
+        self.require(EnumPermType::RxMerge)?;
+        let to = v.defs.iter().find(|d| d.rx_def_num == keep).map(|d| d.drug.clone()).unwrap_or_default();
+        let names: Vec<String> = v.defs.iter().filter(|d| nums.contains(&d.rx_def_num) && d.rx_def_num != keep).map(|d| d.drug.clone()).collect();
+        if nums.len() > 1 {
+            for &n in nums {
+                if n == keep {
+                    continue;
+                }
+                self.db.execute("UPDATE rxalert SET RxDefNum=? WHERE RxDefNum=?", (keep, n))?;
+                self.db.execute("DELETE FROM rxdef WHERE RxDefNum=?", (n,))?;
+            }
+        }
+        let user = self.user.clone();
+        for n in names {
+            security_log::write(&mut self.db, &user, EnumPermType::RxMerge, 0, &format!("Prescription with name {n} was merged with {to}"), 0)?;
+        }
+        self.rx_setup_refresh(v)
+    }
+}

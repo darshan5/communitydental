@@ -344,3 +344,392 @@ impl Main {
         Ok(())
     }
 }
+
+#[derive(Clone, Copy, PartialEq)]
+enum SetupAsk {
+    Combine,
+    Mismatch,
+    RxNorm,
+    DeleteDef,
+}
+
+/// Setup > Prescriptions.
+pub(super) struct RxSetupState {
+    pub(super) v: cd_core::rx::RxSetup,
+    pub(super) selected: Vec<i64>,
+    pub(super) edit: Option<cd_core::rx::RxDefEdit>,
+    /// The alert being edited.
+    alert: Option<cd_model::RxAlert>,
+    /// Picking an alert: kind and the choices.
+    picking: Option<(u8, Vec<(i64, String)>)>,
+    /// Combine: picking the one to keep, then the questions.
+    combine_pick: Option<Option<i64>>,
+    ask: Option<SetupAsk>,
+    notice: Option<String>,
+}
+
+impl Main {
+    pub(super) fn open_rx_setup(&mut self) -> Outcome<()> {
+        let v = self.session.rx_setup_open().map_err(|e| e.0)?;
+        self.rx_setup = Some(Box::new(RxSetupState { v, selected: vec![], edit: None, alert: None, picking: None, combine_pick: None, ask: None, notice: None }));
+        Ok(())
+    }
+
+    pub(super) fn show_rx_setup(&mut self, ctx: &egui::Context) -> Outcome<()> {
+        let Some(st) = &mut self.rx_setup else { return Ok(()) };
+        let s = &mut self.session;
+        if let Some(m) = st.notice.clone() {
+            egui::Modal::new(egui::Id::unique("rxs_notice")).show(ctx, |ui| {
+                ui.set_max_width(440.0);
+                ui.label(&m);
+                if ui.button("OK").clicked() {
+                    st.notice = None;
+                }
+            });
+            return Ok(());
+        }
+        if let Some(a) = st.ask {
+            let keep = st.combine_pick.flatten();
+            let text = match a {
+                SetupAsk::Combine => "Combine all these prescriptions into a single prescription? This will remove all other prescriptions leaving you with one selection. The next window will let you select which prescription to keep when combining.".to_string(),
+                SetupAsk::Mismatch => keep.and_then(|k| s.rx_combine_warning(&st.v, &st.selected, k)).unwrap_or_default(),
+                SetupAsk::RxNorm => "Warning: RxNorm was not picked.  RxNorm uniquely identifies drugs in the United States and helps you keep your medications organized.  RxNorm is used to send information to and from eRx if you are using or plan to use eRx.\r\nClick OK to continue without an RxNorm, or click Cancel to stay in this window.".to_string(),
+                SetupAsk::DeleteDef => "Delete this prescription template?".to_string(),
+            };
+            let (yes, no) = if a == SetupAsk::Mismatch { ("Yes", "No") } else { ("OK", "Cancel") };
+            let mut answer = None;
+            egui::Modal::new(egui::Id::unique("rxs_ask")).show(ctx, |ui| {
+                ui.set_max_width(480.0);
+                ui.label(text.replace("\r\n", "\n"));
+                ui.horizontal(|ui| {
+                    if ui.button(yes).clicked() {
+                        answer = Some(true);
+                    }
+                    if ui.button(no).clicked() {
+                        answer = Some(false);
+                    }
+                });
+            });
+            let Some(ok) = answer else { return Ok(()) };
+            st.ask = None;
+            let combine = |s: &mut cd_core::Session, st: &mut RxSetupState, keep: i64| {
+                let sel = st.selected.clone();
+                match s.rx_combine(&mut st.v, &sel, keep) {
+                    Ok(()) => {
+                        st.selected.clear();
+                        st.notice = Some("Merge complete.".into());
+                    }
+                    Err(e) => st.notice = Some(e.0),
+                }
+                st.combine_pick = None;
+            };
+            match (a, ok) {
+                (SetupAsk::Combine, true) => st.combine_pick = Some(None),
+                (SetupAsk::Mismatch, true) => combine(s, st, keep.unwrap_or(0)),
+                (SetupAsk::Mismatch, false) => st.combine_pick = None,
+                (SetupAsk::RxNorm, true) => {
+                    if let Some(e) = &mut st.edit {
+                        match s.rx_def_save(e) {
+                            Ok(()) => st.edit = None,
+                            Err(err) => st.notice = Some(err.0),
+                        }
+                    }
+                    let _ = s.rx_setup_refresh(&mut st.v);
+                }
+                (SetupAsk::DeleteDef, true) => {
+                    if let Some(e) = st.edit.take() {
+                        if let Err(err) = s.rx_def_delete(e.def.rx_def_num) {
+                            st.notice = Some(err.0);
+                        }
+                    }
+                    let _ = s.rx_setup_refresh(&mut st.v);
+                }
+                _ => {}
+            }
+            return Ok(());
+        }
+        // Combine: which one to keep.
+        if let Some(pick) = st.combine_pick {
+            if st.ask.is_none() && pick.is_none() || pick.is_some() {
+                let mut chosen: Option<Option<i64>> = None;
+                egui::Modal::new(egui::Id::unique("rxs_combine")).show(ctx, |ui| {
+                    ui.label(RichText::new("Combine Prescriptions").strong());
+                    ui.label("Pick the prescription to keep.");
+                    for d in st.v.defs.iter().filter(|d| st.selected.contains(&d.rx_def_num)) {
+                        if ui.selectable_label(pick == Some(d.rx_def_num), format!("{}  {}  {}", d.drug, d.sig, d.disp)).clicked() {
+                            st.combine_pick = Some(Some(d.rx_def_num));
+                        }
+                    }
+                    ui.horizontal(|ui| {
+                        if ui.add_enabled(st.combine_pick.flatten().is_some(), Button::new("OK")).clicked() {
+                            chosen = Some(st.combine_pick.flatten());
+                        }
+                        if ui.button("Cancel").clicked() {
+                            chosen = Some(None);
+                        }
+                    });
+                });
+                match chosen {
+                    Some(Some(k)) => {
+                        if s.rx_combine_warning(&st.v, &st.selected, k).is_some() {
+                            st.ask = Some(SetupAsk::Mismatch);
+                        } else {
+                            let sel = st.selected.clone();
+                            match s.rx_combine(&mut st.v, &sel, k) {
+                                Ok(()) => {
+                                    st.selected.clear();
+                                    st.notice = Some("Merge complete.".into());
+                                }
+                                Err(e) => st.notice = Some(e.0),
+                            }
+                            st.combine_pick = None;
+                        }
+                    }
+                    Some(None) => st.combine_pick = None,
+                    None => {}
+                }
+                return Ok(());
+            }
+        }
+        if let Some(e) = &mut st.edit {
+            // Picking an alert.
+            if let Some((kind, list)) = &st.picking {
+                let mut chosen: Option<Option<i64>> = None;
+                egui::Modal::new(egui::Id::unique("rxs_pick")).show(ctx, |ui| {
+                    ui.label(RichText::new(["Problems", "Allergies", "Medications"][*kind as usize]).strong());
+                    egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                        for (n, name) in list {
+                            if ui.selectable_label(false, name).double_clicked() {
+                                chosen = Some(Some(*n));
+                            }
+                        }
+                    });
+                    if ui.button("Cancel").clicked() {
+                        chosen = Some(None);
+                    }
+                });
+                if let Some(c) = chosen {
+                    let kind = *kind;
+                    st.picking = None;
+                    if let Some(n) = c {
+                        if let Err(err) = s.rx_alert_add(e, kind, n) {
+                            st.notice = Some(err.0);
+                        }
+                    }
+                }
+                return Ok(());
+            }
+            if let Some(a) = &mut st.alert {
+                let mut act: Option<Option<bool>> = None;
+                egui::Modal::new(egui::Id::unique("rxs_alert")).show(ctx, |ui| {
+                    ui.label(RichText::new("Rx Alert").strong());
+                    ui.label(format!("Prescription: {}", e.def.drug));
+                    ui.label("Notification Message");
+                    ui.add(TextEdit::multiline(&mut a.notification_msg).desired_width(320.0).desired_rows(3));
+                    ui.checkbox(&mut a.is_high_significance, "Is High Significance");
+                    ui.horizontal(|ui| {
+                        if ui.button("Delete").clicked() {
+                            act = Some(Some(true));
+                        }
+                        if ui.button("Save").clicked() {
+                            act = Some(Some(false));
+                        }
+                        if ui.button("Cancel").clicked() {
+                            act = Some(None);
+                        }
+                    });
+                });
+                match act {
+                    Some(Some(del)) => {
+                        let al = a.clone();
+                        st.alert = None;
+                        if let Err(err) = s.rx_alert_save(e, &al, del) {
+                            st.notice = Some(err.0);
+                        }
+                    }
+                    Some(None) => st.alert = None,
+                    None => {}
+                }
+                return Ok(());
+            }
+            let mut open = true;
+            let (mut save, mut cancel, mut delete) = (false, false, false);
+            let mut pick: Option<u8> = None;
+            let mut alert_dbl: Option<usize> = None;
+            egui::Window::new("Rx Template").id(egui::Id::unique("rxs_edit")).default_size([520.0, 560.0]).open(&mut open).show(ctx, |ui| {
+                egui::Grid::new("rxs_fields").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+                    ui.label("Drug");
+                    ui.add(TextEdit::singleline(&mut e.def.drug).desired_width(300.0));
+                    ui.end_row();
+                    ui.label("");
+                    ui.checkbox(&mut e.def.is_controlled, "Is Controlled Substance");
+                    ui.end_row();
+                    ui.label("");
+                    ui.add_enabled(e.has_proc, egui::Checkbox::new(&mut e.def.is_proc_required, "Is Proc Required"));
+                    ui.end_row();
+                    ui.label("Sig");
+                    super::spell::note(ui, &mut e.def.sig, |t| t.desired_width(300.0).desired_rows(2));
+                    ui.end_row();
+                    ui.label("Disp");
+                    ui.add(TextEdit::singleline(&mut e.def.disp).desired_width(120.0));
+                    ui.end_row();
+                    ui.label("Refills");
+                    ui.add(TextEdit::singleline(&mut e.def.refills).desired_width(60.0));
+                    ui.end_row();
+                    ui.label("Patient Instructions");
+                    super::spell::note(ui, &mut e.def.patient_instruction, |t| t.desired_width(300.0).desired_rows(2));
+                    ui.end_row();
+                    ui.label("Notes");
+                    super::spell::note(ui, &mut e.def.notes, |t| t.desired_width(300.0).desired_rows(2));
+                    ui.end_row();
+                    ui.label("RxNorm");
+                    ui.horizontal(|ui| {
+                        ui.label(&e.rx_norm);
+                        ui.add_enabled(false, Button::new("Select")).on_disabled_hover_text("The RxNorm list is not built yet in this program.");
+                    });
+                    ui.end_row();
+                });
+                ui.label(RichText::new("Alerts").strong());
+                for (i, (_, name)) in e.alerts.iter().enumerate() {
+                    if ui.selectable_label(false, name).double_clicked() {
+                        alert_dbl = Some(i);
+                    }
+                }
+                ui.horizontal(|ui| {
+                    if ui.button("Add Problem").clicked() {
+                        pick = Some(0);
+                    }
+                    if ui.button("Add Allergy").clicked() {
+                        pick = Some(1);
+                    }
+                    if ui.button("Add Medication").clicked() {
+                        pick = Some(2);
+                    }
+                });
+                ui.separator();
+                ui.horizontal(|ui| {
+                    delete = ui.button("Delete").clicked();
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        cancel = ui.add(Button::new("Cancel").min_size(vec2(80.0, 26.0))).clicked();
+                        save = ui.add(Button::new(RichText::new("Save").strong()).min_size(vec2(90.0, 26.0))).clicked();
+                    });
+                });
+            });
+            if let Some(k) = pick {
+                match s.rx_alert_choices() {
+                    Ok((d, a, m)) => st.picking = Some((k, [d, a, m].into_iter().nth(k as usize).unwrap())),
+                    Err(err) => st.notice = Some(err.0),
+                }
+            }
+            if let Some(i) = alert_dbl {
+                st.alert = e.alerts.get(i).map(|x| x.0.clone());
+            }
+            if delete {
+                st.ask = Some(SetupAsk::DeleteDef);
+            }
+            if save {
+                if e.def.rx_cui == 0 {
+                    st.ask = Some(SetupAsk::RxNorm);
+                } else {
+                    let r = s.rx_def_save(e);
+                    match r {
+                        Ok(()) => {
+                            st.edit = None;
+                            let _ = s.rx_setup_refresh(&mut st.v);
+                        }
+                        Err(err) => st.notice = Some(err.0),
+                    }
+                    return Ok(());
+                }
+            }
+            if !open || cancel {
+                if e.is_new {
+                    let _ = s.rx_def_delete(e.def.rx_def_num);
+                }
+                st.edit = None;
+                let _ = s.rx_setup_refresh(&mut st.v);
+            }
+            return Ok(());
+        }
+        let mut open = true;
+        let (mut add, mut add2, mut combine, mut close) = (false, false, false, false);
+        let mut has_proc = st.v.has_proc;
+        let mut dbl: Option<i64> = None;
+        let rows = st.v.rows();
+        egui::Window::new("Prescriptions").id(egui::Id::unique("rx_setup")).default_size([1000.0, 560.0]).open(&mut open).show(ctx, |ui| {
+            let changed = ui.checkbox(&mut has_proc, "Procedure code required on some prescriptions").changed();
+            if changed {
+                if let Err(e) = s.rx_setup_set_has_proc(&mut st.v, has_proc) {
+                    st.notice = Some(e.0);
+                }
+            }
+            let mut g = Grid::new("", &[("Drug", 140.0), ("Controlled", 70.0), ("Sig", 320.0), ("Disp", 70.0), ("Refills", 70.0), ("Notes", 300.0)]);
+            for (_, c) in &rows {
+                g.add(cells(c.clone()));
+            }
+            let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), ui.available_height() - 40.0), egui::Sense::hover());
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::top_down(egui::Align::Min)));
+            let sel = st.selected.clone();
+            let r = widgets::grid_with(&mut child, "rxs_rows", &g, |i| rows.get(i).is_some_and(|x| sel.contains(&x.0)));
+            let ctrl = ui.input(|i| i.modifiers.ctrl || i.modifiers.shift);
+            if let Some(i) = r.double_clicked {
+                dbl = rows.get(i).map(|x| x.0);
+            } else if let Some(i) = r.clicked {
+                if let Some(n) = rows.get(i).map(|x| x.0) {
+                    if ctrl {
+                        if let Some(k) = st.selected.iter().position(|x| *x == n) {
+                            st.selected.remove(k);
+                        } else {
+                            st.selected.push(n);
+                        }
+                    } else {
+                        st.selected = vec![n];
+                    }
+                }
+            }
+            ui.horizontal(|ui| {
+                add = ui.button("Add").clicked();
+                add2 = ui.button("Add Copy").on_hover_text("A new template copied from the one selected").clicked();
+                combine = ui.button("Combine").clicked();
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    close = ui.add(Button::new("Close").min_size(vec2(80.0, 26.0))).clicked();
+                });
+            });
+        });
+        if let Some(n) = dbl {
+            match s.rx_def_open(Some(n), None) {
+                Ok(e) => st.edit = Some(e),
+                Err(err) => st.notice = Some(err.0),
+            }
+        }
+        if add {
+            match s.rx_def_open(None, None) {
+                Ok(e) => st.edit = Some(e),
+                Err(err) => st.notice = Some(err.0),
+            }
+        }
+        if add2 {
+            if st.selected.len() != 1 {
+                st.notice = Some("Must select one and only one item.".into());
+            } else {
+                match s.rx_def_open(None, Some(st.selected[0])) {
+                    Ok(e) => st.edit = Some(e),
+                    Err(err) => st.notice = Some(err.0),
+                }
+            }
+        }
+        if combine {
+            if !s.has_permission(cd_model::EnumPermType::RxMerge).unwrap_or(false) {
+                st.notice = Some("Not authorized for\r\nRxMerge".into());
+            } else if st.selected.len() < 2 {
+                st.notice = Some("Please select multiple items first while holding down the control key.".into());
+            } else {
+                st.ask = Some(SetupAsk::Combine);
+            }
+        }
+        if !open || close {
+            self.rx_setup = None;
+        }
+        Ok(())
+    }
+}
