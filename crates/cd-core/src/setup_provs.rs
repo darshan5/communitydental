@@ -1,4 +1,6 @@
-//! Lists > Employees (FormEmployeeSelect / FormEmployeeEdit) and Setup > Practice (FormPractice).
+//! Lists > Employees (FormEmployeeSelect / FormEmployeeEdit), Setup > Practice (FormPractice) and Lists > Providers.
+mod providers;
+pub use providers::*;
 use crate::{fail, security_log, Result, Session};
 use cd_model::*;
 
@@ -66,7 +68,7 @@ pub struct EmployeeEdit {
     pub reports_to_choices: Vec<(i64, String)>,
 }
 
-fn signal(s: &mut Session, t: InvalidType) -> Result<()> {
+pub(crate) fn signal(s: &mut Session, t: InvalidType) -> Result<()> {
     let mut sig = Signalod { i_type: t, f_key_type: "Undefined".into(), ..Default::default() };
     s.db.insert(&mut sig)?;
     Ok(())

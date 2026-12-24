@@ -1,6 +1,9 @@
 //! Insurance and fee setup windows: Setup > Family/Insurance > Insurance Categories (FormInsCatsSetup with
 //! FormInsCatEdit and FormInsSpanEdit) and Insurance Filing Codes (FormInsFilingCodes, FormInsFilingCodeEdit and its
-//! subtypes).
+//! subtypes); Insurance Carriers and Insurance Plans in setup_ins/carriers.rs.
+mod carriers;
+pub use carriers::*;
+
 use crate::{fail, Result, Session};
 use cd_model::*;
 

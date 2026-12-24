@@ -87,6 +87,80 @@ fn main() {
                     }
                 }
             }
+            "carriers" => {
+                let f2 = cd_core::setup_ins::CarrierFilter { phone: f[1].into(), show_hidden: f[2] == "Y", ..Default::default() };
+                println!("CARRIERS");
+                for r in s.carriers_list(&f2).unwrap() {
+                    println!("{}", r.cells.join(" | "));
+                }
+            }
+            "car" => {
+                let mut e = if let Some(n) = f[1].strip_prefix("new:") {
+                    let (name, phone) = n.split_once(':').unwrap();
+                    s.carrier_new(&cd_core::setup_ins::CarrierFilter { name: name.into(), phone: phone.into(), ..Default::default() }).unwrap()
+                } else {
+                    s.carrier_open(f[1].parse().unwrap()).unwrap()
+                };
+                // The phone box formats what is put in it (on load and on each change).
+                e.carrier.phone = cd_core::setup_ins::phone_auto_format(&e.carrier.phone);
+                let c = &mut e.carrier;
+                use cd_core::setup_ins::carrier_typed as ty;
+                c.carrier_name = ty("name", f[2]);
+                c.phone = cd_core::setup_ins::phone_auto_format(f[3]);
+                c.address = ty("address", f[4]);
+                c.address2 = ty("address2", f[5]);
+                c.city = ty("city", f[6]);
+                c.state = ty("state", f[7]);
+                c.zip = f[8].into();
+                c.elect_id = f[9].into();
+                c.no_send_elect = NoSendElectType(f[10].parse().unwrap());
+                c.cob_ins_paid_behavior_override = EclaimCobInsPaidBehavior(f[11].parse().unwrap());
+                c.era_automation_override = EraAutomationMode(f[12].parse().unwrap());
+                c.ortho_ins_pay_consolidate = EnumOrthoInsPayConsolidate(f[13].parse().unwrap());
+                if !e.group_names.is_empty() {
+                    c.carrier_group_name = f[14].parse().unwrap();
+                }
+                c.is_hidden = f[15] == "Y";
+                c.trusted_etrans_flags = TrustedEtransTypes(if f[16] == "Y" { 1 } else { 0 });
+                c.is_coinsurance_inverted = f[17] == "Y";
+                println!("PHONE {} PLANS {}", e.carrier.phone, e.dependent_plans.len());
+                match s.carrier_save(&mut e) {
+                    Ok(()) => println!("SAVED OK"),
+                    Err(err) => println!("MSG {err}"),
+                }
+            }
+            "cardel" => {
+                let e = s.carrier_open(f[1].parse().unwrap()).unwrap();
+                match s.carrier_delete(&e) {
+                    Ok(()) => println!("DELETED"),
+                    Err(err) => println!("MSG {err}"),
+                }
+            }
+            "carcomb" => {
+                let nums: Vec<i64> = f[1].split(',').map(|x| x.parse().unwrap()).collect();
+                s.carrier_combine(&nums, f[2].parse().unwrap()).unwrap();
+            }
+            "plans" => {
+                let pf = cd_core::setup_ins::PlanFilter {
+                    by_employer: f[1] == "Y",
+                    carrier: f[2].into(),
+                    employer: f[3].into(),
+                    group_name: f[4].into(),
+                    group_num: f[5].into(),
+                    plan_num: f[6].into(),
+                    show_hidden: f[7] == "Y",
+                    all: f[8] == "Y",
+                    ..Default::default()
+                };
+                println!("PLANS");
+                for r in s.ins_plans_list(&pf).unwrap() {
+                    println!("{}", r.cells.join(" | "));
+                }
+            }
+            "hideunused" => {
+                println!("UNUSED {}", s.ins_plans_unused_count().unwrap());
+                s.ins_plans_hide_unused().unwrap();
+            }
             x => panic!("{x}"),
         }
     }

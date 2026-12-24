@@ -3180,3 +3180,104 @@ fn setup_fees_windows() {
     m.session.db.execute(&format!("DELETE l FROM securitylog l WHERE {mine}"), (max,)).unwrap();
     clean(m);
 }
+
+#[test]
+fn setup_providers_window() {
+    // Lists > Providers: the list shows cdtest's providers; Add makes a provider (put after the selected row), saved
+    // with its default license row and audit entry; everything made is taken away again.
+    let mut h = started("cd-test-providers");
+    let clean = |m: &mut Main| {
+        let nums: Vec<i64> = m.session.db.rows("SELECT ProvNum FROM provider WHERE Abbr='ZZTP'", ()).unwrap().iter().map(|r| r[0].as_i64()).collect();
+        for n in nums {
+            m.session.db.execute("DELETE FROM providerclinic WHERE ProvNum=?", (n,)).unwrap();
+            m.session.db.execute("DELETE FROM provider WHERE ProvNum=?", (n,)).unwrap();
+        }
+    };
+    clean(main(&mut h));
+    let orders: Vec<(i64, i64)> = main(&mut h).session.db.rows("SELECT ProvNum,ItemOrder FROM provider ORDER BY ProvNum", ()).unwrap().iter().map(|r| (r[0].as_i64(), r[1].as_i64())).collect();
+    main(&mut h).open_providers();
+    h.run_steps(3);
+    let n = main(&mut h).setup_provs.providers.list.as_ref().expect("the list").grid().len();
+    assert!(n >= 4, "cdtest's providers");
+    press(&mut h, "Add");
+    h.run_steps(3);
+    main(&mut h).setup_provs.providers.edit.as_mut().expect("the provider window").p.abbr = "ZZTP".into();
+    h.run_steps(2);
+    press(&mut h, "Save");
+    h.run_steps(3);
+    let m = main(&mut h);
+    assert!(m.setup_provs.providers.edit.is_none(), "saved");
+    let num = m.session.db.rows("SELECT ProvNum FROM provider WHERE Abbr='ZZTP'", ()).unwrap()[0][0].as_i64();
+    let lic = m.session.db.rows("SELECT COUNT(*) FROM providerclinic WHERE ProvNum=? AND ClinicNum=0", (num,)).unwrap()[0][0].as_i64();
+    assert_eq!(lic, 1, "the default license row");
+    clean(m);
+    for (p, o) in orders {
+        m.session.db.execute("UPDATE provider SET ItemOrder=? WHERE ProvNum=?", (o, p)).unwrap();
+    }
+    m.session.db.execute("DELETE FROM securitylog WHERE PermType=? AND LogText='Provider: ZZTP added.'", (cd_model::EnumPermType::ProviderAdd.0,)).unwrap();
+    h.run_steps(1);
+    press(&mut h, "Close");
+    h.run_steps(3);
+    assert!(main(&mut h).setup_provs.providers.list.is_none());
+}
+// Lists > Insurance Carriers and Insurance Plans. Meant to sit next to the tests in crates/cd-app/src/app/tests.rs (it
+// uses that file's started/click/main helpers).
+#[test]
+fn setup_carriers_and_plans() {
+    // A carrier is added in the carrier window and deleted again; Insurance Plans opens, gets every plan and closes.
+    // Only rows this test wrote are removed afterwards.
+    let mut h = started("cd-test-setupcar");
+    let q = |h: &mut Ui, sql: &str| main(h).session.db.rows(sql, ()).unwrap()[0][0].as_i64();
+    let ml = q(&mut h, "SELECT IFNULL(MAX(SecurityLogNum),0) FROM securitylog");
+    let me = q(&mut h, "SELECT IFNULL(MAX(InsEditLogNum),0) FROM inseditlog");
+    let mg = q(&mut h, "SELECT IFNULL(MAX(SignalNum),0) FROM signalod");
+    main(&mut h).open_carriers();
+    h.run_steps(2);
+    assert!(main(&mut h).setup_ins.carriers.is_some(), "{:?}", main(&mut h).setup_ins.notice);
+    let shown = main(&mut h).setup_ins.carriers.as_ref().unwrap().rows.len();
+    assert!(shown > 0, "the carriers are listed");
+    h.get_by_role_and_label(Role::Button, "Add").click();
+    h.run_steps(2);
+    {
+        let e = main(&mut h).setup_ins.carriers.as_mut().unwrap().edit.as_mut().expect("the carrier window");
+        assert!(e.is_new);
+        e.carrier.carrier_name = "Zztest Carrier".into();
+        e.carrier.phone = cd_core::setup_ins::phone_auto_format("5035550101");
+    }
+    h.run_steps(1);
+    click(&mut h, "Save");
+    h.run_steps(3);
+    assert!(main(&mut h).setup_ins.carriers.as_ref().unwrap().edit.is_none(), "saved: {:?}", main(&mut h).setup_ins.notice);
+    let rows = main(&mut h).session.db.rows("SELECT CarrierNum,Phone FROM carrier WHERE CarrierName='Zztest Carrier'", ()).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0][1].as_str(), "(503)555-0101");
+    let num = rows[0][0].as_i64();
+    assert_eq!(q(&mut h, &format!("SELECT COUNT(*) FROM inseditlog WHERE InsEditLogNum>{me} AND FKey={num} AND OldValue='NEW'")), 1);
+    assert_eq!(q(&mut h, &format!("SELECT COUNT(*) FROM securitylog WHERE SecurityLogNum>{ml} AND PermType=58")), 2);
+    // Open it again and delete it (Delete asks first).
+    let e = main(&mut h).session.carrier_open(num).unwrap();
+    main(&mut h).setup_ins.carriers.as_mut().unwrap().edit = Some(e);
+    h.run_steps(2);
+    click(&mut h, "Delete");
+    h.run_steps(2);
+    click(&mut h, "OK");
+    h.run_steps(3);
+    assert_eq!(q(&mut h, "SELECT COUNT(*) FROM carrier WHERE CarrierName='Zztest Carrier'"), 0, "{:?}", main(&mut h).setup_ins.notice);
+    click(&mut h, "Close");
+    h.run_steps(2);
+    assert!(main(&mut h).setup_ins.carriers.is_none());
+    main(&mut h).open_plans();
+    h.run_steps(2);
+    click(&mut h, "Get All");
+    h.run_steps(2);
+    let n = main(&mut h).setup_ins.plans.as_ref().expect("the plans window").rows.len() as i64;
+    assert_eq!(n, q(&mut h, "SELECT COUNT(*) FROM insplan WHERE IsHidden=0"), "every visible plan");
+    click(&mut h, "Close");
+    h.run_steps(2);
+    assert!(main(&mut h).setup_ins.plans.is_none());
+    let db = &mut main(&mut h).session.db;
+    db.execute(&format!("DELETE FROM inseditlog WHERE InsEditLogNum>{me} AND LogType=1 AND FKey={num}"), ()).unwrap();
+    db.execute(&format!("DELETE h FROM securityloghash h JOIN securitylog l ON l.SecurityLogNum=h.SecurityLogNum WHERE l.SecurityLogNum>{ml} AND l.PermType IN (58,224)"), ()).unwrap();
+    db.execute(&format!("DELETE FROM securitylog WHERE SecurityLogNum>{ml} AND PermType IN (58,224)"), ()).unwrap();
+    db.execute(&format!("DELETE FROM signalod WHERE SignalNum>{mg} AND IType=8 AND FKey=0"), ()).unwrap();
+}

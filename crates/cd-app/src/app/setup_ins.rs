@@ -8,6 +8,9 @@ use cd_core::setup_ins::{CatEdit, CatRow, FilingCodeEdit, FilingCodes, InsCats, 
 use cd_core::Session;
 use eframe::egui::{self, vec2, Button, ComboBox, RichText, TextEdit};
 
+#[path = "setup_ins_car.rs"]
+pub(crate) mod car;
+
 /// The span window: the span, its From and To boxes, and whether the ADA question is open.
 struct SpanEdit {
     span: cd_model::CovSpan,
@@ -39,6 +42,8 @@ struct CodesWin {
 pub(super) struct State {
     cats: Option<CatsWin>,
     codes: Option<CodesWin>,
+    pub(super) carriers: Option<car::CarriersWin>,
+    pub(super) plans: Option<car::PlansWin>,
     pub(super) notice: Option<String>,
 }
 
@@ -70,6 +75,14 @@ impl Main {
     /// for the Lists menu.
     pub(super) fn setup_ins_menu(&mut self, ui: &mut egui::Ui, lists: bool) {
         if lists {
+            if ui.button("Insurance Carriers").clicked() {
+                self.open_carriers();
+                ui.close();
+            }
+            if ui.button("Insurance Plans").clicked() {
+                self.open_plans();
+                ui.close();
+            }
             return;
         }
         ui.menu_button("Family / Insurance", |ui| {
@@ -82,6 +95,20 @@ impl Main {
                 ui.close();
             }
         });
+    }
+
+    pub(super) fn open_carriers(&mut self) {
+        match car::carriers_open(&mut self.session) {
+            Ok(w) => self.setup_ins.carriers = Some(w),
+            Err(e) => self.setup_ins.notice = Some(e),
+        }
+    }
+
+    pub(super) fn open_plans(&mut self) {
+        match car::plans_open(&mut self.session) {
+            Ok(w) => self.setup_ins.plans = Some(w),
+            Err(e) => self.setup_ins.notice = Some(e),
+        }
     }
 
     pub(super) fn open_ins_cats(&mut self) {
@@ -128,6 +155,24 @@ impl Main {
             }
             if closed {
                 st.codes = None;
+            }
+        }
+        if let Some(w) = &mut st.carriers {
+            let mut closed = false;
+            if let Some(m) = car::show_carriers(ctx, s, w, &mut closed) {
+                st.notice = Some(m);
+            }
+            if closed {
+                st.carriers = None;
+            }
+        }
+        if let Some(w) = &mut st.plans {
+            let mut closed = false;
+            if let Some(m) = car::show_plans(ctx, s, w, &mut closed) {
+                st.notice = Some(m);
+            }
+            if closed {
+                st.plans = None;
             }
         }
         Ok(())

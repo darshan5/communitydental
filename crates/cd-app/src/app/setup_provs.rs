@@ -1,5 +1,7 @@
-//! Lists > Employees (the list with its filters, Add, double-click to edit, Delete, the Employee window) and
-//! Setup > Practice. Lists > Providers is not built yet (greyed).
+//! Lists > Employees (the list with its filters, Add, double-click to edit, Delete, the Employee window),
+//! Setup > Practice and Lists > Providers (in providers.rs).
+#[path = "setup_provs/providers.rs"]
+mod providers;
 use super::shell::Main;
 use super::widgets;
 use super::Outcome;
@@ -15,12 +17,16 @@ pub(super) struct State {
     pub(super) practice: Option<PracticeEdit>,
     ask_delete_all: bool,
     notice: Option<String>,
+    pub(super) providers: providers::ProvState,
 }
 
 impl Main {
     pub(super) fn setup_provs_menu(&mut self, ui: &mut egui::Ui, lists: bool) {
         if lists {
-            ui.add_enabled(false, Button::new("Providers")).on_disabled_hover_text("The provider list is not built yet in this program.");
+            if ui.button("Providers").clicked() {
+                ui.close();
+                self.open_providers();
+            }
             if ui.button("Employees").clicked() {
                 ui.close();
                 match self.session.employees_open() {
@@ -38,6 +44,7 @@ impl Main {
     }
 
     pub(super) fn setup_provs_show(&mut self, ctx: &egui::Context) -> Outcome<()> {
+        self.providers_show(ctx)?;
         let st = &mut self.setup_provs;
         let s = &mut self.session;
         if let Some(m) = st.notice.clone() {
