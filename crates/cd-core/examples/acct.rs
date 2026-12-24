@@ -22,6 +22,21 @@ fn main() {
                     println!("{}|{}|{}|{}|{}|{}|{}", r.cells[0], r.cells[1], r.cells[2], r.cells[3].replace("\r\n", "~"), r.cells[4], r.cells[5], r.cells[6]);
                 }
             }
+            "rec" => {
+                let mut v = s.reconcile_new(f[1].parse().unwrap()).unwrap();
+                let checks: Vec<&str> = f[5].split(',').collect();
+                for i in 0..v.entries.len() {
+                    if checks.contains(&v.entries[i].check_number.as_str()) {
+                        cd_core::Session::reconcile_toggle(&mut v, i);
+                    }
+                }
+                v.date = sd(f[2]);
+                v.start = f[3].into();
+                v.end = f[4].into();
+                v.locked = f[6] == "Y";
+                s.reconcile_save(&mut v).unwrap();
+                println!("rec {}", v.reconcile.reconcile_num);
+            }
             "del" => {
                 let origin = acct(&mut s, "1");
                 let v = s.transaction_open(f[1].parse().unwrap(), &origin).unwrap();

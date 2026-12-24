@@ -2,7 +2,7 @@
 use super::shell::Main;
 use super::widgets;
 use super::Outcome;
-use cd_core::accounting::{ChartRow, RegisterRow, TransView};
+use cd_core::accounting::{ChartRow, RecView, RegisterRow, TransView};
 use cd_model::{Account, AccountType};
 use eframe::egui::{self, vec2, Button, Color32, RichText, TextEdit};
 
@@ -14,6 +14,9 @@ pub(super) enum AcctWin {
     Split { index: Option<usize>, account: Option<Account>, debit: String, credit: String, memo: String, check: String },
     /// The account picker; `for_split` picks into the split window, otherwise into the simple view.
     Pick { list: Vec<Account>, for_split: bool },
+    /// FormReconciles and FormReconcileEdit.
+    Reconciles { account: Account, list: Vec<cd_model::Reconcile>, selected: Option<usize> },
+    Rec { view: RecView, ask: bool },
 }
 
 pub(super) struct AcctState {
@@ -159,6 +162,11 @@ fn refresh_below(s: &mut cd_core::Session, st: &mut AcctState) {
                 *rows = r;
             }
         }
+        Some(AcctWin::Reconciles { account, list, .. }) => {
+            if let Ok(l) = s.reconcile_list(account.account_num) {
+                *list = l;
+            }
+        }
         _ => {}
     }
 }
@@ -261,7 +269,7 @@ fn show_top(s: &mut cd_core::Session, st: &mut AcctState, ctx: &egui::Context) {
             }
         }
         AcctWin::Register { account, from, to, amt_from, amt_to, find, rows, selected } => {
-            let (mut close, mut add, mut refresh) = (false, false, false);
+            let (mut close, mut add, mut refresh, mut reconcile) = (false, false, false, false);
             let mut open: Option<usize> = None;
             let pos = !matches!(account.acct_type, AccountType::Liability | AccountType::Equity | AccountType::Income);
             egui::Modal::new(egui::Id::unique("acct_register")).show(ctx, |ui| {
@@ -270,10 +278,11 @@ fn show_top(s: &mut cd_core::Session, st: &mut AcctState, ctx: &egui::Context) {
                     ui.label(RichText::new(format!("{} ({})", account.description, TYPES[account.acct_type.0.clamp(0, 4) as usize])).strong().size(15.0));
                     ui.separator();
                     add = ui.button("Add Entry").clicked();
-                    for b in ["Reconcile", "Print", "Export"] {
-                        if b != "Reconcile" || account.acct_type == AccountType::Asset {
-                            ui.add_enabled(false, Button::new(b)).on_disabled_hover_text("Not built yet in this program.");
-                        }
+                    if account.acct_type == AccountType::Asset && ui.button("Reconcile").clicked() {
+                        reconcile = true;
+                    }
+                    for b in ["Print", "Export"] {
+                        ui.add_enabled(false, Button::new(b)).on_disabled_hover_text("Not built yet in this program.");
                     }
                 });
                 ui.horizontal(|ui| {
@@ -316,6 +325,9 @@ fn show_top(s: &mut cd_core::Session, st: &mut AcctState, ctx: &egui::Context) {
                     Ok(r) => *rows = r,
                     Err(e) => new_err = Some(e.0),
                 }
+            }
+            if reconcile {
+                push = Some(AcctWin::Reconciles { account: account.clone(), list: s.reconcile_list(account.account_num).unwrap_or_default(), selected: None });
             }
             if add {
                 match s.transaction_new(account) {
@@ -511,6 +523,148 @@ fn show_top(s: &mut cd_core::Session, st: &mut AcctState, ctx: &egui::Context) {
                 split_done = Some((*index, None, "DELETE".into(), String::new(), String::new(), String::new()));
             } else if cancel {
                 done = true;
+            }
+        }
+        AcctWin::Reconciles { account, list, selected } => {
+            let (mut close, mut add) = (false, false);
+            let mut open: Option<usize> = None;
+            egui::Modal::new(egui::Id::unique("reconciles")).show(ctx, |ui| {
+                ui.set_min_width(260.0);
+                ui.label(RichText::new(format!("Reconciles - {}", account.description)).strong().size(15.0));
+                let mut g = cd_core::grid::Grid::new("Reconciles", &[("Date", 80.0), ("Ending Bal", 100.0)]);
+                for r in list.iter() {
+                    g.add(cd_core::grid::cells([cd_core::format::short_date_raw(r.date_reconcile), format!("{:.2}", r.ending_bal)]));
+                }
+                let (rect, _) = ui.allocate_exact_size(vec2(240.0, 300.0), egui::Sense::hover());
+                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::top_down(egui::Align::Min)));
+                let r = widgets::grid(&mut child, "rec_list", &g, *selected);
+                if let Some(i) = r.clicked {
+                    *selected = Some(i);
+                }
+                open = r.double_clicked;
+                ui.horizontal(|ui| {
+                    add = ui.button("Add").clicked();
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        close = ui.add(Button::new("Close").min_size(vec2(75.0, 24.0))).clicked();
+                    });
+                });
+            });
+            if add {
+                match s.reconcile_new(account.account_num) {
+                    Ok(view) => push = Some(AcctWin::Rec { view, ask: false }),
+                    Err(e) => new_err = Some(e.0),
+                }
+            }
+            if let Some(i) = open {
+                match s.reconcile_open(list[i].clone()) {
+                    Ok(view) => push = Some(AcctWin::Rec { view, ask: false }),
+                    Err(e) => new_err = Some(e.0),
+                }
+            }
+            if close {
+                done = true;
+            }
+        }
+        AcctWin::Rec { view, ask } => {
+            if *ask {
+                let mut answer = None;
+                egui::Modal::new(egui::Id::unique("rec_del_q")).show(ctx, |ui| {
+                    ui.label("This entire Reconcile will be deleted.  Are you sure you want to delete?");
+                    ui.horizontal(|ui| {
+                        if ui.button("OK").clicked() {
+                            answer = Some(true);
+                        }
+                        if ui.button("Cancel").clicked() {
+                            answer = Some(false);
+                        }
+                    });
+                });
+                if let Some(a) = answer {
+                    *ask = false;
+                    if a {
+                        match s.reconcile_delete(view, true) {
+                            Ok(_) => done = true,
+                            Err(e) => new_err = Some(e.0),
+                        }
+                    }
+                }
+            } else {
+                let (mut save, mut cancel, mut del, mut lock) = (false, false, false, false);
+                let mut toggle: Option<usize> = None;
+                let (rows, sum, target) = cd_core::Session::reconcile_rows(view);
+                egui::Modal::new(egui::Id::unique("rec_edit")).show(ctx, |ui| {
+                    ui.set_min_width(520.0);
+                    ui.label(RichText::new("Reconcile").strong().size(15.0));
+                    egui::Grid::new("rec_g").num_columns(4).show(ui, |ui| {
+                        ui.label("Date");
+                        ui.add(TextEdit::singleline(&mut view.date).desired_width(90.0));
+                        let mut locked = view.locked;
+                        if ui.checkbox(&mut locked, "Locked").clicked() {
+                            lock = true;
+                        }
+                        ui.label("");
+                        ui.end_row();
+                        ui.label("Starting Balance");
+                        ui.add_enabled(!view.locked, TextEdit::singleline(&mut view.start).desired_width(90.0));
+                        ui.label("Ending Balance");
+                        ui.add_enabled(!view.locked, TextEdit::singleline(&mut view.end).desired_width(90.0));
+                        ui.end_row();
+                        ui.label("Target Change");
+                        ui.label(&target);
+                        ui.label("Sum of Transactions");
+                        ui.label(&sum);
+                        ui.end_row();
+                        ui.label("Find Amount");
+                        ui.add(TextEdit::singleline(&mut view.find_amount).desired_width(90.0));
+                        ui.end_row();
+                    });
+                    let mut g = cd_core::grid::Grid::new("Transactions", &[("Chk #", 60.0), ("Date", 80.0), ("Deposits", 90.0), ("Withdrawals", 90.0), ("X", 30.0)]);
+                    for (cells, hit) in &rows {
+                        let row = g.add(cd_core::grid::cells(cells.to_vec()));
+                        if *hit {
+                            row.back_color = Some(0xFFFF00);
+                        }
+                    }
+                    let (rect, _) = ui.allocate_exact_size(vec2(500.0, 360.0), egui::Sense::hover());
+                    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::top_down(egui::Align::Min)));
+                    let r = widgets::grid(&mut child, "rec_rows", &g, None);
+                    // A click clears or uncleares the entry (24.3 uses the X column).
+                    toggle = r.clicked;
+                    if let Some(e) = &err {
+                        ui.colored_label(Color32::DARK_RED, e);
+                    }
+                    let b = buttons(ui, true);
+                    save = b.0;
+                    cancel = b.1;
+                    del = b.2;
+                });
+                if let Some(i) = toggle {
+                    cd_core::Session::reconcile_toggle(view, i);
+                }
+                if lock {
+                    if let Err(e) = s.reconcile_set_locked(view, !view.locked) {
+                        new_err = Some(e.0);
+                    }
+                }
+                if save {
+                    match s.reconcile_save(view) {
+                        Ok(()) => done = true,
+                        Err(e) => new_err = Some(e.0),
+                    }
+                }
+                if del {
+                    match s.reconcile_delete(view, false) {
+                        Ok(Some(_)) => *ask = true,
+                        Ok(None) => done = true,
+                        Err(e) => new_err = Some(e.0),
+                    }
+                }
+                if cancel {
+                    if let Err(e) = s.reconcile_cancel(view) {
+                        new_err = Some(e.0);
+                    }
+                    done = true;
+                }
             }
         }
         AcctWin::Pick { list, for_split } => {

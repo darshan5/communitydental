@@ -644,3 +644,163 @@ impl Session {
         Ok(self.db.select::<Account>("WHERE Inactive = 0 ORDER BY AcctType, Description", ())?)
     }
 }
+
+/// The reconcile window (FormReconcileEdit).
+#[derive(Clone, Debug, Default)]
+pub struct RecView {
+    pub reconcile: Reconcile,
+    pub is_new: bool,
+    pub entries: Vec<JournalEntry>,
+    pub date: String,
+    pub start: String,
+    pub end: String,
+    pub locked: bool,
+    pub find_amount: String,
+}
+
+impl Session {
+    /// FormReconciles: the account's reconciles by date (date, ending balance).
+    pub fn reconcile_list(&mut self, account_num: i64) -> Result<Vec<Reconcile>> {
+        Ok(self.db.select::<Reconcile>("WHERE AccountNum = ? ORDER BY DateReconcile", (account_num,))?)
+    }
+
+    /// Add: a reconcile dated today, inserted now (removed again if the window is cancelled).
+    pub fn reconcile_new(&mut self, account_num: i64) -> Result<RecView> {
+        let mut r = Reconcile { date_reconcile: self.today(), account_num, ..Default::default() };
+        self.db.insert(&mut r)?;
+        let mut v = self.reconcile_open(r)?;
+        v.is_new = true;
+        Ok(v)
+    }
+
+    pub fn reconcile_open(&mut self, r: Reconcile) -> Result<RecView> {
+        let mut v = RecView { date: crate::format::short_date_raw(r.date_reconcile), start: n2(r.starting_bal), end: n2(r.ending_bal), locked: r.is_locked, reconcile: r, ..Default::default() };
+        self.reconcile_reload(&mut v)?;
+        Ok(v)
+    }
+
+    /// JournalEntries.GetForReconcile: the entries on this reconcile, plus the uncleared ones while unlocked.
+    fn reconcile_reload(&mut self, v: &mut RecView) -> Result<()> {
+        let r = &v.reconcile;
+        let sql = if v.locked { "WHERE AccountNum = ? AND (ReconcileNum = ?) ORDER BY DateDisplayed" } else { "WHERE AccountNum = ? AND (ReconcileNum = ? OR ReconcileNum=0) ORDER BY DateDisplayed" };
+        v.entries = self.db.select::<JournalEntry>(sql, (r.account_num, r.reconcile_num))?;
+        Ok(())
+    }
+
+    /// FillGrid: check number, date, deposits, withdrawals, cleared; the yellow rows matching the amount looked for;
+    /// the sum of what is cleared and the target (ending minus starting balance).
+    pub fn reconcile_rows(v: &RecView) -> (Vec<([String; 5], bool)>, String, String) {
+        let mut cents: i64 = 0;
+        let find = if v.find_amount.is_empty() { None } else { Some(v.find_amount.trim().parse::<f64>().unwrap_or(0.0)) };
+        let mut rows = vec![];
+        for j in &v.entries {
+            if j.reconcile_num != 0 {
+                cents += ((j.debit_amt - j.credit_amt) * 100.0).round() as i64;
+            }
+            let hit = find.is_some_and(|f| (f == 0.0 && j.credit_amt == 0.0 && j.debit_amt == 0.0) || (f != 0.0 && (f == j.credit_amt || f == j.debit_amt)));
+            rows.push((
+                [
+                    j.check_number.clone(),
+                    crate::format::short_date_raw(j.date_displayed),
+                    if j.debit_amt == 0.0 { String::new() } else { n2(j.debit_amt) },
+                    if j.credit_amt == 0.0 { String::new() } else { n2(j.credit_amt) },
+                    if j.reconcile_num == 0 { String::new() } else { "X".into() },
+                ],
+                hit,
+            ));
+        }
+        let p = |t: &str| t.trim().replace(',', "").parse::<f64>().unwrap_or(0.0);
+        let target = n2(p(&v.end) - p(&v.start));
+        (rows, n2(cents as f64 / 100.0), target)
+    }
+
+    /// A click in the X column: the entry cleared or uncleared (not while locked).
+    pub fn reconcile_toggle(v: &mut RecView, i: usize) {
+        if v.locked {
+            return;
+        }
+        let num = v.reconcile.reconcile_num;
+        if let Some(j) = v.entries.get_mut(i) {
+            j.reconcile_num = if j.reconcile_num == 0 { num } else { 0 };
+        }
+    }
+
+    /// JournalEntries.SaveList: the uncleared rows set to 0 and the cleared ones to this reconcile.
+    fn reconcile_save_list(&mut self, v: &RecView) -> Result<()> {
+        let num = v.reconcile.reconcile_num;
+        let list = |f: &dyn Fn(&JournalEntry) -> bool| v.entries.iter().filter(|j| f(j)).map(|j| j.journal_entry_num.to_string()).collect::<Vec<_>>().join(",");
+        let un = list(&|j: &JournalEntry| j.reconcile_num == 0);
+        if !un.is_empty() {
+            self.db.execute(&format!("UPDATE journalentry SET ReconcileNum=0 WHERE JournalEntryNum IN ({un})"), ())?;
+        }
+        let on = list(&|j: &JournalEntry| j.reconcile_num == num);
+        if !on.is_empty() {
+            self.db.execute(&format!("UPDATE journalentry SET ReconcileNum={num} WHERE JournalEntryNum IN ({on})"), ())?;
+        }
+        Ok(())
+    }
+
+    /// The Locked box: locking needs the target to match the sum; the list is saved and reloaded.
+    pub fn reconcile_set_locked(&mut self, v: &mut RecView, locked: bool) -> Result<()> {
+        if locked {
+            let (_, sum, target) = Self::reconcile_rows(v);
+            if sum != target {
+                return fail("Target change must match sum of transactions.");
+            }
+        }
+        v.locked = locked;
+        self.reconcile_save_list(v)?;
+        self.reconcile_reload(v)
+    }
+
+    pub fn reconcile_save(&mut self, v: &mut RecView) -> Result<()> {
+        let bad = || crate::Error("Please fix data entry errors first.".into());
+        let date = crate::format::parse_short_date(&v.date).ok_or_else(bad)?;
+        let p = |t: &str| if t.trim().is_empty() { Some(0.0) } else { t.trim().replace(',', "").parse::<f64>().ok() };
+        let (Some(start), Some(end)) = (p(&v.start), p(&v.end)) else { return Err(bad()) };
+        let old = self.db.select_one::<Reconcile>(v.reconcile.reconcile_num)?.unwrap_or_default();
+        v.reconcile.date_reconcile = date;
+        v.reconcile.starting_bal = start;
+        v.reconcile.ending_bal = end;
+        v.reconcile.is_locked = v.locked;
+        let r = v.reconcile.clone();
+        self.db.update(&r, &old)?;
+        self.reconcile_save_list(v)?;
+        v.is_new = false;
+        Ok(())
+    }
+
+    /// Delete: not while locked; Ok(Some(question)) when entries are cleared on it ("This entire Reconcile will be
+    /// deleted.  Are you sure you want to delete?"); call again with `sure`.
+    pub fn reconcile_delete(&mut self, v: &mut RecView, sure: bool) -> Result<Option<String>> {
+        if v.locked {
+            return fail("Reconcile is locked. Unlock first to delete.");
+        }
+        let cleared = self.db.rows("SELECT COUNT(*) FROM journalentry WHERE AccountNum = ? AND ReconcileNum = ?", (v.reconcile.account_num, v.reconcile.reconcile_num))?.first().is_some_and(|r| r[0].as_i64() > 0);
+        if cleared && !sure {
+            return Ok(Some("This entire Reconcile will be deleted.  Are you sure you want to delete?".into()));
+        }
+        self.reconcile_detach_and_delete(v)?;
+        Ok(None)
+    }
+
+    fn reconcile_detach_and_delete(&mut self, v: &mut RecView) -> Result<()> {
+        for j in v.entries.iter_mut() {
+            j.reconcile_num = 0;
+        }
+        self.reconcile_save_list(v)?;
+        if self.db.rows("SELECT COUNT(*) FROM journalentry WHERE ReconcileNum = ?", (v.reconcile.reconcile_num,))?.first().is_some_and(|r| r[0].as_i64() > 0) {
+            return fail("Not allowed to delete a Reconcile with existing journal entries.");
+        }
+        self.db.execute("DELETE FROM reconcile WHERE ReconcileNum = ?", (v.reconcile.reconcile_num,))?;
+        Ok(())
+    }
+
+    /// Closing a new reconcile without Save: its entries come off and it goes away.
+    pub fn reconcile_cancel(&mut self, v: &mut RecView) -> Result<()> {
+        if v.is_new {
+            self.reconcile_detach_and_delete(v)?;
+        }
+        Ok(())
+    }
+}
