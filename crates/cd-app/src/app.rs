@@ -36,6 +36,7 @@ mod setup_security;
 mod setup_clinical;
 mod setup_prefs;
 mod setup_display;
+mod setup_sheets;
 mod setup_misc;
 mod reports_daily;
 mod reports_monthly;
@@ -285,3 +286,5 @@ fn entered(ui: &egui::Ui, r: &egui::Response) -> bool {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod display_grids_test;

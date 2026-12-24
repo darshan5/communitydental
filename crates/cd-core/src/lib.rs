@@ -42,6 +42,7 @@ pub mod setup_clinical;
 pub mod setup_prefs;
 pub mod setup_display;
 pub mod setup_misc;
+pub mod setup_sheets;
 pub mod images;
 pub mod tasks;
 pub mod tasks_edit;

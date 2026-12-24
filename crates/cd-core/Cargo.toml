@@ -20,3 +20,4 @@ regex = "1"
 uuid = { version = "1", features = ["v4"] }
 rust_decimal = "1"
 spellbook = "0.4.2"
+ttf-parser = "0.25"

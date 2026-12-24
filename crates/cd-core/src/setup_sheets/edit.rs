@@ -1,0 +1,1523 @@
+//! The sheet definition editor's model (FormSheetDefEdit): the field list, selection, hit tests, dragging and
+//! resizing, alignment, copy and paste, pages, undo, the field windows (static text, input, output, check box, line,
+//! rectangle, image) and Save with its checks and revision number.
+use super::{avail, field_type_description, fonts, is_chart_module, is_mobile_allowed, new_field, Sheet, BLACK};
+use crate::{fail, Result, Session};
+use cd_model::{GrowthBehaviorEnum, SheetDef, SheetFieldDef, SheetFieldType, SheetTypeEnum};
+use std::cmp::Ordering;
+
+/// The editor's page margins (FormSheetDefEdit._margins: top 40, bottom 60).
+pub const MARGIN_TOP: i32 = 40;
+pub const MARGIN_BOTTOM: i32 = 60;
+
+/// SheetDef.HeightTotal: the editable height, every page.
+pub fn height_total(d: &SheetDef) -> i32 {
+    if d.is_landscape {
+        d.width.max(d.width * d.page_count)
+    } else {
+        d.height.max(d.height * d.page_count)
+    }
+}
+
+/// HeightPage / WidthPage.
+pub fn height_page(d: &SheetDef) -> i32 {
+    if d.is_landscape {
+        d.width
+    } else {
+        d.height
+    }
+}
+pub fn width_page(d: &SheetDef) -> i32 {
+    if d.is_landscape {
+        d.height
+    } else {
+        d.width
+    }
+}
+
+/// SetPanelMainSize: the canvas size.
+pub fn panel_size(d: &SheetDef) -> (i32, i32) {
+    let w = width_page(d);
+    let mut h = height_total(d);
+    if d.page_count > 1 {
+        h -= MARGIN_BOTTOM;
+        h -= (d.page_count - 1) * (MARGIN_TOP + MARGIN_BOTTOM);
+    }
+    (w, h)
+}
+
+/// SheetFieldDefs.CompareTabOrder.
+pub fn compare_tab_order(a: &SheetFieldDef, b: &SheetFieldDef) -> Ordering {
+    use SheetFieldType as T;
+    if a.field_type != b.field_type {
+        for t in [T::Image, T::PatImage, T::Special, T::OutputText] {
+            if a.field_type == t {
+                return Ordering::Less;
+            }
+            if b.field_type == t {
+                return Ordering::Greater;
+            }
+        }
+        if a.field_type == T::MobileHeader {
+            return Ordering::Greater;
+        }
+        if b.field_type == T::MobileHeader {
+            return Ordering::Less;
+        }
+    }
+    if a.tab_order != b.tab_order {
+        return a.tab_order.cmp(&b.tab_order);
+    }
+    let c = crate::format::compare_codes(&format!("{}{}", a.field_name, a.radio_button_value), &format!("{}{}", b.field_name, b.radio_button_value));
+    if c != Ordering::Equal {
+        return c;
+    }
+    a.y_pos.cmp(&b.y_pos).then(a.x_pos.cmp(&b.x_pos)).then(a.tab_order_mobile.cmp(&b.tab_order_mobile))
+}
+
+/// The text the field list shows for a field (FillFieldList). `def_name` gives an image category's name.
+pub fn list_text(f: &SheetFieldDef, def_name: &dyn Fn(i64) -> String) -> String {
+    use SheetFieldType as T;
+    match f.field_type {
+        T::StaticText => f.field_value.clone(),
+        T::Image => format!("Image:{}", f.field_name),
+        T::PatImage => format!("PatImg:{}", def_name(f.field_name.trim().parse().unwrap_or(0))),
+        T::Line => format!("Line:{},{},W:{},H:{}", f.x_pos, f.y_pos, f.width, f.height),
+        T::Rectangle => format!("Rect:{},{},W:{},H:{}", f.x_pos, f.y_pos, f.width, f.height),
+        T::SigBox => "Signature Box".into(),
+        T::SigBoxPractice => "Practice Signature Box".into(),
+        T::CheckBox => {
+            let mut t = format!("{}: ", f.tab_order);
+            if f.field_name.starts_with("allergy:") || f.field_name.starts_with("problem:") {
+                t.push_str(f.field_name.get(8..).unwrap_or(""));
+            } else {
+                t.push_str(&f.field_name);
+            }
+            if !f.radio_button_value.is_empty() {
+                if !f.ui_label_mobile_radio_button.is_empty() {
+                    t.push_str(&format!(" - {}", f.ui_label_mobile_radio_button));
+                } else {
+                    t.push_str(&format!(" - {}", f.radio_button_value));
+                }
+            }
+            t
+        }
+        T::ComboBox => {
+            let mut t = if f.tab_order > 0 { format!("{}: ", f.tab_order) } else { String::new() };
+            t.push_str(&format!("ComboBox:{},{},W:{}", f.x_pos, f.y_pos, f.width));
+            t
+        }
+        T::InputField => format!("{}: {}", f.tab_order, f.field_name),
+        T::Grid => format!("Grid:{}", f.field_name),
+        T::MobileHeader => format!("Mobile Only: {}", f.ui_label_mobile),
+        _ => f.field_name.clone(),
+    }
+}
+
+#[derive(Clone)]
+struct Undo {
+    description: String,
+    def: SheetDef,
+    fields: Vec<SheetFieldDef>,
+}
+
+/// The editor's state.
+pub struct Editor {
+    pub sheet: Sheet,
+    pub is_new: bool,
+    pub is_internal: bool,
+    /// Field types shown (the Show checkboxes), by SheetFieldType value.
+    pub show: [bool; 17],
+    /// Selected rows of `showing()`.
+    pub selected: Vec<usize>,
+    undo: Vec<Undo>,
+    undo_level: usize,
+    clipboard: Vec<SheetFieldDef>,
+    paste_offset: i32,
+    paste_offset_y: i32,
+    rng: u64,
+    /// Set by any change since the window opened (for the caller's "changed" flag).
+    pub dirty: bool,
+}
+
+impl Editor {
+    pub fn new(sheet: Sheet, is_new: bool, is_internal: bool) -> Editor {
+        let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64) | 1;
+        let mut e = Editor { sheet, is_new, is_internal, show: [true; 17], selected: vec![], undo: vec![], undo_level: 0, clipboard: vec![], paste_offset: 0, paste_offset_y: 0, rng: seed, dirty: false };
+        e.sort();
+        e.add_undo("Base");
+        e
+    }
+
+    /// The window title.
+    pub fn title(&self) -> String {
+        format!("Sheet Def Edit - Revision {}", self.sheet.def.rev_id)
+    }
+
+    /// Field types with an Add button and a Show box (SheetDefs.GetVisibleButtons).
+    pub fn buttons(&self) -> Vec<SheetFieldType> {
+        avail::buttons(self.sheet.def.sheet_type).iter().filter_map(|n| (0..17).map(SheetFieldType).find(|t| t.name() == *n)).collect()
+    }
+
+    /// FillFieldList's sort: the chart layout puts grids first and buttons last; every other sheet sorts by tab order.
+    pub fn sort(&mut self) {
+        if is_chart_module(self.sheet.def.sheet_type) {
+            let mut v = std::mem::take(&mut self.sheet.fields);
+            v.sort_by_key(|f| (f.field_type != SheetFieldType::Grid, f.field_name.contains("Button")));
+            self.sheet.fields = v;
+        } else {
+            crate::dotnet_sort::sort_by(&mut self.sheet.fields, compare_tab_order);
+        }
+    }
+
+    fn type_showing(&self, t: SheetFieldType) -> bool {
+        self.show.get(t.0 as usize).copied().unwrap_or(false)
+    }
+
+    /// The fields the list and the canvas show (default layout, default language, shown types): indexes into fields.
+    pub fn showing(&self) -> Vec<usize> {
+        (0..self.sheet.fields.len())
+            .filter(|i| {
+                let f = &self.sheet.fields[*i];
+                f.layout_mode.0 == 0 && f.language.is_empty() && self.type_showing(f.field_type)
+            })
+            .collect()
+    }
+
+    /// The selected fields (indexes into fields).
+    pub fn selected_fields(&self) -> Vec<usize> {
+        let s = self.showing();
+        self.selected.iter().filter_map(|i| s.get(*i).copied()).collect()
+    }
+
+    fn add_undo(&mut self, description: &str) {
+        if self.undo_level > 0 {
+            let n = self.undo.len();
+            self.undo.truncate(n - self.undo_level);
+            self.undo_level = 0;
+        }
+        if self.undo.len() > 100 {
+            let n = self.undo.len() - 100;
+            self.undo.drain(0..n);
+        }
+        self.undo.push(Undo { description: description.into(), def: self.sheet.def.clone(), fields: self.sheet.fields.clone() });
+        if description != "Base" {
+            self.dirty = true;
+        }
+    }
+
+    /// Records a change made through the canvas (a drag or a resize) as one undo step.
+    pub fn changed(&mut self, description: &str) {
+        self.add_undo(description);
+    }
+
+    pub fn can_undo(&self) -> bool {
+        self.undo_level + 1 < self.undo.len()
+    }
+    pub fn can_redo(&self) -> bool {
+        self.undo_level > 0
+    }
+    /// The step Undo would take back.
+    pub fn undo_text(&self) -> Option<&str> {
+        self.can_undo().then(|| self.undo[self.undo.len() - 1 - self.undo_level].description.as_str())
+    }
+
+    pub fn undo(&mut self) {
+        if !self.can_undo() {
+            return;
+        }
+        self.undo_level += 1;
+        self.restore_level();
+    }
+
+    pub fn redo(&mut self) {
+        if !self.can_redo() {
+            return;
+        }
+        self.undo_level -= 1;
+        self.restore_level();
+    }
+
+    fn restore_level(&mut self) {
+        let u = self.undo[self.undo.len() - 1 - self.undo_level].clone();
+        self.sheet.def = u.def;
+        self.sheet.fields = u.fields;
+        self.selected.clear();
+        self.sort();
+        self.dirty = true;
+    }
+
+    fn next_random(&mut self) -> i64 {
+        self.rng ^= self.rng << 13;
+        self.rng ^= self.rng >> 7;
+        self.rng ^= self.rng << 17;
+        (self.rng % (i32::MAX as u64)) as i64
+    }
+
+    /// AddNewSheetFieldDef: default layout and language, and a random key the save replaces.
+    pub fn add_field(&mut self, mut f: SheetFieldDef) -> usize {
+        f.layout_mode = cd_model::SheetFieldLayoutMode::Default;
+        let mut tries = 0;
+        loop {
+            f.sheet_field_def_num = self.next_random();
+            tries += 1;
+            if !self.sheet.fields.iter().any(|x| x.sheet_field_def_num == f.sheet_field_def_num) || tries >= 100 {
+                break;
+            }
+        }
+        let key = f.sheet_field_def_num;
+        self.sheet.fields.push(f);
+        self.sort();
+        self.sheet.fields.iter().position(|x| x.sheet_field_def_num == key).unwrap_or(0)
+    }
+
+    /// Adds a field from its window, then selects nothing (as 24.3's FillFieldList leaves the list).
+    pub fn add_from_window(&mut self, f: SheetFieldDef) {
+        self.add_field(f);
+        self.selected.clear();
+    }
+
+    /// The showing row of a field index.
+    pub fn row_of(&self, field: usize) -> Option<usize> {
+        self.showing().iter().position(|i| *i == field)
+    }
+
+    /// HitTest: the topmost showing field under a point (images never; a rectangle's middle doesn't count).
+    pub fn hit_test(&self, x: i32, y: i32) -> Option<usize> {
+        let s = self.showing();
+        for r in (0..s.len()).rev() {
+            let f = &self.sheet.fields[s[r]];
+            match f.field_type {
+                SheetFieldType::Image => continue,
+                SheetFieldType::Line => {
+                    if f.width.abs() < 2 {
+                        if (x - f.x_pos).abs() < 2 {
+                            let (a, b) = if f.height < 0 { (f.y_pos + f.height, f.y_pos) } else { (f.y_pos, f.y_pos + f.height) };
+                            if y > a && y < b {
+                                return Some(r);
+                            }
+                        }
+                    } else if f.height.abs() < 2 {
+                        if (y - f.y_pos).abs() < 2 {
+                            let (a, b) = if f.width < 0 { (f.x_pos + f.width, f.x_pos) } else { (f.x_pos, f.x_pos + f.width) };
+                            if x > a && x < b {
+                                return Some(r);
+                            }
+                        }
+                    } else if diagonal_hit(f, (x - 1, y - 1, 3, 3)) {
+                        return Some(r);
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+            if contains((f.x_pos, f.y_pos, f.width, f.height), x, y) {
+                if f.field_type == SheetFieldType::Rectangle && contains((f.x_pos + 4, f.y_pos + 4, f.width - 8, f.height - 8), x, y) {
+                    continue;
+                }
+                return Some(r);
+            }
+        }
+        None
+    }
+
+    /// HitTestResize: the single selected field's lower right grab handle (not images or lines).
+    pub fn hit_resize(&self, x: i32, y: i32) -> Option<usize> {
+        if self.selected.len() != 1 {
+            return None;
+        }
+        let s = self.showing();
+        let fi = *s.get(self.selected[0])?;
+        let f = &self.sheet.fields[fi];
+        if matches!(f.field_type, SheetFieldType::Image | SheetFieldType::Line) {
+            return None;
+        }
+        contains((f.x_pos + f.width - 2, f.y_pos + f.height - 2, 5, 5), x, y).then_some(fi)
+    }
+
+    /// A click on the canvas (MouseDown): selects, adds to the selection with Ctrl, or starts a selection rectangle.
+    /// Returns what the drag that follows does.
+    pub fn mouse_down(&mut self, x: i32, y: i32, ctrl: bool) -> Drag {
+        if self.is_internal {
+            if let Some(r) = self.hit_test(x, y) {
+                self.selected = vec![r];
+            } else if !ctrl {
+                self.selected.clear();
+            }
+            return Drag::None;
+        }
+        if let Some(fi) = self.hit_resize(x, y) {
+            let f = &self.sheet.fields[fi];
+            return Drag::Resize { field: fi, w: f.width, h: f.height, x, y };
+        }
+        let Some(r) = self.hit_test(x, y) else {
+            if !ctrl {
+                self.selected.clear();
+            }
+            return Drag::Select { x, y };
+        };
+        if ctrl {
+            if let Some(p) = self.selected.iter().position(|s| *s == r) {
+                self.selected.remove(p);
+            } else {
+                self.selected.push(r);
+                self.selected.sort_unstable();
+            }
+        } else if !self.selected.contains(&r) {
+            self.selected = vec![r];
+        }
+        let s = self.showing();
+        let orig = self.selected.iter().map(|i| (s[*i], self.sheet.fields[s[*i]].x_pos, self.sheet.fields[s[*i]].y_pos)).collect();
+        Drag::Move { orig, x, y, moved: false }
+    }
+
+    /// The mouse moved with the button down.
+    pub fn mouse_drag(&mut self, d: &mut Drag, x: i32, y: i32) {
+        match d {
+            Drag::Resize { field, w, h, x: x0, y: y0 } => {
+                let nw = (*w + x - *x0).max(5);
+                let nh = (*h + y - *y0).max(5);
+                let f = &mut self.sheet.fields[*field];
+                f.width = nw;
+                f.height = nh;
+            }
+            Drag::Move { orig, x: x0, y: y0, moved } => {
+                *moved = true;
+                for (fi, ox, oy) in orig.iter() {
+                    let f = &mut self.sheet.fields[*fi];
+                    f.x_pos = ox + x - *x0;
+                    f.y_pos = oy + y - *y0;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The button came up: a selection rectangle selects what it touches; a drag or resize becomes an undo step.
+    pub fn mouse_up(&mut self, d: Drag, x: i32, y: i32) {
+        match d {
+            Drag::Select { x: x0, y: y0 } => {
+                let rect = (x0.min(x), y0.min(y), (x - x0).abs(), (y - y0).abs());
+                let s = self.showing();
+                for (r, fi) in s.iter().enumerate() {
+                    let f = &self.sheet.fields[*fi];
+                    let hit = match f.field_type {
+                        SheetFieldType::Line => {
+                            if f.width.abs() < 2 {
+                                let t = if f.height < 0 { (f.x_pos, f.y_pos + f.height, 2, -f.height) } else { (f.x_pos - 1, f.y_pos, 2, f.height) };
+                                intersects(t, rect)
+                            } else if f.height.abs() < 2 {
+                                let t = if f.width < 0 { (f.x_pos + f.width, f.y_pos - 1, -f.width, 2) } else { (f.x_pos, f.y_pos - 1, f.width, 2) };
+                                intersects(t, rect)
+                            } else {
+                                diagonal_hit(f, rect)
+                            }
+                        }
+                        SheetFieldType::Image | SheetFieldType::MobileHeader => false,
+                        SheetFieldType::Rectangle if contains_rect((f.x_pos + 4, f.y_pos + 4, f.width - 8, f.height - 8), rect) => false,
+                        _ => intersects((f.x_pos, f.y_pos, f.width, f.height), rect),
+                    };
+                    if hit && !self.selected.contains(&r) {
+                        self.selected.push(r);
+                    }
+                }
+                self.selected.sort_unstable();
+            }
+            Drag::Resize { .. } => {
+                let t = self.selected_text();
+                self.add_undo(&format!("Resize {t}"));
+            }
+            Drag::Move { moved: true, .. } => {
+                let t = if self.selected.len() == 1 { self.selected_text() } else { format!("{} items", self.selected.len()) };
+                self.add_undo(&format!("Drag {t}"));
+            }
+            _ => {}
+        }
+    }
+
+    fn selected_text(&self) -> String {
+        let s = self.showing();
+        self.selected.iter().filter_map(|r| s.get(*r)).map(|fi| list_text(&self.sheet.fields[*fi], &|_| String::new())).collect::<Vec<_>>().join(", ")
+    }
+
+    /// The arrow keys: one pixel, seven with Shift.
+    pub fn nudge(&mut self, dx: i32, dy: i32) {
+        if self.is_internal {
+            return;
+        }
+        for fi in self.selected_fields() {
+            let f = &mut self.sheet.fields[fi];
+            f.x_pos += dx;
+            f.y_pos += dy;
+        }
+        self.add_undo("Move arrow key");
+    }
+
+    /// Delete (after "Delete selected fields?"). The treatment plan's last main grid stays, with 24.3's message.
+    pub fn delete_selected(&mut self) -> Option<String> {
+        let mut msg = None;
+        let mut sel = self.selected_fields();
+        sel.sort_unstable();
+        for fi in sel.into_iter().rev() {
+            let f = &self.sheet.fields[fi];
+            if f.field_type == SheetFieldType::Grid
+                && f.field_name == "TreatPlanMain"
+                && self.sheet.fields.iter().filter(|x| x.field_type == SheetFieldType::Grid && x.field_name == "TreatPlanMain").count() == 1
+            {
+                msg = Some("Cannot delete the last main grid from treatment plan.".to_string());
+                continue;
+            }
+            self.sheet.fields.remove(fi);
+        }
+        self.selected.clear();
+        self.add_undo("Delete");
+        self.sort();
+        msg
+    }
+
+    /// The four align buttons: Err is 24.3's message.
+    pub fn align(&mut self, how: Align) -> std::result::Result<(), String> {
+        let sel = self.selected_fields();
+        if sel.len() < 2 {
+            return Ok(());
+        }
+        let f = &self.sheet.fields;
+        let overlap = if how == Align::Top {
+            sel.iter().any(|a| sel.iter().any(|b| a != b && f[*a].x_pos == f[*b].x_pos))
+        } else {
+            sel.iter().any(|a| sel.iter().any(|b| a != b && f[*a].y_pos == f[*b].y_pos))
+        };
+        if overlap {
+            return Err("Cannot align controls. Two or more selected controls will overlap.".into());
+        }
+        let min_x = sel.iter().map(|i| f[*i].x_pos).min().unwrap_or(0);
+        let max_x = sel.iter().map(|i| f[*i].x_pos + f[*i].width).max().unwrap_or(0);
+        let min_y = sel.iter().map(|i| f[*i].y_pos).min().unwrap_or(0);
+        for i in &sel {
+            let fd = &mut self.sheet.fields[*i];
+            match how {
+                Align::Left => fd.x_pos = min_x,
+                Align::Right => fd.x_pos = max_x - fd.width,
+                Align::Center => fd.x_pos = (min_x + max_x) / 2 - fd.width / 2,
+                Align::Top => fd.y_pos = min_y,
+            }
+        }
+        self.add_undo(match how {
+            Align::Left => "Align Left",
+            Align::Right => "Align Right",
+            Align::Center => "Align Center",
+            Align::Top => "Align Tops",
+        });
+        Ok(())
+    }
+
+    /// Copy: the question 24.3 asks when the selection has fields that can conflict (None when there is nothing to ask).
+    pub fn copy_question(&self) -> Option<String> {
+        let mut s = String::from("The following selected fields can cause conflicts if they are copied:\r\n");
+        let mut any = false;
+        for fi in self.selected_fields() {
+            let f = &self.sheet.fields[fi];
+            match f.field_type {
+                SheetFieldType::CheckBox if f.field_name != "misc" => {
+                    s.push_str(&format!("{}.{}\r\n", f.field_name, f.radio_button_value));
+                    any = true;
+                }
+                SheetFieldType::InputField | SheetFieldType::OutputText if f.field_name != "misc" => {
+                    s.push_str(&format!("{}\r\n", f.field_name));
+                    any = true;
+                }
+                _ => {}
+            }
+        }
+        s.push_str("Would you like to continue anyway?");
+        any.then_some(s)
+    }
+
+    /// Copy (after the question, if any).
+    pub fn copy(&mut self) {
+        if self.selected.is_empty() {
+            return;
+        }
+        self.clipboard = self.selected_fields().iter().map(|i| self.sheet.fields[*i].clone()).collect();
+        self.paste_offset = 0;
+        self.paste_offset_y = 0;
+    }
+
+    pub fn can_paste(&self) -> bool {
+        !self.clipboard.is_empty()
+    }
+
+    /// Paste at the view's center (cascading), or at a point (Alt-click): the copies are selected.
+    pub fn paste(&mut self, at: Option<(i32, i32)>, view_center: (i32, i32)) {
+        if self.clipboard.is_empty() {
+            return;
+        }
+        let origin = match at {
+            Some(p) => p,
+            None => {
+                let max_h = self.clipboard.iter().map(|f| f.height).max().unwrap_or(0);
+                let max_w = self.clipboard.iter().map(|f| f.width).max().unwrap_or(0);
+                (view_center.0 - max_w / 2 + self.paste_offset, view_center.1 - max_h / 2 + self.paste_offset + self.paste_offset_y)
+            }
+        };
+        let min_x = self.clipboard.iter().map(|f| f.x_pos).min().unwrap_or(0);
+        let min_y = self.clipboard.iter().map(|f| f.y_pos).min().unwrap_or(0);
+        let mut keys = vec![];
+        for f in self.clipboard.clone() {
+            let mut c = f.clone();
+            c.x_pos = c.x_pos - min_x + origin.0;
+            c.y_pos = c.y_pos - min_y + origin.1;
+            let i = self.add_field(c);
+            keys.push(self.sheet.fields[i].sheet_field_def_num);
+        }
+        if at.is_none() {
+            self.paste_offset_y += ((self.paste_offset + 10) / 100) * 10;
+            self.paste_offset = (self.paste_offset + 10) % 100;
+        }
+        self.add_undo("Paste");
+        let s = self.showing();
+        self.selected = (0..s.len()).filter(|r| keys.contains(&self.sheet.fields[s[*r]].sheet_field_def_num)).collect();
+    }
+
+    /// Add Page.
+    pub fn page_add(&mut self) -> std::result::Result<(), String> {
+        if self.sheet.def.page_count > 9 {
+            return Err("More than 10 pages are not allowed.".into());
+        }
+        self.sheet.def.page_count += 1;
+        self.add_undo("Page Add");
+        Ok(())
+    }
+
+    /// Remove Page: refused while fields reach past the remaining pages.
+    pub fn page_remove(&mut self) -> std::result::Result<(), String> {
+        let d = &mut self.sheet.def;
+        if d.page_count < 2 {
+            return Err("Already at one page minimum.".into());
+        }
+        d.page_count -= 1;
+        let lowest = lowest_y(&self.sheet.fields);
+        let one = if d.is_landscape { d.width } else { d.height };
+        let min_pages = if d.page_count == 1 {
+            (lowest as f64 / one as f64).ceil() as i32
+        } else {
+            ((lowest - MARGIN_BOTTOM) as f64 / (one - MARGIN_TOP - MARGIN_BOTTOM) as f64).ceil() as i32
+        };
+        if min_pages > d.page_count {
+            d.page_count += 1;
+            return Err("Cannot remove pages that contain sheet fields. The fields might be hidden or in another language.".into());
+        }
+        self.add_undo("Page Remove");
+        Ok(())
+    }
+
+    /// A field window's result: the field replaced (or removed), then the list refilled; the field stays selected.
+    pub fn apply_edit(&mut self, field: usize, result: Option<SheetFieldDef>) {
+        match result {
+            None => {
+                self.sheet.fields.remove(field);
+                self.selected.clear();
+                self.add_undo("Delete");
+                self.sort();
+            }
+            Some(f) => {
+                let key = f.sheet_field_def_num;
+                self.sheet.fields[field] = f;
+                self.sort();
+                let s = self.showing();
+                self.selected = (0..s.len()).filter(|r| self.sheet.fields[s[*r]].sheet_field_def_num == key).take(1).collect();
+                self.dirty = true;
+            }
+        }
+    }
+
+    /// The properties window saved (FormSheetDef OK).
+    pub fn apply_properties(&mut self, d: SheetDef, fields: Option<Vec<SheetFieldDef>>) {
+        self.sheet.def = d;
+        if let Some(f) = fields {
+            self.sheet.fields = f;
+        }
+        self.sort();
+        self.add_undo("Edit Properties");
+    }
+}
+
+/// SheetUtil.GetLowestYPos: the lowest bottom edge of any field.
+pub fn lowest_y(fields: &[SheetFieldDef]) -> i32 {
+    fields.iter().map(|f| f.y_pos + f.height).max().unwrap_or(0)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Align {
+    Left,
+    Right,
+    Center,
+    Top,
+}
+
+/// What a drag on the canvas does.
+#[derive(Clone, Debug)]
+pub enum Drag {
+    None,
+    Select { x: i32, y: i32 },
+    Move { orig: Vec<(usize, i32, i32)>, x: i32, y: i32, moved: bool },
+    Resize { field: usize, w: i32, h: i32, x: i32, y: i32 },
+}
+
+type Rect = (i32, i32, i32, i32);
+
+fn contains(r: Rect, x: i32, y: i32) -> bool {
+    x >= r.0 && x < r.0 + r.2 && y >= r.1 && y < r.1 + r.3
+}
+
+fn contains_rect(outer: Rect, inner: Rect) -> bool {
+    outer.0 <= inner.0 && inner.0 + inner.2 <= outer.0 + outer.2 && outer.1 <= inner.1 && inner.1 + inner.3 <= outer.1 + outer.3
+}
+
+fn intersects(a: Rect, b: Rect) -> bool {
+    b.0 < a.0 + a.2 && a.0 < b.0 + b.2 && b.1 < a.1 + a.3 && a.1 < b.1 + b.3
+}
+
+/// HasSelectedDiagonalLine: whether the rectangle touches the line from the field's corner to the opposite one.
+fn diagonal_hit(f: &SheetFieldDef, r: Rect) -> bool {
+    let (x1, y1) = (f.x_pos as f64, f.y_pos as f64);
+    let (x2, y2) = ((f.x_pos + f.width) as f64, (f.y_pos + f.height) as f64);
+    let steps = (f.width.abs().max(f.height.abs())).max(1);
+    for i in 0..=steps {
+        let t = i as f64 / steps as f64;
+        let x = (x1 + (x2 - x1) * t).round() as i32;
+        let y = (y1 + (y2 - y1) * t).round() as i32;
+        if contains(r, x, y) {
+            return true;
+        }
+    }
+    false
+}
+
+/// ValidNum.IsValid: Convert.ToInt32 of the text within the range.
+pub fn valid_num(text: &str, min: i32, max: i32) -> bool {
+    text.trim().parse::<i32>().is_ok_and(|v| v >= min && v <= max)
+}
+
+fn num(text: &str) -> i32 {
+    text.trim().parse().unwrap_or(0)
+}
+
+/// float.Parse of a font size.
+pub fn parse_font_size(text: &str) -> Option<f32> {
+    text.trim().parse::<f32>().ok().filter(|v| v.is_finite())
+}
+
+/// The growth combo's items (SheetUtilL.FillComboGrowthBehavior for a non-dynamic sheet).
+pub const GROWTH: [GrowthBehaviorEnum; 3] = [GrowthBehaviorEnum::None, GrowthBehaviorEnum::DownLocal, GrowthBehaviorEnum::DownGlobal];
+
+/// The common position boxes.
+#[derive(Clone, Debug, Default)]
+pub struct Pos {
+    pub x: String,
+    pub y: String,
+    pub w: String,
+    pub h: String,
+}
+
+impl Pos {
+    fn of(f: &SheetFieldDef) -> Pos {
+        Pos { x: f.x_pos.to_string(), y: f.y_pos.to_string(), w: f.width.to_string(), h: f.height.to_string() }
+    }
+    fn valid(&self, y_max: i32, wh_min: i32, wh_max: i32) -> bool {
+        valid_num(&self.x, -100, 2000) && valid_num(&self.y, -100, y_max) && valid_num(&self.w, wh_min, wh_max) && valid_num(&self.h, wh_min, wh_max)
+    }
+    fn put(&self, f: &mut SheetFieldDef) {
+        f.x_pos = num(&self.x);
+        f.y_pos = num(&self.y);
+        f.width = num(&self.w);
+        f.height = num(&self.h);
+    }
+}
+
+/// Which field window, with its boxes.
+#[derive(Clone, Debug)]
+pub enum FieldWin {
+    Static(StaticWin),
+    Output(TextWin),
+    Input(TextWin),
+    Check(CheckWin),
+    Line(ShapeWin),
+    Rect(ShapeWin),
+    Image(ImageWin),
+    /// A field type part 2 will edit: shown read only.
+    Other(SheetFieldDef),
+}
+
+/// The static text window (FormSheetFieldStatic).
+#[derive(Clone, Debug)]
+pub struct StaticWin {
+    pub field: SheetFieldDef,
+    pub value: String,
+    pub font_name: String,
+    pub font_size: String,
+    pub bold: bool,
+    pub growth: Option<usize>,
+    pub align: usize,
+    pub pos: Pos,
+    pub payment_option: bool,
+    pub color: i32,
+    pub locked: bool,
+    pub in_mobile: bool,
+}
+
+/// The output and input windows (FormSheetFieldOutput, FormSheetFieldInput).
+#[derive(Clone, Debug)]
+pub struct TextWin {
+    pub field: SheetFieldDef,
+    pub names: Vec<&'static str>,
+    pub sel: Option<usize>,
+    pub font_name: String,
+    pub font_size: String,
+    pub bold: bool,
+    pub growth: Option<usize>,
+    pub align: usize,
+    pub pos: Pos,
+    pub color: i32,
+    pub locked: bool,
+    pub ui_label: String,
+    /// Input only.
+    pub required: bool,
+    pub tab_order: String,
+    pub reportable: String,
+    pub auto_note: Option<(i64, String)>,
+    pub is_new: bool,
+}
+
+/// The line and rectangle windows.
+#[derive(Clone, Debug)]
+pub struct ShapeWin {
+    pub field: SheetFieldDef,
+    pub pos: Pos,
+    pub payment_option: bool,
+    pub color: i32,
+}
+
+/// The image window (FormSheetFieldImage).
+#[derive(Clone, Debug)]
+pub struct ImageWin {
+    pub field: SheetFieldDef,
+    pub file: String,
+    pub files: Vec<String>,
+    pub pos: Pos,
+    pub keep_ratio: bool,
+    /// The picture's size, when the file could be read.
+    pub image_size: Option<(i32, i32)>,
+}
+
+/// The check box window (FormSheetFieldCheckBox).
+#[derive(Clone, Debug)]
+pub struct CheckWin {
+    pub field: SheetFieldDef,
+    pub names: Vec<String>,
+    pub sel: Option<usize>,
+    pub radio_values: Vec<&'static str>,
+    pub radio_sel: Option<usize>,
+    pub pos: Pos,
+    pub required: bool,
+    pub tab_order: String,
+    pub reportable: String,
+    pub group: String,
+    pub groups: Vec<String>,
+    pub ui_label_misc: String,
+    pub ui_label_misc_radio: String,
+    pub ui_label: String,
+    pub ui_label_nonmisc: String,
+    pub item_override: String,
+    pub check_override: String,
+    pub medical_override: String,
+    /// Medical history: the allergy or problem list and its selection, and Yes/No.
+    pub medical: Vec<String>,
+    pub medical_sel: Option<usize>,
+    pub yes: bool,
+}
+
+impl CheckWin {
+    fn sel_name(&self) -> &str {
+        self.sel.and_then(|i| self.names.get(i)).map_or("", |s| s.as_str())
+    }
+    pub fn is_misc(&self) -> bool {
+        self.sel_name() == "misc"
+    }
+    /// groupRadio: a non-misc field with radio values (not on a medical history).
+    pub fn shows_radio(&self, t: SheetTypeEnum) -> bool {
+        let n = self.sel_name();
+        self.sel.is_some() && n != "misc" && t != SheetTypeEnum::MedicalHistory && !self.radio_values.is_empty()
+    }
+    pub fn shows_medical(&self, t: SheetTypeEnum) -> bool {
+        t == SheetTypeEnum::MedicalHistory && (self.sel_name() == "allergy" || self.sel_name() == "problem")
+    }
+    /// labelUiLabelMobileCheckBoxNonMisc: a plain check box (no radio values) on a mobile sheet.
+    pub fn shows_nonmisc_label(&self, t: SheetTypeEnum) -> bool {
+        let n = self.sel_name();
+        self.sel.is_some() && n != "misc" && t != SheetTypeEnum::MedicalHistory && self.radio_values.is_empty() && is_mobile_allowed(t)
+    }
+}
+
+fn font_or_missing(name: &str) -> String {
+    name.to_string()
+}
+
+impl FieldWin {
+    /// Opens the window for a field (new or existing). `lists` supplies the allergy and problem names.
+    pub fn open(sheet: &Sheet, f: &SheetFieldDef, is_new: bool, lists: &MedicalLists) -> FieldWin {
+        use SheetFieldType as T;
+        let t = sheet.def.sheet_type;
+        let growth = |g: GrowthBehaviorEnum| GROWTH.iter().position(|x| *x == g);
+        match f.field_type {
+            T::StaticText => FieldWin::Static(StaticWin {
+                field: f.clone(),
+                value: super::crlf(&f.field_value),
+                font_name: font_or_missing(&f.font_name),
+                font_size: super::xml::float_text(f.font_size),
+                bold: f.font_is_bold,
+                growth: growth(f.growth_behavior),
+                align: f.text_align.clamp(0, 2) as usize,
+                pos: Pos::of(f),
+                payment_option: f.is_payment_option,
+                color: f.item_color,
+                locked: if is_new { true } else { f.is_locked },
+                in_mobile: f.tab_order_mobile >= 1,
+            }),
+            T::OutputText | T::InputField => {
+                let kind = if f.field_type == T::OutputText { avail::Kind::Out } else { avail::Kind::In };
+                let names: Vec<&'static str> = avail::fields(t, kind).to_vec();
+                let sel = if kind == avail::Kind::Out {
+                    names.iter().position(|n| *n == f.field_name)
+                } else {
+                    names.iter().rposition(|n| f.field_name.starts_with(n))
+                };
+                let auto_note = f.field_value.find("AutoNoteNum:").map(|_| {
+                    let n: i64 = f.field_value[f.field_value.find(':').unwrap_or(0) + 1..].trim().parse().unwrap_or(0);
+                    (n, lists.auto_note_name(n))
+                });
+                let w = TextWin {
+                    field: f.clone(),
+                    names,
+                    sel,
+                    font_name: font_or_missing(&f.font_name),
+                    font_size: super::xml::float_text(f.font_size),
+                    bold: f.font_is_bold,
+                    growth: growth(f.growth_behavior),
+                    align: f.text_align.clamp(0, 2) as usize,
+                    pos: Pos::of(f),
+                    color: f.item_color,
+                    locked: if is_new { true } else { f.is_locked },
+                    ui_label: f.ui_label_mobile.clone(),
+                    required: f.is_required,
+                    tab_order: f.tab_order.to_string(),
+                    reportable: if f.field_name.starts_with("misc") { f.reportable_name.clone() } else { String::new() },
+                    auto_note,
+                    is_new,
+                };
+                if kind == avail::Kind::Out {
+                    let mut w = w;
+                    // listFields_SelectedIndexChanged runs while loading; the saved label then wins only if not empty.
+                    if w.ui_label.is_empty() {
+                        w.ui_label = output_label(w.sel.map_or("", |i| w.names[i])).unwrap_or_default();
+                    }
+                    FieldWin::Output(w)
+                } else {
+                    FieldWin::Input(w)
+                }
+            }
+            T::Line | T::Rectangle => {
+                let w = ShapeWin { field: f.clone(), pos: Pos::of(f), payment_option: f.is_payment_option, color: f.item_color };
+                if f.field_type == T::Line {
+                    FieldWin::Line(w)
+                } else {
+                    FieldWin::Rect(w)
+                }
+            }
+            T::Image => FieldWin::Image(ImageWin { field: f.clone(), file: f.field_name.clone(), files: vec![], pos: Pos::of(f), keep_ratio: true, image_size: None }),
+            T::CheckBox => {
+                let mut names: Vec<String> = avail::fields(t, avail::Kind::Check).iter().map(|s| s.to_string()).collect();
+                if f.field_name == "FluorideProc" || f.field_name == "AssessmentProc" || f.field_name.starts_with("Proc:") {
+                    names.push(f.field_name.clone());
+                }
+                let sel = names.iter().rposition(|n| f.field_name.starts_with(n.as_str()));
+                let mut groups: Vec<String> = vec![];
+                for x in &sheet.fields {
+                    if !x.radio_button_group.is_empty() && !groups.contains(&x.radio_button_group) {
+                        groups.push(x.radio_button_group.clone());
+                    }
+                }
+                let mut w = CheckWin {
+                    field: f.clone(),
+                    names,
+                    sel,
+                    radio_values: vec![],
+                    radio_sel: None,
+                    pos: Pos::of(f),
+                    required: f.is_required,
+                    tab_order: f.tab_order.to_string(),
+                    reportable: if f.field_name.starts_with("misc") { f.reportable_name.clone() } else { String::new() },
+                    group: f.radio_button_group.clone(),
+                    groups,
+                    ui_label_misc: f.ui_label_mobile.clone(),
+                    ui_label_misc_radio: f.ui_label_mobile_radio_button.clone(),
+                    ui_label: f.ui_label_mobile.clone(),
+                    ui_label_nonmisc: f.ui_label_mobile_radio_button.clone(),
+                    item_override: f.ui_label_mobile_radio_button.clone(),
+                    check_override: String::new(),
+                    medical_override: f.ui_label_mobile.clone(),
+                    medical: vec![],
+                    medical_sel: None,
+                    yes: true,
+                };
+                if t == SheetTypeEnum::MedicalHistory && f.radio_button_value == "N" {
+                    w.yes = false;
+                }
+                let label = if w.yes { "Yes" } else { "No" };
+                if f.ui_label_mobile_radio_button != label {
+                    w.check_override = f.ui_label_mobile_radio_button.clone();
+                }
+                check_select(&mut w, sheet, lists);
+                FieldWin::Check(w)
+            }
+            _ => FieldWin::Other(f.clone()),
+        }
+    }
+}
+
+/// The output window's label for a picked field (listFields_SelectedIndexChanged), if it sets one.
+pub fn output_label(name: &str) -> Option<String> {
+    match name {
+        "dateTime.Today" => Some("Date".into()),
+        "patient.nameFL" => Some("Full Name".into()),
+        _ => None,
+    }
+}
+
+/// The output window: a field picked in the list.
+pub fn output_pick(w: &mut TextWin, i: usize) {
+    w.sel = Some(i);
+    if let Some(l) = output_label(w.names[i]) {
+        w.ui_label = l;
+    }
+}
+
+/// The input window: a field picked in the list (listFields_SelectionChangeCommitted).
+pub fn input_pick(w: &mut TextWin, i: usize) {
+    w.sel = Some(i);
+    let name = w.names[i];
+    if name == "misc" {
+        w.reportable = w.field.reportable_name.clone();
+        w.ui_label = "Misc".into();
+    } else {
+        w.reportable.clear();
+    }
+    w.ui_label = if let Some(n) = name.strip_prefix("inputMed").and_then(|n| n.parse::<i32>().ok()) {
+        format!("Input Medication {n}")
+    } else {
+        match name {
+            "Birthdate" => "Birthdate".into(),
+            "FName" => "First Name".into(),
+            "LName" => "Last Name".into(),
+            "ICEName" => "Emergency Contact Name".into(),
+            "ICEPhone" => "Emergency Phone".into(),
+            "toothNum" => "Tooth Number(s)".into(),
+            "MiddleI" => "Middle Initial".into(),
+            "Preferred" => "Preferred Name".into(),
+            n if n.starts_with("inputMed") => w.ui_label.clone(),
+            n => n.to_string(),
+        }
+    };
+    w.auto_note = None;
+}
+
+/// The input window's Auto Note pick: clears the field list (and a misc field's reportable name) and the label.
+pub fn input_auto_note(w: &mut TextWin, num: i64, name: &str) {
+    w.auto_note = Some((num, name.to_string()));
+    if w.sel.is_some_and(|i| w.names[i] == "misc") {
+        w.reportable.clear();
+    }
+    w.sel = None;
+    w.ui_label.clear();
+}
+
+/// The allergy and problem lists and auto note names a check box or input window needs.
+#[derive(Clone, Debug, Default)]
+pub struct MedicalLists {
+    pub allergies: Vec<String>,
+    pub problems: Vec<String>,
+    pub auto_notes: Vec<(i64, String)>,
+}
+
+impl MedicalLists {
+    fn auto_note_name(&self, n: i64) -> String {
+        self.auto_notes.iter().find(|x| x.0 == n).map(|x| x.1.clone()).unwrap_or_default()
+    }
+}
+
+/// The check box window's listFields_SelectedIndexChanged: fills the radio values or the medical list.
+pub fn check_select(w: &mut CheckWin, sheet: &Sheet, lists: &MedicalLists) {
+    let t = sheet.def.sheet_type;
+    w.radio_values.clear();
+    w.radio_sel = None;
+    w.medical.clear();
+    w.medical_sel = None;
+    let name = w.sel_name().to_string();
+    if w.sel.is_none() {
+        return;
+    }
+    if t == SheetTypeEnum::MedicalHistory && (name == "allergy" || name == "problem") {
+        let pick = w.field.field_name.get(8.min(w.field.field_name.len())..).unwrap_or("").to_string();
+        w.medical = if name == "allergy" { lists.allergies.clone() } else { lists.problems.clone() };
+        w.medical_sel = w.medical.iter().position(|m| *m == pick);
+    }
+    if name == "misc" {
+        w.reportable = w.field.reportable_name.clone();
+        return;
+    }
+    if t == SheetTypeEnum::MedicalHistory {
+        return;
+    }
+    w.reportable.clear();
+    w.radio_values = avail::radio(&name).to_vec();
+    if w.radio_values.is_empty() {
+        return;
+    }
+    w.radio_sel = w.radio_values.iter().position(|v| *v == w.field.radio_button_value);
+    let group = sheet.fields.iter().find(|x| x.field_type == SheetFieldType::CheckBox && !x.field_name.is_empty() && x.field_name == name && x.language == w.field.language);
+    w.ui_label = group.map_or(String::new(), |g| g.ui_label_mobile.clone());
+}
+
+/// A field window's OK: the field as saved, or 24.3's message.
+pub fn field_save(win: &FieldWin, sheet: &mut Sheet) -> std::result::Result<SheetFieldDef, String> {
+    let d = &sheet.def;
+    let y_max = height_total(d) - 1;
+    let fix = || Err("Please fix data entry errors first.".to_string());
+    match win {
+        FieldWin::Static(w) => {
+            if !w.pos.valid(y_max, 1, 2000) {
+                return fix();
+            }
+            if w.value.is_empty() {
+                return Err("Please set a field value first.".into());
+            }
+            let bad: Vec<String> = w.value.chars().filter(|c| (*c as u32) < 0x20 && !matches!(c, '\t' | '\r' | '\n')).map(|c| format!("{:?}", c)).collect();
+            if !bad.is_empty() {
+                return Err(format!("Invalid characters found. Please remove or replace the following: {}", bad.join(", ")));
+            }
+            if w.font_name.is_empty() {
+                return Err("Please select a font name first.".into());
+            }
+            let Some(size) = parse_font_size(&w.font_size) else { return Err("Font size is invalid.".into()) };
+            if size < 2.0 {
+                return Err("Font size is invalid.".into());
+            }
+            let mut f = w.field.clone();
+            f.field_value = w.value.clone();
+            f.font_name = w.font_name.clone();
+            f.font_size = size;
+            f.font_is_bold = w.bold;
+            w.pos.put(&mut f);
+            f.growth_behavior = w.growth.map_or(GrowthBehaviorEnum::None, |i| GROWTH[i]);
+            f.text_align = w.align as i32;
+            f.is_payment_option = w.payment_option;
+            f.item_color = w.color;
+            f.is_locked = w.locked;
+            f.tab_order_mobile = if w.in_mobile && is_mobile_allowed(d.sheet_type) { 1 } else { 0 };
+            Ok(f)
+        }
+        FieldWin::Output(w) => {
+            if !(valid_num(&w.pos.x, -100, 2000) && valid_num(&w.pos.y, -100, y_max) && valid_num(&w.pos.w, -100, 2000) && valid_num(&w.pos.h, -100, 2000)) {
+                return fix();
+            }
+            let Some(i) = w.sel else { return Err("Please select a field name first.".into()) };
+            if w.font_name.is_empty() {
+                return Err("Please select a font name first.".into());
+            }
+            let Some(size) = parse_font_size(&w.font_size) else { return Err("Font size is invalid.".into()) };
+            if size < 2.0 {
+                return Err("Font size must be greater than 2.".into());
+            }
+            let mut f = w.field.clone();
+            f.field_name = w.names[i].to_string();
+            f.font_name = w.font_name.clone();
+            f.font_size = size;
+            f.font_is_bold = w.bold;
+            w.pos.put(&mut f);
+            f.growth_behavior = w.growth.map_or(GrowthBehaviorEnum::None, |i| GROWTH[i]);
+            f.text_align = w.align as i32;
+            f.item_color = w.color;
+            f.is_locked = w.locked;
+            f.ui_label_mobile = w.ui_label.clone();
+            Ok(f)
+        }
+        FieldWin::Input(w) => {
+            if !w.pos.valid(y_max, 1, 2000) || !valid_num(&w.tab_order, -100, 2000) {
+                return fix();
+            }
+            if w.sel.is_none() && w.auto_note.as_ref().is_none_or(|a| a.0 == 0) {
+                return Err("Please select a field name first.".into());
+            }
+            if w.font_name.is_empty() {
+                return Err("Please select a font name first.".into());
+            }
+            if d.sheet_type == SheetTypeEnum::ExamSheet && (w.reportable.contains(';') || w.reportable.contains(':')) {
+                return Err("Reportable name for Exam Sheet fields may not contain a ':' or a ';'.".into());
+            }
+            let Some(size) = parse_font_size(&w.font_size) else { return Err("Font size is invalid.".into()) };
+            if size < 2.0 {
+                return Err("Font size must be greater than 2.".into());
+            }
+            let mut f = w.field.clone();
+            match w.sel {
+                None => {
+                    let (n, name) = w.auto_note.clone().unwrap_or_default();
+                    f.field_name = format!("AutoNote: {name}");
+                    f.field_value = format!("AutoNoteNum:{n}");
+                }
+                Some(i) => {
+                    f.field_name = w.names[i].to_string();
+                    f.field_value = String::new();
+                }
+            }
+            f.reportable_name = w.reportable.clone();
+            f.font_name = w.font_name.clone();
+            f.font_size = size;
+            f.font_is_bold = w.bold;
+            w.pos.put(&mut f);
+            f.growth_behavior = w.growth.map_or(GrowthBehaviorEnum::None, |i| GROWTH[i]);
+            f.is_required = w.required;
+            f.tab_order = num(&w.tab_order);
+            f.ui_label_mobile = w.ui_label.clone();
+            Ok(f)
+        }
+        FieldWin::Line(w) => {
+            if !(valid_num(&w.pos.x, -100, 2000) && valid_num(&w.pos.y, -100, y_max) && valid_num(&w.pos.w, -2000, 2000) && valid_num(&w.pos.h, -2000, 2000)) {
+                return fix();
+            }
+            let mut f = w.field.clone();
+            w.pos.put(&mut f);
+            f.is_payment_option = w.payment_option;
+            f.item_color = w.color;
+            Ok(f)
+        }
+        FieldWin::Rect(w) => {
+            if !w.pos.valid(y_max, 1, 2000) {
+                return fix();
+            }
+            let mut f = w.field.clone();
+            w.pos.put(&mut f);
+            f.item_color = w.color;
+            Ok(f)
+        }
+        FieldWin::Image(w) => {
+            if !(valid_num(&w.pos.x, -100, 2000) && valid_num(&w.pos.y, -100, y_max.min(20000)) && valid_num(&w.pos.w, 1, 4000) && valid_num(&w.pos.h, 1, 4000)) {
+                return fix();
+            }
+            if w.file.is_empty() {
+                return Err("Please enter a file name first.".into());
+            }
+            if w.image_size.is_none() && w.file != "Patient Info.gif" {
+                return Err("Image file does not exist.".into());
+            }
+            let mut f = w.field.clone();
+            f.field_name = w.file.clone();
+            w.pos.put(&mut f);
+            Ok(f)
+        }
+        FieldWin::Check(w) => check_save(w, sheet),
+        FieldWin::Other(f) => Ok(f.clone()),
+    }
+}
+
+fn check_save(w: &CheckWin, sheet: &mut Sheet) -> std::result::Result<SheetFieldDef, String> {
+    let t = sheet.def.sheet_type;
+    let y_max = height_total(&sheet.def) - 1;
+    if !w.pos.valid(y_max, 1, 2000) || !valid_num(&w.tab_order, -100, 2000) {
+        return Err("Please fix data entry errors first.".into());
+    }
+    let Some(i) = w.sel else { return Err("Please select a field name first.".into()) };
+    if t == SheetTypeEnum::ExamSheet {
+        if w.reportable.contains(';') || w.reportable.contains(':') {
+            return Err("Reportable name for Exam Sheet fields may not contain a ':' or a ';'.".into());
+        }
+        if w.group.contains(';') || w.group.contains(':') {
+            return Err("Radio button group name for Exam Sheet fields may not contain a ':' or a ';'.".into());
+        }
+    }
+    let mut name = w.names[i].clone();
+    let mut radio_value = String::new();
+    let mut radio_item = String::new();
+    let medical_visible = w.shows_medical(t);
+    let medical_name = w.medical_sel.and_then(|m| w.medical.get(m)).cloned().unwrap_or_default();
+    if t == SheetTypeEnum::MedicalHistory && name != "misc" {
+        if medical_visible {
+            if w.medical_sel.is_none() {
+                return Err(if name == "allergy" { "Please select an allergy first.".into() } else { "Please select a problem first.".into() });
+            }
+            name = format!("{name}:{medical_name}");
+        }
+        if !w.yes || name.starts_with("checkMed") {
+            radio_value = "N".into();
+            radio_item = if w.check_override.is_empty() { "No".into() } else { w.check_override.clone() };
+        } else {
+            radio_value = "Y".into();
+            radio_item = if w.check_override.is_empty() { "Yes".into() } else { w.check_override.clone() };
+        }
+    }
+    let radio = w.shows_radio(t);
+    if radio && w.radio_sel.is_none() {
+        return Err("Please select a Radio Button Value first.".into());
+    }
+    let mut f = w.field.clone();
+    f.field_name = name.clone();
+    f.reportable_name = w.reportable.clone();
+    w.pos.put(&mut f);
+    f.radio_button_group = String::new();
+    f.ui_label_mobile = String::new();
+    f.ui_label_mobile_radio_button = String::new();
+    f.radio_button_value = radio_value;
+    let key = f.sheet_field_def_num;
+    let lang = f.language.clone();
+    let set_group_caption = |f: &mut SheetFieldDef, caption: &str, fields: &mut Vec<SheetFieldDef>| {
+        f.ui_label_mobile = caption.to_string();
+        for x in fields.iter_mut().filter(|x| x.field_type == SheetFieldType::CheckBox && !x.field_name.is_empty() && x.field_name == f.field_name && x.language == lang && x.sheet_field_def_num != key) {
+            x.ui_label_mobile = caption.to_string();
+        }
+    };
+    if radio {
+        set_group_caption(&mut f, &w.ui_label, &mut sheet.fields);
+        if !w.item_override.is_empty() {
+            f.ui_label_mobile_radio_button = w.item_override.clone();
+        }
+        if let Some(r) = w.radio_sel {
+            f.radio_button_value = w.radio_values[r].to_string();
+        }
+    } else if w.is_misc() {
+        f.radio_button_group = w.group.clone();
+        f.ui_label_mobile = w.ui_label_misc.clone();
+        f.ui_label_mobile_radio_button = w.ui_label_misc_radio.clone();
+        let (g, cap) = (f.radio_button_group.clone(), f.ui_label_mobile.clone());
+        for x in sheet.fields.iter_mut().filter(|x| x.field_type == SheetFieldType::CheckBox && !x.radio_button_group.is_empty() && x.radio_button_group == g && x.language == lang) {
+            x.ui_label_mobile = cap.clone();
+        }
+    } else if t == SheetTypeEnum::MedicalHistory && !name.starts_with("checkMed") {
+        let mut caption = medical_name.clone();
+        if medical_visible && is_mobile_allowed(t) && !w.medical_override.is_empty() {
+            caption = w.medical_override.clone();
+        }
+        set_group_caption(&mut f, &caption, &mut sheet.fields);
+        f.ui_label_mobile_radio_button = radio_item;
+    } else if w.shows_nonmisc_label(t) {
+        f.ui_label_mobile_radio_button = w.ui_label_nonmisc.clone();
+    }
+    f.is_required = w.required;
+    f.tab_order = num(&w.tab_order);
+    Ok(f)
+}
+
+/// The new field each Add button starts its window with (24.3's SheetFieldDef.New... calls).
+pub fn new_for_button(d: &SheetDef, t: SheetFieldType) -> SheetFieldDef {
+    use SheetFieldType as T;
+    let h = fonts::height(&d.font_name, d.font_size);
+    match t {
+        T::OutputText => new_field(T::OutputText, "", "", d.font_size, &d.font_name, 0, 0, 100, h),
+        T::InputField => new_field(T::InputField, "", "", d.font_size, &d.font_name, 0, 0, 100, h),
+        T::StaticText => new_field(T::StaticText, "", "", d.font_size, &d.font_name, 0, 0, 100, h),
+        T::CheckBox => new_field(T::CheckBox, "", "", 0.0, "", 0, 0, 11, 11),
+        T::Image => new_field(T::Image, "", "", 0.0, "", 0, 0, 100, 100),
+        T::Line => new_field(T::Line, "", "", 0.0, "", 0, 0, 0, 0),
+        T::Rectangle => new_field(T::Rectangle, "", "", 0.0, "", 0, 0, 0, 0),
+        _ => new_field(t, "", "", 0.0, "", 0, 0, 0, 0),
+    }
+}
+
+/// The message an Add button gives instead of its window, when the sheet type offers no fields of that kind.
+pub fn add_refusal(t: SheetTypeEnum, field: SheetFieldType) -> Option<&'static str> {
+    match field {
+        SheetFieldType::OutputText if avail::fields(t, avail::Kind::Out).is_empty() => Some("There are no output fields available for this type of sheet."),
+        SheetFieldType::InputField if avail::fields(t, avail::Kind::In).is_empty() => Some("There are no input fields available for this type of sheet."),
+        SheetFieldType::CheckBox if avail::fields(t, avail::Kind::Check).is_empty() => Some("There are no checkbox fields available for this type of sheet."),
+        _ => None,
+    }
+}
+
+/// The static text window's field list (EnumStaticTextField, not obsolete, the letter-only ones on letters only).
+pub fn static_fields(t: SheetTypeEnum) -> Vec<&'static str> {
+    let letters = t == SheetTypeEnum::PatientLetter || t == SheetTypeEnum::ReferralLetter;
+    avail::STATIC_FIELDS
+        .iter()
+        .filter(|(n, _, obsolete)| !obsolete && (letters || !["apptDateMonthSpelled", "apptProcs", "apptProvNameFormal"].contains(n)))
+        .filter(|(n, _, _)| !(super::is_dashboard(t) && *n == "patientPortalCredentials"))
+        .map(|(_, d, _)| *d)
+        .collect()
+}
+
+/// What Save needs to do next.
+#[derive(Debug, PartialEq)]
+pub enum SaveOutcome {
+    Saved,
+    /// Public health is off: these patient form fields were removed (24.3 says so and goes on).
+    SavedRemoved(String),
+}
+
+impl Session {
+    /// The editor's Save (butSave_Click): the checks of ValidateInOK, then the revision number (one more when fields
+    /// were added or removed or static text changed), then the rows.
+    pub fn sheet_editor_save(&mut self, e: &mut Editor) -> Result<SaveOutcome> {
+        let t = e.sheet.def.sheet_type;
+        if is_mobile_allowed(t) {
+            return fail("Saving a sheet of this type rewrites its mobile layout, which is not built yet in this program.");
+        }
+        let hide_public_health = self.db.pref("EasyHidePublicHealth")?.as_deref() == Some("1");
+        let removed = validate(&mut e.sheet, hide_public_health).map_err(crate::Error)?;
+        if !e.is_new {
+            if let Some(stored) = self.sheet_load(e.sheet.def.sheet_def_num)? {
+                let changed = e.sheet.fields.iter().filter(|f| f.field_type == SheetFieldType::StaticText).any(|f| {
+                    stored.fields.iter().find(|o| o.sheet_field_def_num == f.sheet_field_def_num).is_some_and(|o| o.field_value != f.field_value)
+                });
+                if stored.fields.len() != e.sheet.fields.len() || changed {
+                    let once = self.db.rows("SELECT EClipboardSheetDefNum FROM eclipboardsheetdef WHERE SheetDefNum = ? AND Frequency = 0", (e.sheet.def.sheet_def_num,))?;
+                    if !once.is_empty() {
+                        return fail("eClipboard uses this sheet; asking whether patients fill it out again is not built yet in this program.");
+                    }
+                    e.sheet.def.rev_id += 1;
+                }
+            }
+        }
+        let is_new = e.is_new;
+        let mut s = e.sheet.clone();
+        self.sheet_insert_or_update(&mut s, is_new, false)?;
+        e.sheet = s;
+        e.is_new = false;
+        Ok(match removed {
+            Some(m) => SaveOutcome::SavedRemoved(m),
+            None => SaveOutcome::Saved,
+        })
+    }
+}
+
+/// ValidateInOK's checks that stop a save (Err), in its order; the public health removal (Ok(Some)).
+pub fn validate(s: &mut Sheet, hide_public_health: bool) -> std::result::Result<Option<String>, String> {
+    let d = &s.def;
+    let fields = &s.fields;
+    let mut med: Vec<usize> = vec![];
+    let mut in_med: Vec<usize> = vec![];
+    let mut chk_med: Vec<usize> = vec![];
+    let mut dup: Vec<usize> = vec![];
+    let mut remove: Vec<usize> = vec![];
+    for (i, f) in fields.iter().enumerate() {
+        if hide_public_health && d.sheet_type == SheetTypeEnum::PatientForm && (f.field_name == "Sexual Orientation" || f.field_name == "Gender Identity") {
+            remove.push(i);
+        }
+        if f.field_type == SheetFieldType::CheckBox && f.is_required && (!f.radio_button_group.is_empty() || !f.radio_button_value.is_empty()) {
+            for f2 in fields {
+                if f2.field_type == SheetFieldType::CheckBox
+                    && !f2.is_required
+                    && f2.radio_button_group.to_lowercase() == f.radio_button_group.to_lowercase()
+                    && f2.field_name.to_lowercase() == f.field_name.to_lowercase()
+                {
+                    let g = if f.radio_button_group.is_empty() { &f.field_name } else { &f.radio_button_group };
+                    return Err(format!("Radio buttons in radio button group '{g}' must all be marked required or all be marked not required."));
+                }
+            }
+        }
+        if (f.field_type == SheetFieldType::CheckBox && f.field_name.starts_with("allergy:")) || f.field_name.starts_with("problem:") {
+            for m in &med {
+                let x = &fields[*m];
+                if x.field_name == f.field_name && x.radio_button_value == f.radio_button_value && x.language == f.language {
+                    dup.push(i);
+                }
+            }
+            med.push(i);
+        } else if f.field_type == SheetFieldType::InputField && f.field_name.starts_with("inputMed") {
+            for m in &in_med {
+                let x = &fields[*m];
+                if x.field_name == f.field_name && x.language == f.language {
+                    dup.push(i);
+                }
+            }
+            in_med.push(i);
+        } else if f.field_type == SheetFieldType::CheckBox && f.field_name.starts_with("checkMed") {
+            for m in &chk_med {
+                let x = &fields[*m];
+                if x.field_name == f.field_name && x.language == f.language {
+                    dup.push(i);
+                }
+            }
+            chk_med.push(i);
+        }
+        if f.field_type == SheetFieldType::InputField && f.field_name == "State" && fields.iter().any(|x| x.field_name == "StateNoValidation") {
+            return Err("Input Fields \"State\" and \"StateNoValidation\" may not be present on the same form.  Please remove one of these fields to continue.".into());
+        }
+    }
+    if !dup.is_empty() {
+        let mut seen: Vec<(String, i64, String)> = vec![];
+        let mut m = String::from("Duplicate fields found. Only one of the following fields is allowed per language:\r\n");
+        for i in dup {
+            let f = &fields[i];
+            let k = (f.field_name.clone(), f.field_type.0, f.language.clone());
+            if seen.contains(&k) {
+                continue;
+            }
+            seen.push(k);
+            let lang = if f.language.trim().is_empty() { String::new() } else { format!("; Language: {}", f.language) };
+            m.push_str(&format!("Field: {}; Type: {}{}\r\n", f.field_name, field_type_description(f.field_type), lang));
+        }
+        return Err(m);
+    }
+    let mut removed = None;
+    if !remove.is_empty() {
+        let mut m = String::from("Public Health is no longer enabled. The following fields have been deleted:\r\n");
+        for i in &remove {
+            m.push_str(&format!("{}\r\n", fields[*i].field_name));
+        }
+        removed = Some(m);
+    }
+    let checks: Vec<String> = chk_med.iter().map(|i| fields[*i].field_name.clone()).collect();
+    if !chk_med.is_empty() {
+        if let Some(missing) = in_med.iter().map(|i| fields[*i].field_name.clone()).find(|n| !checks.contains(&n.replace("inputMed", "checkMed"))) {
+            return Err(format!(
+                "Missing checkMed boxes found: '{}'. All inputMed should have a corresponding checkMed, or all checkMeds should be excluded.",
+                missing.replace("inputMed", "checkMed")
+            ));
+        }
+    }
+    let by_lang = |pred: &dyn Fn(&SheetFieldDef) -> bool| -> Vec<usize> {
+        let mut langs: Vec<(String, usize)> = vec![];
+        for f in fields.iter().filter(|f| pred(f)) {
+            match langs.iter_mut().find(|x| x.0 == f.language) {
+                Some(x) => x.1 += 1,
+                None => langs.push((f.language.clone(), 1)),
+            }
+        }
+        langs.into_iter().map(|x| x.1).collect()
+    };
+    match d.sheet_type {
+        SheetTypeEnum::TreatmentPlan => {
+            if by_lang(&|f| f.field_type == SheetFieldType::SigBox).iter().any(|c| *c != 1) {
+                return Err("Treatment plans must have exactly one patient signature box.".into());
+            }
+            if by_lang(&|f| f.field_type == SheetFieldType::SigBoxPractice).iter().any(|c| *c > 1) {
+                return Err("Treatment plans cannot have more than one practice signature box.".into());
+            }
+        }
+        SheetTypeEnum::PaymentPlan => {
+            if by_lang(&|f| f.field_type == SheetFieldType::SigBox).iter().any(|c| *c > 1) {
+                return Err("Payment plans cannot have more than one signature box.".into());
+            }
+        }
+        _ => {}
+    }
+    let mut remove = remove;
+    remove.sort_unstable();
+    for i in remove.into_iter().rev() {
+        s.fields.remove(i);
+    }
+    Ok(removed)
+}
+
+/// Whether a field's color is black (for drawing a field 24.3 saved without a color).
+pub fn is_unset_color(c: i32) -> bool {
+    c == 0 || c == BLACK
+}

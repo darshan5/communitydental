@@ -17,6 +17,8 @@ pub struct GroupNote {
     /// Whether any grouped procedure is complete (or existing), for the delete entry and permission.
     pub attached_to_completed: bool,
     pub can_edit: bool,
+    /// The procedure grid (FillProcedures), with the ProcedureGroupNote display fields.
+    pub grid: crate::grid::Grid,
 }
 
 impl Session {
@@ -148,7 +150,41 @@ impl Session {
         if signed && !(self.permissions(EnumPermType::GroupNoteEditSigned)?.len() > 0 || user == self.user.user_num) {
             can_edit = false;
         }
-        Ok(GroupNote { group: g, old_note: note, note_user: user, signed, is_new, procs, items, attached_to_completed: attached, can_edit })
+        let grid = self.group_note_grid(&procs)?;
+        Ok(GroupNote { group: g, old_note: note, note_user: user, signed, is_new, procs, items, attached_to_completed: attached, can_edit, grid })
+    }
+
+    /// FillProcedures: one column per display field, the saved ones or the defaults.
+    fn group_note_grid(&mut self, procs: &[Procedure]) -> Result<crate::grid::Grid> {
+        let ctx = self.display_fields_ctx()?;
+        let fields = self.display_fields_for(DisplayFieldCategory::ProcedureGroupNote, &ctx)?;
+        let nomen: i64 = self.db.pref("UseInternationalToothNumbers")?.and_then(|v| v.parse().ok()).unwrap_or(0);
+        let cols: Vec<(&str, f32)> =
+            fields.iter().map(|f| (if f.description.is_empty() { f.internal_name.as_str() } else { f.description.as_str() }, f.column_width as f32)).collect();
+        let mut g = crate::grid::Grid::new("", &cols);
+        for p in procs {
+            let code = self.db.select_one::<ProcedureCode>(p.code_num)?;
+            let in_process = !self.db.rows("SELECT 1 FROM procmultivisit WHERE ProcNum=? AND IsInProcess=1", (p.proc_num,))?.is_empty();
+            let prov = self.db.select_one::<Provider>(p.prov_num)?.map(|x| x.abbr).unwrap_or_default();
+            let cells: Vec<String> = fields
+                .iter()
+                .map(|f| match f.internal_name.as_str() {
+                    "Date" => short_date(p.proc_date),
+                    "Th" => {
+                        if p.tooth_num.is_empty() || nomen == 0 { p.tooth_num.clone() } else { crate::tooth_chart::display_graphic(&p.tooth_num, nomen) }
+                    }
+                    "Surf" => p.surf.clone(),
+                    "Description" => code.as_ref().map(|c| if c.layman_term.is_empty() { c.descript.clone() } else { c.layman_term.clone() }).unwrap_or_default(),
+                    "Stat" => if in_process { "InProcess".into() } else { p.proc_status.name().to_string() },
+                    "Prov" => prov.clone(),
+                    "Amount" => format!("{:.2}", p.proc_fee),
+                    "Proc Code" => code.as_ref().map(|c| c.proc_code.clone()).unwrap_or_default(),
+                    _ => String::new(),
+                })
+                .collect();
+            g.add(crate::grid::cells(cells)).key = p.proc_num;
+        }
+        Ok(g)
     }
 
     /// Save: the note (its author becomes the user when it changed), then with aggregating notes on, the procedures'

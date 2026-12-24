@@ -5,7 +5,7 @@ use crate::estimates::InsData;
 use crate::ins_hist::{hist_for_proc, ClaimProcHist, History};
 use crate::{fail, Result, Session};
 use cd_model::*;
-use chrono::NaiveDate;
+use chrono::{Datelike, NaiveDate};
 use std::collections::HashMap;
 
 /// What a grid row is.
@@ -107,9 +107,26 @@ pub struct TpModule {
     pub prognoses: Vec<Def>,
     pub diagnoses: Vec<Def>,
     pub appointments: Vec<Appointment>,
+    /// DisplayFields.GetForCategory(TreatmentPlanModule): the saved columns, or the defaults.
+    pub fields: Vec<DisplayField>,
+    pub prov_abbrs: HashMap<i64, String>,
+    pub clinic_abbrs: HashMap<i64, String>,
 }
 
 impl TpModule {
+    /// HasSubstCodeForTpRow: a valid code that one of the patient's plans allows a different substitute for.
+    pub fn has_subst_code(&self, code: &str, tooth: &str) -> bool {
+        let Some(pc) = self.ins.codes.values().find(|c| !code.is_empty() && c.proc_code == code) else { return false };
+        let subs: Vec<&InsSub> = self.ins.subs.iter().filter(|s| self.ins.pat_plans.iter().any(|pp| pp.ins_sub_num == s.ins_sub_num)).collect();
+        self.ins.plans.iter().filter(|p| subs.iter().any(|s| s.plan_num == p.plan_num)).any(|plan| {
+            if !self.ins.has_subst_code_for_plan(plan, pc.code_num) {
+                return false;
+            }
+            let sub = self.ins.substitute_code_num(&pc.proc_code, tooth, plan.plan_num);
+            sub != pc.code_num && sub > 0
+        })
+    }
+
     fn def_name(defs: &[Def], num: i64) -> String {
         defs.iter().find(|d| d.def_num == num).map(|d| d.item_name.clone()).unwrap_or_default()
     }
@@ -321,8 +338,12 @@ impl Session {
         let diagnoses = defs(self, DefCat::Diagnosis)?;
         let apt_nums: Vec<String> = procs.iter().flat_map(|p| [p.apt_num, p.planned_apt_num]).filter(|n| *n != 0).map(|n| n.to_string()).collect();
         let appointments = if apt_nums.is_empty() { vec![] } else { self.db.select::<Appointment>(&format!("WHERE AptNum IN ({})", apt_nums.join(",")), ())? };
+        let ctx = self.display_fields_ctx()?;
+        let fields = self.display_fields_for(DisplayFieldCategory::TreatmentPlanModule, &ctx)?;
+        let prov_abbrs = self.db.select::<Provider>("", ())?.into_iter().map(|p| (p.prov_num, p.abbr)).collect();
+        let clinic_abbrs = self.db.select::<Clinic>("", ())?.into_iter().map(|c| (c.clinic_num, c.abbr)).collect();
         crate::security_log::write(&mut self.db, &self.user, EnumPermType::TPModule, pat_num, "", 0)?;
-        Ok(TpModule { ins, plans, procs, proc_tps, priorities, prognoses, diagnoses, appointments })
+        Ok(TpModule { ins, plans, procs, proc_tps, priorities, prognoses, diagnoses, appointments, fields, prov_abbrs, clinic_abbrs })
     }
 
     /// The procedures of a current plan in grid order (Procedures.SortListByTreatPlanPriority with the plan's
@@ -718,39 +739,64 @@ pub fn plans_grid(plans: &[TreatPlan], party_names: &HashMap<i64, String>) -> cr
     g
 }
 
-/// The procedure grid (FillMainDisplay) with the default columns, leaving out what the check boxes hide.
-pub fn rows_grid(rows: &[TpRow], show_fees: bool, show_ins: bool, show_discount: bool) -> crate::grid::Grid {
+/// The procedure grid (FillMainDisplay): the module's display fields, less the columns the check boxes and the plan's
+/// type hide. A discount plan drops the insurance columns; any other plan drops DPlan.
+pub fn rows_grid(m: &TpModule, rows: &[TpRow], discount_plan: bool, show_fees: bool, show_ins: bool, show_discount: bool) -> crate::grid::Grid {
     let money = |v: f64| format!("{v:.2}");
-    let mut cols: Vec<(&str, f32)> = vec![("Done", 50.0), ("Priority", 50.0), ("Tth", 40.0), ("Surf", 45.0), ("Code", 50.0), ("Sub", 28.0), ("Description", 202.0)];
-    if show_fees {
-        cols.push(("Fee", 50.0));
+    let mut fields: Vec<&DisplayField> = m.fields.iter().collect();
+    if discount_plan {
+        fields.retain(|f| !matches!(f.internal_name.as_str(), "Pri Ins" | "Sec Ins" | "Allowed"));
+    } else {
+        fields.retain(|f| f.internal_name != "DPlan");
     }
-    if show_ins {
-        cols.extend([("Allowed", 50.0), ("Pri Ins", 50.0), ("Sec Ins", 50.0)]);
-    }
-    if show_discount {
-        cols.push(("Discount", 55.0));
-    }
-    if show_ins || show_discount {
-        cols.push(("Pat", 50.0));
-    }
+    let has_tax = fields.iter().any(|f| f.internal_name == "Tax Est");
+    let shown = |name: &str| match name {
+        "Fee" => show_fees,
+        "Pri Ins" | "Sec Ins" | "DPlan" | "Allowed" => show_ins,
+        "Discount" => show_discount,
+        "Pat" => show_ins || show_discount || has_tax,
+        "Tax Est" => has_tax,
+        _ => true,
+    };
+    fields.retain(|f| shown(&f.internal_name));
+    let cols: Vec<(&str, f32)> =
+        fields.iter().map(|f| (if f.description.is_empty() { f.internal_name.as_str() } else { f.description.as_str() }, f.column_width as f32)).collect();
     let mut g = crate::grid::Grid::new("", &cols);
     for r in rows {
-        let mut cells: Vec<String> = vec![r.done.clone(), r.priority.clone(), r.tth.clone(), r.surf.clone(), r.code.clone(), String::new(), r.description.replace("\r\n", "\n")];
-        if show_fees {
-            cells.push(money(r.fee));
-        }
-        if show_ins {
-            cells.push(if r.fee_allowed < 0.0 { String::new() } else { money(r.fee_allowed) });
-            cells.push(money(r.pri_ins));
-            cells.push(money(r.sec_ins));
-        }
-        if show_discount {
-            cells.push(money(r.discount));
-        }
-        if show_ins || show_discount {
-            cells.push(money(r.pat));
-        }
+        let cells: Vec<String> = fields
+            .iter()
+            .map(|f| match f.internal_name.as_str() {
+                "Done" => r.done.clone(),
+                "Priority" => r.priority.clone(),
+                "Tth" => r.tth.clone(),
+                "Surf" => r.surf.clone(),
+                "Code" => r.code.clone(),
+                "Sub" => if m.has_subst_code(&r.code, &r.tth) { "X".into() } else { String::new() },
+                "Description" => {
+                    let mut d = r.description.replace("\r\n", "\n");
+                    if !has_tax && r.tax_est.abs() >= 0.0000001 && r.description != "Subtotal" && r.description != "Total" {
+                        d += &format!("\nTax Est: {:.2}", r.tax_est);
+                    }
+                    d
+                }
+                "Fee" => money(r.fee),
+                "Pri Ins" | "DPlan" => money(r.pri_ins),
+                "Sec Ins" => money(r.sec_ins),
+                "Discount" => money(r.discount),
+                "Pat" => money(r.pat),
+                "Prognosis" => r.prognosis.clone(),
+                "Dx" => r.dx.clone(),
+                "Abbr" => r.proc_abbr.clone(),
+                "Allowed" => if r.fee_allowed > -1.0 { money(r.fee_allowed) } else { "X".into() },
+                "Tax Est" => money(r.tax_est),
+                "Prov" => if r.prov_num > 0 { m.prov_abbrs.get(&r.prov_num).cloned().unwrap_or_default() } else { String::new() },
+                "DateTP" => if r.date_tp.year() >= 1880 { crate::format::short_date(r.date_tp) } else { String::new() },
+                "Clinic" => m.clinic_abbrs.get(&r.clinic_num).cloned().unwrap_or_default(),
+                "Appt" => r.appt.clone(),
+                "Cat% UCR" => money(r.cat_perc_ucr),
+                _ => String::new(),
+            })
+            .collect();
         let row = g.add(crate::grid::cells(cells));
         row.bold = r.bold;
         row.text_color = Some(r.color);

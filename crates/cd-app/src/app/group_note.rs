@@ -70,9 +70,9 @@ impl Main {
                     ui.end_row();
                 });
                 ui.label(RichText::new("Procedures").strong());
-                for p in &v.procs {
-                    ui.label(format!("{}  #{} {}  {:.2}", short_date(p.proc_date), p.tooth_num, p.surf, p.proc_fee));
-                }
+                ui.allocate_ui(vec2(560.0, 140.0), |ui| {
+                    super::widgets::grid(ui, "gn_procs", &v.grid, None);
+                });
                 ui.label(RichText::new("Notes").strong());
                 super::spell::note_enabled(ui, v.can_edit && !v.signed, &mut w.note, |t| t.desired_width(620.0).desired_rows(8));
                 if v.signed {

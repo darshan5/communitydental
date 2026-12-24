@@ -439,7 +439,8 @@ impl Main {
         ui.allocate_ui_with_layout(vec2(ui.available_width(), main_h), egui::Layout::left_to_right(egui::Align::Min), |ui| {
             let w = (ui.available_width() - side - 8.0).max(300.0);
             ui.allocate_ui(vec2(w, main_h), |ui| {
-                let g = rows_grid(&v.rows, v.show_fees, v.show_ins && v.show_fees, v.show.discount && v.show_fees);
+                let discount_plan = v.module.plans.get(v.selected_plan).is_some_and(|p| p.tp_type != cd_model::TreatPlanType::Insurance);
+                let g = rows_grid(&v.module, &v.rows, discount_plan, v.show_fees, v.show_ins && v.show_fees, v.show.discount && v.show_fees);
                 let sel = v.selected_rows.clone();
                 let r = grid_with(ui, "tp_main", &g, |i| sel.contains(&i));
                 let mods = ui.input(|i| i.modifiers);

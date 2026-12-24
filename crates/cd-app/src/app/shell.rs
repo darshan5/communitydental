@@ -100,6 +100,7 @@ pub(super) struct Main {
     pub setup_clinical: super::setup_clinical::State,
     pub setup_prefs: super::setup_prefs::State,
     pub setup_display: super::setup_display::State,
+    pub setup_sheets: super::setup_sheets::State,
     pub setup_misc: super::setup_misc::State,
     pub recall: Option<Box<super::recall::RecallState>>,
     pub recall_list: Option<Box<super::recall_list::RecallListState>>,
@@ -221,6 +222,7 @@ impl Main {
             setup_clinical: Default::default(),
             setup_prefs: Default::default(),
             setup_display: Default::default(),
+            setup_sheets: Default::default(),
             setup_misc: Default::default(),
             recall: None,
             recall_list: None,
@@ -342,6 +344,7 @@ impl Main {
         result = result.and(self.setup_clinical_show(ui.ctx()));
         result = result.and(self.setup_prefs_show(ui.ctx()));
         result = result.and(self.setup_display_show(ui.ctx()));
+        result = result.and(self.setup_sheets_show(ui.ctx()));
         result = result.and(self.setup_misc_show(ui.ctx()));
         result = result.and(self.show_recalls(ui.ctx()));
         result = result.and(self.show_recall_list(ui.ctx()));
@@ -411,6 +414,7 @@ impl Main {
                         self.setup_clinical_menu(ui, false);
                         self.setup_prefs_menu(ui, false);
                         self.setup_display_menu(ui, false);
+                        self.setup_sheets_menu(ui, false);
                         self.setup_misc_menu(ui, false);
                         ui.separator();
                     }
