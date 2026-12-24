@@ -96,6 +96,7 @@ pub(super) struct Main {
     pub setup_provs: super::setup_provs::State,
     pub setup_appts: super::setup_appts::State,
     pub setup_fees: super::setup_fees::State,
+    pub setup_security: super::setup_security::State,
     pub recall: Option<Box<super::recall::RecallState>>,
     pub recall_list: Option<Box<super::recall_list::RecallListState>>,
     pub rx_setup: Option<Box<super::rx::RxSetupState>>,
@@ -212,6 +213,7 @@ impl Main {
             setup_provs: Default::default(),
             setup_appts: Default::default(),
             setup_fees: Default::default(),
+            setup_security: Default::default(),
             recall: None,
             recall_list: None,
             rx_setup: None,
@@ -328,6 +330,7 @@ impl Main {
         result = result.and(self.setup_provs_show(ui.ctx()));
         result = result.and(self.setup_appts_show(ui.ctx()));
         result = result.and(self.setup_fees_show(ui.ctx()));
+        result = result.and(self.setup_security_show(ui.ctx()));
         result = result.and(self.show_recalls(ui.ctx()));
         result = result.and(self.show_recall_list(ui.ctx()));
         result = result.and(self.show_rx_setup(ui.ctx()));
@@ -374,6 +377,7 @@ impl Main {
                         self.setup_provs_menu(ui, true);
                         self.setup_appts_menu(ui, true);
                         self.setup_fees_menu(ui, true);
+                        self.setup_security_menu(ui, true);
                     }
                 });
                 ui.menu_button("Reports", |ui| {
@@ -389,6 +393,7 @@ impl Main {
                         self.setup_provs_menu(ui, false);
                         self.setup_appts_menu(ui, false);
                         self.setup_fees_menu(ui, false);
+                        self.setup_security_menu(ui, false);
                         ui.separator();
                     }
                     if ui.add_enabled(!busy, Button::new("Prescriptions")).clicked() {
