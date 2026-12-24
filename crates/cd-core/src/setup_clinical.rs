@@ -1,6 +1,12 @@
 //! Clinical setup windows: Quick Paste Notes (FrmQuickPaste with its category and note windows).
+mod autocodes;
+mod autonotes;
 mod lists;
+mod procbuttons;
+pub use autocodes::*;
+pub use autonotes::*;
 pub use lists::*;
+pub use procbuttons::*;
 
 use crate::{fail, security_log, Result, Session};
 use cd_model::*;

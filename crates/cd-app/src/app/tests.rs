@@ -2784,9 +2784,15 @@ fn signals_from_other_workstations() {
     assert!(main(&mut h).schedule.day.is_some(), "the book is loaded");
     main(&mut h).session.db.execute(&format!("INSERT INTO signalod (DateViewing,SigDateTime,FKey,FKeyType,IType,RemoteRole,MsgValue) VALUES ('{}',NOW(),0,'Operatory',{},0,'')", date.format("%Y-%m-%d"), cd_model::InvalidType::Appointment.0), ()).unwrap();
     let num = main(&mut h).session.signal_last().unwrap();
-    main(&mut h).signals_read = std::time::Instant::now() - std::time::Duration::from_secs(3);
-    h.step();
-    assert_eq!(main(&mut h).last_signal, num, "the signal was read");
+    // Other workstations (or tests) may write signals too; reading takes at most 500 at a time, so poll until ours is read.
+    for _ in 0..20 {
+        main(&mut h).signals_read = std::time::Instant::now() - std::time::Duration::from_secs(3);
+        h.step();
+        if main(&mut h).last_signal >= num {
+            break;
+        }
+    }
+    assert!(main(&mut h).last_signal >= num, "the signal was read");
     main(&mut h).session.db.execute("DELETE FROM signalod WHERE SignalNum=?", (num,)).unwrap();
 }
 

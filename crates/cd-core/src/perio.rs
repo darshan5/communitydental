@@ -1907,7 +1907,7 @@ impl Session {
             signals += 1;
         }
         for _ in 0..signals {
-            let mut sig = Signalod { i_type: InvalidType::UserOdPrefs, f_key_type: "Undefined".into(), ..Default::default() };
+            let mut sig = Signalod { i_type: InvalidType::UserOdPrefs, f_key: self.user.user_num, f_key_type: "UserOd".into(), ..Default::default() };
             self.db.insert(&mut sig)?;
         }
         Ok(msg)
