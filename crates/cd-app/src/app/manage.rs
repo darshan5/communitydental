@@ -40,21 +40,117 @@ const BUTTONS: [&str; 11] = ["Daily", "Daily Graph", "Billing", "Accounting", "B
 impl Main {
     pub(super) fn show_manage(&mut self, ui: &mut egui::Ui) -> Outcome<()> {
         let (mut open_batch, mut open_deposits) = (false, false);
+        if !self.manage_ui.loaded {
+            self.session.db.ensure_connected().map_err(|e| e.to_string())?;
+            self.manage_ui.reload(&mut self.session, true);
+        }
+        let mut clock: Option<bool> = None;
+        let mut pick: Option<usize> = None;
+        let mut refilter = false;
         ui.add_space(6.0);
-        ui.label(RichText::new("Manage").strong().size(16.0));
-        ui.add_space(4.0);
-        egui::Grid::new("manage_buttons").num_columns(4).spacing([8.0, 8.0]).show(ui, |ui| {
-            open_batch = ui.add(Button::new("Batch Ins").min_size(vec2(130.0, 28.0))).on_hover_text("Insurance checks: attach received claims to them").clicked();
-            open_deposits = ui.add(Button::new("Deposits").min_size(vec2(130.0, 28.0))).on_hover_text("Deposit slips").clicked();
-            for (i, b) in BUTTONS.iter().enumerate() {
-                ui.add_enabled(false, Button::new(*b).min_size(vec2(130.0, 28.0))).on_disabled_hover_text("Not built yet.");
-                if (i + 3) % 4 == 0 {
-                    ui.end_row();
+        ui.horizontal_top(|ui| {
+            // Left: the buttons, as 24.3's Manage module lays them out.
+            ui.vertical(|ui| {
+                ui.set_width(560.0);
+                ui.label(RichText::new("Manage").strong().size(16.0));
+                ui.add_space(4.0);
+                egui::Grid::new("manage_buttons").num_columns(4).spacing([8.0, 8.0]).show(ui, |ui| {
+                    open_batch = ui.add(Button::new("Batch Ins").min_size(vec2(130.0, 28.0))).on_hover_text("Insurance checks: attach received claims to them").clicked();
+                    open_deposits = ui.add(Button::new("Deposits").min_size(vec2(130.0, 28.0))).on_hover_text("Deposit slips").clicked();
+                    for (i, b) in BUTTONS.iter().enumerate() {
+                        ui.add_enabled(false, Button::new(*b).min_size(vec2(130.0, 28.0))).on_disabled_hover_text("Not built yet.");
+                        if (i + 3) % 4 == 0 {
+                            ui.end_row();
+                        }
+                    }
+                });
+                ui.add_space(8.0);
+                ui.weak("Messaging and the other buttons of this module are not built yet.");
+            });
+            ui.separator();
+            // Right: the time clock.
+            let m = &mut self.manage_ui;
+            ui.vertical(|ui| {
+                ui.set_width(520.0);
+                ui.label(RichText::new("Time Clock").strong().size(16.0));
+                ui.horizontal(|ui| {
+                    ui.label(m.clock_label);
+                    let now = chrono::Local::now().naive_local() + m.clock_offset;
+                    ui.label(RichText::new(now.format("%-I:%M:%S %p").to_string()).strong().size(15.0));
+                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Filter by Name");
+                    refilter = ui.add(TextEdit::singleline(&mut m.filter).desired_width(140.0)).changed();
+                });
+                ui.horizontal_top(|ui| {
+                    let mut g = cd_core::grid::Grid::new("Employee", &[("Employee", 180.0), ("Status", 104.0)]);
+                    for (_, cells) in &m.emps {
+                        g.add(cd_core::grid::cells(cells.to_vec()));
+                    }
+                    let (rect, _) = ui.allocate_exact_size(vec2(300.0, 360.0), egui::Sense::hover());
+                    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::top_down(egui::Align::Min)));
+                    let r = widgets::grid(&mut child, "manage_emps", &g, m.selected);
+                    if let Some(i) = r.clicked {
+                        pick = Some(i);
+                    }
+                    ui.vertical(|ui| {
+                        let b = m.buttons;
+                        let sel = m.selected.is_some();
+                        if ui.add_enabled(sel && b.clock_in, Button::new("Clock In").min_size(vec2(130.0, 26.0))).clicked() {
+                            clock = Some(true);
+                        }
+                        if ui.add_enabled(sel && b.clock_out, Button::new("Clock Out For:").min_size(vec2(130.0, 26.0))).clicked() {
+                            clock = Some(false);
+                        }
+                        ui.add_enabled_ui(sel && b.status_enabled, |ui| {
+                            for (i, (_, name)) in m.statuses.iter().enumerate() {
+                                if ui.selectable_label(m.status == Some(i), name).clicked() {
+                                    m.status = Some(i);
+                                }
+                            }
+                        });
+                        ui.add_space(6.0);
+                        ui.add_enabled(false, Button::new("View Time Card").min_size(vec2(130.0, 26.0))).on_disabled_hover_text("The time card window is not built yet in this program.");
+                        if m.allow_break {
+                            ui.add_enabled(false, Button::new("View Breaks").min_size(vec2(130.0, 26.0))).on_disabled_hover_text("The breaks window is not built yet in this program.");
+                        }
+                        ui.add_enabled(false, Button::new("View Schedule").min_size(vec2(130.0, 26.0))).on_disabled_hover_text("Not built yet in this program.");
+                        ui.add_enabled(false, Button::new("Manage").min_size(vec2(130.0, 26.0))).on_disabled_hover_text("Managing time cards is not built yet in this program.");
+                    });
+                });
+                if let Some(msg) = &m.message {
+                    ui.colored_label(Color32::DARK_RED, msg);
                 }
-            }
+            });
         });
-        ui.add_space(8.0);
-        ui.weak("Time clock, messaging and the other parts of this module are not built yet.");
+        let s = &mut self.session;
+        let m = &mut self.manage_ui;
+        if refilter {
+            m.reload(s, false);
+        }
+        if let Some(i) = pick {
+            m.message = None;
+            m.select(s, Some(i));
+        }
+        if let Some(clock_in) = clock {
+            m.message = None;
+            if let Some(emp) = m.selected.and_then(|i| m.emps.get(i)).map(|e| e.0.employee_num) {
+                let r = if clock_in {
+                    s.clock_in(emp).map(|note| m.message = note)
+                } else {
+                    let st = m.status.and_then(|i| m.statuses.get(i)).map(|x| x.0);
+                    s.clock_out(emp, st)
+                };
+                if let Err(e) = r {
+                    m.message = Some(e.0);
+                }
+                // ModuleSelected: filled again, the user's own employee selected.
+                let keep = m.message.clone();
+                m.reload(s, true);
+                m.message = keep;
+            }
+        }
         if open_deposits {
             self.open_deposits()?;
         }
@@ -506,5 +602,80 @@ impl BatchWin {
 impl BatchWin {
     pub(super) fn for_test(check: cd_model::ClaimPayment) -> BatchWin {
         BatchWin { check, attached: vec![], outstanding: vec![], carrier: String::new(), name: String::new(), claim_id: String::new(), sel_attached: vec![], sel_out: vec![], confirm: None, secondary: None }
+    }
+}
+
+/// The Manage screen's time clock.
+#[derive(Default)]
+pub(super) struct ManageUi {
+    pub loaded: bool,
+    pub filter: String,
+    pub emps: Vec<(cd_model::Employee, [String; 2])>,
+    pub statuses: Vec<(cd_model::TimeClockStatus, String)>,
+    pub selected: Option<usize>,
+    pub buttons: cd_core::time_clock::ClockButtons,
+    pub status: Option<usize>,
+    pub allow_break: bool,
+    pub clock_label: &'static str,
+    pub clock_offset: chrono::Duration,
+    pub message: Option<String>,
+}
+
+impl ManageUi {
+    /// FillEmps (and RefreshModuleScreen when `select_user`: the filter cleared and the user's employee selected).
+    pub(super) fn reload(&mut self, s: &mut cd_core::Session, select_user: bool) {
+        self.loaded = true;
+        if select_user {
+            self.filter.clear();
+            if let Ok((l, o)) = s.clock_label() {
+                self.clock_label = l;
+                self.clock_offset = o;
+            }
+        }
+        self.allow_break = s.db.pref("ClockEventAllowBreak").ok().flatten().as_deref() == Some("1");
+        match s.clock_employees(&self.filter) {
+            Ok(e) => self.emps = e,
+            Err(e) => self.message = Some(e.0),
+        }
+        self.statuses = s.clock_statuses().unwrap_or_default();
+        let user_emp = s.user.employee_num;
+        let index = if select_user { self.emps.iter().position(|e| e.0.employee_num == user_emp && user_emp != 0) } else { None };
+        self.select(s, index);
+    }
+
+    /// SelectEmpI (with gridEmp_CellClick's time card security).
+    pub(super) fn select(&mut self, s: &mut cd_core::Session, index: Option<usize>) {
+        let emp = index.and_then(|i| self.emps.get(i)).map(|e| e.0.employee_num);
+        let Some(emp) = emp else {
+            self.selected = None;
+            self.buttons = Default::default();
+            return;
+        };
+        if !s.clock_may_select(emp).unwrap_or(false) {
+            self.selected = None;
+            self.buttons = Default::default();
+            return;
+        }
+        self.selected = index;
+        match s.clock_buttons(emp) {
+            Ok(b) => {
+                self.buttons = b;
+                self.status = b.status;
+            }
+            Err(e) => self.message = Some(e.0),
+        }
+    }
+}
+
+impl Main {
+    /// The time clock filled again with a first-name filter (as typing in Filter by Name does).
+    pub(super) fn manage_filter(&mut self, filter: &str) {
+        self.manage_ui.filter = filter.into();
+        self.manage_ui.reload(&mut self.session, false);
+    }
+
+    /// An employee row clicked.
+    pub(super) fn manage_select(&mut self, index: usize) {
+        self.manage_ui.select(&mut self.session, Some(index));
     }
 }

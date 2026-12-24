@@ -12,6 +12,7 @@ pub mod claims;
 pub mod pay_plans;
 pub mod dyn_plans;
 pub mod deposits;
+pub mod time_clock;
 pub mod tooth_chart;
 pub mod config;
 pub mod estimates;

@@ -1773,3 +1773,51 @@ fn deposit_slips() {
     assert!(m.session.db.select_one::<cd_model::Deposit>(num).unwrap().is_none());
     assert_eq!(m.session.db.select_one::<cd_model::Payment>(pay_num).unwrap().unwrap().deposit_num, 0);
 }
+
+#[test]
+fn time_clock() {
+    // Manage: the employees with their status; Clock In, then Clock Out For: Lunch, for a fictional employee added for
+    // the test (and removed after).
+    let mut h = started("cd-test-timeclock");
+    let emp = {
+        let db = &mut main(&mut h).session.db;
+        let mut e = cd_model::Employee { f_name: "Zztest".into(), l_name: "Clock".into(), ..Default::default() };
+        db.insert(&mut e).unwrap();
+        e.employee_num
+    };
+    main(&mut h).switch_module(super::shell::Module::Manage).unwrap();
+    h.run_steps(4);
+    {
+        let m = main(&mut h);
+        m.manage_filter("Zztest");
+        assert_eq!(m.manage_ui.emps.len(), 1);
+        assert_eq!(m.manage_ui.emps[0].1[0], "Zztest  Clock");
+        m.manage_select(0);
+        assert!(m.manage_ui.buttons.clock_in && !m.manage_ui.buttons.clock_out, "a new employee clocks in first");
+    }
+    h.run_steps(2);
+    h.get_by_label("Clock In").click();
+    h.run_steps(4);
+    {
+        let m = main(&mut h);
+        let e = m.session.db.select_one::<cd_model::Employee>(emp).unwrap().unwrap();
+        assert_eq!(e.clock_status, "Working", "{:?}", m.manage_ui.message);
+        // ModuleSelected selects the user's own employee (none for admin): pick the test employee again.
+        m.manage_filter("Zztest");
+        m.manage_select(0);
+        assert!(m.manage_ui.buttons.clock_out && m.manage_ui.buttons.status_enabled);
+        m.manage_ui.status = m.manage_ui.statuses.iter().position(|x| x.0 == cd_model::TimeClockStatus::Lunch);
+    }
+    h.run_steps(2);
+    h.get_by_label("Clock Out For:").click();
+    h.run_steps(4);
+    let m = main(&mut h);
+    let e = m.session.db.select_one::<cd_model::Employee>(emp).unwrap().unwrap();
+    assert_eq!(e.clock_status, "Lunch", "{:?}", m.manage_ui.message);
+    let events = m.session.db.select::<cd_model::ClockEvent>("WHERE EmployeeNum = ?", (emp,)).unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].clock_status, cd_model::TimeClockStatus::Lunch);
+    assert!(chrono::Datelike::year(&events[0].time_displayed2) > 1880);
+    m.session.db.execute("DELETE FROM clockevent WHERE EmployeeNum = ?", (emp,)).unwrap();
+    m.session.db.execute("DELETE FROM employee WHERE EmployeeNum = ?", (emp,)).unwrap();
+}

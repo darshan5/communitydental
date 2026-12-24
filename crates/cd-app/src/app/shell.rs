@@ -79,6 +79,7 @@ pub(super) struct Main {
     pub dyn_plan: Option<Box<super::dyn_plan::DynPlanWindow>>,
     pub batch_ins: Option<Box<super::manage::BatchState>>,
     pub deposits: Option<Box<super::deposit::DepositsState>>,
+    pub manage_ui: super::manage::ManageUi,
     pub claim: Option<Box<super::claim::ClaimWindow>>,
     /// The next appointment saved in Edit Appointment goes to the pinboard (Make Appt, Create New Appt without a slot).
     pub pin_next_saved: bool,
@@ -166,6 +167,7 @@ impl Main {
             dyn_plan: None,
             batch_ins: None,
             deposits: None,
+            manage_ui: Default::default(),
             claim: None,
             book_question: None,
             book_break: None,
@@ -218,6 +220,10 @@ impl Main {
     pub fn switch_module(&mut self, module: Module) -> Outcome<()> {
         if !self.allowed.contains(&module) {
             return Err(format!("Not authorized.\nA user with the SecurityAdmin permission must grant you access for:\n{}", module.permission().name()));
+        }
+        if module == Module::Manage {
+            // ModuleSelected fills the time clock again.
+            self.manage_ui.loaded = false;
         }
         self.module = module;
         Ok(())
