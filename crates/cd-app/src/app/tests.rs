@@ -2526,3 +2526,99 @@ fn spell_check_setup() {
     h.run_steps(3);
     assert!(main(&mut h).spell_setup.is_none());
 }
+
+#[test]
+fn eras_window() {
+    // Manage > ERAs: an 835 imported (one claim matched to claim 1, one for nobody) shows in the list; in the ERA
+    // window the matched claim is detached and Save writes the list row. Everything made is taken away after.
+    let mut h = started("cd-test-eras");
+    let isa = ["ISA", "00", "          ", "00", "          ", "ZZ", "PAYERSENDER    ", "ZZ", "OFFICERECV     ", "261224", "1000", "^", "00501", "000000009", "0", "P", ":"].join("*") + "~";
+    let segs = [
+        "GS*HP*PAYER*OFFICE*20261224*1000*9*X*005010X221A1",
+        "ST*835*9001",
+        "BPR*I*55*C*CHK************20261223",
+        "TRN*1*ZZTESTCHK*1999",
+        "N1*PR*ZZTEST PAYER",
+        "N3*1 ST",
+        "N4*A*OR*97301",
+        "CLP*15/1*1*140*55*0*12*PCNZZ1",
+        "NM1*QC*1*SMITH*JOHN****MI*352664588",
+        "DTM*232*20251213",
+        "SVC*AD:T1356*60*55",
+        "REF*6R*x12/1/14",
+        "CLP*99/98*1*10*0*0",
+        "NM1*QC*1*NOBODY*NORA",
+        "DTM*232*20251213",
+        "SE*14*9001",
+        "GE*1*9",
+        "IEA*1*000000009",
+    ];
+    let text = isa + "\r\n" + &segs.iter().map(|s| format!("{s}~\r\n")).collect::<String>();
+    let etrans_num = {
+        let s = &mut main(&mut h).session;
+        // Anything a failed run left behind.
+        for q in [
+            "DELETE m FROM etransmessagetext m JOIN etrans e ON e.EtransMessageTextNum=m.EtransMessageTextNum WHERE e.CarrierNameRaw='ZZTEST PAYER'",
+            "DELETE a FROM etrans835attach a JOIN etrans e ON e.EtransNum=a.EtransNum WHERE e.CarrierNameRaw='ZZTEST PAYER'",
+            "DELETE x FROM etrans835 x JOIN etrans e ON e.EtransNum=x.EtransNum WHERE e.CarrierNameRaw='ZZTEST PAYER'",
+            "DELETE FROM etrans WHERE CarrierNameRaw='ZZTEST PAYER'",
+        ] {
+            s.db.execute(q, ()).unwrap();
+        }
+        let now = s.db.now().unwrap();
+        s.era_process_incoming_report(now, 5, &text).unwrap();
+        s.db.rows("SELECT MAX(EtransNum) FROM etrans WHERE CarrierNameRaw='ZZTEST PAYER'", ()).unwrap()[0][0].as_i64()
+    };
+    let clean = move |s: &mut cd_core::Session| {
+        let mt = s.db.rows("SELECT EtransMessageTextNum FROM etrans WHERE EtransNum=?", (etrans_num,)).unwrap().first().map_or(0, |r| r[0].as_i64());
+        s.db.execute("DELETE FROM etransmessagetext WHERE EtransMessageTextNum=?", (mt,)).unwrap();
+        for t in ["etrans835attach", "etrans835", "etrans"] {
+            s.db.execute(&format!("DELETE FROM {t} WHERE EtransNum=?"), (etrans_num,)).unwrap();
+        }
+        s.db.execute("DELETE FROM securitylog WHERE PermType=36 AND LogText LIKE ?", (format!("ERA edit window closed for eTrans number: {etrans_num},%"),)).unwrap();
+    };
+    main(&mut h).switch_module(super::shell::Module::Manage).unwrap();
+    h.run_steps(4);
+    h.get_by_label("ERAs").click();
+    h.run_steps(4);
+    {
+        let info = main(&mut h).info.clone();
+        let st = main(&mut h).eras.as_ref().unwrap_or_else(|| panic!("ERAs opened: {info:?}"));
+        assert!(st.notice.is_none(), "{:?}", st.notice);
+        let row = st.rows.iter().find(|r| r.etrans.etrans_num == etrans_num).expect("the imported ERA is listed");
+        assert_eq!(row.e835.patient_name, "(2)");
+        assert_eq!(row.e835.status, cd_model::X835Status::Unprocessed);
+    }
+    // The ERA window: the claim matched to claim 1 is detached (no warning for one claim not received).
+    {
+        let m = main(&mut h);
+        let v = m.session.era_view_open(etrans_num).unwrap();
+        assert_eq!(v.era.claims[0].claim_num, 1);
+        let st = m.eras.as_mut().unwrap();
+        st.view = Some(super::eras::EraViewState::for_test(v, vec![0]));
+    }
+    h.run_steps(2);
+    h.get_by_label("Detach").click();
+    h.run_steps(4);
+    {
+        let m = main(&mut h);
+        let st = m.eras.as_ref().unwrap();
+        assert!(st.notice.is_none(), "{:?}", st.notice);
+        assert_eq!(st.view.as_ref().unwrap().v.claim_rows()[0][0], "N/A");
+        let n = m.session.db.rows("SELECT COUNT(*) FROM etrans835attach WHERE EtransNum=? AND ClaimNum=0", (etrans_num,)).unwrap()[0][0].as_i64();
+        assert_eq!(n, 1, "a manual detach is saved");
+    }
+    click(&mut h, "Save");
+    h.run_steps(4);
+    {
+        let m = main(&mut h);
+        let st = m.eras.as_ref().unwrap();
+        assert!(st.view.is_none(), "the ERA window closed: {:?}", st.notice);
+        let r = m.session.db.rows("SELECT PatientName,Status FROM etrans835 WHERE EtransNum=?", (etrans_num,)).unwrap();
+        assert_eq!(r[0][0].as_str(), "(2)");
+    }
+    click(&mut h, "Close");
+    h.run_steps(4);
+    assert!(main(&mut h).eras.is_none());
+    clean(&mut main(&mut h).session);
+}

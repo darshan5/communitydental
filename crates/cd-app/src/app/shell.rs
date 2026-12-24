@@ -86,6 +86,7 @@ pub(super) struct Main {
     pub billing: Option<Box<super::billing::BillingState>>,
     pub claims_send: Option<Box<super::claims_send::SendState>>,
     pub email: Option<Box<super::email::EmailState>>,
+    pub eras: Option<Box<super::eras::ErasState>>,
     pub spell_setup: Option<Box<super::spell::SpellSetupState>>,
     pub time_manage: Option<Box<super::time_card::TimeManageWindow>>,
     pub sched_win: Option<Box<super::schedule::ScheduleState>>,
@@ -186,6 +187,7 @@ impl Main {
             billing: None,
             claims_send: None,
             email: None,
+            eras: None,
             spell_setup: None,
             time_manage: None,
             sched_win: None,
@@ -287,6 +289,7 @@ impl Main {
         result = result.and(self.show_billing(ui.ctx()));
         result = result.and(self.show_claims_send(ui.ctx()));
         result = result.and(self.show_email(ui.ctx()));
+        result = result.and(self.show_eras(ui.ctx()));
         self.show_spell(ui.ctx());
         self.show_spell_setup(ui.ctx());
         result = result.and(self.show_commlog(ui.ctx()));

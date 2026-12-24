@@ -37,7 +37,7 @@ pub(super) struct BatchWin {
 
 /// The rest of 24.3's Daily group (Import Ins Plans shows only with public health on, Collections only while the
 /// Transworld program is offered; Daily Graph is for 24.3's own office and isn't shown).
-const BUTTONS: [&str; 2] = ["ERAs", "Collections"];
+const BUTTONS: [&str; 1] = ["Collections"];
 
 impl Main {
     pub(super) fn show_manage(&mut self, ui: &mut egui::Ui) -> Outcome<()> {
@@ -45,6 +45,7 @@ impl Main {
         let mut open_bill = false;
         let mut open_send = false;
         let mut open_email = false;
+        let mut open_eras = false;
         if !self.manage_ui.loaded {
             self.session.db.ensure_connected().map_err(|e| e.to_string())?;
             self.manage_ui.reload(&mut self.session, true);
@@ -74,9 +75,10 @@ impl Main {
                     ui.end_row();
                     open_send = ui.add(Button::new("Send Claims").min_size(vec2(130.0, 28.0))).on_hover_text("Claims waiting to be sent, and the history of claims sent").clicked();
                     open_email = ui.add(Button::new("Emails").min_size(vec2(130.0, 28.0))).on_hover_text("The email inbox and sent messages").clicked();
+                    open_eras = ui.add(Button::new("ERAs").min_size(vec2(130.0, 28.0))).on_hover_text("Electronic EOBs (835s): import, view, detach, find claim matches").clicked();
                     for (i, b) in BUTTONS.iter().enumerate() {
                         ui.add_enabled(false, Button::new(*b).min_size(vec2(130.0, 28.0))).on_disabled_hover_text("Not built yet.");
-                        if i % 4 == 1 {
+                        if i % 4 == 0 {
                             ui.end_row();
                         }
                     }
@@ -218,6 +220,9 @@ impl Main {
         }
         if open_email {
             self.open_email()?;
+        }
+        if open_eras {
+            self.open_eras()?;
         }
         if open_batch {
             self.session.db.ensure_connected().map_err(|e| e.to_string())?;
