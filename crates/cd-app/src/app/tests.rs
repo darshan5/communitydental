@@ -1857,6 +1857,16 @@ fn time_clock() {
         assert!(w.adjust.is_none(), "saved: {:?}", w.sub_error);
         assert_eq!(w.view.rows.len(), 2);
     }
+    // Calc Daily and Calc Week OT run (no rules: nothing to change but the auto columns).
+    h.get_by_label("Calc Daily").click();
+    h.run_steps(4);
+    h.get_by_label("Calc Week OT").click();
+    h.run_steps(4);
+    {
+        let w = main(&mut h).time_card.as_ref().unwrap();
+        assert!(w.error.is_none(), "{:?}", w.error);
+        assert_eq!(w.view.rows.len(), 2);
+    }
     // The clock event's window: a note saved.
     {
         let m = main(&mut h);

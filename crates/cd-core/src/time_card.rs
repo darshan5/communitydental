@@ -1058,3 +1058,547 @@ impl Session {
         Ok(t)
     }
 }
+
+/// The office's (or employee's) time card rule, combined (TimeCardRules.GetTimeCardRule).
+#[derive(Clone, Debug, Default)]
+struct CombinedRule {
+    before: Duration,
+    after: Duration,
+    over_hours: Duration,
+    exempt: bool,
+    weekend_rate3: bool,
+}
+
+/// TimeSpan.FromHours: rounded to the millisecond, halves away from zero.
+fn from_hours(h: f64) -> Duration {
+    let ms = h * 3_600_000.0;
+    Duration::milliseconds(if ms >= 0.0 { (ms + 0.5) as i64 } else { (ms - 0.5) as i64 })
+}
+
+fn total_hours(t: Duration) -> f64 {
+    t.num_milliseconds() as f64 / 3_600_000.0
+}
+
+fn tod(t: NaiveDateTime) -> Duration {
+    t - t.date().and_hms_opt(0, 0, 0).unwrap()
+}
+
+fn overlap(a: &ClockEvent, b: &ClockEvent) -> bool {
+    b.time_displayed2 > a.time_displayed1 && b.time_displayed1 < a.time_displayed2
+}
+
+/// calcRate2Portion: the part of a break before the AM rule or after the PM rule.
+fn rate2_portion(am: Duration, pm: Duration, b: &ClockEvent) -> Duration {
+    let (s, e) = (tod(b.time_displayed1), tod(b.time_displayed2));
+    (e.min(am) - s.min(am)) + (e.max(pm) - s.max(pm))
+}
+
+impl Session {
+    fn emp_name_fl(e: &Employee) -> String {
+        format!("{} {} {}", e.f_name, e.middle_i, e.l_name)
+    }
+
+    /// TimeCardRules.ValidateOvertimeRules for one employee.
+    fn validate_overtime_rules(&mut self, emp: i64) -> Result<String> {
+        let rules = self.db.select::<TimeCardRule>("WHERE EmployeeNum IN (0, ?)", (emp,))?;
+        let tod_rule = |r: &&TimeCardRule| r.after_time_of_day > Duration::zero() || r.before_time_of_day > Duration::zero();
+        let all: Vec<&TimeCardRule> = rules.iter().filter(|r| r.employee_num == 0).collect();
+        if all.iter().any(tod_rule) && all.iter().any(|r| r.over_hours_per_day > Duration::zero()) {
+            return Ok("Time card errors found for \"All Employees\":\r\n  Both a time of day rule and an over hours per day rule found. Only one or the other is allowed.\r\n".into());
+        }
+        let mut out = String::new();
+        if rules.iter().any(|r| r.employee_num == emp) {
+            let r: Vec<&TimeCardRule> = rules.iter().collect();
+            if r.iter().any(tod_rule) && r.iter().any(|r| r.over_hours_per_day > Duration::zero()) {
+                let e = self.db.select_one::<Employee>(emp)?.unwrap_or_default();
+                out += &format!("Time card errors found for {}:\r\n  Both a time of day rule and an over hours per day rule found. Only one or the other is allowed.\r\n\r\n", Self::emp_name_fl(&e));
+            }
+        }
+        Ok(out)
+    }
+
+    fn combined_rule(&mut self, emp: i64) -> Result<CombinedRule> {
+        let errors = self.validate_overtime_rules(emp)?;
+        if !errors.is_empty() {
+            return fail(errors);
+        }
+        let rules = self.db.select::<TimeCardRule>("WHERE EmployeeNum IN (0, ?)", (emp,))?;
+        Ok(CombinedRule {
+            before: rules.iter().map(|r| r.before_time_of_day).filter(|t| *t > Duration::zero()).max().unwrap_or_default(),
+            after: rules.iter().map(|r| r.after_time_of_day).filter(|t| *t > Duration::zero()).min().unwrap_or_default(),
+            over_hours: rules.iter().map(|r| r.over_hours_per_day).filter(|t| *t > Duration::zero()).min().unwrap_or_default(),
+            exempt: rules.iter().any(|r| r.is_overtime_exempt),
+            weekend_rate3: rules.iter().any(|r| r.has_weekend_rate3),
+        })
+    }
+
+    /// ClockEvents.GetValidList: completed events within one day each, or the errors.
+    fn clock_valid_list(&mut self, emp: i64, from: NaiveDate, to: NaiveDate, breaks: bool) -> Result<std::result::Result<Vec<ClockEvent>, String>> {
+        let list = self.clock_events_between(emp, from, to, breaks)?;
+        let mut errors = String::new();
+        for c in &list {
+            if c.time_displayed2.year() < 1880 {
+                errors += &format!("  {} : ", crate::format::short_date_raw(c.time_displayed1.date()));
+                if breaks {
+                    errors += "the employee did not clock in from break.\r\n";
+                }
+                errors += "the employee did not clock out.\r\n";
+            } else if c.time_displayed1.date() != c.time_displayed2.date() {
+                errors += &format!("  {} : ", crate::format::short_date_raw(c.time_displayed1.date()));
+                if breaks {
+                    errors += "break spans multiple days.\r\n";
+                }
+                errors += "entry spans multiple days.\r\n";
+            }
+        }
+        if errors.is_empty() {
+            return Ok(Ok(list));
+        }
+        Ok(Err(format!("{} event errors :\r\n{errors}", if breaks { "Break" } else { "Clock" })))
+    }
+
+    /// The last day to calculate: yesterday when the employee is still working and the period runs past today.
+    fn calc_stop(&mut self, emp: i64, stop: NaiveDate) -> Result<NaiveDate> {
+        let now = self.db.now()?.date();
+        let last = self.clock_last_event(emp)?;
+        let working = last.is_some_and(|c| c.clock_status == TimeClockStatus::Break || c.time_displayed2.year() < 1880);
+        Ok(if now < stop && working { now - Duration::days(1) } else { stop })
+    }
+
+    /// TimeCardRules.ValidatePayPeriod.
+    fn validate_pay_period(&mut self, e: &Employee, start: NaiveDate, stop: NaiveDate) -> Result<String> {
+        let stop = self.calc_stop(e.employee_num, stop)?;
+        let brks = self.clock_events_between(e.employee_num, start, stop, true)?;
+        let evs = self.clock_events_between(e.employee_num, start, stop, false)?;
+        let mut err = false;
+        let mut t = format!("Time card errors for employee : {}\r\n", Self::emp_name_fl(e));
+        let sd = |d: NaiveDateTime| crate::format::short_date_raw(d.date());
+        for c in &evs {
+            if c.time_displayed2.year() < 1880 {
+                t += &format!("  {} : Employee not clocked out.\r\n", sd(c.time_displayed1));
+                err = true;
+            } else if c.time_displayed1.date() != c.time_displayed2.date() {
+                t += &format!("  {} : Clock entry spans multiple days.\r\n", sd(c.time_displayed1));
+                err = true;
+            }
+        }
+        for b in &brks {
+            if b.time_displayed2.year() < 1880 {
+                t += &format!("  {} : Employee not clocked in from break.\r\n", sd(b.time_displayed1));
+                err = true;
+            }
+            if b.time_displayed1.date() != b.time_displayed2.date() {
+                t += &format!("  {} : One break spans multiple days.\r\n", sd(b.time_displayed1));
+                err = true;
+            }
+            for c in (0..evs.len()).rev() {
+                if evs[c].time_displayed1.date() == b.time_displayed1.date() {
+                    break;
+                }
+                if c == 0 {
+                    t += &format!("  {} : Break found during non-working day.\r\n", sd(b.time_displayed1));
+                    err = true;
+                }
+            }
+        }
+        Ok(if err { t } else { String::new() })
+    }
+
+    /// Calc Daily (butCalcDaily_Click and TimeCardRules.CalculateDailyOvertime): rate 2 and 3 hours, daily overtime
+    /// and overbreak adjustments on each clock event of the pay period.
+    pub fn time_card_calc_daily(&mut self, v: &mut TimeCardView) -> Result<()> {
+        self.time_card_may_change(v)?;
+        if self.db.pref("TimecardSecurityEnabled")?.as_deref() != Some("1") {
+            self.require(EnumPermType::TimecardsEditAll)?;
+        }
+        let e = v.employee.clone();
+        let emp = e.employee_num;
+        let errors = self.validate_overtime_rules(emp)?;
+        if !errors.is_empty() {
+            return fail(format!("Please fix the following timecard rule errors first:\r\n{errors}"));
+        }
+        let p = v.periods[v.period].clone();
+        let errors = self.validate_pay_period(&e, p.date_start, p.date_stop)?;
+        if !errors.is_empty() {
+            return fail(errors);
+        }
+        let r = self.calculate_daily_overtime(&e, p.date_start, p.date_stop);
+        let fill = self.time_card_fill_main(v, true);
+        r.and(fill)
+    }
+
+    fn calculate_daily_overtime(&mut self, e: &Employee, start: NaiveDate, stop: NaiveDate) -> Result<()> {
+        let emp = e.employee_num;
+        let stop = self.calc_stop(emp, stop)?;
+        let (mut clock_err, mut break_err, mut rule_err) = (String::new(), String::new(), String::new());
+        let mut evs = match self.clock_valid_list(emp, start, stop, false)? {
+            Ok(l) => l,
+            Err(x) => {
+                clock_err = x;
+                vec![]
+            }
+        };
+        let mut brks = match self.clock_valid_list(emp, start, stop, true)? {
+            Ok(l) => l,
+            Err(x) => {
+                break_err = x;
+                vec![]
+            }
+        };
+        let rule = match self.combined_rule(emp) {
+            Ok(r) => r,
+            Err(x) => {
+                rule_err = x.0;
+                CombinedRule::default()
+            }
+        };
+        for b in &brks {
+            let mut valid = false;
+            for c in &evs {
+                if overlap(b, c) {
+                    valid = b.time_displayed1 > c.time_displayed1 && b.time_displayed2 < c.time_displayed2;
+                    break;
+                }
+            }
+            if !valid {
+                break_err += &format!("  {} : break found during non-working hours.\r\n", crate::format::date_time(b.time_displayed1));
+            }
+        }
+        let errors = format!("{rule_err}{clock_err}{break_err}");
+        if !errors.is_empty() {
+            return fail(format!("{} has the following errors:\r\n{errors}", Self::emp_name_fl(e)));
+        }
+        let ot_rule = if rule.over_hours.is_zero() { Duration::hours(24) } else { rule.over_hours };
+        let am = rule.before;
+        let pm = if rule.after.is_zero() { Duration::hours(24) } else { rule.after };
+        let overbreaks = self.db.pref("TimeCardsMakesAdjustmentsForOverBreaks")?.as_deref() == Some("1");
+        let m30 = Duration::minutes(30);
+        let mut worked = Duration::zero();
+        let mut rate2 = Duration::zero();
+        let sat_sun = |d: NaiveDateTime, w: Weekday| d.weekday() == w;
+        for i in 0..evs.len() {
+            let old = evs[i].clone();
+            let (d1, d2) = (evs[i].time_displayed1, evs[i].time_displayed2);
+            if rule.weekend_rate3 && ((sat_sun(d1, Weekday::Sat) && sat_sun(d2, Weekday::Sat)) || (sat_sun(d1, Weekday::Sun) && sat_sun(d2, Weekday::Sun))) {
+                let mut r3 = d2 - d1;
+                let mut brk = Duration::zero();
+                for b in &brks {
+                    if overlap(&evs[i], b) {
+                        brk += b.time_displayed2 - b.time_displayed1;
+                    }
+                }
+                if brk - m30 > Duration::zero() {
+                    r3 -= brk - m30;
+                }
+                if r3 < Duration::zero() {
+                    return fail(format!(" - {}, {} {} : calculated Rate3 hours was negative.", crate::format::short_date_raw(d1.date()), e.f_name, e.l_name));
+                }
+                evs[i].rate3_auto = r3;
+                evs[i].rate2_auto = Duration::zero();
+            } else {
+                if i == 0 || d1.date() != evs[i - 1].time_displayed1.date() {
+                    rate2 = Duration::zero();
+                }
+                if tod(d1) < am {
+                    rate2 += am - tod(d1);
+                    if tod(d2) < am {
+                        rate2 += tod(d2) - am;
+                    }
+                    let (mut counter, mut during) = (Duration::zero(), Duration::zero());
+                    for b in &brks {
+                        if counter > m30 {
+                            counter = m30;
+                        }
+                        if b.time_displayed1.date() != d1.date() {
+                            continue;
+                        }
+                        counter += b.time_displayed2 - b.time_displayed1;
+                        during += rate2_portion(am, Duration::hours(24), b);
+                        if counter < m30 || overlap(&evs[i], b) || tod(b.time_displayed1) > am || tod(b.time_displayed2) - (counter - m30) > am {
+                            continue;
+                        }
+                        let mut adj = m30 - counter;
+                        if adj < -during {
+                            adj = -during;
+                        }
+                        rate2 += adj;
+                        during += adj;
+                    }
+                }
+                if tod(d2) > pm {
+                    rate2 += tod(d2) - pm;
+                    if tod(d1) > pm {
+                        rate2 += pm - tod(d1);
+                    }
+                    let (mut counter, mut during) = (Duration::zero(), Duration::zero());
+                    for b in &brks {
+                        if counter > m30 {
+                            counter = m30;
+                        }
+                        if b.time_displayed1.date() != d1.date() {
+                            continue;
+                        }
+                        counter += b.time_displayed2 - b.time_displayed1;
+                        during += rate2_portion(Duration::zero(), pm, b);
+                        if counter < m30 || !overlap(&evs[i], b) || tod(b.time_displayed2) < pm {
+                            continue;
+                        }
+                        let mut adj = m30 - counter;
+                        if adj < -during {
+                            adj = -during;
+                        }
+                        rate2 += adj;
+                        during += adj;
+                    }
+                }
+                if rate2 < Duration::zero() {
+                    return fail(format!(" - {}, {} {} : calculated Rate2 hours was negative.", crate::format::short_date_raw(d1.date()), e.f_name, e.l_name));
+                }
+                evs[i].rate2_auto = rate2;
+                evs[i].rate3_auto = Duration::zero();
+            }
+            evs[i].o_time_auto = Duration::zero();
+            evs[i].adjust_auto = Duration::zero();
+            if i == 0 || d1.date() != evs[i - 1].time_displayed1.date() {
+                worked = Duration::zero();
+                rate2 = Duration::zero();
+            }
+            worked += d2 - d1;
+            if worked > ot_rule {
+                evs[i].o_time_auto += worked - ot_rule;
+                worked = ot_rule;
+            }
+            if (i == evs.len() - 1 || d1.date() != evs[i + 1].time_displayed1.date()) && overbreaks {
+                let (mut adj_total, mut calc) = (Duration::zero(), Duration::zero());
+                for b in brks.iter_mut() {
+                    if b.time_displayed1.date() != d1.date() {
+                        continue;
+                    }
+                    calc += tod(b.time_displayed2) - tod(b.time_displayed1);
+                    let bold = b.clone();
+                    if calc > Duration::minutes(31) {
+                        b.adjust_auto = m30 - calc;
+                        adj_total += b.adjust_auto;
+                        calc = m30;
+                    } else {
+                        b.adjust_auto = Duration::zero();
+                    }
+                    self.db.update(&*b, &bold)?;
+                }
+                evs[i].o_time_auto += adj_total;
+                evs[i].adjust_auto += adj_total;
+                if evs[i].o_time_auto < Duration::zero() {
+                    evs[i].o_time_auto = Duration::zero();
+                }
+                worked = Duration::zero();
+            }
+            let ev = evs[i].clone();
+            self.db.update(&ev, &old)?;
+        }
+        Ok(())
+    }
+
+    /// The checks Calc Daily and Calc Week OT share (own time card and past pay period rules).
+    fn time_card_may_change(&mut self, v: &TimeCardView) -> Result<()> {
+        let secure = self.db.pref("TimecardSecurityEnabled")?.as_deref() == Some("1") && self.user.employee_num == v.employee.employee_num;
+        if secure && self.db.pref("TimecardUsersDontEditOwnCard")?.as_deref() == Some("1") {
+            return fail("You do not have permission to modify your time card.");
+        }
+        if secure && self.db.pref("TimecardUsersCantEditPastPayPeriods")?.as_deref() == Some("1") && v.period != Self::pay_period_for(&v.periods, self.today()) {
+            return fail("You do not have permission to modify your past pay periods.");
+        }
+        Ok(())
+    }
+
+    /// Calc Week OT (butCalcWeekOT_Click and TimeCardRules.CalculateWeeklyOvertime): automatic adjustments for hours
+    /// past 40 in a week, by clinic.
+    pub fn time_card_calc_week_ot(&mut self, v: &mut TimeCardView) -> Result<()> {
+        self.time_card_may_change(v)?;
+        self.require(EnumPermType::TimecardsEditAll)?;
+        let e = v.employee.clone();
+        let rule = self.combined_rule(e.employee_num)?;
+        if rule.exempt {
+            return fail("This employee is marked as exempt from receiving overtime hours.");
+        }
+        let p = v.periods[v.period].clone();
+        let r = self.calculate_weekly_overtime(&e, p.date_start, p.date_stop);
+        let fill = self.time_card_fill_main(v, true);
+        r.and(fill)
+    }
+
+    fn calculate_weekly_overtime(&mut self, e: &Employee, start: NaiveDate, stop: NaiveDate) -> Result<()> {
+        let emp = e.employee_num;
+        if self.combined_rule(emp)?.exempt {
+            return Ok(());
+        }
+        let evs = match self.clock_valid_list(emp, start, stop, false)? {
+            Ok(l) => l,
+            Err(x) => return fail(format!("{} has the following errors:\r\n{x}", Self::emp_name_fl(e))),
+        };
+        let range = (start.format("%Y-%m-%d").to_string(), stop.format("%Y-%m-%d").to_string());
+        let adjust_sql = "WHERE EmployeeNum = ? AND DATE(TimeEntry) >= ? AND DATE(TimeEntry) <= ? ORDER BY TimeEntry";
+        let user = self.user.clone();
+        let name = Self::emp_name_fl(e);
+        for a in self.db.select::<TimeAdjust>(adjust_sql, (emp, range.0.clone(), range.1.clone()))? {
+            if a.is_auto {
+                self.db.execute("DELETE FROM timeadjust WHERE TimeAdjustNum = ?", (a.time_adjust_num,))?;
+                security_log::write(&mut self.db, &user, EnumPermType::TimeAdjustEdit, 0, &format!("Weekly overtime was calculated. Time Card Adjustment deleted for Employee: {name}."), 0)?;
+            }
+        }
+        let adjusts = self.db.select::<TimeAdjust>(adjust_sql, (emp, range.0, range.1))?;
+        // MergeClockEventAndTimeAdjust (both lists already in time order; ties go to the clock event).
+        #[derive(Clone)]
+        enum It {
+            C(ClockEvent),
+            A(TimeAdjust),
+        }
+        let mut merged: Vec<It> = vec![];
+        let (mut ci, mut ai) = (0, 0);
+        while ci < evs.len() || ai < adjusts.len() {
+            if ci == evs.len() {
+                merged.push(It::A(adjusts[ai].clone()));
+                ai += 1;
+            } else if ai == adjusts.len() || evs[ci].time_displayed1 <= adjusts[ai].time_entry {
+                merged.push(It::C(evs[ci].clone()));
+                ci += 1;
+            } else {
+                merged.push(It::A(adjusts[ai].clone()));
+                ai += 1;
+            }
+        }
+        let date_of = |x: &It| match x {
+            It::C(c) => c.time_displayed1.date(),
+            It::A(a) => a.time_entry.date(),
+        };
+        let first = weekday_of(self.db.pref("TimeCardOvertimeFirstDayOfWeek")?.and_then(|x| x.parse().ok()).unwrap_or(0));
+        // FillWeeklyTotalsHelper: each row's running week total, and each week's worked spans by clinic.
+        let neg1 = Duration::hours(-1);
+        let mut weeks: Vec<Vec<(i64, Duration)>> = vec![];
+        let mut cur: Vec<(i64, Duration)> = vec![];
+        let mut totals = vec![Duration::zero(); merged.len()];
+        let mut week = Duration::zero();
+        let mut prev = if merged.is_empty() { Duration::zero() } else { self.clock_week_total(emp, date_of(&merged[0]), first)? };
+        for i in 0..merged.len() {
+            let clinic = match &merged[i] {
+                It::C(c) => c.clinic_num,
+                It::A(a) => a.clinic_num,
+            };
+            if !prev.is_zero() {
+                cur.push((clinic, prev));
+                week += prev;
+                prev = Duration::zero();
+            }
+            match &merged[i] {
+                It::C(c) => {
+                    if c.time_displayed2.year() >= 1880 {
+                        let one = c.time_displayed2 - c.time_displayed1;
+                        week += one;
+                        cur.push((clinic, one));
+                    }
+                    let adj = if c.adjust_is_overridden { c.adjust } else { c.adjust_auto };
+                    week += adj;
+                    if !adj.is_zero() {
+                        cur.push((clinic, adj));
+                    }
+                    let ot = if c.o_time_hours != neg1 { c.o_time_hours } else { c.o_time_auto };
+                    week -= ot;
+                    if ot > Duration::zero() {
+                        cur.push((clinic, -ot));
+                    }
+                }
+                It::A(a) => {
+                    if !a.is_unpaid_protected_leave {
+                        week += a.reg_hours;
+                        if !a.reg_hours.is_zero() {
+                            cur.push((clinic, a.reg_hours));
+                        }
+                        if !a.o_time_hours.is_zero() {
+                            cur.push((clinic, a.o_time_hours));
+                        }
+                    }
+                }
+            }
+            totals[i] = week;
+            if i == merged.len() - 1 || week_of_year(date_of(&merged[i + 1]), first) != week_of_year(date_of(&merged[i]), first) {
+                weeks.push(std::mem::take(&mut cur));
+                week = Duration::zero();
+            }
+        }
+        let mut week_idx = 0;
+        for i in 0..merged.len() {
+            if i < merged.len() - 1 && week_of_year(date_of(&merged[i + 1]), first) == week_of_year(date_of(&merged[i]), first) {
+                continue;
+            }
+            if totals[i] <= Duration::hours(40) {
+                week_idx += 1;
+                continue;
+            }
+            let spans = weeks.get(week_idx).cloned().unwrap_or_default();
+            let mut clinics: Vec<i64> = spans.iter().map(|x| x.0).collect();
+            clinics.sort();
+            clinics.dedup();
+            if clinics.iter().any(|c| spans.iter().filter(|x| x.0 == *c).map(|x| total_hours(x.1)).sum::<f64>() < 0.0) {
+                return fail("Clock events for employee total a negative number of hours for a clinic.");
+            }
+            let mut hours = Duration::zero();
+            let mut ot: Vec<(i64, Duration)> = vec![];
+            for (clinic, span) in &spans {
+                let prev_total = from_hours(total_hours(hours));
+                hours += *span;
+                if *span < Duration::zero() {
+                    let mut neg = -*span;
+                    for pass in 0..2 {
+                        for j in (0..ot.len()).rev() {
+                            if pass == 1 && neg <= Duration::zero() {
+                                break;
+                            }
+                            if pass == 0 && ot[j].0 != *clinic {
+                                continue;
+                            }
+                            if ot[j].1 > neg {
+                                ot[j].1 -= neg;
+                                neg = Duration::zero();
+                                break;
+                            }
+                            neg -= ot[j].1;
+                            ot[j].1 = Duration::zero();
+                        }
+                        ot.retain(|x| !x.1.is_zero());
+                    }
+                }
+                if total_hours(hours) > 40.0 {
+                    let t = from_hours(total_hours(hours) - total_hours(prev_total).max(40.0));
+                    if t > Duration::zero() {
+                        ot.push((*clinic, t));
+                    }
+                }
+            }
+            let mut ot_clinics: Vec<i64> = vec![];
+            for (c, _) in &ot {
+                if !ot_clinics.contains(c) {
+                    ot_clinics.push(*c);
+                }
+            }
+            for c in ot_clinics {
+                let t = from_hours(ot.iter().filter(|x| x.0 == c).map(|x| total_hours(x.1)).sum());
+                if t <= Duration::zero() {
+                    continue;
+                }
+                let mut a = TimeAdjust {
+                    is_auto: true,
+                    employee_num: emp,
+                    time_entry: date_of(&merged[i]).and_hms_opt(20, 0, 0).unwrap(),
+                    o_time_hours: t,
+                    reg_hours: -t,
+                    clinic_num: c,
+                    secu_user_num_entry: user.user_num,
+                    ..Default::default()
+                };
+                self.db.insert(&mut a)?;
+                security_log::write(&mut self.db, &user, EnumPermType::TimeAdjustEdit, 0, &format!("Weekly overtime was calculated. Time Card Adjustment created for Employee: {name}."), 0)?;
+            }
+            week_idx += 1;
+        }
+        Ok(())
+    }
+}

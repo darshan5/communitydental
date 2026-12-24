@@ -37,7 +37,7 @@ impl Main {
             show_adjust(s, w, ctx);
             return Ok(());
         }
-        let mut add_adj = false;
+        let (mut add_adj, mut calc_daily, mut calc_week) = (false, false, false);
         let mut edit_row: Option<usize> = None;
         let v = &mut w.view;
         let (mut close, mut left, mut right, mut save_note) = (false, false, false, false);
@@ -107,11 +107,11 @@ impl Main {
                 if !v.breaks {
                     add_adj = ui.button("Add Adjustment").clicked();
                 }
-                for b in ["Calc Daily", "Calc Week OT", "Print"] {
-                    if !v.breaks || b == "Print" {
-                        ui.add_enabled(false, Button::new(b)).on_disabled_hover_text("Not built yet in this program.");
-                    }
+                if !v.breaks {
+                    calc_daily = ui.button("Calc Daily").on_hover_text("Daily overtime, rate 2 and 3 hours and overbreaks from the time card rules").clicked();
+                    calc_week = ui.button("Calc Week OT").on_hover_text("Weekly overtime past 40 hours").clicked();
                 }
+                ui.add_enabled(false, Button::new("Print")).on_disabled_hover_text("Printing time cards is not built yet in this program.");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     close = ui.add(Button::new("Close").min_size(vec2(75.0, 24.0))).clicked();
                     save_note = ui.add(Button::new("Save").min_size(vec2(75.0, 24.0))).on_hover_text("Save the pay period note").clicked();
@@ -130,6 +130,13 @@ impl Main {
         };
         if let Err(e) = r {
             w.error = Some(e.0);
+        }
+        if calc_daily || calc_week {
+            w.error = None;
+            let r = if calc_daily { s.time_card_calc_daily(&mut w.view) } else { s.time_card_calc_week_ot(&mut w.view) };
+            if let Err(e) = r {
+                w.error = Some(e.0);
+            }
         }
         if add_adj {
             w.error = None;
