@@ -2,7 +2,7 @@
 use super::shell::Main;
 use super::widgets;
 use super::Outcome;
-use cd_core::schedule_setup::ScheduleWindow;
+use cd_core::schedule_setup::{DayEdit, SchedFields, ScheduleWindow};
 use eframe::egui::{self, vec2, Button, Color32, RichText, TextEdit};
 
 pub(super) struct ScheduleState {
@@ -14,6 +14,24 @@ pub(super) struct ScheduleState {
     pub selected: Option<(usize, usize)>,
     pub error: Option<String>,
     pub tab_providers: bool,
+    pub day: Option<DayWin>,
+}
+
+/// FormScheduleDayEdit over the calendar, and FormScheduleEdit over it.
+pub(super) struct DayWin {
+    pub day: DayEdit,
+    pub provs: Vec<i64>,
+    pub emps: Vec<i64>,
+    pub tab_providers: bool,
+    pub search: String,
+    pub selected: Vec<usize>,
+    pub error: Option<String>,
+    /// The schedule window: what it's for (0 add time, 1 provider note, 2 practice note, 3 holiday, 4 edit row) and
+    /// its boxes; the row index for 4.
+    pub edit: Option<(u8, SchedFields, usize)>,
+    /// A question: its text and what Yes does (0 add anyway (overlap), 1 add for both providers and employees,
+    /// 2 delete, 3 edit anyway (overlap)).
+    pub question: Option<(String, u8)>,
 }
 
 impl Main {
@@ -21,7 +39,7 @@ impl Main {
         self.session.db.ensure_connected().map_err(|e| e.to_string())?;
         match self.session.schedule_window(&employees_picked) {
             Ok(win) => {
-                let mut st = ScheduleState { win, days: 0, start: chrono::NaiveDate::MIN, rows: vec![], selected: None, error: None, tab_providers: false };
+                let mut st = ScheduleState { win, days: 0, start: chrono::NaiveDate::MIN, rows: vec![], selected: None, error: None, tab_providers: false, day: None };
                 st.refill(&mut self.session);
                 self.sched_win = Some(Box::new(st));
             }
@@ -33,6 +51,14 @@ impl Main {
     pub(super) fn show_sched_win(&mut self, ctx: &egui::Context) -> Outcome<()> {
         let Some(st) = &mut self.sched_win else { return Ok(()) };
         let s = &mut self.session;
+        if st.day.is_some() {
+            if show_day(s, st, ctx) {
+                st.day = None;
+                st.refill(s);
+            }
+            return Ok(());
+        }
+        let mut open_day: Option<chrono::NaiveDate> = None;
         let (mut close, mut refresh) = (false, false);
         let today = s.today();
         egui::Modal::new(egui::Id::unique("schedule_win")).show(ctx, |ui| {
@@ -84,6 +110,7 @@ impl Main {
                     });
                     if st.win.setup {
                         ui.add_space(6.0);
+                        ui.weak("Double-click a day to edit it.");
                         for b in ["Clear Week", "Copy Day", "Copy Week", "Paste", "Repeat"] {
                             ui.add_enabled(false, Button::new(b)).on_disabled_hover_text("Editing schedules is not built yet in this program.");
                         }
@@ -115,8 +142,18 @@ impl Main {
                 if let Some(i) = r.clicked {
                     st.selected = Some((i, 0));
                 }
-                if r.double_clicked.is_some() {
-                    st.error = Some(if st.win.setup { "Editing a day's schedules is not built yet in this program." } else { "Not authorized for Schedules." }.into());
+                if let Some(i) = r.double_clicked {
+                    // The column clicked, as a day of the week (gridMain_CellDoubleClick).
+                    let col = ui.input(|x| x.pointer.interact_pos()).map(|p| ((p.x - rect.left()) / (rect.width() / cols.len() as f32)).floor() as usize).unwrap_or(0).min(cols.len() - 1);
+                    if !st.win.setup {
+                        st.error = Some("Not authorized.\nA user with the SecurityAdmin permission must grant you access for:\nSchedules".into());
+                    } else {
+                        let date = cd_core::schedule_setup::date_cal(st.start, i, cols[col].2);
+                        let to = cd_core::format::parse_short_date(&st.win.filter.to).unwrap_or(date);
+                        if date >= st.start && date <= to {
+                            open_day = Some(date);
+                        }
+                    }
                 }
             });
             if let Some(e) = &st.error {
@@ -132,6 +169,24 @@ impl Main {
         if refresh {
             st.error = None;
             st.refill(s);
+        }
+        if let Some(date) = open_day {
+            match s.schedule_day_open(date) {
+                Ok(day) => {
+                    // A single provider or employee chosen comes in as the search (FormScheduleDayEdit's filter).
+                    let provs = &st.win.filter.providers;
+                    let emps = &st.win.filter.employees;
+                    let search = if provs.len() == 1 && emps.is_empty() {
+                        st.win.providers.iter().find(|x| x.0 == provs[0]).map(|x| x.1.clone()).unwrap_or_default()
+                    } else if emps.len() == 1 && provs.is_empty() {
+                        st.win.employees.iter().find(|x| x.0 == emps[0]).map(|x| x.1.clone()).unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
+                    st.day = Some(DayWin { day, provs: vec![], emps: vec![], tab_providers: true, search, selected: vec![], error: None, edit: None, question: None });
+                }
+                Err(e) => st.error = Some(e.0),
+            }
         }
         if close {
             self.sched_win = None;
@@ -150,4 +205,255 @@ impl ScheduleState {
             Err(e) => self.error = Some(e.0),
         }
     }
+}
+
+/// The day window; true when it closes.
+fn show_day(s: &mut cd_core::Session, st: &mut ScheduleState, ctx: &egui::Context) -> bool {
+    let Some(w) = &mut st.day else { return true };
+    // A question first.
+    if let Some((q, what)) = w.question.clone() {
+        let mut answer = None;
+        egui::Modal::new(egui::Id::unique("day_q")).show(ctx, |ui| {
+            ui.set_max_width(460.0);
+            ui.label(&q);
+            ui.horizontal(|ui| {
+                let (y, n) = if what == 1 { ("OK", "Cancel") } else { ("Yes", "No") };
+                if ui.button(y).clicked() {
+                    answer = Some(true);
+                }
+                if ui.button(n).clicked() {
+                    answer = Some(false);
+                }
+            });
+        });
+        if let Some(a) = answer {
+            w.question = None;
+            if a {
+                let r = match what {
+                    0 => w.edit.clone().map(|(_, f, _)| s.schedule_day_add_time(&mut w.day, &w.provs, &w.emps, &f, true).map(|_| ())).unwrap_or(Ok(())),
+                    1 => {
+                        w.edit = Some((0, SchedFields { start: "8:00 AM".into(), stop: "5:00 PM".into(), ..Default::default() }, 0));
+                        Ok(())
+                    }
+                    2 => {
+                        let rows = s.schedule_day_rows(&mut w.day, &w.search);
+                        let idx: Vec<usize> = w.selected.iter().filter_map(|i| rows.get(*i)).map(|r| r.0).collect();
+                        w.selected.clear();
+                        s.schedule_day_delete(&mut w.day, &idx, true).map(|_| ())
+                    }
+                    _ => w.edit.clone().map(|(_, f, i)| s.schedule_day_edit(&mut w.day, i, &f, true).map(|_| ())).unwrap_or(Ok(())),
+                };
+                if what != 1 {
+                    w.edit = None;
+                }
+                if let Err(e) = r {
+                    w.error = Some(e.0);
+                }
+            }
+        }
+        return false;
+    }
+    // FormScheduleEdit.
+    if let Some((kind, f, row)) = &mut w.edit {
+        let (mut save, mut cancel) = (false, false);
+        let times = *kind == 0 || (*kind == 4 && !f.start.is_empty());
+        let ops = w.day.operatories.clone();
+        egui::Modal::new(egui::Id::unique("sched_edit")).show(ctx, |ui| {
+            ui.set_min_width(380.0);
+            ui.label(RichText::new(["Add Time", "Provider Note", "Note", "Holiday", "Edit Schedule"][*kind as usize]).strong().size(15.0));
+            egui::Grid::new("se_fields").num_columns(2).show(ui, |ui| {
+                if times {
+                    ui.label("Start");
+                    ui.add(TextEdit::singleline(&mut f.start).desired_width(100.0));
+                    ui.end_row();
+                    ui.label("Stop");
+                    ui.add(TextEdit::singleline(&mut f.stop).desired_width(100.0));
+                    ui.end_row();
+                    ui.label("Operatories");
+                    egui::ScrollArea::vertical().id_salt("se_ops").max_height(140.0).show(ui, |ui| {
+                        if ui.selectable_label(f.ops.is_empty(), "not specified").clicked() {
+                            f.ops.clear();
+                        }
+                        for o in &ops {
+                            let on = f.ops.contains(&o.operatory_num);
+                            if ui.selectable_label(on, &o.op_name).clicked() {
+                                if on {
+                                    f.ops.retain(|x| *x != o.operatory_num);
+                                } else {
+                                    f.ops.push(o.operatory_num);
+                                }
+                            }
+                        }
+                    });
+                    ui.end_row();
+                }
+                ui.label("Note");
+                ui.add(TextEdit::multiline(&mut f.note).desired_width(240.0).desired_rows(3));
+                ui.end_row();
+            });
+            if let Some(e) = &w.error {
+                ui.colored_label(Color32::DARK_RED, e);
+            }
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    cancel = ui.add(Button::new("Cancel").min_size(vec2(75.0, 24.0))).clicked();
+                    save = ui.add(Button::new(RichText::new("Save").strong()).min_size(vec2(75.0, 24.0))).clicked();
+                });
+            });
+        });
+        if cancel {
+            w.edit = None;
+            w.error = None;
+        } else if save {
+            w.error = None;
+            let fl = f.clone();
+            let (k, i) = (*kind, *row);
+            let r = match k {
+                0 => s.schedule_day_add_time(&mut w.day, &w.provs, &w.emps, &fl, false).map(|q| q.map(|q| (q, 0u8))),
+                4 => s.schedule_day_edit(&mut w.day, i, &fl, false).map(|q| q.map(|q| (q, 3u8))),
+                _ => s.schedule_day_add_note(&mut w.day, [0, 0, 1, 2][k as usize], &w.provs, &w.emps, &fl.note).map(|_| None),
+            };
+            match r {
+                Ok(Some(q)) => w.question = Some(q),
+                Ok(None) => w.edit = None,
+                Err(e) => w.error = Some(e.0),
+            }
+        }
+        return false;
+    }
+    let (mut save, mut cancel, mut back, mut fwd, mut add, mut pnote, mut note, mut holiday, mut delete) = (false, false, false, false, false, false, false, false, false);
+    let mut open_row: Option<usize> = None;
+    let rows = s.schedule_day_rows(&mut w.day, &w.search);
+    egui::Modal::new(egui::Id::unique("sched_day")).show(ctx, |ui| {
+        ui.set_min_width(860.0);
+        ui.horizontal(|ui| {
+            back = ui.button("<").clicked();
+            ui.label(RichText::new(format!("{}  {}", w.day.date.format("%A"), cd_core::format::short_date_raw(w.day.date))).strong().size(15.0));
+            fwd = ui.button(">").clicked();
+            ui.separator();
+            ui.label("Search");
+            ui.add(TextEdit::singleline(&mut w.search).desired_width(140.0));
+        });
+        ui.horizontal_top(|ui| {
+            ui.vertical(|ui| {
+                ui.set_width(160.0);
+                ui.horizontal(|ui| {
+                    if ui.selectable_label(w.tab_providers, format!("Providers ({})", w.provs.len())).clicked() {
+                        w.tab_providers = true;
+                    }
+                    if ui.selectable_label(!w.tab_providers, format!("Employees ({})", w.emps.len())).clicked() {
+                        w.tab_providers = false;
+                    }
+                });
+                egui::ScrollArea::vertical().id_salt("day_people").max_height(300.0).show(ui, |ui| {
+                    if w.tab_providers {
+                        for p in &w.day.providers {
+                            let on = w.provs.contains(&p.prov_num);
+                            if ui.selectable_label(on, &p.abbr).clicked() {
+                                if on {
+                                    w.provs.retain(|x| *x != p.prov_num);
+                                } else {
+                                    w.provs.push(p.prov_num);
+                                }
+                            }
+                        }
+                    } else {
+                        for e in &w.day.employees {
+                            let on = w.emps.contains(&e.employee_num);
+                            if ui.selectable_label(on, &e.f_name).clicked() {
+                                if on {
+                                    w.emps.retain(|x| *x != e.employee_num);
+                                } else {
+                                    w.emps.push(e.employee_num);
+                                }
+                            }
+                        }
+                    }
+                });
+                add = ui.button("Add Time").clicked();
+                pnote = ui.button("Provider Note").clicked();
+                ui.separator();
+                ui.label("Practice");
+                note = ui.button("Note").clicked();
+                holiday = ui.button("Holiday").clicked();
+            });
+            let mut g = cd_core::grid::Grid::new("Schedules", &[("Provider", 100.0), ("Employee", 100.0), ("Start Time", 80.0), ("Stop Time", 80.0), ("Ops", 150.0), ("Note", 160.0)]);
+            for (_, c) in &rows {
+                g.add(cd_core::grid::cells(c.to_vec()));
+            }
+            let (rect, _) = ui.allocate_exact_size(vec2(680.0, 400.0), egui::Sense::hover());
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::top_down(egui::Align::Min)));
+            let sel = w.selected.clone();
+            let r = widgets::grid_with(&mut child, "day_grid", &g, |i| sel.contains(&i));
+            if let Some(i) = r.clicked {
+                let addm = ui.input(|x| x.modifiers.command || x.modifiers.shift);
+                if addm {
+                    if let Some(k) = w.selected.iter().position(|x| *x == i) {
+                        w.selected.remove(k);
+                    } else {
+                        w.selected.push(i);
+                    }
+                } else {
+                    w.selected = vec![i];
+                }
+            }
+            open_row = r.double_clicked;
+        });
+        if let Some(e) = &w.error {
+            ui.colored_label(Color32::DARK_RED, e);
+        }
+        ui.horizontal(|ui| {
+            delete = ui.button("Delete").on_hover_text("The schedules selected, or all of them").clicked();
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                cancel = ui.add(Button::new("Cancel").min_size(vec2(75.0, 24.0))).clicked();
+                save = ui.add(Button::new(RichText::new("Save").strong()).min_size(vec2(75.0, 24.0))).clicked();
+            });
+        });
+    });
+    w.error = w.error.take().filter(|_| !(add || pnote || note || holiday || back || fwd));
+    if add || pnote {
+        match s.schedule_day_check_people(&w.provs, &w.emps) {
+            Ok(both) => {
+                let f = if add { SchedFields { start: "8:00 AM".into(), stop: "5:00 PM".into(), ..Default::default() } } else { SchedFields::default() };
+                if both && add {
+                    w.question = Some(("Both providers and employees are selected, would you like to continue?".into(), 1));
+                } else {
+                    w.edit = Some((if add { 0 } else { 1 }, f, 0));
+                }
+            }
+            Err(e) => w.error = Some(e.0),
+        }
+    }
+    if note {
+        w.edit = Some((2, SchedFields::default(), 0));
+    }
+    if holiday {
+        w.edit = Some((3, SchedFields::default(), 0));
+    }
+    if let Some(i) = open_row {
+        let idx = rows[i].0;
+        let f = s.schedule_fields(&w.day.items[idx]);
+        w.edit = Some((4, f, idx));
+    }
+    if delete {
+        let idx: Vec<usize> = w.selected.iter().filter_map(|i| rows.get(*i)).map(|r| r.0).collect();
+        match s.schedule_day_delete(&mut w.day, &idx, false) {
+            Ok(Some(q)) => w.question = Some((q, 2)),
+            Ok(None) => w.selected.clear(),
+            Err(e) => w.error = Some(e.0),
+        }
+    }
+    if back || fwd {
+        if let Err(e) = s.schedule_day_move(&mut w.day, fwd) {
+            w.error = Some(e.0);
+        }
+        w.selected.clear();
+    }
+    if save {
+        match s.schedule_day_save(&mut w.day) {
+            Ok(()) => return true,
+            Err(e) => w.error = Some(e.0),
+        }
+    }
+    cancel
 }

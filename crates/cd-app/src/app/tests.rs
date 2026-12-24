@@ -2071,6 +2071,38 @@ fn view_schedule() {
     let s = &mut m.session;
     let (_, rows) = s.schedule_period(&st.win.filter).unwrap();
     assert!(rows.iter().flatten().any(|c| c.contains("-")), "a provider time range shows: {rows:?}");
+    // A day opened (double-click in 24.3): Note, typed, Save, then the day saved.
+    let date = chrono::NaiveDate::from_ymd_opt(2028, 2, 14).unwrap();
+    {
+        let m = main(&mut h);
+        m.session.db.execute("DELETE FROM schedule WHERE SchedDate = '2028-02-14'", ()).unwrap();
+        let day = m.session.schedule_day_open(date).unwrap();
+        m.sched_win.as_mut().unwrap().day = Some(super::schedule::DayWin { day, provs: vec![], emps: vec![], tab_providers: true, search: String::new(), selected: vec![], error: None, edit: None, question: None });
+    }
+    h.run_steps(4);
+    h.query_all_by_role_and_label(Role::Button, "Note").last().unwrap().click();
+    h.run_steps(4);
+    if let Some((_, f, _)) = main(&mut h).sched_win.as_mut().unwrap().day.as_mut().unwrap().edit.as_mut() {
+        f.note = "Zztest closed".into();
+    } else {
+        panic!("the schedule window");
+    }
+    h.run_steps(2);
+    h.query_all_by_label("Save").last().unwrap().click();
+    h.run_steps(4);
+    assert_eq!(main(&mut h).sched_win.as_ref().unwrap().day.as_ref().unwrap().day.items.len(), 1);
+    h.get_by_label("Save").click();
+    h.run_steps(4);
+    {
+        let m = main(&mut h);
+        assert!(m.sched_win.as_ref().unwrap().day.is_none(), "the day closes");
+        let saved = m.session.db.select::<cd_model::Schedule>("WHERE SchedDate = '2028-02-14'", ()).unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].note, "Zztest closed");
+        assert_eq!(saved[0].sched_type, cd_model::ScheduleType::Practice);
+        m.session.db.execute("DELETE FROM schedule WHERE SchedDate = '2028-02-14'", ()).unwrap();
+        m.session.db.execute("DELETE FROM signalod WHERE DateViewing = '2028-02-14'", ()).unwrap();
+    }
     h.get_by_label("Close").click();
     h.run_steps(4);
     assert!(main(&mut h).sched_win.is_none());
