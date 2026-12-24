@@ -88,6 +88,7 @@ pub(super) struct Main {
     pub email: Option<Box<super::email::EmailState>>,
     pub eras: Option<Box<super::eras::ErasState>>,
     pub rx: Option<Box<super::rx::RxState>>,
+    pub recall: Option<Box<super::recall::RecallState>>,
     pub spell_setup: Option<Box<super::spell::SpellSetupState>>,
     pub time_manage: Option<Box<super::time_card::TimeManageWindow>>,
     pub sched_win: Option<Box<super::schedule::ScheduleState>>,
@@ -190,6 +191,7 @@ impl Main {
             email: None,
             eras: None,
             rx: None,
+            recall: None,
             spell_setup: None,
             time_manage: None,
             sched_win: None,
@@ -293,6 +295,7 @@ impl Main {
         result = result.and(self.show_email(ui.ctx()));
         result = result.and(self.show_eras(ui.ctx()));
         result = result.and(self.show_rx(ui.ctx()));
+        result = result.and(self.show_recalls(ui.ctx()));
         self.show_spell(ui.ctx());
         self.show_spell_setup(ui.ctx());
         result = result.and(self.show_commlog(ui.ctx()));
@@ -803,6 +806,9 @@ impl Main {
                 self.others = None;
                 self.module = Module::Appointments;
                 return result.and(self.add_to_pinboard(apt_num));
+            }
+            Some(super::appts_other::OthersAction::Recall(pat_num)) => {
+                return result.and(self.open_recalls(pat_num));
             }
             Some(super::appts_other::OthersAction::Edit(apt_num)) => {
                 let form = super::appt_edit::ApptEditForm::open(&mut self.session, apt_num).map_err(|e| e.to_string())?;

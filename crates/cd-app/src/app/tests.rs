@@ -2662,3 +2662,43 @@ fn rx_window() {
     db.execute("DELETE FROM ehrmeasureevent WHERE FKey IN (SELECT MedicationPatNum FROM medicationpat WHERE PatNum=15 AND MedDescript='Zovirax 200 mg') AND EventType=11", ()).unwrap();
     db.execute("DELETE FROM medicationpat WHERE PatNum=15 AND MedDescript='Zovirax 200 mg'", ()).unwrap();
 }
+
+#[test]
+fn recalls_window() {
+    // A patient's recalls: a Child Prophy recall added (a manual type, so due one interval from today) and deleted.
+    let mut h = started("cd-test-recall");
+    main(&mut h).session.db.execute("DELETE FROM recall WHERE Note='Zztest recall'", ()).unwrap();
+    main(&mut h).open_recalls(15).unwrap();
+    h.run_steps(2);
+    click(&mut h, "Add");
+    h.run_steps(2);
+    {
+        let m = main(&mut h);
+        let st = m.recall.as_mut().unwrap();
+        let e = st.edit.as_mut().expect("the Edit Recall window");
+        let i = e.types.iter().position(|t| t.description == "Child Prophy").expect("a Child Prophy type");
+        m.session.recall_edit_type(st.edit.as_mut().unwrap(), i).unwrap();
+        st.edit.as_mut().unwrap().note = "Zztest recall".into();
+    }
+    h.run_steps(2);
+    click(&mut h, "Save");
+    h.run_steps(3);
+    let num = {
+        let st = main(&mut h).recall.as_ref().unwrap();
+        assert!(st.edit.is_none(), "saved");
+        let r = st.v.recalls.iter().find(|r| r.note == "Zztest recall").expect("in the list");
+        r.recall_num
+    };
+    let e = main(&mut h).session.recall_edit_open(15, Some(num)).unwrap();
+    main(&mut h).recall.as_mut().unwrap().edit = Some(e);
+    h.run_steps(2);
+    click(&mut h, "Delete");
+    h.run_steps(2);
+    click(&mut h, "OK");
+    h.run_steps(3);
+    let left = main(&mut h).session.db.rows("SELECT COUNT(*) FROM recall WHERE RecallNum=?", (num,)).unwrap()[0][0].as_i64();
+    assert_eq!(left, 0);
+    click(&mut h, "Close");
+    h.run_steps(3);
+    assert!(main(&mut h).recall.is_none());
+}

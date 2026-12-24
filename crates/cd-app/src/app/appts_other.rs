@@ -27,6 +27,8 @@ pub(super) enum OthersAction {
     Edit(i64),
     /// Copy To Pinboard.
     Pin(i64),
+    /// A double click in the family list: that patient's recalls.
+    Recall(i64),
 }
 
 impl OthersForm {
@@ -61,8 +63,10 @@ impl OthersForm {
             let at = |x: f32, y: f32, w: f32, h: f32| Rect::from_min_size(o + vec2(x, y), vec2(w, h));
             place(ui, at(12.0, 13.0, 384.0, 120.0), |ui| {
                 let r = widgets::grid(ui, "ao_family", &self.data.family_grid, None);
-                if r.double_clicked.is_some() {
-                    result = Err("The patient's Recall window is not built yet in this program.".into());
+                if let Some(i) = r.double_clicked {
+                    if let Some(row) = self.data.family_grid.rows.get(i) {
+                        action = Some(OthersAction::Recall(row.key));
+                    }
                 }
             });
             ui.put(at(542.0, 40.0, 163.0, 21.0), egui::Label::new(RichText::new("Appointment Module Note").small()));
