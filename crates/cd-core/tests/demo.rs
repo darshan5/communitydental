@@ -198,6 +198,9 @@ fn appointment_save_writes_history_and_audit() {
 #[test]
 fn new_appointment_from_the_book() {
     let mut s = session();
+    // A run that stopped partway leaves its appointment and the overlap setting behind: put both back first.
+    s.db.execute("DELETE FROM appointment WHERE PatNum = 21 AND AptDateTime = '2026-01-13 12:00:00' AND Pattern = '//////'", ()).unwrap();
+    s.db.execute("UPDATE preference SET ValueString = '1' WHERE PrefName = 'ApptsAllowOverlap'", ()).unwrap();
     let at = |h, m| chrono::NaiveDate::from_ymd_opt(2026, 1, 13).unwrap().and_hms_opt(h, m, 0).unwrap();
     // Dr. Albert's operatory at 12:00, which is free; Bob Zarren.
     let e = s.appt_edit_new(21, 1, at(12, 0)).unwrap();
