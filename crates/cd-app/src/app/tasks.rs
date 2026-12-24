@@ -1,0 +1,1205 @@
+//! Manage > Tasks: the task control (tabs, the lists opened, the grid of lists and tasks with its right-click menu)
+//! and the windows it opens: Task (with its notes, Send To and patient pick), Task List and Options.
+use super::shell::Main;
+use super::Outcome;
+use cd_core::tasks::{TaskRow, TaskTab, TaskView};
+use cd_core::tasks_edit::{TaskClip, TaskEdit, TaskListEdit, REMINDER_TYPES};
+use cd_core::Session;
+use cd_model::{Def, Patient, TaskDateType, TaskList, TaskObjectType};
+use eframe::egui::{self, vec2, Align2, Button, Color32, ComboBox, FontId, RichText, Sense, Stroke, TextEdit};
+
+/// A question waiting for OK.
+#[derive(Clone, Copy)]
+enum Ask {
+    DeleteTask(i64),
+    DeleteList(i64),
+    Archive(i64),
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum EditAsk {
+    Delete,
+    ReadOnlySave,
+    NoteDelete(i64),
+}
+
+pub(super) struct NoteForm {
+    num: Option<i64>,
+    when: String,
+    user: String,
+    pub(super) text: String,
+}
+
+struct SendForm {
+    include_all: bool,
+    choices: Vec<(TaskList, String)>,
+    selected: Vec<usize>,
+    multi: bool,
+}
+
+#[derive(Default)]
+struct PatPick {
+    text: String,
+    found: Vec<Patient>,
+    selected: Option<usize>,
+}
+
+/// An open Task window (24.3 lets several stay open).
+pub(super) struct TaskEditWin {
+    id: u64,
+    pub(super) e: TaskEdit,
+    pub(super) note: Option<NoteForm>,
+    send: Option<SendForm>,
+    pick: Option<PatPick>,
+    ask: Option<EditAsk>,
+    error: Option<String>,
+}
+
+struct OptionsForm {
+    show_done: bool,
+    since: String,
+    show_archived: bool,
+    collapsed: bool,
+    sound: bool,
+}
+
+pub(super) struct TasksState {
+    pub(super) view: TaskView,
+    tabs: Vec<TaskTab>,
+    selected: Option<usize>,
+    clip: TaskClip,
+    pub(super) edits: Vec<TaskEditWin>,
+    next_id: u64,
+    list_edit: Option<TaskListEdit>,
+    options: Option<OptionsForm>,
+    ask: Option<Ask>,
+    pub(super) error: Option<String>,
+    priorities: Vec<Def>,
+    tracked: bool,
+}
+
+/// What a click in the grid asked for.
+#[derive(Clone, Copy, PartialEq)]
+enum Act {
+    Open(usize),
+    Cell(usize, usize),
+    Edit(usize),
+    Done(usize),
+    Cut(usize),
+    Copy(usize),
+    Paste,
+    Delete(usize),
+    Subscribe(usize),
+    Unsubscribe(usize),
+    SendToMe(usize),
+    GoTo(usize),
+    MarkRead(usize),
+    Priority(usize, i64),
+    Archive(usize),
+    Unarchive(usize),
+}
+
+fn rgb(c: u32) -> Color32 {
+    Color32::from_rgb((c >> 16) as u8, (c >> 8) as u8, c as u8)
+}
+
+/// The status icon: a folder for a list (orange with new tasks), a box for a task (checked when done, starred when new).
+fn draw_icon(p: &egui::Painter, r: egui::Rect, icon: u8) {
+    let c = r.center();
+    match icon {
+        0 | 3 => {
+            let fill = if icon == 3 { Color32::from_rgb(255, 165, 0) } else { Color32::from_rgb(230, 200, 110) };
+            let body = egui::Rect::from_center_size(c + vec2(0.0, 1.0), vec2(12.0, 8.0));
+            p.rect_filled(egui::Rect::from_min_size(body.min - vec2(0.0, 2.0), vec2(5.0, 3.0)), 1.0, fill);
+            p.rect_filled(body, 1.0, fill);
+            p.rect_stroke(body, 1.0, Stroke::new(0.8, Color32::from_gray(120)), egui::StrokeKind::Inside);
+        }
+        _ => {
+            let b = egui::Rect::from_center_size(c, vec2(11.0, 11.0));
+            p.rect_filled(b, 1.0, if icon == 4 { Color32::from_rgb(255, 245, 160) } else { Color32::WHITE });
+            p.rect_stroke(b, 1.0, Stroke::new(1.0, Color32::from_gray(90)), egui::StrokeKind::Inside);
+            if icon == 1 {
+                p.line_segment([b.left_center() + vec2(2.0, 0.0), b.center_bottom() - vec2(0.0, 2.5)], Stroke::new(1.6, Color32::DARK_GREEN));
+                p.line_segment([b.center_bottom() - vec2(0.0, 2.5), b.right_top() + vec2(-2.0, 2.0)], Stroke::new(1.6, Color32::DARK_GREEN));
+            }
+            if icon == 4 {
+                p.circle_filled(c, 2.2, Color32::from_rgb(200, 120, 0));
+            }
+        }
+    }
+}
+
+impl TasksState {
+    /// The grid's columns for the tab, as 24.3 adds them.
+    fn columns(&self) -> Vec<(&'static str, f32)> {
+        let v = &self.view;
+        let mut c = vec![("", 20.0)];
+        if v.tab == TaskTab::UserNew && !self.tracked {
+            c.push(("Read", 38.0));
+        }
+        if matches!(v.tab, TaskTab::UserNew | TaskTab::OpenTickets | TaskTab::PatientTickets) {
+            c.push(("Task List", 90.0));
+        }
+        c.push(("+/-", 22.0));
+        c.push(("Att", 30.0));
+        c.push(("Description", 0.0));
+        c
+    }
+
+    fn expand_col(&self) -> usize {
+        self.columns().iter().position(|c| c.0 == "+/-").unwrap_or(1)
+    }
+
+    fn cells(&self, r: &TaskRow) -> Vec<String> {
+        let mut out = vec![String::new()];
+        for (name, _) in self.columns().iter().skip(1) {
+            out.push(match *name {
+                "Read" => if r.task.is_some() { "read".into() } else { String::new() },
+                "Task List" => r.parent.clone(),
+                "+/-" => r.expand.clone(),
+                "Att" => if r.attachment { "X".into() } else { String::new() },
+                _ => r.text.replace("\r\n", "\n").replace('\u{22EE}', "..."),
+            });
+        }
+        out
+    }
+
+    /// Draws the grid; returns what was clicked or chosen from the right-click menu.
+    fn grid(&self, ui: &mut egui::Ui, height: f32) -> Option<Act> {
+        let mut act: Option<Act> = None;
+        let cols = self.columns();
+        let width = ui.available_width();
+        let fixed: f32 = cols.iter().map(|c| c.1).sum();
+        let widths: Vec<f32> = cols.iter().map(|c| if c.1 == 0.0 { (width - fixed - 14.0).max(120.0) } else { c.1 }).collect();
+        let font = FontId::proportional(13.0);
+        // Header.
+        let (hr, _) = ui.allocate_exact_size(vec2(width, 20.0), Sense::hover());
+        let p = ui.painter();
+        p.rect_filled(hr, 0.0, Color32::from_rgb(223, 234, 245));
+        let mut x = hr.left();
+        for (i, (name, _)) in cols.iter().enumerate() {
+            p.text(egui::pos2(x + 4.0, hr.center().y), Align2::LEFT_CENTER, *name, FontId::proportional(12.5), Color32::from_gray(30));
+            x += widths[i];
+            p.line_segment([egui::pos2(x, hr.top()), egui::pos2(x, hr.bottom())], Stroke::new(0.5, Color32::from_gray(180)));
+        }
+        let priorities = &self.priorities;
+        egui::ScrollArea::vertical().id_salt("task_grid_scroll").max_height(height).auto_shrink([false, false]).show(ui, |ui| {
+            for (ri, row) in self.view.rows.iter().enumerate() {
+                let cells = self.cells(row);
+                let desc_w = *widths.last().unwrap() - 8.0;
+                let galley = ui.painter().layout(cells.last().cloned().unwrap_or_default(), font.clone(), Color32::BLACK, desc_w);
+                let h = (galley.size().y + 6.0).max(20.0);
+                let (rect, resp) = ui.allocate_exact_size(vec2(width, h), Sense::click());
+                let p = ui.painter();
+                let selected = self.selected == Some(ri);
+                let back = if selected { Color32::from_rgb(186, 214, 245) } else { row.color.map(rgb).unwrap_or(Color32::WHITE) };
+                p.rect_filled(rect, 0.0, back);
+                let mut x = rect.left();
+                for (ci, text) in cells.iter().enumerate() {
+                    let cell = egui::Rect::from_min_size(egui::pos2(x, rect.top()), vec2(widths[ci], h));
+                    if ci == 0 {
+                        draw_icon(p, egui::Rect::from_min_size(cell.min, vec2(widths[0], 20.0)), row.icon);
+                    } else if ci == cells.len() - 1 {
+                        p.galley(cell.min + vec2(4.0, 3.0), galley.clone(), Color32::BLACK);
+                    } else {
+                        let centered = matches!(cols[ci].0, "+/-" | "Att" | "Read");
+                        let pos = if centered { egui::pos2(cell.center().x, cell.top() + 10.0) } else { egui::pos2(cell.left() + 4.0, cell.top() + 10.0) };
+                        p.text(pos, if centered { Align2::CENTER_CENTER } else { Align2::LEFT_CENTER }, text, font.clone(), Color32::BLACK);
+                    }
+                    x += widths[ci];
+                    p.line_segment([egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())], Stroke::new(0.5, Color32::from_gray(200)));
+                }
+                p.line_segment([rect.left_bottom(), rect.right_bottom()], Stroke::new(0.5, Color32::from_gray(200)));
+                let col_at = |px: f32| -> usize {
+                    let mut x = rect.left();
+                    for (i, w) in widths.iter().enumerate() {
+                        x += w;
+                        if px < x {
+                            return i;
+                        }
+                    }
+                    widths.len() - 1
+                };
+                if resp.double_clicked() {
+                    let c = resp.interact_pointer_pos().map_or(cols.len() - 1, |p| col_at(p.x));
+                    act = Some(if row.list.is_some() { Act::Open(ri) } else { Act::Cell(ri, c + 1000) });
+                } else if resp.clicked() {
+                    let c = resp.interact_pointer_pos().map_or(cols.len() - 1, |p| col_at(p.x));
+                    act = Some(if row.list.is_some() { Act::Open(ri) } else { Act::Cell(ri, c) });
+                }
+                let is_list = row.list.is_some();
+                let is_pat = row.task.as_ref().is_some_and(|t| t.object_type == TaskObjectType::Patient && t.key_num != 0);
+                let archived = row.list.as_ref().is_some_and(|l| l.task_list_status.0 == 1);
+                resp.context_menu(|ui| {
+                    let mut pick = |ui: &mut egui::Ui, label: &str, a: Act| {
+                        if ui.button(label).clicked() {
+                            act = Some(a);
+                            ui.close();
+                        }
+                    };
+                    if !is_list {
+                        pick(ui, "Done (affects all users)", Act::Done(ri));
+                    }
+                    pick(ui, "Edit", Act::Edit(ri));
+                    ui.separator();
+                    pick(ui, "Cut", Act::Cut(ri));
+                    pick(ui, "Copy", Act::Copy(ri));
+                    pick(ui, "Paste", Act::Paste);
+                    pick(ui, "Delete", Act::Delete(ri));
+                    ui.separator();
+                    if is_list {
+                        pick(ui, "Subscribe", Act::Subscribe(ri));
+                        pick(ui, "Unsubscribe", Act::Unsubscribe(ri));
+                        if archived {
+                            pick(ui, "Unarchive", Act::Unarchive(ri));
+                        } else {
+                            pick(ui, "Archive", Act::Archive(ri));
+                        }
+                    } else {
+                        pick(ui, "Send to Me", Act::SendToMe(ri));
+                        if is_pat {
+                            pick(ui, "Go To", Act::GoTo(ri));
+                        }
+                        pick(ui, "Mark as Read", Act::MarkRead(ri));
+                        ui.menu_button("Set Priority", |ui| {
+                            for d in priorities {
+                                if ui.button(&d.item_name).clicked() {
+                                    act = Some(Act::Priority(ri, d.def_num));
+                                    ui.close();
+                                }
+                            }
+                        });
+                    }
+                });
+            }
+            // The empty space below: right-click to paste.
+            let rest = ui.available_height().max(40.0);
+            let (_, resp) = ui.allocate_exact_size(vec2(width, rest), Sense::click());
+            resp.context_menu(|ui| {
+                if ui.button("Paste").clicked() {
+                    act = Some(Act::Paste);
+                    ui.close();
+                }
+            });
+        });
+        act
+    }
+}
+
+fn modal_ok_cancel(ctx: &egui::Context, id: &str, text: &str, ok: &str) -> Option<bool> {
+    let mut answer = None;
+    egui::Modal::new(egui::Id::unique(id)).show(ctx, |ui| {
+        ui.set_max_width(440.0);
+        ui.label(text);
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            if ui.add(Button::new(ok).min_size(vec2(75.0, 24.0))).clicked() {
+                answer = Some(true);
+            }
+            if ui.add(Button::new(if ok == "Yes" { "No" } else { "Cancel" }).min_size(vec2(75.0, 24.0))).clicked() {
+                answer = Some(false);
+            }
+        });
+    });
+    answer
+}
+
+impl TaskEditWin {
+    #[cfg(test)]
+    pub(super) fn for_test(e: TaskEdit) -> Self {
+        Self::new(9999, e)
+    }
+
+    fn new(id: u64, e: TaskEdit) -> Self {
+        TaskEditWin { id, e, note: None, send: None, pick: None, ask: None, error: None }
+    }
+}
+
+/// What a Task window asked for this frame.
+enum EditAct {
+    None,
+    Save,
+    Cancel,
+    Delete,
+    AddNote,
+    OpenNote(usize),
+    NoteSave,
+    NoteDelete,
+    SendOpen,
+    Send(Vec<i64>),
+    ObjectType(TaskObjectType),
+    PickSearch,
+    Pick(i64),
+    Copy,
+    GoTo,
+    NowEntry,
+    NowFinished,
+}
+
+fn show_edit(ctx: &egui::Context, w: &mut TaskEditWin) -> EditAct {
+    let mut act = EditAct::None;
+    let mut open = true;
+    let e = &mut w.e;
+    egui::Window::new(if e.deleted { "Task - {Deleted}".to_string() } else { "Task".into() })
+        .id(egui::Id::unique(("task_edit", w.id)))
+        .default_size([820.0, 600.0])
+        .open(&mut open)
+        .show(ctx, |ui| {
+            ui.horizontal_top(|ui| {
+                // Left: the fields.
+                ui.vertical(|ui| {
+                    ui.set_width(430.0);
+                    egui::Grid::new(("task_fields", w.id)).num_columns(2).spacing([8.0, 5.0]).show(ui, |ui| {
+                        ui.label("Task Num");
+                        ui.label(e.task.task_num.to_string());
+                        ui.end_row();
+                        if !e.date_time_created.is_empty() {
+                            ui.label("Date/Time Created");
+                            ui.label(&e.date_time_created);
+                            ui.end_row();
+                        }
+                        ui.label("Date/Time Entry");
+                        ui.horizontal(|ui| {
+                            ui.add(TextEdit::singleline(&mut e.date_time_entry).desired_width(170.0));
+                            if ui.small_button("Now").clicked() {
+                                act = EditAct::NowEntry;
+                            }
+                        });
+                        ui.end_row();
+                        ui.label("Date/Time Finished");
+                        ui.horizontal(|ui| {
+                            ui.add(TextEdit::singleline(&mut e.date_time_finished).desired_width(170.0));
+                            if ui.small_button("Now").clicked() {
+                                act = EditAct::NowFinished;
+                            }
+                        });
+                        ui.end_row();
+                        ui.label("From");
+                        ui.label(&e.user_name);
+                        ui.end_row();
+                        ui.label("Task List");
+                        ui.horizontal(|ui| {
+                            ui.label(if e.list_desc.is_empty() && e.task.task_list_num == 0 { "Main".to_string() } else { e.list_desc.clone() });
+                            if ui.add_enabled(!e.deleted, Button::new("Send To...")).clicked() {
+                                act = EditAct::SendOpen;
+                            }
+                        });
+                        ui.end_row();
+                        ui.label("Priority");
+                        let name = e.priorities.iter().find(|d| d.def_num == e.priority).map_or(String::new(), |d| d.item_name.clone());
+                        ComboBox::from_id_salt(("task_pri", w.id)).width(160.0).selected_text(name).show_ui(ui, |ui| {
+                            for d in &e.priorities {
+                                ui.selectable_value(&mut e.priority, d.def_num, &d.item_name);
+                            }
+                        });
+                        ui.end_row();
+                        ui.label("Object Type");
+                        ui.horizontal(|ui| {
+                            for (ot, n) in [(TaskObjectType::None, "None"), (TaskObjectType::Patient, "Patient"), (TaskObjectType::Appointment, "Appointment")] {
+                                if ui.add_enabled(!e.task.is_repeating, egui::RadioButton::new(e.task.object_type == ot, n)).clicked() && e.task.object_type != ot {
+                                    act = EditAct::ObjectType(ot);
+                                }
+                            }
+                        });
+                        ui.end_row();
+                        if e.task.object_type == TaskObjectType::Patient {
+                            ui.label("Patient Name");
+                            ui.horizontal(|ui| {
+                                ui.label(&e.object_desc);
+                                if ui.button("Change").clicked() {
+                                    w.pick = Some(PatPick::default());
+                                }
+                                if e.task.key_num != 0 && ui.button("Go To").clicked() {
+                                    act = EditAct::GoTo;
+                                }
+                            });
+                            ui.end_row();
+                        }
+                        if e.uses_repeating {
+                            ui.label("Date");
+                            ui.add_enabled(!e.task.is_repeating, TextEdit::singleline(&mut e.date_task).desired_width(100.0));
+                            ui.end_row();
+                            ui.label("Date Type");
+                            ComboBox::from_id_salt(("task_dt", w.id)).selected_text(e.date_type.name()).show_ui(ui, |ui| {
+                                for t in [TaskDateType::None, TaskDateType::Day, TaskDateType::Week, TaskDateType::Month] {
+                                    ui.selectable_value(&mut e.date_type, t, t.name());
+                                }
+                            });
+                            ui.end_row();
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        if ui.add_enabled(e.check_new_enabled && !e.task.is_repeating, egui::Checkbox::new(&mut e.check_new, "New")).changed() {
+                            if e.check_new && e.check_done {
+                                e.check_done = false;
+                            }
+                            e.has_status_changed = true;
+                        }
+                        if ui.add_enabled(!e.task.is_repeating, egui::Checkbox::new(&mut e.check_done, "Done (affects all users)")).changed() && e.check_new && e.check_done {
+                            e.check_new = false;
+                        }
+                        ui.checkbox(&mut e.is_read_only, "Read Only");
+                        if e.check_from_num {
+                            ui.checkbox(&mut e.check_from_num, "Is From Repeating");
+                        }
+                    });
+                    if !e.uses_repeating {
+                        ui.group(|ui| {
+                            ui.label(RichText::new("Reminder").strong());
+                            ui.horizontal(|ui| {
+                                ComboBox::from_id_salt(("task_rem", w.id)).selected_text(REMINDER_TYPES[e.reminder].1).show_ui(ui, |ui| {
+                                    for (i, (_, n)) in REMINDER_TYPES.iter().enumerate() {
+                                        ui.selectable_value(&mut e.reminder, i, *n);
+                                    }
+                                });
+                                if e.reminder >= 2 {
+                                    ui.label("Every");
+                                    ui.add(TextEdit::singleline(&mut e.reminder_freq).desired_width(36.0));
+                                    ui.label(["", "", "day(s)", "week(s)", "month(s)", "year(s)"][e.reminder]);
+                                }
+                            });
+                            if e.reminder == 3 {
+                                ui.horizontal(|ui| {
+                                    for (i, d) in ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"].iter().enumerate() {
+                                        ui.checkbox(&mut e.weekdays[i], *d);
+                                    }
+                                });
+                            }
+                            if e.reminder == 1 {
+                                let mut text = cd_core::format::date_time(e.reminder_at);
+                                ui.horizontal(|ui| {
+                                    ui.label("Date/Time");
+                                    if ui.add(TextEdit::singleline(&mut text).desired_width(170.0)).changed() {
+                                        if let Some(t) = cd_core::format::parse_date_time(&text) {
+                                            e.reminder_at = t;
+                                        }
+                                    }
+                                });
+                            }
+                        });
+                    }
+                });
+                // Right: description and notes.
+                ui.vertical(|ui| {
+                    ui.label("Description");
+                    ui.add_enabled(e.can_edit_text && !e.deleted, TextEdit::multiline(&mut e.descript).desired_width(f32::INFINITY).desired_rows(7));
+                    ui.horizontal(|ui| {
+                        ui.label("Override");
+                        ui.add_enabled(e.can_edit_text && !e.deleted, TextEdit::singleline(&mut e.descript_override).desired_width(f32::INFINITY));
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Notes").strong());
+                        if ui.add_enabled(!e.deleted && !e.is_read_only, Button::new("Add Note")).clicked() {
+                            act = EditAct::AddNote;
+                        }
+                    });
+                    egui::ScrollArea::vertical().id_salt(("task_notes", w.id)).max_height(220.0).show(ui, |ui| {
+                        egui::Grid::new(("task_notes_g", w.id)).num_columns(3).striped(true).spacing([10.0, 4.0]).show(ui, |ui| {
+                            ui.strong("Date Time");
+                            ui.strong("User");
+                            ui.strong("Note");
+                            ui.end_row();
+                            for (i, n) in e.notes.iter().enumerate() {
+                                let when = format!("{} {}", cd_core::format::short_date_raw(n.date_time_note.date()), cd_core::format::short_time(n.date_time_note));
+                                if ui.add(egui::Label::new(when).sense(Sense::click())).double_clicked() {
+                                    act = EditAct::OpenNote(i);
+                                }
+                                ui.label(n.user_num.to_string());
+                                if ui.add(egui::Label::new(&n.note).wrap().sense(Sense::click())).double_clicked() {
+                                    act = EditAct::OpenNote(i);
+                                }
+                                ui.end_row();
+                            }
+                        });
+                    });
+                });
+            });
+            if let Some(err) = &w.error {
+                ui.colored_label(Color32::DARK_RED, err);
+            }
+            ui.separator();
+            ui.horizontal(|ui| {
+                if ui.add_enabled(e.can_delete && !e.deleted, Button::new("Delete")).clicked() {
+                    if e.is_new {
+                        act = EditAct::Delete;
+                    } else {
+                        w.ask = Some(EditAsk::Delete);
+                    }
+                }
+                if ui.button("Copy").on_hover_text("Copy the task and its notes to the clipboard").clicked() {
+                    act = EditAct::Copy;
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.add(Button::new("Cancel").min_size(vec2(75.0, 24.0))).clicked() {
+                        act = EditAct::Cancel;
+                    }
+                    if ui.add_enabled(!e.deleted, Button::new(RichText::new("Save").strong()).min_size(vec2(75.0, 24.0))).clicked() {
+                        if TaskEditWin::asks_read_only(e) {
+                            w.ask = Some(EditAsk::ReadOnlySave);
+                        } else {
+                            act = EditAct::Save;
+                        }
+                    }
+                });
+            });
+        });
+    if !open {
+        act = EditAct::Cancel;
+    }
+    // The windows it opens, over it.
+    let (mut close_note, mut note_ask) = (false, None);
+    if let Some(n) = &mut w.note {
+        egui::Modal::new(egui::Id::unique(("task_note", w.id))).show(ctx, |ui| {
+            ui.set_min_width(460.0);
+            ui.label(RichText::new("Task Note").strong().size(15.0));
+            egui::Grid::new(("task_note_g", w.id)).num_columns(2).show(ui, |ui| {
+                ui.label("Date Time");
+                ui.add_enabled(n.num.is_some(), TextEdit::singleline(&mut n.when).desired_width(180.0));
+                ui.end_row();
+                ui.label("User");
+                ui.label(&n.user);
+                ui.end_row();
+            });
+            ui.add(TextEdit::multiline(&mut n.text).desired_width(440.0).desired_rows(6));
+            ui.horizontal(|ui| {
+                if ui.button("Delete").clicked() {
+                    match n.num {
+                        Some(num) => note_ask = Some(EditAsk::NoteDelete(num)),
+                        None => act = EditAct::NoteDelete,
+                    }
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.add(Button::new("Cancel").min_size(vec2(75.0, 24.0))).clicked() {
+                        close_note = true;
+                    }
+                    if ui.add(Button::new(RichText::new("Save").strong()).min_size(vec2(75.0, 24.0))).clicked() {
+                        act = EditAct::NoteSave;
+                    }
+                });
+            });
+        });
+    }
+    if close_note {
+        w.note = None;
+    }
+    if note_ask.is_some() {
+        w.ask = note_ask;
+    }
+    if let Some(sf) = &mut w.send {
+        let mut close = false;
+        let mut toggled_all = false;
+        egui::Modal::new(egui::Id::unique(("task_send", w.id))).show(ctx, |ui| {
+            ui.set_min_width(520.0);
+            ui.label(RichText::new("Task Send").strong().size(15.0));
+            ui.horizontal(|ui| {
+                toggled_all = ui.checkbox(&mut sf.include_all, "Include All").changed();
+                if ui.checkbox(&mut sf.multi, "Send copies to multiple").changed() && !sf.multi {
+                    sf.selected.truncate(1);
+                }
+            });
+            egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                egui::Grid::new(("task_send_g", w.id)).num_columns(2).striped(true).show(ui, |ui| {
+                    ui.strong("Task List");
+                    ui.strong("Full Path");
+                    ui.end_row();
+                    for (i, (l, path)) in sf.choices.iter().enumerate() {
+                        let sel = sf.selected.contains(&i);
+                        if ui.selectable_label(sel, &l.descript).clicked() {
+                            if sf.multi {
+                                if sel {
+                                    sf.selected.retain(|x| *x != i);
+                                } else {
+                                    sf.selected.push(i);
+                                }
+                            } else {
+                                sf.selected = vec![i];
+                            }
+                        }
+                        ui.label(path);
+                        ui.end_row();
+                    }
+                });
+            });
+            ui.horizontal(|ui| {
+                if ui.add_enabled(!sf.selected.is_empty(), Button::new(RichText::new("OK").strong()).min_size(vec2(75.0, 24.0))).clicked() {
+                    act = EditAct::Send(sf.selected.iter().map(|i| sf.choices[*i].0.task_list_num).collect());
+                }
+                close = ui.add(Button::new("Cancel").min_size(vec2(75.0, 24.0))).clicked();
+            });
+        });
+        if toggled_all {
+            act = EditAct::SendOpen;
+        }
+        if close {
+            w.send = None;
+        }
+    }
+    if let Some(pk) = &mut w.pick {
+        let mut close = false;
+        egui::Modal::new(egui::Id::unique(("task_pick", w.id))).show(ctx, |ui| {
+            ui.set_min_width(480.0);
+            ui.label(RichText::new("Select Patient").strong().size(15.0));
+            if ui.add(TextEdit::singleline(&mut pk.text).hint_text("Last name, first name or patient number").desired_width(300.0)).changed() {
+                act = EditAct::PickSearch;
+            }
+            egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                for (i, p) in pk.found.iter().enumerate() {
+                    let r = ui.selectable_label(pk.selected == Some(i), format!("{}, {}  ({})", p.l_name, p.f_name, p.pat_num));
+                    if r.clicked() {
+                        pk.selected = Some(i);
+                    }
+                    if r.double_clicked() {
+                        act = EditAct::Pick(p.pat_num);
+                    }
+                }
+            });
+            ui.horizontal(|ui| {
+                if ui.add_enabled(pk.selected.is_some(), Button::new("OK")).clicked() {
+                    act = EditAct::Pick(pk.found[pk.selected.unwrap()].pat_num);
+                }
+                close = ui.button("Cancel").clicked();
+            });
+        });
+        if close {
+            w.pick = None;
+        }
+    }
+    act
+}
+
+impl TaskEditWin {
+    fn asks_read_only(e: &TaskEdit) -> bool {
+        Session::task_edit_asks_read_only(e)
+    }
+}
+
+impl Main {
+    pub(super) fn open_tasks(&mut self) -> Outcome<()> {
+        self.session.db.ensure_connected().map_err(|e| e.to_string())?;
+        let s = &mut self.session;
+        let view = s.tasks_open().map_err(|e| e.0)?;
+        let tabs = s.tasks_offered().map_err(|e| e.0)?;
+        let priorities = s.db.select::<Def>("WHERE Category = ? AND IsHidden = 0 ORDER BY ItemOrder", (cd_model::DefCat::TaskPriorities.0,)).map_err(|e| e.to_string())?;
+        let tracked = s.db.pref("TasksNewTrackedByUser").map_err(|e| e.to_string())?.as_deref() == Some("1");
+        self.tasks = Some(Box::new(TasksState {
+            view,
+            tabs,
+            selected: None,
+            clip: TaskClip::default(),
+            edits: vec![],
+            next_id: 1,
+            list_edit: None,
+            options: None,
+            ask: None,
+            error: None,
+            priorities,
+            tracked,
+        }));
+        Ok(())
+    }
+
+    pub(super) fn show_tasks(&mut self, ctx: &egui::Context) -> Outcome<()> {
+        let Some(t) = &mut self.tasks else { return Ok(()) };
+        let s = &mut self.session;
+        let mut goto: Option<i64> = None;
+        // The Task windows first, each on its own.
+        let mut closed: Vec<u64> = vec![];
+        for w in t.edits.iter_mut() {
+            if let Some(a) = w.ask {
+                let (text, ok) = match a {
+                    EditAsk::Delete | EditAsk::NoteDelete(_) => ("Delete?", "OK"),
+                    EditAsk::ReadOnlySave => ("Original task was read only. Set updated task to read only?", "Yes"),
+                };
+                if let Some(ans) = modal_ok_cancel(ctx, &format!("task_edit_ask_{}", w.id), text, ok) {
+                    w.ask = None;
+                    match a {
+                        EditAsk::Delete if ans => match s.task_edit_delete(&mut w.e) {
+                            Ok(msg) => {
+                                if !msg.is_empty() {
+                                    t.error = Some(msg);
+                                }
+                                closed.push(w.id);
+                            }
+                            Err(err) => w.error = Some(err.0),
+                        },
+                        EditAsk::NoteDelete(num) if ans => {
+                            w.note = None;
+                            if let Err(err) = s.task_note_delete(&mut w.e, num) {
+                                w.error = Some(err.0);
+                            }
+                        }
+                        EditAsk::ReadOnlySave => {
+                            w.e.read_only_answer = Some(ans);
+                            match s.task_edit_save(&mut w.e) {
+                                Ok(()) => closed.push(w.id),
+                                Err(err) => {
+                                    w.e.read_only_answer = None;
+                                    w.error = Some(err.0);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                continue;
+            }
+            let act = show_edit(ctx, w);
+            let r: Result<(), cd_core::Error> = match act {
+                EditAct::None => Ok(()),
+                EditAct::Save => s.task_edit_save(&mut w.e).map(|_| closed.push(w.id)),
+                EditAct::Cancel => s.task_edit_cancel(&mut w.e).map(|_| closed.push(w.id)),
+                EditAct::Delete => s.task_edit_delete(&mut w.e).map(|_| closed.push(w.id)),
+                EditAct::AddNote => {
+                    w.note = Some(NoteForm { num: None, when: cd_core::format::date_time(cd_core::tasks_edit::client_now()), user: s.user.user_name.clone(), text: String::new() });
+                    Ok(())
+                }
+                EditAct::OpenNote(i) => {
+                    if !w.e.is_read_only {
+                        if let Some(n) = w.e.notes.get(i) {
+                            let user = s.db.select_one::<cd_model::Userod>(n.user_num).ok().flatten().map_or(String::new(), |u| u.user_name);
+                            w.note = Some(NoteForm { num: Some(n.task_note_num), when: cd_core::format::date_time(n.date_time_note), user, text: n.note.clone() });
+                        }
+                    }
+                    Ok(())
+                }
+                EditAct::NoteSave => {
+                    let n = w.note.as_ref().unwrap();
+                    let r = match n.num {
+                        None => s.task_note_add(&mut w.e, &n.text.clone()),
+                        Some(num) => s.task_note_edit(&mut w.e, num, &n.when.clone(), &n.text.clone()),
+                    };
+                    if r.is_ok() {
+                        w.note = None;
+                    }
+                    r
+                }
+                EditAct::NoteDelete => {
+                    w.note = None;
+                    Ok(())
+                }
+                EditAct::SendOpen => {
+                    let (include_all, multi) = w.send.as_ref().map_or((false, false), |f| (f.include_all, f.multi));
+                    s.task_send_choices(w.e.task.object_type, include_all).map(|choices| {
+                        w.send = Some(SendForm { include_all, selected: if choices.is_empty() { vec![] } else { vec![0] }, choices, multi });
+                    })
+                }
+                EditAct::Send(lists) => s.task_edit_send(&mut w.e, &lists).map(|_| {
+                    w.send = None;
+                    closed.push(w.id);
+                }),
+                EditAct::ObjectType(ot) => s.task_edit_object_type(&mut w.e, ot),
+                EditAct::PickSearch => {
+                    let pk = w.pick.as_mut().unwrap();
+                    s.find_patients(&pk.text.clone()).map(|f| {
+                        pk.selected = (!f.is_empty()).then_some(0);
+                        pk.found = f;
+                    })
+                }
+                EditAct::Pick(pat) => {
+                    w.pick = None;
+                    s.task_edit_patient(&mut w.e, pat)
+                }
+                EditAct::Copy => s.task_copy_text(&w.e).map(|text| ctx.copy_text(text.replace("\r\n", "\n"))),
+                EditAct::GoTo => s.task_edit_save(&mut w.e).map(|_| {
+                    goto = Some(w.e.task.key_num);
+                    closed.push(w.id);
+                }),
+                EditAct::NowEntry => {
+                    w.e.date_time_entry = cd_core::format::date_time(cd_core::tasks_edit::client_now());
+                    Ok(())
+                }
+                EditAct::NowFinished => {
+                    w.e.date_time_finished = cd_core::format::date_time(cd_core::tasks_edit::client_now());
+                    Ok(())
+                }
+            };
+            if let Err(err) = r {
+                w.error = Some(err.0);
+            }
+        }
+        if !closed.is_empty() {
+            t.edits.retain(|w| !closed.contains(&w.id));
+            if let Err(err) = s.tasks_refresh(&mut t.view, false) {
+                t.error = Some(err.0);
+            }
+            t.selected = None;
+        }
+        // The control's own questions and windows.
+        if let Some(a) = t.ask {
+            let text = match a {
+                Ask::DeleteTask(_) => "Delete Task?",
+                Ask::DeleteList(_) => "Delete this empty list?",
+                Ask::Archive(_) => "Archiving a task list will remove all Subscribers. Continue?",
+            };
+            if let Some(ans) = modal_ok_cancel(ctx, "tasks_ask", text, if matches!(a, Ask::Archive(_)) { "Yes" } else { "OK" }) {
+                t.ask = None;
+                if ans {
+                    let r = match a {
+                        Ask::DeleteTask(n) => s.tasks_delete_task(&mut t.view, n).map(|m| {
+                            if !m.is_empty() {
+                                t.error = Some(m)
+                            }
+                        }),
+                        Ask::DeleteList(n) => s.tasks_delete_list(&mut t.view, n),
+                        Ask::Archive(n) => s.tasks_archive(&mut t.view, n),
+                    };
+                    if let Err(e) = r {
+                        t.error = Some(e.0);
+                    }
+                    t.selected = None;
+                }
+            }
+        }
+        if let Some(le) = &mut t.list_edit {
+            let (mut save, mut cancel) = (false, false);
+            egui::Modal::new(egui::Id::unique("task_list_edit")).show(ctx, |ui| {
+                ui.set_min_width(420.0);
+                ui.label(RichText::new("Task List").strong().size(15.0));
+                egui::Grid::new("task_list_g").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
+                    ui.label("Description");
+                    ui.add(TextEdit::singleline(&mut le.descript).desired_width(260.0));
+                    ui.end_row();
+                    if le.list.is_repeating || le.date_type != TaskDateType::None || !le.date_tl.is_empty() {
+                        ui.label("Date");
+                        ui.add_enabled(!le.list.is_repeating, TextEdit::singleline(&mut le.date_tl).desired_width(100.0));
+                        ui.end_row();
+                        ui.label("Date Type");
+                        ComboBox::from_id_salt("task_list_dt").selected_text(le.date_type.name()).show_ui(ui, |ui| {
+                            for d in [TaskDateType::None, TaskDateType::Day, TaskDateType::Week, TaskDateType::Month] {
+                                ui.selectable_value(&mut le.date_type, d, d.name());
+                            }
+                        });
+                        ui.end_row();
+                    }
+                    if le.check_from_num {
+                        ui.label("");
+                        ui.checkbox(&mut le.check_from_num, "Is From Repeating");
+                        ui.end_row();
+                    }
+                    ui.label("Object Type");
+                    ui.vertical(|ui| {
+                        for (ot, n) in [(TaskObjectType::None, "None"), (TaskObjectType::Patient, "Patient"), (TaskObjectType::Appointment, "Appointment")] {
+                            ui.radio_value(&mut le.object_type, ot, n);
+                        }
+                    });
+                    ui.end_row();
+                });
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        cancel = ui.add(Button::new("Cancel").min_size(vec2(75.0, 24.0))).clicked();
+                        save = ui.add(Button::new(RichText::new("Save").strong()).min_size(vec2(75.0, 24.0))).clicked();
+                    });
+                });
+            });
+            if save {
+                match s.task_list_save(&mut t.view, le) {
+                    Ok(()) => t.list_edit = None,
+                    Err(e) => t.error = Some(e.0),
+                }
+            } else if cancel {
+                // Editing a list signals its parent whatever the answer; a new list does only when saved.
+                if !le.is_new {
+                    let le2 = le.clone();
+                    if let Err(e) = s.task_list_closed(&mut t.view, &le2) {
+                        t.error = Some(e.0);
+                    }
+                }
+                t.list_edit = None;
+            }
+        }
+        if let Some(o) = &mut t.options {
+            let (mut save, mut cancel) = (false, false);
+            egui::Modal::new(egui::Id::unique("task_options")).show(ctx, |ui| {
+                ui.set_min_width(340.0);
+                ui.label(RichText::new("Task Options").strong().size(15.0));
+                ui.checkbox(&mut o.show_done, "Show Finished Tasks");
+                ui.add_enabled_ui(o.show_done, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("Start Date");
+                        ui.add(TextEdit::singleline(&mut o.since).desired_width(100.0));
+                    });
+                });
+                ui.checkbox(&mut o.collapsed, "Tasks Collapsed by Default");
+                ui.checkbox(&mut o.show_archived, "Show Archived Task Lists");
+                ui.checkbox(&mut o.sound, "Play sound for blocked tasks");
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        cancel = ui.add(Button::new("Cancel").min_size(vec2(75.0, 24.0))).clicked();
+                        save = ui.add(Button::new(RichText::new("Save").strong()).min_size(vec2(75.0, 24.0))).clicked();
+                    });
+                });
+            });
+            if save {
+                let (a, b, c, d, e2) = (o.show_done, o.since.clone(), o.show_archived, o.collapsed, o.sound);
+                match s.tasks_options_save(&mut t.view, a, &b, c, d, e2) {
+                    Ok(()) => t.options = None,
+                    Err(e) => t.error = Some(e.0),
+                }
+            } else if cancel {
+                t.options = None;
+            }
+        }
+        // The control.
+        let mut open = true;
+        let mut act: Option<Act> = None;
+        let mut tab_pick: Option<TaskTab> = None;
+        let mut tree_to: Option<usize> = None;
+        let (mut add_list, mut add_task, mut add_reminder, mut options, mut refilter) = (false, false, false, false, false);
+        let user_name = s.user.user_name.clone();
+        egui::Window::new("Tasks").id(egui::Id::unique("tasks_window")).default_size([980.0, 640.0]).open(&mut open).show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                options = ui.button("Options").on_hover_text("Set session specific task options.").clicked();
+                add_list = ui.button("Add Task List").clicked();
+                add_task = ui.button("Add Task").clicked();
+                ui.menu_button("v", |ui| {
+                    if ui.button("Reminder").clicked() {
+                        add_reminder = true;
+                        ui.close();
+                    }
+                });
+                ui.add_enabled(false, Button::new("Search")).on_disabled_hover_text("Not built yet.");
+                ui.add_enabled(false, Button::new("Manage Blocks")).on_disabled_hover_text("Not built yet.");
+            });
+            ui.horizontal_wrapped(|ui| {
+                for tab in &t.tabs {
+                    if ui.selectable_label(t.view.tab == *tab, tab.title(&user_name)).clicked() && t.view.tab != *tab {
+                        tab_pick = Some(*tab);
+                    }
+                }
+            });
+            ui.horizontal(|ui| {
+                // The lists opened (24.3's tree): click one to go back to it.
+                if ui.link("Top").on_hover_text("Back to the tab's own lists").clicked() {
+                    tree_to = Some(0);
+                }
+                for (i, l) in t.view.tree.iter().enumerate() {
+                    ui.label(">");
+                    if ui.link(&l.descript).clicked() {
+                        tree_to = Some(i + 1);
+                    }
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    refilter = ui.add(TextEdit::singleline(&mut t.view.list_filter).hint_text("Filter lists").desired_width(150.0)).changed();
+                });
+            });
+            if let Some(e) = &t.error {
+                ui.colored_label(Color32::DARK_RED, e);
+            }
+            let h = ui.available_height() - 4.0;
+            act = t.grid(ui, h);
+        });
+        if !open && t.edits.is_empty() {
+            self.tasks = None;
+            return Ok(());
+        }
+        let t = self.tasks.as_mut().unwrap();
+        let s = &mut self.session;
+        let mut err: Option<String> = None;
+        if tab_pick.is_some() || tree_to.is_some() || add_list || add_task || add_reminder || options || act.is_some() {
+            t.error = None;
+        }
+        if let Some(tab) = tab_pick {
+            t.selected = None;
+            if let Err(e) = s.tasks_tab(&mut t.view, tab) {
+                err = Some(e.0);
+            }
+        }
+        if let Some(level) = tree_to {
+            t.selected = None;
+            if let Err(e) = s.tasks_tree_to(&mut t.view, level) {
+                err = Some(e.0);
+            }
+        }
+        if refilter {
+            if let Err(e) = s.tasks_refresh(&mut t.view, false) {
+                err = Some(e.0);
+            }
+        }
+        if options {
+            match s.tasks_options_load() {
+                Ok((collapsed, sound)) => {
+                    t.options = Some(OptionsForm { show_done: t.view.show_done, since: cd_core::format::short_date_raw(t.view.done_since), show_archived: t.view.show_archived, collapsed, sound })
+                }
+                Err(e) => err = Some(e.0),
+            }
+        }
+        if add_list {
+            match s.task_list_new(&t.view) {
+                Ok(le) => t.list_edit = Some(le),
+                Err(e) => err = Some(e.0),
+            }
+        }
+        if add_task || add_reminder {
+            match s.task_new(&t.view, add_reminder) {
+                Ok(e) => {
+                    t.edits.push(TaskEditWin::new(t.next_id, e));
+                    t.next_id += 1;
+                }
+                Err(e) => err = Some(e.0),
+            }
+        }
+        let row = |i: usize| t.view.rows.get(i).cloned();
+        if let Some(a) = act {
+            match a {
+                Act::Open(i) => {
+                    if let Some(l) = row(i).and_then(|r| r.list) {
+                        t.selected = None;
+                        if let Err(e) = s.tasks_open_list(&mut t.view, l) {
+                            err = Some(e.0);
+                        }
+                    }
+                }
+                Act::Cell(i, c) => {
+                    t.selected = Some(i);
+                    let Some(task) = row(i).and_then(|r| r.task) else { return Ok(()) };
+                    if c >= 1000 {
+                        // Double-click: the task opens, except on the checkbox, Task List and +/- columns.
+                        let c = c - 1000;
+                        let name = t.columns()[c].0;
+                        if c != 0 && name != "Task List" && name != "+/-" && name != "Read" {
+                            match s.task_edit_open(task.task_num) {
+                                Ok(e) => {
+                                    t.edits.push(TaskEditWin::new(t.next_id, e));
+                                    t.next_id += 1;
+                                }
+                                Err(e) => err = Some(e.0),
+                            }
+                        }
+                    } else if t.view.tab == TaskTab::UserNew && !t.tracked {
+                        if c == 1 {
+                            if let Err(e) = s.tasks_read_cell(&mut t.view, task.task_num) {
+                                err = Some(e.0);
+                            }
+                        } else if c == t.expand_col() {
+                            if let Err(e) = s.tasks_toggle_expand(&mut t.view, task.task_num) {
+                                err = Some(e.0);
+                            }
+                        }
+                    } else if c == 0 {
+                        if let Err(e) = s.tasks_mark_read(&mut t.view, task.task_num) {
+                            err = Some(e.0);
+                        }
+                    } else if c == t.expand_col() {
+                        if let Err(e) = s.tasks_toggle_expand(&mut t.view, task.task_num) {
+                            err = Some(e.0);
+                        }
+                    }
+                }
+                Act::Edit(i) => match row(i) {
+                    Some(TaskRow { list: Some(l), .. }) => match s.task_list_open(l.task_list_num) {
+                        Ok(le) => t.list_edit = Some(le),
+                        Err(e) => err = Some(e.0),
+                    },
+                    Some(TaskRow { task: Some(tk), .. }) => match s.task_edit_open(tk.task_num) {
+                        Ok(e) => {
+                            t.edits.push(TaskEditWin::new(t.next_id, e));
+                            t.next_id += 1;
+                        }
+                        Err(e) => err = Some(e.0),
+                    },
+                    _ => err = Some("Please select a valid task or task list.".into()),
+                },
+                Act::Done(i) => {
+                    if let Some(tk) = row(i).and_then(|r| r.task) {
+                        if let Err(e) = s.tasks_done(&mut t.view, tk.task_num) {
+                            err = Some(e.0);
+                        }
+                    }
+                }
+                Act::Cut(i) => {
+                    let r = row(i).unwrap();
+                    s.tasks_cut(&mut t.clip, r.list, r.task);
+                }
+                Act::Copy(i) => {
+                    let r = row(i).unwrap();
+                    if let Err(e) = s.tasks_copy(&mut t.clip, r.list, r.task) {
+                        err = Some(e.0);
+                    }
+                }
+                Act::Paste => {
+                    if let Err(e) = s.tasks_paste(&mut t.view, &mut t.clip) {
+                        err = Some(e.0);
+                    }
+                }
+                Act::Delete(i) => match row(i) {
+                    Some(TaskRow { list: Some(l), .. }) => match s.tasks_delete_list_check(l.task_list_num) {
+                        Ok(()) => t.ask = Some(Ask::DeleteList(l.task_list_num)),
+                        Err(e) => err = Some(e.0),
+                    },
+                    Some(TaskRow { task: Some(tk), .. }) => match s.require(cd_model::EnumPermType::TaskDelete) {
+                        Ok(()) => t.ask = Some(Ask::DeleteTask(tk.task_num)),
+                        Err(e) => err = Some(e.0),
+                    },
+                    _ => {}
+                },
+                Act::Subscribe(i) => {
+                    if let Some(l) = row(i).and_then(|r| r.list) {
+                        match s.tasks_subscribe(&mut t.view, l.task_list_num) {
+                            Ok(()) => err = Some("Done".into()),
+                            Err(e) => err = Some(e.0),
+                        }
+                    }
+                }
+                Act::Unsubscribe(i) => {
+                    if let Some(l) = row(i).and_then(|r| r.list) {
+                        if let Err(e) = s.tasks_unsubscribe(&mut t.view, l.task_list_num) {
+                            err = Some(e.0);
+                        }
+                    }
+                }
+                Act::SendToMe(i) => {
+                    if let Some(tk) = row(i).and_then(|r| r.task) {
+                        match s.tasks_send_to_me(&mut t.view, tk.task_num) {
+                            Ok(e) => {
+                                t.edits.push(TaskEditWin::new(t.next_id, e));
+                                t.next_id += 1;
+                            }
+                            Err(e) => err = Some(e.0),
+                        }
+                    }
+                }
+                Act::GoTo(i) => {
+                    if let Some(tk) = row(i).and_then(|r| r.task) {
+                        goto = Some(tk.key_num);
+                    }
+                }
+                Act::MarkRead(i) => {
+                    if let Some(tk) = row(i).and_then(|r| r.task) {
+                        if let Err(e) = s.tasks_mark_read(&mut t.view, tk.task_num) {
+                            err = Some(e.0);
+                        }
+                    }
+                }
+                Act::Priority(i, d) => {
+                    if let Some(tk) = row(i).and_then(|r| r.task) {
+                        if let Err(e) = s.tasks_set_priority(&mut t.view, tk.task_num, d) {
+                            err = Some(e.0);
+                        }
+                    }
+                }
+                Act::Archive(i) => {
+                    if let Some(l) = row(i).and_then(|r| r.list) {
+                        t.ask = Some(Ask::Archive(l.task_list_num));
+                    }
+                }
+                Act::Unarchive(i) => {
+                    if let Some(l) = row(i).and_then(|r| r.list) {
+                        if let Err(e) = s.tasks_unarchive(&mut t.view, l.task_list_num) {
+                            err = Some(e.0);
+                        }
+                    }
+                }
+            }
+            if !matches!(a, Act::Cell(..)) && t.selected.is_some_and(|i| i >= t.view.rows.len()) {
+                t.selected = None;
+            }
+        }
+        if err.is_some() {
+            t.error = err;
+        }
+        if let Some(p) = goto {
+            self.select_patient_num(p)?;
+        }
+        Ok(())
+    }
+}

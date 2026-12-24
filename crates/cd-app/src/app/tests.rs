@@ -2200,3 +2200,91 @@ fn accounting_window() {
         m.session.db.execute("UPDATE preference SET ValueString = ? WHERE PrefName = 'AccountingLockDate'", (before,)).unwrap();
     }
 }
+
+#[test]
+fn tasks_window() {
+    // Manage > Tasks: a list opened, a task added and saved in it, a note added, the task marked done; everything
+    // taken away again after.
+    let mut h = started("cd-test-tasks");
+    let clean = [
+        "DELETE FROM tasknote WHERE TaskNum IN (SELECT TaskNum FROM task WHERE TaskListNum=99701)",
+        "DELETE FROM taskunread WHERE TaskNum IN (SELECT TaskNum FROM task WHERE TaskListNum=99701)",
+        "DELETE FROM taskhist WHERE TaskListNum=99701",
+        "DELETE FROM taskancestor WHERE TaskListNum=99701",
+        "DELETE FROM task WHERE TaskListNum=99701 OR (TaskListNum=-1 AND Descript='')",
+        "DELETE FROM tasklist WHERE TaskListNum=99701",
+    ];
+    {
+        let db = &mut main(&mut h).session.db;
+        for sql in clean {
+            db.execute(sql, ()).unwrap();
+        }
+        db.execute("INSERT INTO tasklist (TaskListNum,Descript,Parent,DateTL,IsRepeating,DateType,FromNum,ObjectType,DateTimeEntry,GlobalTaskFilterType,TaskListStatus) VALUES (99701,'Zztest list',0,'0001-01-01',0,0,0,0,NOW(),1,0)", ()).unwrap();
+    }
+    main(&mut h).switch_module(super::shell::Module::Manage).unwrap();
+    h.run_steps(4);
+    h.get_by_label("Tasks").click();
+    h.run_steps(4);
+    assert!(main(&mut h).tasks.is_some());
+    // The Main tab lists it; it is opened.
+    h.get_by_label("Main").click();
+    h.run_steps(4);
+    {
+        let m = main(&mut h);
+        let t = m.tasks.as_mut().unwrap();
+        let list = t.view.rows.iter().find_map(|r| r.list.clone().filter(|l| l.task_list_num == 99701)).expect("the list shows on Main");
+        m.session.tasks_open_list(&mut t.view, list).unwrap();
+    }
+    h.run_steps(2);
+    // Add Task: typed and saved.
+    h.get_by_label("Add Task").click();
+    h.run_steps(4);
+    main(&mut h).tasks.as_mut().unwrap().edits[0].e.descript = "Zztest call the lab".into();
+    h.run_steps(2);
+    click(&mut h, "Save");
+    h.run_steps(4);
+    let task_num = {
+        let m = main(&mut h);
+        let t = m.tasks.as_ref().unwrap();
+        assert!(t.edits.is_empty(), "the task window closed: {:?}", t.error);
+        let row = t.view.rows.iter().find_map(|r| r.task.clone().filter(|x| x.descript == "Zztest call the lab")).expect("the task shows in the list");
+        assert_eq!(row.task_list_num, 99701);
+        row.task_num
+    };
+    // Opened again; a note added; saved.
+    {
+        let m = main(&mut h);
+        let e = m.session.task_edit_open(task_num).unwrap();
+        let t = m.tasks.as_mut().unwrap();
+        t.edits.push(super::tasks::TaskEditWin::for_test(e));
+    }
+    h.run_steps(2);
+    h.get_by_label("Add Note").click();
+    h.run_steps(4);
+    main(&mut h).tasks.as_mut().unwrap().edits[0].note.as_mut().expect("the note window").text = "Zztest left a message".into();
+    h.run_steps(2);
+    click(&mut h, "Save");
+    h.run_steps(4);
+    {
+        let m = main(&mut h);
+        assert!(m.tasks.as_ref().unwrap().edits[0].note.is_none(), "the note window closed");
+        let notes = m.session.db.rows("SELECT Note FROM tasknote WHERE TaskNum = ?", (task_num,)).unwrap();
+        assert_eq!(notes.len(), 1);
+    }
+    click(&mut h, "Save");
+    h.run_steps(4);
+    {
+        let m = main(&mut h);
+        let t = m.tasks.as_mut().unwrap();
+        assert!(t.edits.is_empty());
+        let row = t.view.rows.iter().find(|r| r.task.as_ref().is_some_and(|x| x.task_num == task_num)).unwrap();
+        assert!(row.text.contains("Zztest left a message"), "the note shows under the task: {}", row.text);
+        // Done (the right-click menu's action): gone from the list, as finished tasks are hidden.
+        m.session.tasks_done(&mut t.view, task_num).unwrap();
+        assert!(!t.view.rows.iter().any(|r| r.task.as_ref().is_some_and(|x| x.task_num == task_num)));
+    }
+    let db = &mut main(&mut h).session.db;
+    for sql in clean {
+        db.execute(sql, ()).unwrap();
+    }
+}

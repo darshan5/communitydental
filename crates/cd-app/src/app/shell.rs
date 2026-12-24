@@ -82,6 +82,7 @@ pub(super) struct Main {
     pub manage_ui: super::manage::ManageUi,
     pub time_card: Option<Box<super::time_card::TimeCardWindow>>,
     pub supplies: Option<Box<super::supplies::SupplyState>>,
+    pub tasks: Option<Box<super::tasks::TasksState>>,
     pub time_manage: Option<Box<super::time_card::TimeManageWindow>>,
     pub sched_win: Option<Box<super::schedule::ScheduleState>>,
     pub accounting: Option<Box<super::accounting::AcctState>>,
@@ -176,6 +177,7 @@ impl Main {
             manage_ui: Default::default(),
             time_card: None,
             supplies: None,
+            tasks: None,
             time_manage: None,
             sched_win: None,
             accounting: None,
@@ -272,6 +274,7 @@ impl Main {
         result = result.and(self.show_time_manage(ui.ctx()));
         result = result.and(self.show_time_card(ui.ctx()));
         result = result.and(self.show_supplies(ui.ctx()));
+        result = result.and(self.show_tasks(ui.ctx()));
         result = result.and(self.show_commlog(ui.ctx()));
         result = result.and(self.show_ask(ui.ctx()));
         self.show_info(ui.ctx());

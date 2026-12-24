@@ -37,11 +37,11 @@ pub(super) struct BatchWin {
 
 /// The rest of 24.3's Daily group (Import Ins Plans shows only with public health on, Collections only while the
 /// Transworld program is offered; Daily Graph is for 24.3's own office and isn't shown).
-const BUTTONS: [&str; 6] = ["Billing", "Send Claims", "ERAs", "Emails", "Tasks", "Collections"];
+const BUTTONS: [&str; 5] = ["Billing", "Send Claims", "ERAs", "Emails", "Collections"];
 
 impl Main {
     pub(super) fn show_manage(&mut self, ui: &mut egui::Ui) -> Outcome<()> {
-        let (mut open_batch, mut open_deposits, mut open_supply, mut open_acct, mut open_backup) = (false, false, false, false, false);
+        let (mut open_batch, mut open_deposits, mut open_supply, mut open_acct, mut open_backup, mut open_tasks) = (false, false, false, false, false, false);
         if !self.manage_ui.loaded {
             self.session.db.ensure_connected().map_err(|e| e.to_string())?;
             self.manage_ui.reload(&mut self.session, true);
@@ -66,9 +66,10 @@ impl Main {
                     ui.end_row();
                     open_acct = ui.add(Button::new("Accounting").min_size(vec2(130.0, 28.0))).clicked();
                     open_backup = ui.add(Button::new("Backup").min_size(vec2(130.0, 28.0))).on_hover_text("Export the database").clicked();
+                    open_tasks = ui.add(Button::new("Tasks").min_size(vec2(130.0, 28.0))).clicked();
                     for (i, b) in BUTTONS.iter().enumerate() {
                         ui.add_enabled(false, Button::new(*b).min_size(vec2(130.0, 28.0))).on_disabled_hover_text("Not built yet.");
-                        if (i + 3) % 4 == 0 {
+                        if i % 4 == 0 {
                             ui.end_row();
                         }
                     }
@@ -198,6 +199,9 @@ impl Main {
         }
         if open_backup {
             self.open_backup()?;
+        }
+        if open_tasks {
+            self.open_tasks()?;
         }
         if open_batch {
             self.session.db.ensure_connected().map_err(|e| e.to_string())?;

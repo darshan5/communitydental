@@ -18,6 +18,7 @@ mod manage;
 mod deposit;
 mod time_card;
 mod supplies;
+mod tasks;
 mod schedule;
 mod accounting;
 mod backup;
