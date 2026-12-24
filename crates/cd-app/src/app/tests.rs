@@ -1897,6 +1897,20 @@ fn time_clock() {
     assert!(m.time_card.is_none());
     let notes = m.session.db.select::<cd_model::TimeAdjust>("WHERE EmployeeNum = ? AND Note = 'Test note'", (emp,)).unwrap();
     assert_eq!(notes.len(), 1);
+    // The time card Manage window lists the employee with the note; Daily Calcs for that row says Done.
+    m.open_time_manage().unwrap();
+    {
+        let w = m.time_manage.as_mut().expect("the manage window");
+        let i = w.rows.iter().position(|r| r.employee_num == emp).expect("the employee is listed");
+        assert_eq!(w.rows[i].cells[10], "Test note");
+        w.selected = vec![i];
+    }
+    h.run_steps(4);
+    h.get_by_label("Daily Calcs").click();
+    h.run_steps(4);
+    let m = main(&mut h);
+    assert_eq!(m.time_manage.as_ref().unwrap().notice.as_deref(), Some("Done."), "{:?}", m.time_manage.as_ref().unwrap().error);
+    m.time_manage = None;
     m.session.db.execute("DELETE FROM timeadjust WHERE EmployeeNum = ?", (emp,)).unwrap();
     m.session.db.execute("DELETE FROM clockevent WHERE EmployeeNum = ?", (emp,)).unwrap();
     m.session.db.execute("DELETE FROM employee WHERE EmployeeNum = ?", (emp,)).unwrap();

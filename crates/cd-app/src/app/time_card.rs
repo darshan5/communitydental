@@ -161,6 +161,12 @@ impl Main {
             // 24.3 saves the note only with Save or the arrows; closing refreshes the module.
             self.time_card = None;
             self.manage_ui.loaded = false;
+            if let Some(m) = &mut self.time_manage {
+                let p = m.periods[m.period].clone();
+                if let Ok(r) = self.session.time_manage_rows(&p) {
+                    m.rows = r;
+                }
+            }
         }
         Ok(())
     }
@@ -429,5 +435,198 @@ fn show_adjust(s: &mut cd_core::Session, w: &mut TimeCardWindow, ctx: &egui::Con
     if cancel {
         w.adjust = None;
         w.sub_error = None;
+    }
+}
+
+/// The time card Manage window (FormTimeCardManage).
+pub(super) struct TimeManageWindow {
+    pub periods: Vec<cd_model::PayPeriod>,
+    pub period: usize,
+    pub rows: Vec<cd_core::time_card::ManageRow>,
+    pub selected: Vec<usize>,
+    pub error: Option<String>,
+    /// A question and what OK does: 0 daily calcs, 1 weekly calcs (for everyone), 2 clear manual, 3 clear auto.
+    pub question: Option<(String, u8)>,
+    pub notice: Option<String>,
+}
+
+impl Main {
+    pub(super) fn open_time_manage(&mut self) -> Outcome<()> {
+        self.session.db.ensure_connected().map_err(|e| e.to_string())?;
+        if let Err(e) = self.session.require(cd_model::EnumPermType::TimecardsEditAll) {
+            self.manage_ui.message = Some(e.0);
+            return Ok(());
+        }
+        match self.session.time_manage_periods() {
+            Ok((periods, period)) => {
+                let rows = self.session.time_manage_rows(&periods[period]).map_err(|e| e.0)?;
+                self.time_manage = Some(Box::new(TimeManageWindow { periods, period, rows, selected: vec![], error: None, question: None, notice: None }));
+            }
+            Err(e) => self.manage_ui.message = Some(e.0),
+        }
+        Ok(())
+    }
+
+    pub(super) fn show_time_manage(&mut self, ctx: &egui::Context) -> Outcome<()> {
+        if self.time_card.is_some() {
+            return Ok(());
+        }
+        let Some(w) = &mut self.time_manage else { return Ok(()) };
+        let s = &mut self.session;
+        if let Some(n) = w.notice.clone() {
+            let mut ok = false;
+            egui::Modal::new(egui::Id::unique("tm_notice")).show(ctx, |ui| {
+                ui.set_max_width(480.0);
+                ui.label(&n);
+                ok = ui.button("OK").clicked();
+            });
+            if ok {
+                w.notice = None;
+            }
+            return Ok(());
+        }
+        let p = w.periods[w.period].clone();
+        let picked = |w: &TimeManageWindow| -> Vec<i64> { w.selected.iter().filter_map(|i| w.rows.get(*i)).map(|r| r.employee_num).collect() };
+        if let Some((q, what)) = w.question.clone() {
+            let mut answer = None;
+            egui::Modal::new(egui::Id::unique("tm_q")).show(ctx, |ui| {
+                ui.set_max_width(440.0);
+                ui.label(&q);
+                ui.horizontal(|ui| {
+                    let (y, n) = if what == 2 { ("Yes", "No") } else { ("OK", "Cancel") };
+                    if ui.button(y).clicked() {
+                        answer = Some(true);
+                    }
+                    if ui.button(n).clicked() {
+                        answer = Some(false);
+                    }
+                });
+            });
+            if let Some(a) = answer {
+                w.question = None;
+                if a {
+                    if what <= 1 && w.selected.is_empty() {
+                        w.selected = (0..w.rows.len()).collect();
+                    }
+                    let emps = picked(w);
+                    let r = match what {
+                        0 | 1 => s.time_manage_calc(&p, &emps, what == 1).map(Some),
+                        2 => s.time_manage_clear_manual(&p, &emps).map(|_| None),
+                        _ => s.time_manage_clear_auto(&p, &emps).map(|_| None),
+                    };
+                    match r {
+                        Ok(n) => w.notice = n,
+                        Err(e) => w.error = Some(e.0),
+                    }
+                    match s.time_manage_rows(&p) {
+                        Ok(r) => w.rows = r,
+                        Err(e) => w.error = Some(e.0),
+                    }
+                }
+            }
+            return Ok(());
+        }
+        let (mut close, mut left, mut right, mut daily, mut weekly, mut clear_manual, mut clear_auto) = (false, false, false, false, false, false, false);
+        let mut open: Option<usize> = None;
+        egui::Modal::new(egui::Id::unique("time_manage")).show(ctx, |ui| {
+            ui.set_min_width(900.0);
+            ui.label(RichText::new("Manage Time Cards").strong().size(15.0));
+            ui.horizontal(|ui| {
+                left = ui.button("<").clicked();
+                ui.label(format!("Pay Period  {}  to  {}", cd_core::format::short_date_raw(p.date_start), cd_core::format::short_date_raw(p.date_stop)));
+                if chrono::Datelike::year(&p.date_paycheck) > 1880 {
+                    ui.label(format!("   Paycheck Date  {}", cd_core::format::short_date_raw(p.date_paycheck)));
+                }
+                right = ui.button(">").clicked();
+            });
+            let cols = [("Employee", 140.0), ("Total Hrs", 65.0), ("Rate1", 60.0), ("Rate1 OT", 65.0), ("Rate2", 60.0), ("Rate2 OT", 65.0), ("Rate3", 60.0), ("Rate3 OT", 65.0), ("PTO", 55.0), ("PL Hrs", 60.0), ("Notes", 200.0)];
+            let mut g = cd_core::grid::Grid::new("Employees", &cols);
+            for r in &w.rows {
+                g.add(cd_core::grid::cells(r.cells.clone()));
+            }
+            let (rect, _) = ui.allocate_exact_size(vec2(880.0, 420.0), egui::Sense::hover());
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::top_down(egui::Align::Min)));
+            let sel = w.selected.clone();
+            let r = widgets::grid_with(&mut child, "tm_grid", &g, |i| sel.contains(&i));
+            if let Some(i) = r.clicked {
+                let add = ui.input(|x| x.modifiers.command || x.modifiers.shift);
+                if add {
+                    if let Some(k) = w.selected.iter().position(|x| *x == i) {
+                        w.selected.remove(k);
+                    } else {
+                        w.selected.push(i);
+                    }
+                } else {
+                    w.selected = vec![i];
+                }
+            }
+            open = r.double_clicked;
+            if let Some(e) = &w.error {
+                ui.colored_label(Color32::DARK_RED, e);
+            }
+            ui.horizontal(|ui| {
+                daily = ui.button("Daily Calcs").clicked();
+                weekly = ui.button("Weekly Calcs").clicked();
+                clear_manual = ui.button("Clear Manual").clicked();
+                clear_auto = ui.button("Clear Auto").clicked();
+                for b in ["Print Selected", "Print All", "Export"] {
+                    ui.add_enabled(false, Button::new(b)).on_disabled_hover_text("Not built yet in this program.");
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    close = ui.add(Button::new("Close").min_size(vec2(75.0, 24.0))).clicked();
+                });
+            });
+        });
+        w.error = w.error.take().filter(|_| !(left || right));
+        if left || right {
+            if left && w.period > 0 {
+                w.period -= 1;
+            }
+            if right && w.period + 1 < w.periods.len() {
+                w.period += 1;
+            }
+            let p = w.periods[w.period].clone();
+            match s.time_manage_rows(&p) {
+                Ok(r) => w.rows = r,
+                Err(e) => w.error = Some(e.0),
+            }
+            w.selected.clear();
+        }
+        if daily || weekly {
+            if w.selected.is_empty() {
+                w.question = Some(("No employees selected. Would you like to run calculations for all employees?".into(), if daily { 0 } else { 1 }));
+            } else {
+                let emps = picked(w);
+                match s.time_manage_calc(&p, &emps, weekly) {
+                    Ok(n) => w.notice = Some(n),
+                    Err(e) => w.error = Some(e.0),
+                }
+                if let Ok(r) = s.time_manage_rows(&p) {
+                    w.rows = r;
+                }
+            }
+        }
+        if clear_manual {
+            w.question = Some(("This cannot be undone. Would you like to continue?".into(), 2));
+        }
+        if clear_auto {
+            w.question = Some(("This cannot be undone, but you can run the Calc buttons again later.  Would you like to continue?".into(), 3));
+        }
+        let period = w.period;
+        let open_emp = open.and_then(|i| w.rows.get(i)).map(|r| r.employee_num);
+        if close {
+            self.time_manage = None;
+        }
+        if let Some(emp) = open_emp {
+            match self.session.time_card_open_at(emp, period) {
+                Ok(view) => self.time_card = Some(Box::new(TimeCardWindow { view, selected: None, error: None, clock: None, adjust: None, sub_error: None, confirm_delete: false })),
+                Err(e) => {
+                    if let Some(w) = &mut self.time_manage {
+                        w.error = Some(e.0);
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 }

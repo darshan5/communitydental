@@ -48,6 +48,7 @@ impl Main {
         }
         let mut clock: Option<bool> = None;
         let mut card: Option<bool> = None;
+        let mut open_manage = false;
         let mut pick: Option<usize> = None;
         let mut refilter = false;
         ui.add_space(6.0);
@@ -126,7 +127,10 @@ impl Main {
                             card = Some(true);
                         }
                         ui.add_enabled(false, Button::new("View Schedule").min_size(vec2(130.0, 26.0))).on_disabled_hover_text("Not built yet in this program.");
-                        ui.add_enabled(false, Button::new("Manage").min_size(vec2(130.0, 26.0))).on_disabled_hover_text("Managing time cards is not built yet in this program.");
+                        // RefreshModuleScreen: Manage is enabled for users with TimecardsEditAll.
+                        if ui.add_enabled(m.can_manage, Button::new("Manage").min_size(vec2(130.0, 26.0))).clicked() {
+                            open_manage = true;
+                        }
                     });
                 });
                 if let Some(msg) = &m.message {
@@ -160,6 +164,9 @@ impl Main {
                 m.reload(s, true);
                 m.message = keep;
             }
+        }
+        if open_manage {
+            self.open_time_manage()?;
         }
         if let Some(breaks) = card {
             // A double-click opens it only when View Time Card is enabled (time card security).
@@ -641,6 +648,7 @@ pub(super) struct ManageUi {
     pub clock_offset: chrono::Duration,
     pub message: Option<String>,
     pub msg: MessagingUi,
+    pub can_manage: bool,
 }
 
 /// The messaging panel.
@@ -801,6 +809,7 @@ impl ManageUi {
         }
         self.allow_break = s.db.pref("ClockEventAllowBreak").ok().flatten().as_deref() == Some("1");
         if select_user {
+            self.can_manage = s.has_permission(cd_model::EnumPermType::TimecardsEditAll).unwrap_or(false);
             // FillMessageDefs and the messages since midnight.
             self.msg.defs = s.message_defs().unwrap_or_default();
             self.msg.filter = Default::default();

@@ -133,6 +133,16 @@ impl Session {
         Ok(v)
     }
 
+    /// The time card on a given pay period (from the time card Manage window, sorted by last name there).
+    pub fn time_card_open_at(&mut self, employee_num: i64, period: usize) -> Result<TimeCardView> {
+        let mut v = self.time_card_open(employee_num, false)?;
+        if period < v.periods.len() && period != v.period {
+            v.period = period;
+            self.time_card_fill(&mut v)?;
+        }
+        Ok(v)
+    }
+
     /// The left and right arrows: the note is saved, then the previous or next pay period.
     pub fn time_card_move(&mut self, v: &mut TimeCardView, forward: bool) -> Result<()> {
         if (!forward && v.period == 0) || (forward && v.period + 1 >= v.periods.len()) {
@@ -1600,5 +1610,216 @@ impl Session {
             week_idx += 1;
         }
         Ok(())
+    }
+}
+
+/// A row of the time card Manage window.
+#[derive(Clone, Debug)]
+pub struct ManageRow {
+    pub employee_num: i64,
+    pub cells: Vec<String>,
+}
+
+impl Session {
+    /// The pay periods and today's (FormTimeCardManage's load).
+    pub fn time_manage_periods(&mut self) -> Result<(Vec<PayPeriod>, usize)> {
+        let periods = self.db.select::<PayPeriod>("ORDER BY DateStart", ())?;
+        if periods.is_empty() {
+            return fail("At least one pay period needs to exist before you can manage time cards.");
+        }
+        let i = Self::pay_period_for(&periods, self.today());
+        Ok((periods, i))
+    }
+
+    /// ClockEvents.GetTimeCardManage and FillMain: each employee's hours for the pay period, split into rates 1-3
+    /// and overtime by week, PTO, protected leave and the note (or the clock event errors).
+    pub fn time_manage_rows(&mut self, p: &PayPeriod) -> Result<Vec<ManageRow>> {
+        if self.db.pref("EasyNoClinics")?.as_deref() == Some("0") {
+            return fail("Managing time cards with clinics is not built yet in this program.");
+        }
+        // FillMain's own format: decimal hours always show (0.00 too); colon formats blank zero.
+        let decimal = self.db.pref("TimeCardsUseDecimalInsteadOfColon")?.as_deref() == Some("1");
+        let seconds = self.db.pref("TimeCardShowSeconds")?.as_deref() == Some("1");
+        let fmt = move |t: Duration| if decimal { hours_n(t) } else if seconds { hmmss(t) } else { hmm(t) };
+        let (start, stop) = (p.date_start, p.date_stop);
+        let emps = self.db.select::<Employee>("WHERE IsHidden=0 ORDER BY LName,Fname", ())?;
+        let first = weekday_of(self.db.pref("TimeCardOvertimeFirstDayOfWeek")?.and_then(|x| x.parse().ok()).unwrap_or(0));
+        // WeekStartHelper.
+        let mut weeks: Vec<NaiveDate> = vec![];
+        for i in 0..7 {
+            if (start - Duration::days(i)).weekday() == first {
+                weeks.push(start - Duration::days(i));
+                break;
+            }
+        }
+        while weeks.last().is_some_and(|w| *w + Duration::days(7) < stop) {
+            let w = *weeks.last().unwrap();
+            weeks.push(w + Duration::days(7));
+        }
+        let range = (start.format("%Y-%m-%d").to_string(), (stop + Duration::days(1)).format("%Y-%m-%d").to_string(), stop.format("%Y-%m-%d").to_string());
+        let events = self.db.select::<ClockEvent>("WHERE TimeDisplayed1 >= ? AND TimeDisplayed1 < ? AND (ClockStatus = 0 OR ClockStatus = 1) ORDER BY TimeDisplayed1", (range.0.clone(), range.1.clone()))?;
+        let adjusts = self.db.select::<TimeAdjust>("WHERE DATE(TimeEntry) >= ? AND DATE(TimeEntry) <= ? ORDER BY TimeEntry", (range.0.clone(), range.2.clone()))?;
+        let notes = self.db.select::<TimeAdjust>("WHERE TimeEntry = ? AND isAuto=0 AND RegHours='00:00:00' AND OTimeHours='00:00:00' AND PtoHours='00:00:00'", (start.and_hms_opt(0, 0, 0).unwrap().format("%Y-%m-%d %H:%M:%S").to_string(),))?;
+        let neg1 = Duration::hours(-1);
+        let mut out = vec![];
+        for e in emps {
+            let evs: Vec<&ClockEvent> = events.iter().filter(|c| c.employee_num == e.employee_num).collect();
+            let adjs: Vec<&TimeAdjust> = adjusts.iter().filter(|a| a.employee_num == e.employee_num).collect();
+            let name = format!("{}, {}", e.l_name, e.f_name);
+            // ClockEvents.ValidatePayPeriod.
+            let mut errs = String::new();
+            for c in &evs {
+                if c.time_displayed2.year() < 1880 {
+                    errs += &format!("  {} : the employee did not clock out.\r\n", crate::format::short_date_raw(c.time_displayed1.date()));
+                } else if c.time_displayed1.date() != c.time_displayed2.date() {
+                    errs += &format!("  {} : entry spans multiple days.\r\n", crate::format::short_date_raw(c.time_displayed1.date()));
+                }
+            }
+            if !errs.is_empty() {
+                let mut cells = vec![name];
+                cells.extend(std::iter::repeat_n(fmt(Duration::zero()), 9));
+                cells.push(format!("Clock event errors :\r\n{errs}").trim().to_string());
+                out.push(ManageRow { employee_num: e.employee_num, cells });
+                continue;
+            }
+            let n = weeks.len();
+            let (mut reg, mut ot, mut r2, mut r3) = (vec![Duration::zero(); n], vec![Duration::zero(); n], vec![Duration::zero(); n], vec![Duration::zero(); n]);
+            let mut note = String::new();
+            let mut week = 0;
+            for (j, c) in evs.iter().enumerate() {
+                for (k, w) in weeks.iter().enumerate() {
+                    if c.time_displayed1 < (*w + Duration::days(7)).and_hms_opt(0, 0, 0).unwrap() {
+                        week = k;
+                        break;
+                    }
+                }
+                if j == 0 {
+                    note = c.note.clone();
+                }
+                reg[week] += c.time_displayed2 - c.time_displayed1;
+                reg[week] += if c.adjust_is_overridden { c.adjust } else { c.adjust_auto };
+                let o = if c.o_time_hours != neg1 { c.o_time_hours } else { c.o_time_auto };
+                ot[week] += o;
+                reg[week] -= o;
+                r2[week] += if c.rate2_hours != neg1 { c.rate2_hours } else { c.rate2_auto };
+                r3[week] += if c.rate3_hours != neg1 { c.rate3_hours } else { c.rate3_auto };
+            }
+            week = 0;
+            for a in &adjs {
+                if a.is_unpaid_protected_leave {
+                    continue;
+                }
+                for (k, w) in weeks.iter().enumerate() {
+                    if a.time_entry < (*w + Duration::days(7)).and_hms_opt(0, 0, 0).unwrap() {
+                        week = k;
+                        break;
+                    }
+                }
+                reg[week] += a.reg_hours;
+                ot[week] += a.o_time_hours;
+            }
+            let mut t = [0f64; 7];
+            for j in 0..n {
+                let rw = total_hours(reg[j]);
+                let ow = total_hours(ot[j]);
+                let tw = rw + ow;
+                let (mut q1, mut q2) = (0.0, 0.0);
+                if tw != 0.0 {
+                    q2 = total_hours(r2[j]) / tw;
+                    let q3 = total_hours(r3[j]) / tw;
+                    q1 = 1.0 - q2 - q3;
+                }
+                let h1 = q1 * rw;
+                let h2 = q2 * rw;
+                let h3 = rw - h1 - h2;
+                let o1 = q1 * ow;
+                let o2 = q2 * ow;
+                let o3 = tw - h1 - h2 - h3 - o1 - o2;
+                for (k, v) in [tw, h1, o1, h2, o2, h3, o3].into_iter().enumerate() {
+                    t[k] += v;
+                }
+            }
+            let upl: f64 = adjs.iter().filter(|a| a.is_unpaid_protected_leave).map(|a| total_hours(a.reg_hours)).sum();
+            let pto: f64 = adjs.iter().filter(|a| a.pto_def_num != 0).map(|a| total_hours(a.pto_hours)).sum();
+            let mut cells = vec![name];
+            for v in t.iter().chain([pto, upl].iter()) {
+                cells.push(fmt(from_hours(*v)));
+            }
+            let pp_note = notes.iter().find(|x| x.employee_num == e.employee_num).map(|x| x.note.clone()).unwrap_or_default();
+            cells.push(if pp_note.is_empty() { note } else { pp_note });
+            out.push(ManageRow { employee_num: e.employee_num, cells });
+        }
+        Ok(out)
+    }
+
+    /// Daily Calcs and Weekly Calcs for the employees selected (all when none, after 24.3's question). The text is
+    /// "Done." or the errors per employee.
+    pub fn time_manage_calc(&mut self, p: &PayPeriod, employees: &[i64], weekly: bool) -> Result<String> {
+        self.require(EnumPermType::TimecardsEditAll)?;
+        if !weekly {
+            // ValidateOvertimeRules for "All Employees" first.
+            let rules = self.db.select::<TimeCardRule>("WHERE EmployeeNum = 0", ())?;
+            if rules.iter().any(|r| r.after_time_of_day > Duration::zero() || r.before_time_of_day > Duration::zero()) && rules.iter().any(|r| r.over_hours_per_day > Duration::zero()) {
+                return fail("Time card errors found for \"All Employees\":\r\n  Both a time of day rule and an over hours per day rule found. Only one or the other is allowed.\r\n");
+            }
+        }
+        let mut errors = String::new();
+        for n in employees {
+            let Some(e) = self.db.select_one::<Employee>(*n)? else { continue };
+            let r = if weekly { self.calculate_weekly_overtime(&e, p.date_start, p.date_stop) } else { self.calculate_daily_overtime(&e, p.date_start, p.date_stop) };
+            if let Err(x) = r {
+                errors += &format!("{}\r\n", x.0);
+            }
+        }
+        Ok(if errors.is_empty() { "Done.".into() } else { format!("Time cards were not calculated for some Employees for the following reasons:\r\n{errors}") })
+    }
+
+    /// Clear Manual (TimeCardRules.ClearManual) for the employees selected.
+    pub fn time_manage_clear_manual(&mut self, p: &PayPeriod, employees: &[i64]) -> Result<()> {
+        for n in employees {
+            for c in self.clock_simple_list(*n, p.date_start, p.date_stop)? {
+                let mut x = c.clone();
+                x.adjust = Duration::zero();
+                x.adjust_is_overridden = false;
+                x.o_time_hours = Duration::hours(-1);
+                x.rate2_hours = Duration::hours(-1);
+                x.rate3_hours = Duration::hours(-1);
+                self.db.update(&x, &c)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Clear Auto (TimeCardRules.ClearAuto): the calculated columns cleared and the automatic adjustments deleted.
+    pub fn time_manage_clear_auto(&mut self, p: &PayPeriod, employees: &[i64]) -> Result<()> {
+        let user = self.user.clone();
+        for n in employees {
+            for c in self.clock_simple_list(*n, p.date_start, p.date_stop)? {
+                let mut x = c.clone();
+                x.adjust_auto = Duration::zero();
+                x.o_time_auto = Duration::zero();
+                x.rate2_auto = Duration::zero();
+                x.rate3_auto = Duration::zero();
+                self.db.update(&x, &c)?;
+            }
+            let autos = self.db.select::<TimeAdjust>(
+                "WHERE EmployeeNum = ? AND DATE(TimeEntry) >= ? AND DATE(TimeEntry) < ? AND IsAuto=1",
+                (*n, p.date_start.format("%Y-%m-%d").to_string(), (p.date_stop + Duration::days(1)).format("%Y-%m-%d").to_string()),
+            )?;
+            for a in autos {
+                self.db.execute("DELETE FROM timeadjust WHERE TimeAdjustNum = ?", (a.time_adjust_num,))?;
+                let e = self.db.select_one::<Employee>(a.employee_num)?.unwrap_or_default();
+                security_log::write(&mut self.db, &user, EnumPermType::TimeAdjustEdit, 0, &format!("Automatic Time Card Adjustments were cleared. Adjustment deleted for Employee: {}.", Self::emp_name_fl(&e)), 0)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// ClockEvents.GetSimpleList: every event (breaks too) in the range.
+    fn clock_simple_list(&mut self, emp: i64, from: NaiveDate, to: NaiveDate) -> Result<Vec<ClockEvent>> {
+        Ok(self.db.select::<ClockEvent>(
+            "WHERE EmployeeNum = ? AND TimeDisplayed1 >= ? AND TimeDisplayed1 < ? ORDER BY TimeDisplayed1",
+            (emp, from.format("%Y-%m-%d").to_string(), (to + Duration::days(1)).format("%Y-%m-%d").to_string()),
+        )?)
     }
 }
