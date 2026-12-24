@@ -17,6 +17,7 @@ mod dyn_plan;
 mod manage;
 mod deposit;
 mod time_card;
+mod supplies;
 mod tooth_draw;
 mod tooth_lines;
 mod treat_plan;

@@ -35,11 +35,13 @@ pub(super) struct BatchWin {
     pub secondary: Option<String>,
 }
 
-const BUTTONS: [&str; 11] = ["Daily", "Daily Graph", "Billing", "Accounting", "Backup", "Supply Inventory", "Send Claims", "ERAs", "Import Ins Plans", "Emails", "Tasks"];
+/// The rest of 24.3's Daily group (Import Ins Plans shows only with public health on, Collections only while the
+/// Transworld program is offered; Daily Graph is for 24.3's own office and isn't shown).
+const BUTTONS: [&str; 8] = ["Billing", "Accounting", "Backup", "Send Claims", "ERAs", "Emails", "Tasks", "Collections"];
 
 impl Main {
     pub(super) fn show_manage(&mut self, ui: &mut egui::Ui) -> Outcome<()> {
-        let (mut open_batch, mut open_deposits) = (false, false);
+        let (mut open_batch, mut open_deposits, mut open_supply) = (false, false, false);
         if !self.manage_ui.loaded {
             self.session.db.ensure_connected().map_err(|e| e.to_string())?;
             self.manage_ui.reload(&mut self.session, true);
@@ -53,14 +55,15 @@ impl Main {
             // Left: the buttons, as 24.3's Manage module lays them out.
             ui.vertical(|ui| {
                 ui.set_width(560.0);
-                ui.label(RichText::new("Manage").strong().size(16.0));
+                ui.label(RichText::new("Daily").strong().size(16.0));
                 ui.add_space(4.0);
                 egui::Grid::new("manage_buttons").num_columns(4).spacing([8.0, 8.0]).show(ui, |ui| {
                     open_batch = ui.add(Button::new("Batch Ins").min_size(vec2(130.0, 28.0))).on_hover_text("Insurance checks: attach received claims to them").clicked();
                     open_deposits = ui.add(Button::new("Deposits").min_size(vec2(130.0, 28.0))).on_hover_text("Deposit slips").clicked();
+                    open_supply = ui.add(Button::new("Supply Inventory").min_size(vec2(130.0, 28.0))).clicked();
                     for (i, b) in BUTTONS.iter().enumerate() {
                         ui.add_enabled(false, Button::new(*b).min_size(vec2(130.0, 28.0))).on_disabled_hover_text("Not built yet.");
-                        if (i + 3) % 4 == 0 {
+                        if i % 4 == 0 {
                             ui.end_row();
                         }
                     }
@@ -168,6 +171,9 @@ impl Main {
         }
         if open_deposits {
             self.open_deposits()?;
+        }
+        if open_supply {
+            self.open_supplies()?;
         }
         if open_batch {
             self.session.db.ensure_connected().map_err(|e| e.to_string())?;

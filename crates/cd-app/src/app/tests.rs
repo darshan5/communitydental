@@ -1900,3 +1900,105 @@ fn time_clock() {
     m.session.db.execute("DELETE FROM clockevent WHERE EmployeeNum = ?", (emp,)).unwrap();
     m.session.db.execute("DELETE FROM employee WHERE EmployeeNum = ?", (emp,)).unwrap();
 }
+
+#[test]
+fn supply_inventory() {
+    // Manage > Supply Inventory: a supply needed added; a supplier, a supply and an order made through the windows;
+    // everything taken away again after.
+    let mut h = started("cd-test-supplies");
+    {
+        let db = &mut main(&mut h).session.db;
+        for sql in [
+            "DELETE FROM supplyorderitem WHERE SupplyNum IN (SELECT SupplyNum FROM supply WHERE Descript='Zztest gloves')",
+            "DELETE FROM supplyorder WHERE SupplierNum IN (SELECT SupplierNum FROM supplier WHERE Name='Zztest supplier')",
+            "DELETE FROM supply WHERE Descript='Zztest gloves'",
+            "DELETE FROM supplier WHERE Name='Zztest supplier'",
+            "DELETE FROM supplyneeded WHERE Description='Zztest needed'",
+            "DELETE FROM definition WHERE DefNum=99611",
+            "INSERT INTO definition (DefNum,Category,ItemOrder,ItemName,ItemValue,ItemColor,IsHidden) VALUES (99611,28,0,'Zztest cat','',0,0)",
+        ] {
+            db.execute(sql, ()).unwrap();
+        }
+    }
+    main(&mut h).switch_module(super::shell::Module::Manage).unwrap();
+    h.run_steps(4);
+    h.get_by_label("Supply Inventory").click();
+    h.run_steps(4);
+    assert!(main(&mut h).supplies.is_some());
+    // Supplies needed: Add, typed, Save.
+    h.get_by_label("Add").click();
+    h.run_steps(4);
+    if let Some(super::supplies::SupplyWin::Needed { desc, .. }) = main(&mut h).supplies.as_mut().unwrap().stack.last_mut() {
+        *desc = "Zztest needed".into();
+    } else {
+        panic!("the needed window");
+    }
+    h.run_steps(2);
+    h.get_by_label("Save").click();
+    h.run_steps(4);
+    assert!(main(&mut h).supplies.as_ref().unwrap().needed.iter().any(|n| n.description == "Zztest needed"));
+    // Suppliers > Add.
+    h.get_by_label("Suppliers").click();
+    h.run_steps(4);
+    h.get_by_label("Add").click();
+    h.run_steps(4);
+    if let Some(super::supplies::SupplyWin::SupplierEdit { edit, .. }) = main(&mut h).supplies.as_mut().unwrap().stack.last_mut() {
+        edit.name = "Zztest supplier".into();
+    }
+    h.run_steps(2);
+    h.get_by_label("Save").click();
+    h.run_steps(4);
+    let sup = {
+        let st = main(&mut h).supplies.as_ref().unwrap();
+        let Some(super::supplies::SupplyWin::Suppliers { rows, .. }) = st.stack.last() else { panic!("back on suppliers: {:?}", st.error) };
+        rows.iter().find(|x| x.name == "Zztest supplier").expect("the supplier is listed").supplier_num
+    };
+    h.get_by_label("Close").click();
+    h.run_steps(4);
+    // Supplies: the supplier chosen, Add, saved with an order quantity; then Create Orders from Order Qtys.
+    h.get_by_label("Supplies").click();
+    h.run_steps(4);
+    if let Some(super::supplies::SupplyWin::Supplies { supplier, .. }) = main(&mut h).supplies.as_mut().unwrap().stack.last_mut() {
+        *supplier = Some(sup);
+    }
+    h.run_steps(2);
+    h.get_by_label("Add").click();
+    h.run_steps(4);
+    if let Some(super::supplies::SupplyWin::SupplyEdit { fields, .. }) = main(&mut h).supplies.as_mut().unwrap().stack.last_mut() {
+        fields.category = 99611;
+        fields.descript = "Zztest gloves".into();
+        fields.price = "12.50".into();
+        fields.order_qty = "3".into();
+    } else {
+        panic!("the supply window: {:?}", main(&mut h).supplies.as_ref().unwrap().error);
+    }
+    h.run_steps(2);
+    h.get_by_label("Save").click();
+    h.run_steps(4);
+    h.get_by_label("Order Qtys").click();
+    h.run_steps(4);
+    {
+        let m = main(&mut h);
+        let st = m.supplies.as_ref().unwrap();
+        assert_eq!(st.notice.as_deref(), Some("Done. Added 1 orders.  Manage orders from Orders window"), "{:?}", st.error);
+        let orders = m.session.db.select::<cd_model::SupplyOrder>("WHERE SupplierNum = ?", (sup,)).unwrap();
+        assert_eq!(orders.len(), 1);
+        assert_eq!(orders[0].amount_total, 37.5);
+    }
+    click(&mut h, "OK");
+    h.run_steps(2);
+    h.get_by_label("Close").click();
+    h.run_steps(4);
+    assert!(main(&mut h).supplies.is_none());
+    let db = &mut main(&mut h).session.db;
+    for sql in [
+        "DELETE FROM supplyorderitem WHERE SupplyNum IN (SELECT SupplyNum FROM supply WHERE Descript='Zztest gloves')",
+        "DELETE FROM supplyorder WHERE SupplierNum IN (SELECT SupplierNum FROM supplier WHERE Name='Zztest supplier')",
+        "DELETE FROM supply WHERE Descript='Zztest gloves'",
+        "DELETE FROM supplier WHERE Name='Zztest supplier'",
+        "DELETE FROM supplyneeded WHERE Description='Zztest needed'",
+        "DELETE FROM definition WHERE DefNum=99611",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+}
