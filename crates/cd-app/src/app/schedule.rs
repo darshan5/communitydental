@@ -2,7 +2,7 @@
 use super::shell::Main;
 use super::widgets;
 use super::Outcome;
-use cd_core::schedule_setup::{DayEdit, SchedFields, ScheduleWindow};
+use cd_core::schedule_setup::{DayEdit, PasteStep, SchedClip, SchedFields, ScheduleWindow};
 use eframe::egui::{self, vec2, Button, Color32, RichText, TextEdit};
 
 pub(super) struct ScheduleState {
@@ -15,6 +15,18 @@ pub(super) struct ScheduleState {
     pub error: Option<String>,
     pub tab_providers: bool,
     pub day: Option<DayWin>,
+    /// Copy and Paste: the clipboard and its text, Replace Existing (on), Warn on Provider Overlap (on), the repeat
+    /// count, a question waiting (text, step, repeat or paste), the Clear Week question and the holiday notice.
+    pub clip: Option<SchedClip>,
+    pub clip_text: String,
+    pub replace: bool,
+    pub warn: bool,
+    pub repeat: String,
+    pub question: Option<(String, u8, bool)>,
+    pub clear_question: Option<String>,
+    pub notice: Option<String>,
+    /// The cell selected: row and column.
+    pub cell: Option<(usize, usize)>,
 }
 
 /// FormScheduleDayEdit over the calendar, and FormScheduleEdit over it.
@@ -39,7 +51,25 @@ impl Main {
         self.session.db.ensure_connected().map_err(|e| e.to_string())?;
         match self.session.schedule_window(&employees_picked) {
             Ok(win) => {
-                let mut st = ScheduleState { win, days: 0, start: chrono::NaiveDate::MIN, rows: vec![], selected: None, error: None, tab_providers: false, day: None };
+                let mut st = ScheduleState {
+                    win,
+                    days: 0,
+                    start: chrono::NaiveDate::MIN,
+                    rows: vec![],
+                    selected: None,
+                    error: None,
+                    tab_providers: false,
+                    day: None,
+                    clip: None,
+                    clip_text: String::new(),
+                    replace: true,
+                    warn: true,
+                    repeat: "1".into(),
+                    question: None,
+                    clear_question: None,
+                    notice: None,
+                    cell: None,
+                };
                 st.refill(&mut self.session);
                 self.sched_win = Some(Box::new(st));
             }
@@ -59,7 +89,65 @@ impl Main {
             return Ok(());
         }
         let mut open_day: Option<chrono::NaiveDate> = None;
-        let (mut close, mut refresh) = (false, false);
+        if let Some(n) = st.notice.clone() {
+            let mut ok = false;
+            egui::Modal::new(egui::Id::unique("sched_notice")).show(ctx, |ui| {
+                ui.label(&n);
+                ok = ui.button("OK").clicked();
+            });
+            if ok {
+                st.notice = None;
+            }
+            return Ok(());
+        }
+        if let Some(q) = st.clear_question.clone() {
+            let mut answer = None;
+            egui::Modal::new(egui::Id::unique("sched_clear_q")).show(ctx, |ui| {
+                ui.label(&q);
+                ui.horizontal(|ui| {
+                    if ui.button("Yes").clicked() {
+                        answer = Some(true);
+                    }
+                    if ui.button("No").clicked() {
+                        answer = Some(false);
+                    }
+                });
+            });
+            if let Some(a) = answer {
+                st.clear_question = None;
+                if a {
+                    let row = st.cell.map_or(0, |c| c.0);
+                    match s.schedule_clear_week(&st.win.filter, st.start, st.days, row, true) {
+                        Ok(_) => st.refill(s),
+                        Err(e) => st.error = Some(e.0),
+                    }
+                }
+            }
+            return Ok(());
+        }
+        if let Some((q, step, rep)) = st.question.clone() {
+            let mut answer = None;
+            egui::Modal::new(egui::Id::unique("sched_paste_q")).show(ctx, |ui| {
+                ui.set_max_width(460.0);
+                ui.label(&q);
+                ui.horizontal(|ui| {
+                    if ui.button("Yes").clicked() {
+                        answer = Some(true);
+                    }
+                    if ui.button("No").clicked() {
+                        answer = Some(false);
+                    }
+                });
+            });
+            if let Some(a) = answer {
+                st.question = None;
+                if a {
+                    st.paste(s, rep, step);
+                }
+            }
+            return Ok(());
+        }
+        let (mut close, mut refresh, mut clear, mut copy_day, mut copy_week, mut paste, mut repeat) = (false, false, false, false, false, false, false);
         let today = s.today();
         egui::Modal::new(egui::Id::unique("schedule_win")).show(ctx, |ui| {
             ui.set_min_width(1180.0);
@@ -111,9 +199,27 @@ impl Main {
                     if st.win.setup {
                         ui.add_space(6.0);
                         ui.weak("Double-click a day to edit it.");
-                        for b in ["Clear Week", "Copy Day", "Copy Week", "Paste", "Repeat"] {
-                            ui.add_enabled(false, Button::new(b)).on_disabled_hover_text("Editing schedules is not built yet in this program.");
-                        }
+                        let weekend = st.days == 2;
+                        clear = ui.button(if weekend { "Clear Weekend" } else { "Clear Week" }).clicked();
+                        ui.group(|ui| {
+                            ui.label("Copy");
+                            ui.horizontal(|ui| {
+                                copy_day = ui.button("Copy Day").clicked();
+                                copy_week = ui.button(if weekend { "Copy Weekend" } else { "Copy Week" }).clicked();
+                            });
+                            ui.label("Clipboard Contents");
+                            ui.label(RichText::new(&st.clip_text).monospace());
+                        });
+                        ui.group(|ui| {
+                            ui.label("Paste");
+                            ui.checkbox(&mut st.replace, "Replace Existing");
+                            ui.checkbox(&mut st.warn, "Warn on Provider Overlap");
+                            ui.horizontal(|ui| {
+                                paste = ui.button("Paste").clicked();
+                                repeat = ui.button("Repeat").clicked();
+                                ui.add(TextEdit::singleline(&mut st.repeat).desired_width(40.0));
+                            });
+                        });
                     }
                 });
                 // The calendar, a row per week.
@@ -139,8 +245,10 @@ impl Main {
                 let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::top_down(egui::Align::Min)));
                 let sel = st.selected.map(|x| x.0);
                 let r = widgets::grid(&mut child, "sched_grid", &g, sel);
+                let col_at = |ui: &egui::Ui| ui.input(|x| x.pointer.interact_pos()).map(|p| ((p.x - rect.left()) / (rect.width() / cols.len() as f32)).floor() as usize).unwrap_or(0).min(cols.len() - 1);
                 if let Some(i) = r.clicked {
                     st.selected = Some((i, 0));
+                    st.cell = Some((i, col_at(ui)));
                 }
                 if let Some(i) = r.double_clicked {
                     // The column clicked, as a day of the week (gridMain_CellDoubleClick).
@@ -170,6 +278,32 @@ impl Main {
             st.error = None;
             st.refill(s);
         }
+        if clear || copy_day || copy_week || paste || repeat {
+            st.error = None;
+            match st.cell {
+                None => st.error = Some("Please select a date first.".into()),
+                Some((row, col)) => {
+                    let mode = st.days;
+                    if clear {
+                        match s.schedule_clear_week(&st.win.filter, st.start, mode, row, false) {
+                            Ok(Some(q)) => st.clear_question = Some(q),
+                            Ok(None) => st.refill(s),
+                            Err(e) => st.error = Some(e.0),
+                        }
+                    } else if copy_day || copy_week {
+                        match s.schedule_copy(&st.win.filter, st.start, mode, row, col, copy_week) {
+                            Ok((c, t)) => {
+                                st.clip = Some(c);
+                                st.clip_text = t;
+                            }
+                            Err(e) => st.error = Some(e.0),
+                        }
+                    } else {
+                        st.paste(s, repeat, 0);
+                    }
+                }
+            }
+        }
         if let Some(date) = open_day {
             match s.schedule_day_open(date) {
                 Ok(day) => {
@@ -196,6 +330,34 @@ impl Main {
 }
 
 impl ScheduleState {
+    /// Paste or Repeat, asking 24.3's questions one at a time.
+    fn paste(&mut self, s: &mut cd_core::Session, repeat: bool, answered: u8) {
+        let Some(clip) = self.clip else {
+            self.error = Some("Please copy a selection to the clipboard first.".into());
+            return;
+        };
+        let Some((row, col)) = self.cell else { return };
+        let count = if repeat {
+            match self.repeat.trim().parse::<i64>() {
+                Ok(n) => Some(n),
+                Err(_) => {
+                    self.error = Some("Please fix number box first.".into());
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        match s.schedule_paste(clip, &self.win.filter, self.start, self.days, row, col, count, self.replace, self.warn, answered) {
+            Ok(PasteStep::Ask(q, step)) => self.question = Some((q, step, repeat)),
+            Ok(PasteStep::Done(info)) => {
+                self.notice = info;
+                self.refill(s);
+            }
+            Err(e) => self.error = Some(e.0),
+        }
+    }
+
     fn refill(&mut self, s: &mut cd_core::Session) {
         match s.schedule_period(&self.win.filter) {
             Ok((start, rows)) => {

@@ -2103,6 +2103,43 @@ fn view_schedule() {
         m.session.db.execute("DELETE FROM schedule WHERE SchedDate = '2028-02-14'", ()).unwrap();
         m.session.db.execute("DELETE FROM signalod WHERE DateViewing = '2028-02-14'", ()).unwrap();
     }
+    // Copy Day (provider 1, Monday Nov 1 2027) and Paste onto Monday Nov 15 (empty), without Replace or the warning.
+    {
+        let m = main(&mut h);
+        m.session.db.execute("DELETE FROM schedule WHERE SchedDate = '2027-11-15'", ()).unwrap();
+        let st = m.sched_win.as_mut().unwrap();
+        st.win.filter.providers = vec![1];
+        st.win.filter.employees.clear();
+        st.win.filter.from = "11/1/2027".into();
+        st.win.filter.to = "11/30/2027".into();
+        let (start, rows) = m.session.schedule_period(&st.win.filter).unwrap();
+        st.start = start;
+        st.rows = rows;
+        st.cell = Some((0, 0));
+    }
+    h.run_steps(2);
+    h.get_by_label("Copy Day").click();
+    h.run_steps(4);
+    {
+        let st = main(&mut h).sched_win.as_mut().unwrap();
+        assert_eq!(st.clip_text, "11/1/2027", "{:?}", st.error);
+        st.cell = Some((2, 0));
+        st.replace = false;
+        st.warn = false;
+    }
+    h.run_steps(2);
+    h.query_all_by_role_and_label(Role::Button, "Paste").last().unwrap().click();
+    h.run_steps(4);
+    {
+        let m = main(&mut h);
+        assert!(m.sched_win.as_ref().unwrap().error.is_none(), "{:?}", m.sched_win.as_ref().unwrap().error);
+        let pasted = m.session.db.select::<cd_model::Schedule>("WHERE SchedDate = '2027-11-15' AND ProvNum = 1", ()).unwrap();
+        assert!(!pasted.is_empty(), "provider 1's Monday pasted");
+        for p in &pasted {
+            m.session.db.execute("DELETE FROM scheduleop WHERE ScheduleNum = ?", (p.schedule_num,)).unwrap();
+        }
+        m.session.db.execute("DELETE FROM schedule WHERE SchedDate = '2027-11-15'", ()).unwrap();
+    }
     h.get_by_label("Close").click();
     h.run_steps(4);
     assert!(main(&mut h).sched_win.is_none());

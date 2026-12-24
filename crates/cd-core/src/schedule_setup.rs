@@ -551,3 +551,325 @@ impl Session {
 fn security_log_sched(s: &mut Session, user: &Userod, text: &str) -> Result<()> {
     crate::security_log::write(&mut s.db, user, EnumPermType::Schedules, 0, text, 0)
 }
+
+/// The calendar's view: 0 work week (Mon-Fri), 1 full week, 2 weekend.
+pub type WeekMode = u8;
+
+/// What Copy Day or Copy Week put on the clipboard.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SchedClip {
+    pub start: NaiveDate,
+    pub end: NaiveDate,
+}
+
+/// A step of Paste or Repeat that needs an answer, or what happened.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PasteStep {
+    /// A Yes/No question; call again with `answered` set to the step number given.
+    Ask(String, u8),
+    /// Done; the holiday notice 24.3 shows, if any.
+    Done(Option<String>),
+}
+
+impl Session {
+    /// The calendar cell's date, with the view's column shift (gridMain's column to a day of the week).
+    pub fn sched_cell_date(start: NaiveDate, mode: WeekMode, row: usize, col: usize) -> NaiveDate {
+        let c = match mode {
+            0 => col + 1,
+            2 if col == 1 => 6,
+            _ => col,
+        };
+        date_cal(start, row, c)
+    }
+
+    /// The week a row stands for in the view: its first day and its last.
+    fn sched_week(start: NaiveDate, mode: WeekMode, row: usize) -> (NaiveDate, NaiveDate) {
+        let first = date_cal(start, row, if mode == 0 { 1 } else { 0 });
+        (first, first + Duration::days(if mode == 0 { 4 } else { 6 }))
+    }
+
+    fn sched_where(provs: &[i64], emps: &[i64], notes: bool) -> Option<String> {
+        let ids = |l: &[i64]| l.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(",");
+        let mut ors = vec![];
+        if notes {
+            ors.push(format!("(SchedType={} AND ClinicNum=0)", ScheduleType::Practice.0));
+        }
+        if !provs.is_empty() {
+            ors.push(format!("schedule.ProvNum IN({})", ids(provs)));
+        }
+        if !emps.is_empty() {
+            ors.push(format!("schedule.EmployeeNum IN({})", ids(emps)));
+        }
+        if ors.is_empty() {
+            None
+        } else {
+            Some(format!("({})", ors.join(" OR ")))
+        }
+    }
+
+    fn sched_load(&mut self, from: NaiveDate, to: NaiveDate, provs: &[i64], emps: &[i64], notes: bool, holidays: bool, with_ops: bool) -> Result<Vec<DayItem>> {
+        let Some(w) = Self::sched_where(provs, emps, notes) else { return Ok(vec![]) };
+        let mut sql = format!("WHERE SchedDate BETWEEN '{}' AND '{}' AND {w}", from.format("%Y-%m-%d"), to.format("%Y-%m-%d"));
+        if !holidays {
+            sql += &format!(" AND schedule.Status!={}", SchedStatus::Holiday.0);
+        }
+        let mut out = vec![];
+        for s in self.db.select::<Schedule>(&sql, ())? {
+            let ops = if with_ops { self.db.rows("SELECT OperatoryNum FROM scheduleop WHERE ScheduleNum = ?", (s.schedule_num,))?.iter().map(|r| r[0].as_i64()).collect() } else { vec![] };
+            out.push(DayItem { sched: s, ops });
+        }
+        Ok(out)
+    }
+
+    /// FilterScheduleList: holidays' days left alone (when asked) and the days the view doesn't show.
+    fn sched_filter(list: Vec<DayItem>, mode: WeekMode, drop_holidays: bool) -> Vec<DayItem> {
+        let mut list = list;
+        if drop_holidays {
+            let days: Vec<NaiveDate> = list.iter().filter(|x| x.sched.status == SchedStatus::Holiday).map(|x| x.sched.sched_date).collect();
+            list.retain(|x| !days.contains(&x.sched.sched_date));
+        }
+        let weekend = |d: NaiveDate| matches!(d.weekday(), chrono::Weekday::Sat | chrono::Weekday::Sun);
+        match mode {
+            0 => list.retain(|x| !weekend(x.sched.sched_date)),
+            2 => list.retain(|x| weekend(x.sched.sched_date)),
+            _ => {}
+        }
+        list
+    }
+
+    /// Schedules.DeleteMany with the signals for them.
+    fn sched_delete_many(&mut self, nums: &[i64]) -> Result<()> {
+        if nums.is_empty() {
+            return Ok(());
+        }
+        let ids = nums.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(",");
+        self.db.execute(&format!("DELETE FROM schedule WHERE ScheduleNum IN({ids})"), ())?;
+        self.db.execute(&format!("DELETE FROM scheduleop WHERE ScheduleNum IN({ids})"), ())?;
+        Ok(())
+    }
+
+    /// Schedules.Insert(false,true,list): those without operatories first (24.3 bulk inserts them), then the others,
+    /// then their operatories in the list's order.
+    fn sched_insert_many(&mut self, list: &mut [DayItem]) -> Result<()> {
+        for it in list.iter_mut().filter(|x| x.ops.is_empty()) {
+            it.sched.schedule_num = 0;
+            self.db.insert(&mut it.sched)?;
+        }
+        for it in list.iter_mut().filter(|x| !x.ops.is_empty()) {
+            it.sched.schedule_num = 0;
+            self.db.insert(&mut it.sched)?;
+        }
+        for it in list.iter() {
+            for o in &it.ops {
+                let mut so = ScheduleOp { schedule_num: it.sched.schedule_num, operatory_num: *o, ..Default::default() };
+                self.db.insert(&mut so)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Clear Week (or Weekend): the selected people's schedules (and practice notes) of that week, holidays kept.
+    /// Ok(Some(question)) first when providers are chosen.
+    pub fn schedule_clear_week(&mut self, f: &ScheduleFilter, start: NaiveDate, mode: WeekMode, row: usize, yes: bool) -> Result<Option<String>> {
+        let mut provs = f.providers.clone();
+        provs.dedup();
+        if !provs.is_empty() && !yes {
+            return Ok(Some(format!("Delete schedules for {} provider(s) for the selected week?", provs.len())));
+        }
+        let (a, b) = Self::sched_week(start, mode, row);
+        let ranges = if mode == 2 { vec![(a, a), (b, b)] } else { vec![(a, b)] };
+        for (x, y) in ranges {
+            let nums: Vec<i64> = self.sched_load(x, y, &f.providers, &f.employees, f.practice_notes, false, false)?.iter().map(|d| d.sched.schedule_num).collect();
+            self.sched_delete_many(&nums)?;
+        }
+        Ok(None)
+    }
+
+    /// Copy Day or Copy Week: the clipboard, with the entry.
+    pub fn schedule_copy(&mut self, f: &ScheduleFilter, start: NaiveDate, mode: WeekMode, row: usize, col: usize, week: bool) -> Result<(SchedClip, String)> {
+        if f.providers.is_empty() && f.employees.is_empty() {
+            return crate::fail("No providers or employees have been selected.");
+        }
+        let (clip, text) = if week {
+            let first = date_cal(start, row, if mode == 0 { 1 } else { 0 });
+            let end = first + Duration::days(if mode == 0 { 4 } else { 6 });
+            let sep = if mode == 2 { " & " } else { " - " };
+            (SchedClip { start: first, end }, format!("{}{sep}{}", crate::format::short_date_raw(first), crate::format::short_date_raw(end)))
+        } else {
+            let d = Self::sched_cell_date(start, mode, row, col);
+            (SchedClip { start: d, end: d }, crate::format::short_date_raw(d))
+        };
+        let user = self.user.clone();
+        security_log_sched(self, &user, &format!("{text} was copied."))?;
+        Ok((clip, text))
+    }
+
+    /// GetHolidaySchedules: the practice's holidays in the range (as the view shows days), when practice notes show.
+    fn sched_holidays(&mut self, from: NaiveDate, to: NaiveDate, f: &ScheduleFilter, mode: WeekMode) -> Result<Vec<NaiveDate>> {
+        if !f.practice_notes {
+            return Ok(vec![]);
+        }
+        let list = self.db.select::<Schedule>(
+            "WHERE SchedDate BETWEEN ? AND ? AND Status = ? AND SchedType = ? AND ClinicNum IN (0)",
+            (from.format("%Y-%m-%d").to_string(), to.format("%Y-%m-%d").to_string(), SchedStatus::Holiday.0, ScheduleType::Practice.0),
+        )?;
+        let items: Vec<DayItem> = list.into_iter().map(|s| DayItem { sched: s, ops: vec![] }).collect();
+        Ok(Self::sched_filter(items, mode, false).iter().map(|x| x.sched.sched_date).collect())
+    }
+
+    /// GetOverlappingSchedProvNumsForRange.
+    fn sched_overlaps(&mut self, copies: &[DayItem], from: NaiveDate, to: NaiveDate, ignore: Option<&[i64]>) -> Result<Vec<i64>> {
+        if copies.is_empty() {
+            return Ok(vec![]);
+        }
+        let mut db: Vec<DayItem> = vec![];
+        for s in self.db.select::<Schedule>("WHERE SchedDate BETWEEN ? AND ? AND SchedType = ?", (from.format("%Y-%m-%d").to_string(), to.format("%Y-%m-%d").to_string(), ScheduleType::Provider.0))? {
+            if ignore.is_some_and(|l| l.contains(&s.prov_num)) {
+                continue;
+            }
+            let ops = self.db.rows("SELECT OperatoryNum FROM scheduleop WHERE ScheduleNum = ?", (s.schedule_num,))?.iter().map(|r| r[0].as_i64()).collect();
+            db.push(DayItem { sched: s, ops });
+        }
+        let mut out: Vec<i64> = vec![];
+        let check = |t: &DayItem, list: &[DayItem]| -> bool {
+            let mut list = list.to_vec();
+            list.push(t.clone());
+            let hits = if t.ops.is_empty() {
+                list.iter().filter(|x| x.sched.prov_num == t.sched.prov_num && x.ops.is_empty() && t.sched.start_time < x.sched.stop_time && t.sched.stop_time >= x.sched.start_time).count()
+            } else {
+                list.iter().filter(|x| !x.ops.is_empty() && t.sched.start_time < x.sched.stop_time && t.sched.stop_time >= x.sched.start_time && x.ops.iter().any(|o| t.ops.contains(o))).count()
+            };
+            hits > 1
+        };
+        if from == to {
+            for c in copies {
+                if check(c, &db) && !out.contains(&c.sched.prov_num) {
+                    out.push(c.sched.prov_num);
+                }
+            }
+        } else {
+            let mut dates: Vec<NaiveDate> = db.iter().map(|x| x.sched.sched_date).collect();
+            dates.dedup();
+            for d in dates {
+                let day: Vec<DayItem> = db.iter().filter(|x| x.sched.sched_date == d).cloned().collect();
+                for c in copies.iter().filter(|c| c.sched.sched_date.weekday() == d.weekday()) {
+                    if check(c, &day) && !out.contains(&c.sched.prov_num) {
+                        out.push(c.sched.prov_num);
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn overlap_question(&mut self, provs: &[i64]) -> Result<String> {
+        let mut names = vec![];
+        for p in provs {
+            let x = self.db.select_one::<Provider>(*p)?.unwrap_or_default();
+            names.push(format!("{}- {}, {}", x.abbr, x.l_name, x.f_name));
+        }
+        Ok(format!("Overlapping provider schedules detected, would you like to continue anyway?\r\nProviders affected:\r\n  {}", names.join("\r\n  ")))
+    }
+
+    /// Paste (repeat 1) or Repeat (`repeat` times): the clipboard's schedules onto the selected day or week, holidays
+    /// skipped, with Replace (asking first) and the overlap warning. Questions come back one at a time; `answered`
+    /// is the last step answered Yes (0 for none).
+    #[allow(clippy::too_many_arguments)]
+    pub fn schedule_paste(&mut self, clip: SchedClip, f: &ScheduleFilter, start: NaiveDate, mode: WeekMode, row: usize, col: usize, repeat: Option<i64>, replace: bool, warn_overlap: bool, answered: u8) -> Result<PasteStep> {
+        let week = clip.start != clip.end;
+        let count = repeat.unwrap_or(1);
+        if let Some(n) = repeat {
+            if n > 1250 && !week {
+                return crate::fail("Please enter a number of days less than 1250.");
+            }
+            if n > 250 && week {
+                return crate::fail("Please enter a number of weeks less than 250.");
+            }
+            if n <= 0 {
+                return crate::fail("Please enter a repeat number greater than 0.");
+            }
+        }
+        if chrono::Datelike::year(&clip.start) < 1880 {
+            return crate::fail("Please copy a selection to the clipboard first.");
+        }
+        let (sel_start, sel_end) = if week { Self::sched_week(start, mode, row) } else { let d = Self::sched_cell_date(start, mode, row, col); (d, d) };
+        if repeat.is_none() && sel_start == clip.start {
+            return crate::fail("Not allowed to paste back onto the same date as is on the clipboard.");
+        }
+        let copies = Self::sched_filter(self.sched_load(clip.start, clip.end, &f.providers, &f.employees, f.practice_notes, true, true)?, mode, true);
+        if replace && !f.providers.is_empty() {
+            let mut with: Vec<i64> = copies.iter().filter(|x| x.sched.prov_num != 0).map(|x| x.sched.prov_num).collect();
+            with.sort();
+            with.dedup();
+            if answered < 1 {
+                return Ok(PasteStep::Ask(format!("Replace schedules for {} provider(s)?", with.len()), 1));
+            }
+            if f.providers.len() > with.len() && answered < 2 {
+                return Ok(PasteStep::Ask("One or more selected providers do not have schedules for the date range copied to the Clipboard Contents. These providers will have their schedules removed wherever pasted.  Continue?".into(), 2));
+            }
+        }
+        // Where each repeat lands (days skip what the view hides).
+        let next = |d: NaiveDate| -> i64 {
+            match (mode, d.weekday()) {
+                (0, chrono::Weekday::Fri) => 3,
+                (2, chrono::Weekday::Sun) => 6,
+                _ => 1,
+            }
+        };
+        let mut spots = vec![];
+        let mut day_count = 0i64;
+        for r in 0..count {
+            if week {
+                spots.push((sel_start + Duration::days(r * 7), sel_end + Duration::days(r * 7)));
+            } else {
+                spots.push((sel_start + Duration::days(day_count), sel_end + Duration::days(day_count)));
+                day_count += next(sel_start + Duration::days(day_count));
+            }
+        }
+        let provs_only: Vec<DayItem> = copies.iter().filter(|x| x.sched.sched_type == ScheduleType::Provider).cloned().collect();
+        if warn_overlap && answered < 3 {
+            let mut over: Vec<i64> = vec![];
+            for (a, b) in &spots {
+                for p in self.sched_overlaps(&provs_only, *a, *b, if replace { Some(&f.providers) } else { None })? {
+                    if !over.contains(&p) {
+                        over.push(p);
+                    }
+                }
+            }
+            if !over.is_empty() {
+                return Ok(PasteStep::Ask(self.overlap_question(&over)?, 3));
+            }
+        }
+        let last_end = spots.last().map_or(sel_end, |x| x.1);
+        let holidays = self.sched_holidays(sel_start, last_end, f, mode)?;
+        let week_delta = if week { (sel_start - clip.start).num_days() / 7 } else { 0 };
+        let mut to_delete = vec![];
+        let mut to_insert: Vec<DayItem> = vec![];
+        // The log names the last schedule's date, even one skipped for a holiday.
+        let mut last = cd_model::table::MIN_DATE;
+        for (r, (a, b)) in spots.iter().enumerate() {
+            if replace {
+                let del = Self::sched_filter(self.sched_load(*a, *b, &f.providers, &f.employees, f.practice_notes, true, false)?, mode, true);
+                to_delete.extend(del.iter().map(|x| x.sched.schedule_num));
+            }
+            for c in &copies {
+                let mut n = c.clone();
+                n.sched.sched_date = if week { c.sched.sched_date + Duration::days((week_delta + r as i64) * 7) } else { *a };
+                last = n.sched.sched_date;
+                if holidays.contains(&n.sched.sched_date) {
+                    continue;
+                }
+                to_insert.push(n);
+            }
+        }
+        self.sched_delete_many(&to_delete)?;
+        self.sched_insert_many(&mut to_insert)?;
+        let text = if week { format!("{} - {}", crate::format::short_date_raw(clip.start), crate::format::short_date_raw(clip.end)) } else { crate::format::short_date_raw(clip.start) };
+        let user = self.user.clone();
+        match repeat {
+            None => security_log_sched(self, &user, &format!("Pasted schedule from {text} to {}", crate::format::short_date_raw(last)))?,
+            Some(n) => security_log_sched(self, &user, &format!("Repeated schedule {n} time(s) from {text} to {}", crate::format::short_date_raw(last)))?,
+        }
+        Ok(PasteStep::Done(if holidays.is_empty() { None } else { Some(format!("{} holidays exist in the destination date range. Holidays will not be replaced and must be done manually.", holidays.len())) }))
+    }
+}
