@@ -1,0 +1,579 @@
+//! Manage > Accounting: the chart of accounts, an account's window, its register and transactions.
+use super::shell::Main;
+use super::widgets;
+use super::Outcome;
+use cd_core::accounting::{ChartRow, RegisterRow, TransView};
+use cd_model::{Account, AccountType};
+use eframe::egui::{self, vec2, Button, Color32, RichText, TextEdit};
+
+pub(super) enum AcctWin {
+    AccountEdit { item: Account, edit: Account, ask_rename: bool },
+    Register { account: Account, from: String, to: String, amt_from: String, amt_to: String, find: String, rows: Vec<RegisterRow>, selected: Option<usize> },
+    Trans { view: TransView, ask: Option<(String, u8)>, selected: Option<usize> },
+    /// A split: its index (None for new), the account, debit, credit, memo, check number.
+    Split { index: Option<usize>, account: Option<Account>, debit: String, credit: String, memo: String, check: String },
+    /// The account picker; `for_split` picks into the split window, otherwise into the simple view.
+    Pick { list: Vec<Account>, for_split: bool },
+}
+
+pub(super) struct AcctState {
+    pub date: String,
+    pub inactive: bool,
+    pub rows: Vec<ChartRow>,
+    pub selected: Option<usize>,
+    pub stack: Vec<AcctWin>,
+    pub error: Option<String>,
+}
+
+const TYPES: [&str; 5] = ["Asset", "Liability", "Equity", "Income", "Expense"];
+
+impl Main {
+    pub(super) fn open_accounting(&mut self) -> Outcome<()> {
+        self.session.db.ensure_connected().map_err(|e| e.to_string())?;
+        if let Err(e) = self.session.accounting_open() {
+            self.manage_ui.message = Some(e.0);
+            return Ok(());
+        }
+        let today = self.session.today();
+        let rows = self.session.accounting_chart(today, false).map_err(|e| e.0)?;
+        self.accounting = Some(Box::new(AcctState { date: cd_core::format::short_date_raw(today), inactive: false, rows, selected: None, stack: vec![], error: None }));
+        Ok(())
+    }
+
+    pub(super) fn show_accounting(&mut self, ctx: &egui::Context) -> Outcome<()> {
+        let Some(st) = &mut self.accounting else { return Ok(()) };
+        let s = &mut self.session;
+        if !st.stack.is_empty() {
+            show_top(s, st, ctx);
+            return Ok(());
+        }
+        let (mut close, mut add, mut edit, mut refill) = (false, false, false, false);
+        let mut open: Option<usize> = None;
+        egui::Modal::new(egui::Id::unique("accounting")).show(ctx, |ui| {
+            ui.set_min_width(620.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Chart of Accounts").strong().size(15.0));
+                ui.separator();
+                add = ui.button("Add").clicked();
+                edit = ui.button("Edit").clicked();
+                for b in ["Export .txt", "Export .csv", "Setup", "Lock", "Reports"] {
+                    ui.add_enabled(false, Button::new(b)).on_disabled_hover_text("Not built yet in this program.");
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label("As of");
+                refill |= ui.add(TextEdit::singleline(&mut st.date).desired_width(90.0)).lost_focus();
+                refill |= ui.button("Refresh").clicked();
+                refill |= ui.checkbox(&mut st.inactive, "Include Inactive").clicked();
+            });
+            let mut g = cd_core::grid::Grid::new("Chart of Accounts", &[("Type", 70.0), ("Description", 220.0), ("Balance", 90.0), ("Bank Number", 110.0), ("Inactive", 70.0)]);
+            for r in &st.rows {
+                let row = g.add(cd_core::grid::cells(r.cells.to_vec()));
+                row.line_below = r.line_below;
+                // AccountColor is stored as ARGB; white is the default.
+                let rgb = r.color & 0xFF_FFFF;
+                if rgb != 0xFF_FFFF && rgb != 0 {
+                    row.back_color = Some(rgb);
+                }
+            }
+            let (rect, _) = ui.allocate_exact_size(vec2(600.0, 480.0), egui::Sense::hover());
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::top_down(egui::Align::Min)));
+            let r = widgets::grid(&mut child, "acct_chart", &g, st.selected);
+            if let Some(i) = r.clicked {
+                st.selected = Some(i);
+            }
+            open = r.double_clicked;
+            if let Some(e) = &st.error {
+                ui.colored_label(Color32::DARK_RED, e);
+            }
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    close = ui.add(Button::new("Close").min_size(vec2(75.0, 24.0))).clicked();
+                });
+            });
+        });
+        st.error = None;
+        if refill {
+            st.refill(s);
+        }
+        if add {
+            let a = Account { acct_type: AccountType::Asset, account_color: 0xFFFF_FFFFu32 as i32, ..Default::default() };
+            st.stack.push(AcctWin::AccountEdit { edit: a.clone(), item: a, ask_rename: false });
+        }
+        if edit {
+            match st.selected.and_then(|i| st.rows.get(i)).map(|r| r.account_num) {
+                None => st.error = Some("Please pick an account first.".into()),
+                Some(0) => st.error = Some("This account is generated automatically, and cannot be edited.".into()),
+                Some(n) => {
+                    if let Ok(Some(a)) = s.db.select_one::<Account>(n) {
+                        st.stack.push(AcctWin::AccountEdit { edit: a.clone(), item: a, ask_rename: false });
+                    }
+                }
+            }
+        }
+        if let Some(i) = open {
+            let n = st.rows[i].account_num;
+            if let Ok(Some(account)) = s.db.select_one::<Account>(n) {
+                let as_of = cd_core::format::parse_short_date(&st.date).unwrap_or(s.today());
+                let (from, to) = s.register_dates(&account, as_of);
+                let rows = s.register_rows(&account, &from, &to, "", "", "").unwrap_or_default();
+                st.stack.push(AcctWin::Register { account, from, to, amt_from: String::new(), amt_to: String::new(), find: String::new(), rows, selected: None });
+            }
+        }
+        if close {
+            self.accounting = None;
+        }
+        Ok(())
+    }
+}
+
+impl AcctState {
+    fn refill(&mut self, s: &mut cd_core::Session) {
+        let d = cd_core::format::parse_short_date(&self.date).unwrap_or(s.today());
+        match s.accounting_chart(d, self.inactive) {
+            Ok(r) => self.rows = r,
+            Err(e) => self.error = Some(e.0),
+        }
+    }
+}
+
+fn buttons(ui: &mut egui::Ui, delete: bool) -> (bool, bool, bool) {
+    let (mut save, mut cancel, mut del) = (false, false, false);
+    ui.horizontal(|ui| {
+        if delete {
+            del = ui.button("Delete").clicked();
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            cancel = ui.add(Button::new("Cancel").min_size(vec2(75.0, 24.0))).clicked();
+            save = ui.add(Button::new(RichText::new("Save").strong()).min_size(vec2(75.0, 24.0))).clicked();
+        });
+    });
+    (save, cancel, del)
+}
+
+fn refresh_below(s: &mut cd_core::Session, st: &mut AcctState) {
+    match st.stack.last_mut() {
+        None => st.refill(s),
+        Some(AcctWin::Register { account, from, to, amt_from, amt_to, find, rows, .. }) => {
+            if let Ok(r) = s.register_rows(account, from, to, amt_from, amt_to, find) {
+                *rows = r;
+            }
+        }
+        _ => {}
+    }
+}
+
+fn show_top(s: &mut cd_core::Session, st: &mut AcctState, ctx: &egui::Context) {
+    let err = st.error.clone();
+    let mut done = false;
+    let mut push: Option<AcctWin> = None;
+    let mut new_err: Option<String> = None;
+    // A picked account or a finished split goes to the window below.
+    let mut picked: Option<(Account, bool)> = None;
+    let mut split_done: Option<(Option<usize>, Option<Account>, String, String, String, String)> = None;
+    let Some(top) = st.stack.last_mut() else { return };
+    match top {
+        AcctWin::AccountEdit { item, edit, ask_rename } => {
+            if *ask_rename {
+                let mut answer = None;
+                egui::Modal::new(egui::Id::unique("acct_rename")).show(ctx, |ui| {
+                    ui.set_max_width(460.0);
+                    ui.label("This will update the Splits column for all Transactions attached to this account that have a date after the Accounting Lock Date. Are you sure you want to continue?");
+                    ui.horizontal(|ui| {
+                        if ui.button("Yes").clicked() {
+                            answer = Some(true);
+                        }
+                        if ui.button("No").clicked() {
+                            answer = Some(false);
+                        }
+                    });
+                });
+                if let Some(a) = answer {
+                    *ask_rename = false;
+                    if a {
+                        let e = edit.clone();
+                        match s.account_save(item, &e, true) {
+                            Ok(_) => done = true,
+                            Err(x) => new_err = Some(x.0),
+                        }
+                    }
+                }
+            } else {
+                let mut r = (false, false, false);
+                egui::Modal::new(egui::Id::unique("acct_edit")).show(ctx, |ui| {
+                    ui.set_min_width(380.0);
+                    ui.label(RichText::new("Edit Account").strong().size(15.0));
+                    egui::Grid::new("acct_edit_g").num_columns(2).show(ui, |ui| {
+                        ui.label("Description");
+                        ui.add(TextEdit::singleline(&mut edit.description).desired_width(220.0));
+                        ui.end_row();
+                        ui.label("Type");
+                        ui.add_enabled_ui(!item.is_retained_earnings, |ui| {
+                            egui::ComboBox::from_id_salt("acct_type").selected_text(TYPES[edit.acct_type.0.clamp(0, 4) as usize]).show_ui(ui, |ui| {
+                                for (i, t) in TYPES.iter().enumerate() {
+                                    ui.selectable_value(&mut edit.acct_type, AccountType(i as i64), *t);
+                                }
+                            });
+                        });
+                        ui.end_row();
+                        ui.label("Bank Number");
+                        ui.add(TextEdit::singleline(&mut edit.bank_number).desired_width(220.0));
+                        ui.end_row();
+                        ui.label("");
+                        ui.add_enabled(!item.is_retained_earnings, egui::Checkbox::new(&mut edit.inactive, "Inactive"));
+                        ui.end_row();
+                        ui.label("Color");
+                        let c = edit.account_color as u32;
+                        let mut col = [((c >> 16) & 0xFF) as u8, ((c >> 8) & 0xFF) as u8, (c & 0xFF) as u8];
+                        if ui.color_edit_button_srgb(&mut col).changed() {
+                            edit.account_color = (0xFF00_0000u32 | (col[0] as u32) << 16 | (col[1] as u32) << 8 | col[2] as u32) as i32;
+                        }
+                        ui.end_row();
+                    });
+                    if item.is_retained_earnings {
+                        ui.weak("This is the retained earnings account; its type can't change.");
+                    }
+                    if let Some(e) = &err {
+                        ui.colored_label(Color32::DARK_RED, e);
+                    }
+                    r = buttons(ui, !item.is_retained_earnings);
+                });
+                let (save, cancel, del) = r;
+                if save {
+                    let e = edit.clone();
+                    match s.account_save(item, &e, false) {
+                        Ok(Some(_)) => *ask_rename = true,
+                        Ok(None) => done = true,
+                        Err(x) => new_err = Some(x.0),
+                    }
+                } else if del {
+                    if item.account_num == 0 {
+                        done = true;
+                    } else {
+                        match s.account_delete(item) {
+                            Ok(()) => done = true,
+                            Err(x) => new_err = Some(x.0),
+                        }
+                    }
+                } else if cancel {
+                    done = true;
+                }
+            }
+        }
+        AcctWin::Register { account, from, to, amt_from, amt_to, find, rows, selected } => {
+            let (mut close, mut add, mut refresh) = (false, false, false);
+            let mut open: Option<usize> = None;
+            let pos = !matches!(account.acct_type, AccountType::Liability | AccountType::Equity | AccountType::Income);
+            egui::Modal::new(egui::Id::unique("acct_register")).show(ctx, |ui| {
+                ui.set_min_width(1060.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("{} ({})", account.description, TYPES[account.acct_type.0.clamp(0, 4) as usize])).strong().size(15.0));
+                    ui.separator();
+                    add = ui.button("Add Entry").clicked();
+                    for b in ["Reconcile", "Print", "Export"] {
+                        if b != "Reconcile" || account.acct_type == AccountType::Asset {
+                            ui.add_enabled(false, Button::new(b)).on_disabled_hover_text("Not built yet in this program.");
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("From");
+                    ui.add(TextEdit::singleline(from).desired_width(90.0));
+                    ui.label("To");
+                    ui.add(TextEdit::singleline(to).desired_width(90.0));
+                    ui.label("Amount");
+                    ui.add(TextEdit::singleline(amt_from).desired_width(70.0));
+                    ui.label("to");
+                    ui.add(TextEdit::singleline(amt_to).desired_width(70.0));
+                    ui.label("Find Text");
+                    ui.add(TextEdit::singleline(find).desired_width(120.0));
+                    refresh = ui.button("Refresh").clicked();
+                });
+                let (d, c) = if pos { ("Debit(+)", "Credit(-)") } else { ("Debit(-)", "Credit(+)") };
+                let cols = [("Chk #", 60.0), ("Date", 70.0), ("Memo", 220.0), ("Splits", 220.0), (d, 80.0), (c, 80.0), ("Balance", 83.0), ("Created By", 95.0), ("Last Edited By", 95.0), ("Clear", 40.0)];
+                let mut g = cd_core::grid::Grid::new("Register", &cols);
+                for r in rows.iter() {
+                    g.add(cd_core::grid::cells(r.cells.to_vec()));
+                }
+                let (rect, _) = ui.allocate_exact_size(vec2(1040.0, 480.0), egui::Sense::hover());
+                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::top_down(egui::Align::Min)));
+                let r = widgets::grid(&mut child, "acct_reg", &g, *selected);
+                if let Some(i) = r.clicked {
+                    *selected = Some(i);
+                }
+                open = r.double_clicked;
+                if let Some(e) = &err {
+                    ui.colored_label(Color32::DARK_RED, e);
+                }
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        close = ui.add(Button::new("Close").min_size(vec2(75.0, 24.0))).clicked();
+                    });
+                });
+            });
+            if refresh {
+                match s.register_rows(account, from, to, amt_from, amt_to, find) {
+                    Ok(r) => *rows = r,
+                    Err(e) => new_err = Some(e.0),
+                }
+            }
+            if add {
+                match s.transaction_new(account) {
+                    Ok(view) => push = Some(AcctWin::Trans { view, ask: None, selected: None }),
+                    Err(e) => new_err = Some(e.0),
+                }
+            }
+            if let Some(i) = open {
+                match s.transaction_open(rows[i].transaction_num, account) {
+                    Ok(view) => push = Some(AcctWin::Trans { view, ask: None, selected: None }),
+                    Err(e) => new_err = Some(e.0),
+                }
+            }
+            if close {
+                done = true;
+            }
+        }
+        AcctWin::Trans { view, ask, selected } => {
+            if let Some((q, what)) = ask.clone() {
+                let mut answer = None;
+                egui::Modal::new(egui::Id::unique("trans_q")).show(ctx, |ui| {
+                    ui.label(&q);
+                    ui.horizontal(|ui| {
+                        if ui.button("OK").clicked() {
+                            answer = Some(true);
+                        }
+                        if ui.button("Cancel").clicked() {
+                            answer = Some(false);
+                        }
+                    });
+                });
+                if let Some(a) = answer {
+                    *ask = None;
+                    if a {
+                        let r = if what == 0 { s.transaction_set_simple(view, true, true).map(|_| false) } else { s.transaction_delete(view).map(|_| true) };
+                        match r {
+                            Ok(true) => done = true,
+                            Ok(false) => {}
+                            Err(e) => new_err = Some(e.0),
+                        }
+                    }
+                }
+            } else {
+                let (mut save, mut cancel, mut del, mut pick, mut add_split, mut toggle) = (false, false, false, false, false, false);
+                let mut open_split: Option<usize> = None;
+                let descs: std::collections::HashMap<i64, String> = s.db.select::<Account>("", ()).unwrap_or_default().into_iter().map(|a| (a.account_num, a.description)).collect();
+                egui::Modal::new(egui::Id::unique("trans_edit")).show(ctx, |ui| {
+                    ui.set_min_width(620.0);
+                    ui.label(RichText::new("Edit Transaction").strong().size(15.0));
+                    ui.horizontal(|ui| {
+                        ui.label("Date");
+                        ui.add(TextEdit::singleline(&mut view.date).desired_width(90.0));
+                        let mut simple = view.simple;
+                        if !view.reconciled && ui.checkbox(&mut simple, "Simple View").clicked() {
+                            toggle = true;
+                        }
+                    });
+                    if view.simple {
+                        egui::Grid::new("trans_simple").num_columns(2).show(ui, |ui| {
+                            ui.label("Amount");
+                            ui.add(TextEdit::singleline(&mut view.amount).desired_width(100.0));
+                            ui.end_row();
+                            ui.label("Account");
+                            ui.horizontal(|ui| {
+                                ui.label(view.picked.as_ref().map(|a| a.description.clone()).unwrap_or_default());
+                                pick = ui.small_button(if view.picked.is_some() { "Change" } else { "Pick" }).clicked();
+                            });
+                            ui.end_row();
+                            ui.label("Check #");
+                            ui.add(TextEdit::singleline(&mut view.check_number).desired_width(100.0));
+                            ui.end_row();
+                            ui.label("Memo");
+                            ui.add(TextEdit::multiline(&mut view.memo).desired_width(300.0).desired_rows(2));
+                            ui.end_row();
+                        });
+                    } else {
+                        let mut g = cd_core::grid::Grid::new("Splits", &[("Account", 180.0), ("Debit", 80.0), ("Credit", 80.0), ("Memo", 240.0)]);
+                        for j in &view.entries {
+                            g.add(cd_core::grid::cells([
+                                descs.get(&j.account_num).cloned().unwrap_or_default(),
+                                if j.debit_amt == 0.0 { String::new() } else { cd_core::supplies::n2(j.debit_amt) },
+                                if j.credit_amt == 0.0 { String::new() } else { cd_core::supplies::n2(j.credit_amt) },
+                                j.memo.clone(),
+                            ]));
+                        }
+                        let (rect, _) = ui.allocate_exact_size(vec2(600.0, 200.0), egui::Sense::hover());
+                        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::top_down(egui::Align::Min)));
+                        let r = widgets::grid(&mut child, "trans_splits", &g, *selected);
+                        if let Some(i) = r.clicked {
+                            *selected = Some(i);
+                        }
+                        open_split = r.double_clicked;
+                        let (d, c) = cd_core::Session::transaction_totals(view);
+                        ui.horizontal(|ui| {
+                            add_split = ui.button("Add").clicked();
+                            ui.checkbox(&mut view.memo_same, "Memo Same for All");
+                            ui.label(format!("Debits {d}   Credits {c}"));
+                        });
+                    }
+                    if let Some(e) = &err {
+                        ui.colored_label(Color32::DARK_RED, e);
+                    }
+                    // Save and Delete need AccountingEdit for the date; Cancel always works.
+                    ui.horizontal(|ui| {
+                        del = ui.add_enabled(view.can_save, Button::new("Delete")).clicked();
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            cancel = ui.add(Button::new("Cancel").min_size(vec2(75.0, 24.0))).clicked();
+                            save = ui.add_enabled(view.can_save, Button::new(RichText::new("Save").strong()).min_size(vec2(75.0, 24.0))).clicked();
+                        });
+                    });
+                });
+                if toggle {
+                    match s.transaction_set_simple(view, !view.simple, false) {
+                        Ok(Some(q)) => *ask = Some((q, 0)),
+                        Ok(None) => {}
+                        Err(e) => new_err = Some(e.0),
+                    }
+                }
+                if pick {
+                    push = Some(AcctWin::Pick { list: s.account_pick_list().unwrap_or_default(), for_split: false });
+                }
+                if add_split {
+                    let memo = if view.memo_same { view.entries.first().map(|j| j.memo.clone()).unwrap_or_default() } else { String::new() };
+                    push = Some(AcctWin::Split { index: None, account: None, debit: String::new(), credit: String::new(), memo, check: String::new() });
+                }
+                if let Some(i) = open_split {
+                    let j = view.entries[i].clone();
+                    let account = s.db.select_one::<Account>(j.account_num).ok().flatten();
+                    push = Some(AcctWin::Split {
+                        index: Some(i),
+                        account,
+                        debit: if j.debit_amt > 0.0 { cd_core::supplies::n2(j.debit_amt) } else { String::new() },
+                        credit: if j.credit_amt > 0.0 { cd_core::supplies::n2(j.credit_amt) } else { String::new() },
+                        memo: j.memo,
+                        check: j.check_number,
+                    });
+                }
+                if save {
+                    match s.transaction_save(view) {
+                        Ok(()) => done = true,
+                        Err(e) => new_err = Some(e.0),
+                    }
+                }
+                if del {
+                    *ask = Some(("Delete this entire transaction?".into(), 1));
+                }
+                if cancel {
+                    if let Err(e) = s.transaction_cancel(view) {
+                        new_err = Some(e.0);
+                    }
+                    done = true;
+                }
+            }
+        }
+        AcctWin::Split { index, account, debit, credit, memo, check } => {
+            let mut r = (false, false, false);
+            let mut pick = false;
+            egui::Modal::new(egui::Id::unique("split_edit")).show(ctx, |ui| {
+                ui.set_min_width(380.0);
+                ui.label(RichText::new("Edit Journal Entry").strong().size(15.0));
+                egui::Grid::new("split_g").num_columns(2).show(ui, |ui| {
+                    ui.label("Account");
+                    ui.horizontal(|ui| {
+                        ui.label(account.as_ref().map(|a| a.description.clone()).unwrap_or_default());
+                        pick = ui.small_button(if account.is_some() { "Change" } else { "Pick" }).clicked();
+                    });
+                    ui.end_row();
+                    ui.label("Debit");
+                    ui.add(TextEdit::singleline(debit).desired_width(100.0));
+                    ui.end_row();
+                    ui.label("Credit");
+                    ui.add(TextEdit::singleline(credit).desired_width(100.0));
+                    ui.end_row();
+                    ui.label("Check #");
+                    ui.add(TextEdit::singleline(check).desired_width(100.0));
+                    ui.end_row();
+                    ui.label("Memo");
+                    ui.add(TextEdit::multiline(memo).desired_width(240.0).desired_rows(2));
+                    ui.end_row();
+                });
+                if let Some(e) = &err {
+                    ui.colored_label(Color32::DARK_RED, e);
+                }
+                r = buttons(ui, true);
+            });
+            if pick {
+                push = Some(AcctWin::Pick { list: s.account_pick_list().unwrap_or_default(), for_split: true });
+            }
+            let (save, cancel, del) = r;
+            if save {
+                split_done = Some((*index, account.clone(), debit.clone(), credit.clone(), memo.clone(), check.clone()));
+            } else if del {
+                split_done = Some((*index, None, "DELETE".into(), String::new(), String::new(), String::new()));
+            } else if cancel {
+                done = true;
+            }
+        }
+        AcctWin::Pick { list, for_split } => {
+            let mut chosen: Option<usize> = None;
+            let mut cancel = false;
+            egui::Modal::new(egui::Id::unique("acct_pick")).show(ctx, |ui| {
+                ui.set_min_width(420.0);
+                ui.label(RichText::new("Select Account").strong().size(15.0));
+                let mut g = cd_core::grid::Grid::new("Accounts", &[("Type", 80.0), ("Description", 280.0)]);
+                for a in list.iter() {
+                    g.add(cd_core::grid::cells([TYPES[a.acct_type.0.clamp(0, 4) as usize].to_string(), a.description.clone()]));
+                }
+                let (rect, _) = ui.allocate_exact_size(vec2(400.0, 360.0), egui::Sense::hover());
+                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::top_down(egui::Align::Min)));
+                let r = widgets::grid(&mut child, "acct_pick_g", &g, None);
+                chosen = r.double_clicked.or(r.clicked);
+                cancel = ui.button("Cancel").clicked();
+            });
+            if let Some(i) = chosen {
+                picked = Some((list[i].clone(), *for_split));
+            }
+            if cancel {
+                done = true;
+            }
+        }
+    }
+    if let Some((a, for_split)) = picked {
+        st.stack.pop();
+        match st.stack.last_mut() {
+            Some(AcctWin::Split { account, .. }) if for_split => *account = Some(a),
+            Some(AcctWin::Trans { view, .. }) if !for_split => view.picked = Some(a),
+            _ => {}
+        }
+        return;
+    }
+    if let Some((index, account, debit, credit, memo, check)) = split_done {
+        st.stack.pop();
+        if let Some(AcctWin::Trans { view, .. }) = st.stack.last_mut() {
+            if debit == "DELETE" {
+                if let Some(i) = index {
+                    view.entries.remove(i);
+                }
+            } else if let Err(e) = s.journal_entry_set(view, index, account.as_ref(), &debit, &credit, &memo, &check) {
+                // Back to the split with the message.
+                st.stack.push(AcctWin::Split { index, account, debit, credit, memo, check });
+                st.error = Some(e.0);
+                return;
+            }
+        }
+        st.error = None;
+        return;
+    }
+    if new_err.is_some() {
+        st.error = new_err;
+    }
+    if let Some(w) = push {
+        st.error = None;
+        st.stack.push(w);
+        return;
+    }
+    if done {
+        st.stack.pop();
+        st.error = None;
+        refresh_below(s, st);
+    }
+}

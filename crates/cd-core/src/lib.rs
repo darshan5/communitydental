@@ -17,6 +17,7 @@ pub mod time_card;
 pub mod supplies;
 pub mod messaging;
 pub mod schedule_setup;
+pub mod accounting;
 pub mod tooth_chart;
 pub mod config;
 pub mod estimates;

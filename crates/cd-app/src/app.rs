@@ -19,6 +19,7 @@ mod deposit;
 mod time_card;
 mod supplies;
 mod schedule;
+mod accounting;
 mod tooth_draw;
 mod tooth_lines;
 mod treat_plan;

@@ -2107,3 +2107,54 @@ fn view_schedule() {
     h.run_steps(4);
     assert!(main(&mut h).sched_win.is_none());
 }
+
+#[test]
+fn accounting_window() {
+    // Manage > Accounting: the chart; the Checking register; Add Entry with Supplies for -12.34, saved; the register
+    // shows it; the transaction is deleted again.
+    let mut h = started("cd-test-accounting");
+    main(&mut h).switch_module(super::shell::Module::Manage).unwrap();
+    h.run_steps(4);
+    h.get_by_label("Accounting").click();
+    h.run_steps(4);
+    let (checking, supplies) = {
+        let m = main(&mut h);
+        let st = m.accounting.as_mut().expect("the chart of accounts");
+        assert!(st.rows.iter().any(|r| r.cells[1] == "Checking Account"));
+        let c = m.session.db.select::<cd_model::Account>("WHERE Description = 'Checking Account'", ()).unwrap()[0].clone();
+        let s = m.session.db.select::<cd_model::Account>("WHERE Description = 'Supplies'", ()).unwrap()[0].clone();
+        (c, s)
+    };
+    {
+        let m = main(&mut h);
+        let (from, to) = m.session.register_dates(&checking, m.session.today());
+        let rows = m.session.register_rows(&checking, &from, &to, "", "", "").unwrap();
+        m.accounting.as_mut().unwrap().stack.push(super::accounting::AcctWin::Register { account: checking.clone(), from, to, amt_from: String::new(), amt_to: String::new(), find: String::new(), rows, selected: None });
+    }
+    h.run_steps(4);
+    h.get_by_label("Add Entry").click();
+    h.run_steps(4);
+    let num = {
+        let st = main(&mut h).accounting.as_mut().unwrap();
+        let Some(super::accounting::AcctWin::Trans { view, .. }) = st.stack.last_mut() else { panic!("the transaction window: {:?}", st.error) };
+        view.amount = "-12.34".into();
+        view.memo = "Zztest gloves".into();
+        view.picked = Some(supplies.clone());
+        view.transaction.transaction_num
+    };
+    h.run_steps(2);
+    h.query_all_by_label("Save").last().unwrap().click();
+    h.run_steps(4);
+    {
+        let m = main(&mut h);
+        let st = m.accounting.as_ref().unwrap();
+        let Some(super::accounting::AcctWin::Register { rows, .. }) = st.stack.last() else { panic!("back on the register: {:?}", st.error) };
+        assert!(rows.iter().any(|r| r.cells[2] == "Zztest gloves" && r.cells[5] == "12.34"), "{rows:?}");
+        let entries = m.session.db.select::<cd_model::JournalEntry>("WHERE TransactionNum = ?", (num,)).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert!(entries.iter().any(|j| j.account_num == supplies.account_num && j.debit_amt == 12.34 && j.splits == "Checking Account"));
+        let v = m.session.transaction_open(num, &checking).unwrap();
+        m.session.transaction_delete(&v).unwrap();
+        assert!(m.session.db.select_one::<cd_model::Transaction>(num).unwrap().is_none());
+    }
+}
