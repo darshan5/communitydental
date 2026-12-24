@@ -68,8 +68,8 @@ impl Main {
                         }
                     }
                 });
-                ui.add_space(8.0);
-                ui.weak("Messaging and the other buttons of this module are not built yet.");
+                ui.add_space(10.0);
+                show_messaging(ui, &mut self.session, &mut self.manage_ui.msg);
             });
             ui.separator();
             // Right: the time clock.
@@ -640,6 +640,152 @@ pub(super) struct ManageUi {
     pub clock_label: &'static str,
     pub clock_offset: chrono::Duration,
     pub message: Option<String>,
+    pub msg: MessagingUi,
+}
+
+/// The messaging panel.
+#[derive(Default)]
+pub(super) struct MessagingUi {
+    pub defs: cd_core::messaging::MessageDefs,
+    pub compose: cd_core::messaging::MessageCompose,
+    pub filter: cd_core::messaging::MessageFilter,
+    pub rows: Vec<cd_core::messaging::MessageRow>,
+    pub selected: Vec<usize>,
+    pub error: Option<String>,
+    pub sending_until: Option<std::time::Instant>,
+    pub refreshed: Option<std::time::Instant>,
+}
+
+impl MessagingUi {
+    /// FillMessages, keeping the selection by message.
+    pub(super) fn refill(&mut self, s: &mut cd_core::Session) {
+        let keep: Vec<i64> = self.selected.iter().filter_map(|i| self.rows.get(*i)).map(|r| r.message.sig_message_num).collect();
+        match s.message_rows(&self.filter, &self.defs) {
+            Ok(r) => {
+                self.rows = r;
+                self.error = None;
+            }
+            Err(e) => self.error = Some(e.0),
+        }
+        self.selected = self.rows.iter().enumerate().filter(|(_, r)| keep.contains(&r.message.sig_message_num)).map(|(i, _)| i).collect();
+        self.refreshed = Some(std::time::Instant::now());
+    }
+}
+
+fn show_messaging(ui: &mut egui::Ui, s: &mut cd_core::Session, m: &mut MessagingUi) {
+    // Other computers' messages show within a few seconds (24.3 refreshes on their signals).
+    if m.refreshed.is_none_or(|t| t.elapsed() > std::time::Duration::from_secs(5)) {
+        m.refill(s);
+    }
+    ui.ctx().request_repaint_after(std::time::Duration::from_secs(5));
+    let (mut send, mut ack, mut refill) = (false, false, false);
+    let mut canned: Option<usize> = None;
+    ui.label(RichText::new("Messaging").strong().size(16.0));
+    ui.horizontal_top(|ui| {
+        let lists: [(&str, &Vec<cd_model::SigElementDef>, u8); 3] = [("To", &m.defs.users, 0), ("From", &m.defs.users, 1), ("Extras", &m.defs.extras, 2)];
+        for (title, list, k) in lists {
+            ui.vertical(|ui| {
+                ui.set_width(90.0);
+                ui.label(title);
+                egui::ScrollArea::vertical().id_salt(title).max_height(140.0).show(ui, |ui| {
+                    for (i, d) in list.iter().enumerate() {
+                        let slot = match k {
+                            0 => &mut m.compose.to,
+                            1 => &mut m.compose.from,
+                            _ => &mut m.compose.extra,
+                        };
+                        if ui.selectable_label(*slot == Some(i), &d.sig_text).clicked() {
+                            *slot = if *slot == Some(i) { None } else { Some(i) };
+                        }
+                    }
+                });
+            });
+        }
+        ui.vertical(|ui| {
+            ui.set_width(120.0);
+            ui.label("Message (& Send)");
+            egui::ScrollArea::vertical().id_salt("msg_canned").max_height(140.0).show(ui, |ui| {
+                for (i, d) in m.defs.messages.iter().enumerate() {
+                    if ui.selectable_label(false, &d.sig_text).clicked() {
+                        canned = Some(i);
+                    }
+                }
+            });
+        });
+    });
+    ui.horizontal(|ui| {
+        ui.add(TextEdit::singleline(&mut m.compose.text).desired_width(330.0).hint_text("Type a message"));
+        send = ui.button("Send Message").clicked();
+        if m.sending_until.is_some_and(|t| std::time::Instant::now() < t) {
+            ui.label(RichText::new("Sending").color(Color32::DARK_GREEN));
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
+        }
+    });
+    ui.horizontal(|ui| {
+        refill |= ui.checkbox(&mut m.filter.include_acked, "Include Acknowledged").clicked();
+        if m.filter.include_acked {
+            ui.label("Days");
+            refill |= ui.add(TextEdit::singleline(&mut m.filter.days).desired_width(30.0)).changed();
+        }
+        ui.label("To User");
+        let name = m.filter.view_user.and_then(|i| m.defs.users.get(i)).map_or("all".to_string(), |d| d.sig_text.clone());
+        egui::ComboBox::from_id_salt("msg_view_user").width(100.0).selected_text(name).show_ui(ui, |ui| {
+            refill |= ui.selectable_value(&mut m.filter.view_user, None, "all").clicked();
+            for (i, d) in m.defs.users.iter().enumerate() {
+                refill |= ui.selectable_value(&mut m.filter.view_user, Some(i), &d.sig_text).clicked();
+            }
+        });
+        ack = ui.button("Ack").clicked();
+    });
+    let mut g = cd_core::grid::Grid::new("Messages", &[("To", 60.0), ("From", 60.0), ("Sent", 63.0), ("Ack'd", 63.0), ("Text", 274.0)]);
+    for r in &m.rows {
+        g.add(cd_core::grid::cells(r.cells.to_vec()));
+    }
+    let (rect, _) = ui.allocate_exact_size(vec2(540.0, 200.0), egui::Sense::hover());
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::top_down(egui::Align::Min)));
+    let sel = m.selected.clone();
+    let r = widgets::grid_with(&mut child, "msg_grid", &g, |i| sel.contains(&i));
+    if let Some(i) = r.clicked {
+        let add = ui.input(|x| x.modifiers.command || x.modifiers.shift);
+        if add {
+            if let Some(k) = m.selected.iter().position(|x| *x == i) {
+                m.selected.remove(k);
+            } else {
+                m.selected.push(i);
+            }
+        } else {
+            m.selected = vec![i];
+        }
+    }
+    if let Some(e) = &m.error {
+        ui.colored_label(Color32::DARK_RED, e);
+    }
+    if refill {
+        if m.filter.include_acked && m.filter.days.is_empty() {
+            m.filter.days = "1".into();
+        }
+        m.refill(s);
+    }
+    if send || canned.is_some() {
+        match s.message_send(&m.compose, &m.defs, canned) {
+            Ok(()) => {
+                m.compose = Default::default();
+                m.sending_until = Some(std::time::Instant::now() + std::time::Duration::from_secs(1));
+                m.refill(s);
+            }
+            Err(e) => m.error = Some(e.0),
+        }
+    }
+    if ack {
+        let picked: Vec<cd_model::SigMessage> = m.selected.iter().filter_map(|i| m.rows.get(*i)).map(|r| r.message.clone()).collect();
+        match s.message_ack(&picked) {
+            Ok(()) => {
+                m.selected.clear();
+                m.refill(s);
+            }
+            Err(e) => m.error = Some(e.0),
+        }
+    }
 }
 
 impl ManageUi {
@@ -654,6 +800,12 @@ impl ManageUi {
             }
         }
         self.allow_break = s.db.pref("ClockEventAllowBreak").ok().flatten().as_deref() == Some("1");
+        if select_user {
+            // FillMessageDefs and the messages since midnight.
+            self.msg.defs = s.message_defs().unwrap_or_default();
+            self.msg.filter = Default::default();
+            self.msg.refill(s);
+        }
         match s.clock_employees(&self.filter) {
             Ok(e) => self.emps = e,
             Err(e) => self.message = Some(e.0),

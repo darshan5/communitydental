@@ -43,7 +43,8 @@ fn open_zarren(h: &mut Ui) {
 fn click(h: &mut Ui, label: &str) {
     // A button first: the Chart's Show checkboxes share some labels with buttons (Family).
     if h.query_all_by_label(label).count() > 1 {
-        h.get_by_role_and_label(Role::Button, label).click();
+        // Several buttons (the Manage screen's canned messages include "OK"): the dialog on top is drawn last.
+        h.query_all_by_role_and_label(Role::Button, label).last().expect("a button").click();
     } else {
         h.get_by_label(label).click();
     }
@@ -2001,4 +2002,38 @@ fn supply_inventory() {
     ] {
         db.execute(sql, ()).unwrap();
     }
+}
+
+#[test]
+fn manage_messaging() {
+    // Manage > Messaging: a message typed and sent to Doctor shows in the list; Ack takes it off.
+    let mut h = started("cd-test-messaging");
+    main(&mut h).session.db.execute("DELETE FROM sigmessage WHERE SigText = 'Zztest message'", ()).unwrap();
+    main(&mut h).switch_module(super::shell::Module::Manage).unwrap();
+    h.run_steps(4);
+    {
+        let m = &mut main(&mut h).manage_ui.msg;
+        m.compose.text = "Zztest message".into();
+        m.compose.to = m.defs.users.iter().position(|d| d.sig_text == "Doctor");
+    }
+    h.run_steps(2);
+    h.get_by_label("Send Message").click();
+    h.run_steps(4);
+    let i = {
+        let m = &main(&mut h).manage_ui.msg;
+        assert!(m.compose.text.is_empty(), "{:?}", m.error);
+        let i = m.rows.iter().position(|r| r.cells[4] == "Zztest message").expect("the message is listed");
+        assert_eq!(m.rows[i].cells[0], "Doctor");
+        i
+    };
+    main(&mut h).manage_ui.msg.selected = vec![i];
+    h.run_steps(2);
+    h.get_by_label("Ack").click();
+    h.run_steps(4);
+    let m = main(&mut h);
+    assert!(!m.manage_ui.msg.rows.iter().any(|r| r.cells[4] == "Zztest message"), "acknowledged messages leave the list");
+    let saved = m.session.db.select::<cd_model::SigMessage>("WHERE SigText = 'Zztest message'", ()).unwrap();
+    assert!(chrono::Datelike::year(&saved[0].ack_date_time) > 1880);
+    m.session.db.execute("DELETE FROM signalod WHERE FKeyType = 'SigMessage' AND FKey = ?", (saved[0].sig_message_num,)).unwrap();
+    m.session.db.execute("DELETE FROM sigmessage WHERE SigText = 'Zztest message'", ()).unwrap();
 }
