@@ -1,4 +1,5 @@
-//! Setup windows: Patient Field Defs, Questionnaire, Computers, Claim Forms and Pay Plan Templates.
+//! Setup windows: Patient Field Defs, Questionnaire, Computers, Claim Forms and Pay Plan Templates (Clearinghouses,
+//! Letters and Program Links in misc2).
 use super::shell::Main;
 use super::widgets;
 use super::Outcome;
@@ -12,6 +13,13 @@ use eframe::egui::{self, vec2, Button, TextEdit};
 #[cfg(test)]
 #[path = "setup_misc/misc_test.rs"]
 mod misc_test;
+
+#[cfg(test)]
+#[path = "setup_misc/misc2_test.rs"]
+mod misc2_test;
+
+#[path = "setup_misc/misc2.rs"]
+pub(super) mod misc2;
 
 pub(super) struct DefsWin {
     pub(super) w: DefsWindow,
@@ -77,6 +85,8 @@ pub(super) struct State {
     pub(super) tpl_edit: Option<TemplateEdit>,
     pub(super) notice: Option<String>,
     pub(super) ask: Option<Ask>,
+    /// Clearinghouses, Letters and Program Links.
+    pub(super) more: misc2::State,
 }
 
 fn btn(ui: &mut egui::Ui, text: &str, w: f32) -> bool {
@@ -147,6 +157,7 @@ impl Main {
                 Err(e) => err = Some(e.0),
             }
         }
+        misc2::menu(ui, &mut st.more, s, &mut err);
         if err.is_some() {
             self.info = err;
         }
@@ -187,6 +198,7 @@ impl Main {
             }
             return Ok(());
         }
+        misc2::show(ctx, &mut st.more, s);
         let mut refresh = false;
         show_defs(ctx, st, s, &mut refresh);
         show_def_edit(ctx, st, s);

@@ -1,4 +1,6 @@
 //! Smaller Setup windows: Patient Field Defs, Questionnaire, Computers, Claim Forms and Pay Plan Templates.
+pub mod clearinghouses;
+pub mod links;
 pub mod patfields;
 
 use crate::setup_prefs::{parse_double, valid_num};
