@@ -2156,5 +2156,10 @@ fn accounting_window() {
         let v = m.session.transaction_open(num, &checking).unwrap();
         m.session.transaction_delete(&v).unwrap();
         assert!(m.session.db.select_one::<cd_model::Transaction>(num).unwrap().is_none());
+        // Lock: with a lock date after today, a new transaction is refused; the lock date is put back after.
+        let before = m.session.db.pref("AccountingLockDate").unwrap().unwrap_or_default();
+        m.session.accounting_lock_save("12/31/2099").unwrap();
+        assert_eq!(m.session.transaction_new(&checking).err().map(|e| e.0).as_deref(), Some("Locked by Administrator."));
+        m.session.db.execute("UPDATE preference SET ValueString = ? WHERE PrefName = 'AccountingLockDate'", (before,)).unwrap();
     }
 }

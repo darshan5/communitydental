@@ -12,8 +12,12 @@ pub(super) enum AcctWin {
     Trans { view: TransView, ask: Option<(String, u8)>, selected: Option<usize> },
     /// A split: its index (None for new), the account, debit, credit, memo, check number.
     Split { index: Option<usize>, account: Option<Account>, debit: String, credit: String, memo: String, check: String },
-    /// The account picker; `for_split` picks into the split window, otherwise into the simple view.
-    Pick { list: Vec<Account>, for_split: bool },
+    /// The account picker and where the account goes.
+    Pick { list: Vec<Account>, target: PickTarget },
+    /// FormAccountingSetup, FormAccountingAutoPayEdit (its index, None for new) and FrmAccountingLock.
+    Setup { setup: cd_core::accounting::AcctSetup, sel_dep: Option<usize> },
+    AutoPay { index: Option<usize>, pay_type: i64, accounts: Vec<i64>, sel: Option<usize> },
+    Lock { text: String },
     /// FormReconciles and FormReconcileEdit.
     Reconciles { account: Account, list: Vec<cd_model::Reconcile>, selected: Option<usize> },
     Rec { view: RecView, ask: bool },
@@ -26,6 +30,16 @@ pub(super) struct AcctState {
     pub selected: Option<usize>,
     pub stack: Vec<AcctWin>,
     pub error: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum PickTarget {
+    Split,
+    Simple,
+    DepositAccount,
+    Income,
+    CashIncome,
+    AutoPay,
 }
 
 const TYPES: [&str; 5] = ["Asset", "Liability", "Equity", "Income", "Expense"];
@@ -50,7 +64,7 @@ impl Main {
             show_top(s, st, ctx);
             return Ok(());
         }
-        let (mut close, mut add, mut edit, mut refill) = (false, false, false, false);
+        let (mut close, mut add, mut edit, mut refill, mut setup, mut lock) = (false, false, false, false, false, false);
         let mut open: Option<usize> = None;
         egui::Modal::new(egui::Id::unique("accounting")).show(ctx, |ui| {
             ui.set_min_width(620.0);
@@ -59,7 +73,9 @@ impl Main {
                 ui.separator();
                 add = ui.button("Add").clicked();
                 edit = ui.button("Edit").clicked();
-                for b in ["Export .txt", "Export .csv", "Setup", "Lock", "Reports"] {
+                setup = ui.button("Setup").clicked();
+                lock = ui.button("Lock").clicked();
+                for b in ["Export .txt", "Export .csv", "Reports"] {
                     ui.add_enabled(false, Button::new(b)).on_disabled_hover_text("Not built yet in this program.");
                 }
             });
@@ -112,6 +128,18 @@ impl Main {
                         st.stack.push(AcctWin::AccountEdit { edit: a.clone(), item: a, ask_rename: false });
                     }
                 }
+            }
+        }
+        if setup {
+            match s.accounting_setup() {
+                Ok(setup) => st.stack.push(AcctWin::Setup { setup, sel_dep: None }),
+                Err(e) => st.error = Some(e.0),
+            }
+        }
+        if lock {
+            match s.accounting_lock_date() {
+                Ok(text) => st.stack.push(AcctWin::Lock { text }),
+                Err(e) => st.error = Some(e.0),
             }
         }
         if let Some(i) = open {
@@ -177,7 +205,7 @@ fn show_top(s: &mut cd_core::Session, st: &mut AcctState, ctx: &egui::Context) {
     let mut push: Option<AcctWin> = None;
     let mut new_err: Option<String> = None;
     // A picked account or a finished split goes to the window below.
-    let mut picked: Option<(Account, bool)> = None;
+    let mut picked: Option<(Account, PickTarget)> = None;
     let mut split_done: Option<(Option<usize>, Option<Account>, String, String, String, String)> = None;
     let Some(top) = st.stack.last_mut() else { return };
     match top {
@@ -447,7 +475,7 @@ fn show_top(s: &mut cd_core::Session, st: &mut AcctState, ctx: &egui::Context) {
                     }
                 }
                 if pick {
-                    push = Some(AcctWin::Pick { list: s.account_pick_list().unwrap_or_default(), for_split: false });
+                    push = Some(AcctWin::Pick { list: s.account_pick_list().unwrap_or_default(), target: PickTarget::Simple });
                 }
                 if add_split {
                     let memo = if view.memo_same { view.entries.first().map(|j| j.memo.clone()).unwrap_or_default() } else { String::new() };
@@ -514,7 +542,7 @@ fn show_top(s: &mut cd_core::Session, st: &mut AcctState, ctx: &egui::Context) {
                 r = buttons(ui, true);
             });
             if pick {
-                push = Some(AcctWin::Pick { list: s.account_pick_list().unwrap_or_default(), for_split: true });
+                push = Some(AcctWin::Pick { list: s.account_pick_list().unwrap_or_default(), target: PickTarget::Split });
             }
             let (save, cancel, del) = r;
             if save {
@@ -667,7 +695,193 @@ fn show_top(s: &mut cd_core::Session, st: &mut AcctState, ctx: &egui::Context) {
                 }
             }
         }
-        AcctWin::Pick { list, for_split } => {
+        AcctWin::Setup { setup, sel_dep } => {
+            let (mut save, mut cancel, mut add_dep, mut remove_dep, mut change_inc, mut change_cash, mut add_pay) = (false, false, false, false, false, false, false);
+            let mut open_pay: Option<usize> = None;
+            let names: std::collections::HashMap<i64, String> = s.db.select::<Account>("", ()).unwrap_or_default().into_iter().map(|a| (a.account_num, a.description)).collect();
+            let pay_names: std::collections::HashMap<i64, String> = s.db.select::<cd_model::Def>("WHERE Category = ?", (cd_model::DefCat::PaymentTypes.0,)).unwrap_or_default().into_iter().map(|d| (d.def_num, d.item_name)).collect();
+            let descs: Vec<String> = setup.auto_pays.clone().iter().map(|a| s.auto_pay_desc(a).unwrap_or_default()).collect();
+            egui::Modal::new(egui::Id::unique("acct_setup")).show(ctx, |ui| {
+                ui.set_min_width(560.0);
+                ui.label(RichText::new("Accounting Setup").strong().size(15.0));
+                ui.label(RichText::new("Automatic deposit entries").strong());
+                ui.horizontal_top(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label("Deposit accounts (pick list)");
+                        egui::ScrollArea::vertical().id_salt("setup_deps").max_height(100.0).show(ui, |ui| {
+                            for (i, n) in setup.deposit_accounts.iter().enumerate() {
+                                if ui.selectable_label(*sel_dep == Some(i), names.get(n).cloned().unwrap_or_default()).clicked() {
+                                    *sel_dep = Some(i);
+                                }
+                            }
+                        });
+                    });
+                    ui.vertical(|ui| {
+                        add_dep = ui.button("Add").clicked();
+                        remove_dep = ui.button("Remove").clicked();
+                    });
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Income account");
+                    ui.label(names.get(&setup.income_account).cloned().unwrap_or_default());
+                    change_inc = ui.small_button("Change").clicked();
+                });
+                ui.separator();
+                ui.label(RichText::new("Automatic payment entries").strong());
+                let mut g = cd_core::grid::Grid::new("Auto Payment Entries", &[("Payment Type", 200.0), ("Pick List", 250.0)]);
+                for (a, d) in setup.auto_pays.iter().zip(&descs) {
+                    g.add(cd_core::grid::cells([pay_names.get(&a.pay_type).cloned().unwrap_or_default(), d.clone()]));
+                }
+                let (rect, _) = ui.allocate_exact_size(vec2(520.0, 140.0), egui::Sense::hover());
+                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::top_down(egui::Align::Min)));
+                open_pay = widgets::grid(&mut child, "setup_pays", &g, None).double_clicked;
+                add_pay = ui.button("Add").clicked();
+                ui.horizontal(|ui| {
+                    ui.label("Cash income account");
+                    ui.label(names.get(&setup.cash_income_account).cloned().unwrap_or_default());
+                    change_cash = ui.small_button("Change").clicked();
+                });
+                ui.weak("Payments don't make accounting entries in this program yet.");
+                if let Some(e) = &err {
+                    ui.colored_label(Color32::DARK_RED, e);
+                }
+                let b = buttons(ui, false);
+                save = b.0;
+                cancel = b.1;
+            });
+            let mut pick = |t| AcctWin::Pick { list: s.account_pick_list().unwrap_or_default(), target: t };
+            if add_dep {
+                push = Some(pick(PickTarget::DepositAccount));
+            } else if change_inc {
+                push = Some(pick(PickTarget::Income));
+            } else if change_cash {
+                push = Some(pick(PickTarget::CashIncome));
+            }
+            if remove_dep {
+                match sel_dep.take() {
+                    Some(i) if i < setup.deposit_accounts.len() => {
+                        setup.deposit_accounts.remove(i);
+                    }
+                    _ => new_err = Some("Please select an item first.".into()),
+                }
+            }
+            if add_pay {
+                push = Some(AcctWin::AutoPay { index: None, pay_type: 0, accounts: vec![], sel: None });
+            }
+            if let Some(i) = open_pay {
+                let a = &setup.auto_pays[i];
+                push = Some(AcctWin::AutoPay { index: Some(i), pay_type: a.pay_type, accounts: a.pick_list.split(',').filter_map(|x| x.parse().ok()).collect(), sel: None });
+            }
+            if save {
+                match s.accounting_setup_save(setup) {
+                    Ok(()) => done = true,
+                    Err(e) => new_err = Some(e.0),
+                }
+            }
+            if cancel {
+                done = true;
+            }
+        }
+        AcctWin::AutoPay { index, pay_type, accounts, sel } => {
+            let (mut ok, mut cancel, mut del, mut add, mut remove) = (false, false, false, false, false);
+            let types = s.db.select::<cd_model::Def>("WHERE Category = ? AND IsHidden = 0 ORDER BY ItemOrder", (cd_model::DefCat::PaymentTypes.0,)).unwrap_or_default();
+            let names: std::collections::HashMap<i64, String> = s.db.select::<Account>("", ()).unwrap_or_default().into_iter().map(|a| (a.account_num, a.description)).collect();
+            egui::Modal::new(egui::Id::unique("auto_pay")).show(ctx, |ui| {
+                ui.set_min_width(380.0);
+                ui.label(RichText::new("Edit Auto Pay Entry").strong().size(15.0));
+                ui.horizontal(|ui| {
+                    ui.label("Payment Type");
+                    let name = types.iter().find(|d| d.def_num == *pay_type).map(|d| d.item_name.clone()).unwrap_or_default();
+                    egui::ComboBox::from_id_salt("ap_type").width(180.0).selected_text(name).show_ui(ui, |ui| {
+                        for d in &types {
+                            ui.selectable_value(pay_type, d.def_num, &d.item_name);
+                        }
+                    });
+                });
+                ui.label("Pick List");
+                ui.horizontal_top(|ui| {
+                    egui::ScrollArea::vertical().id_salt("ap_list").max_height(120.0).show(ui, |ui| {
+                        for (i, n) in accounts.iter().enumerate() {
+                            if ui.selectable_label(*sel == Some(i), names.get(n).cloned().unwrap_or_default()).clicked() {
+                                *sel = Some(i);
+                            }
+                        }
+                    });
+                    ui.vertical(|ui| {
+                        add = ui.button("Add").clicked();
+                        remove = ui.button("Remove").clicked();
+                    });
+                });
+                if let Some(e) = &err {
+                    ui.colored_label(Color32::DARK_RED, e);
+                }
+                let b = buttons(ui, true);
+                ok = b.0;
+                cancel = b.1;
+                del = b.2;
+            });
+            if add {
+                push = Some(AcctWin::Pick { list: s.account_pick_list().unwrap_or_default(), target: PickTarget::AutoPay });
+            }
+            if remove {
+                match sel.take() {
+                    Some(i) if i < accounts.len() => {
+                        accounts.remove(i);
+                    }
+                    _ => new_err = Some("Please select an item first.".into()),
+                }
+            }
+            let (idx, pt, accts) = (*index, *pay_type, accounts.clone());
+            if ok || del || cancel {
+                if ok {
+                    if let Err(e) = cd_core::Session::auto_pay_check(pt, &accts) {
+                        new_err = Some(e.0);
+                    }
+                }
+                if new_err.is_none() {
+                    st.stack.pop();
+                    if let Some(AcctWin::Setup { setup, .. }) = st.stack.last_mut() {
+                        let entry = cd_model::AccountingAutoPay { pay_type: pt, pick_list: accts.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(","), ..Default::default() };
+                        match (ok, del, idx) {
+                            (true, _, Some(i)) => setup.auto_pays[i] = entry,
+                            (true, _, None) => setup.auto_pays.push(entry),
+                            (_, true, Some(i)) => {
+                                setup.auto_pays.remove(i);
+                            }
+                            _ => {}
+                        }
+                    }
+                    st.error = None;
+                    return;
+                }
+            }
+        }
+        AcctWin::Lock { text } => {
+            let mut r = (false, false, false);
+            egui::Modal::new(egui::Id::unique("acct_lock")).show(ctx, |ui| {
+                ui.set_min_width(320.0);
+                ui.label(RichText::new("Lock Accounting").strong().size(15.0));
+                ui.label("Transactions on or before this date can't be added or changed.");
+                ui.horizontal(|ui| {
+                    ui.label("Lock Date");
+                    ui.add(TextEdit::singleline(text).desired_width(100.0));
+                });
+                if let Some(e) = &err {
+                    ui.colored_label(Color32::DARK_RED, e);
+                }
+                r = buttons(ui, false);
+            });
+            if r.0 {
+                let t = text.clone();
+                match s.accounting_lock_save(&t) {
+                    Ok(()) => done = true,
+                    Err(e) => new_err = Some(e.0),
+                }
+            } else if r.1 {
+                done = true;
+            }
+        }
+        AcctWin::Pick { list, target } => {
             let mut chosen: Option<usize> = None;
             let mut cancel = false;
             egui::Modal::new(egui::Id::unique("acct_pick")).show(ctx, |ui| {
@@ -684,18 +898,22 @@ fn show_top(s: &mut cd_core::Session, st: &mut AcctState, ctx: &egui::Context) {
                 cancel = ui.button("Cancel").clicked();
             });
             if let Some(i) = chosen {
-                picked = Some((list[i].clone(), *for_split));
+                picked = Some((list[i].clone(), *target));
             }
             if cancel {
                 done = true;
             }
         }
     }
-    if let Some((a, for_split)) = picked {
+    if let Some((a, target)) = picked {
         st.stack.pop();
-        match st.stack.last_mut() {
-            Some(AcctWin::Split { account, .. }) if for_split => *account = Some(a),
-            Some(AcctWin::Trans { view, .. }) if !for_split => view.picked = Some(a),
+        match (st.stack.last_mut(), target) {
+            (Some(AcctWin::Split { account, .. }), PickTarget::Split) => *account = Some(a),
+            (Some(AcctWin::Trans { view, .. }), PickTarget::Simple) => view.picked = Some(a),
+            (Some(AcctWin::Setup { setup, .. }), PickTarget::DepositAccount) => setup.deposit_accounts.push(a.account_num),
+            (Some(AcctWin::Setup { setup, .. }), PickTarget::Income) => setup.income_account = a.account_num,
+            (Some(AcctWin::Setup { setup, .. }), PickTarget::CashIncome) => setup.cash_income_account = a.account_num,
+            (Some(AcctWin::AutoPay { accounts, .. }), PickTarget::AutoPay) => accounts.push(a.account_num),
             _ => {}
         }
         return;

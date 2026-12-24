@@ -30,6 +30,11 @@ pub struct DepositView {
     /// The rows as the grids show them.
     pub pat_rows: Vec<Vec<String>>,
     pub ins_rows: Vec<Vec<String>>,
+    /// Accounting: the deposit accounts offered for a new deposit (the first chosen), or the account an existing
+    /// deposit went into with its date and amount ("Deposited into Account").
+    pub deposit_accounts: Vec<(i64, String)>,
+    pub deposit_account: usize,
+    pub deposited_into: Option<String>,
 }
 
 /// The deposit window's boxes.
@@ -68,13 +73,12 @@ impl DepositView {
 impl Session {
     fn deposit_checks(&mut self) -> Result<()> {
         let soft = self.db.pref("AccountingSoftware")?.unwrap_or_default();
-        let linked = match soft.as_str() {
-            "1" => self.db.pref("QuickBooksDepositAccounts")?.unwrap_or_default() != "" && self.db.pref("QuickBooksIncomeAccount")?.unwrap_or_default() != "",
+        match soft.as_str() {
+            "1" if self.db.pref("QuickBooksDepositAccounts")?.unwrap_or_default() != "" && self.db.pref("QuickBooksIncomeAccount")?.unwrap_or_default() != "" => {
+                return not_built("Deposits linked to QuickBooks");
+            }
             "2" => return not_built("Deposits with QuickBooks Online"),
-            _ => self.db.pref("AccountingDepositAccounts")?.unwrap_or_default() != "" && self.db.pref("AccountingIncomeAccount")?.and_then(|x| x.parse::<i64>().ok()).unwrap_or(0) != 0,
-        };
-        if linked {
-            return not_built("Deposits linked to accounting or QuickBooks");
+            _ => {}
         }
         if self.db.pref("ShowAutoDeposit")?.as_deref() == Some("1") {
             return not_built("Deposits with automatic deposit accounts");
@@ -113,8 +117,9 @@ impl Session {
             Ok(s.db.select::<Def>("WHERE Category = ? AND IsHidden = 0 ORDER BY ItemOrder", (cat.0,))?.into_iter().filter(|d| d.item_value.is_empty()).map(|d| (d, true)).collect())
         };
         let pay_types = defs(self, DefCat::PaymentTypes)?;
+        let deposit_accounts = self.deposit_accounts_linked()?;
         let ins_types = defs(self, DefCat::InsurancePaymentType)?;
-        let mut v = DepositView { old: deposit.clone(), deposit, is_new: true, can_edit: true, pay_types, ins_types, ..Default::default() };
+        let mut v = DepositView { old: deposit.clone(), deposit, is_new: true, can_edit: true, pay_types, ins_types, deposit_accounts, ..Default::default() };
         let f = DepositFields {
             date: crate::format::short_date_raw(today),
             date_start: crate::format::short_date_raw(start),
@@ -129,12 +134,21 @@ impl Session {
     pub fn deposit_open(&mut self, deposit_num: i64) -> Result<(DepositView, DepositFields)> {
         self.deposit_checks()?;
         let Some(d) = self.db.select_one::<Deposit>(deposit_num)? else { return fail("Deposit does not exist.") };
-        if self.db.rows("SELECT COUNT(*) FROM transaction WHERE DepositNum = ?", (deposit_num,))?.first().is_some_and(|r| r[0].as_i64() > 0) {
-            return not_built("Deposits attached to accounting transactions");
+        // Transactions.GetAttachedToDeposit: the asset account it went into.
+        let mut deposited_into = None;
+        if let Some(t) = self.db.select::<Transaction>("WHERE DepositNum = ? LIMIT 1", (deposit_num,))?.into_iter().next() {
+            for j in self.db.select::<JournalEntry>("WHERE TransactionNum = ? ORDER BY JournalEntryNum", (t.transaction_num,))? {
+                let Some(a) = self.db.select_one::<Account>(j.account_num)? else { continue };
+                if a.acct_type != AccountType::Asset {
+                    continue;
+                }
+                deposited_into = Some(format!("{}  {} {}", a.description, crate::format::short_date_raw(j.date_displayed), crate::format::currency(j.debit_amt)));
+                break;
+            }
         }
         let can_edit = self.require_dated(EnumPermType::DepositSlips, d.date_deposit, 0, -1.0).is_ok();
         let f = DepositFields { date: crate::format::short_date_raw(d.date_deposit), bank: d.bank_account_info.clone(), memo: d.memo.clone(), batch: d.batch.clone(), ..Default::default() };
-        let mut v = DepositView { old: d.clone(), deposit: d, can_edit, saved: true, ..Default::default() };
+        let mut v = DepositView { old: d.clone(), deposit: d, can_edit, saved: true, deposited_into, ..Default::default() };
         self.deposit_fill(&mut v, cd_model::table::MIN_DATE)?;
         Ok((v, f))
     }
@@ -298,6 +312,39 @@ impl Session {
                 self.db.update(c, &old)?;
             }
         }
+        // Deposits linked to accounting: a transaction from the deposit account chosen to the income account.
+        if !v.deposit_accounts.is_empty() && d.amount > 0.0 {
+            let income = self.db.pref("AccountingIncomeAccount")?.and_then(|x| x.parse::<i64>().ok()).unwrap_or(0);
+            let dep_acct = v.deposit_accounts.get(v.deposit_account).map_or(0, |x| x.0);
+            let desc = |s: &mut Session, n: i64| -> Result<String> { Ok(s.db.select_one::<Account>(n)?.map(|a| a.description).unwrap_or_default()) };
+            let mut t = Transaction { deposit_num: d.deposit_num, user_num: user.user_num, sec_user_num_edit: user.user_num, ..Default::default() };
+            self.db.insert(&mut t)?;
+            let mut a = JournalEntry {
+                account_num: dep_acct,
+                check_number: "DEP".into(),
+                date_displayed: d.date_deposit,
+                debit_amt: d.amount,
+                memo: "Deposit".into(),
+                splits: desc(self, income)?,
+                transaction_num: t.transaction_num,
+                sec_user_num_entry: user.user_num,
+                sec_user_num_edit: user.user_num,
+                ..Default::default()
+            };
+            self.db.insert(&mut a)?;
+            let mut b = JournalEntry {
+                account_num: income,
+                date_displayed: d.date_deposit,
+                credit_amt: d.amount,
+                memo: "Deposit".into(),
+                splits: desc(self, dep_acct)?,
+                transaction_num: t.transaction_num,
+                sec_user_num_entry: user.user_num,
+                sec_user_num_edit: user.user_num,
+                ..Default::default()
+            };
+            self.db.insert(&mut b)?;
+        }
         security_log::write(&mut self.db, &user, EnumPermType::DepositSlips, 0, &format!("{} New {}", crate::format::short_date_raw(d.date_deposit), crate::format::currency(d.amount)), 0)?;
         Ok(None)
     }
@@ -308,12 +355,41 @@ impl Session {
             return Ok(());
         }
         let num = v.deposit.deposit_num;
-        if self.db.rows("SELECT COUNT(*) FROM transaction WHERE DepositNum = ?", (num,))?.first().is_some_and(|r| r[0].as_i64() > 0) {
-            return not_built("Deleting a deposit attached to an accounting transaction");
+        // An accounting transaction: only within two days of its entry and while not reconciled; deleted with it.
+        if let Some(t) = self.db.select::<Transaction>("WHERE DepositNum = ? LIMIT 1", (num,))?.into_iter().next() {
+            if t.date_time_entry < self.db.now()? - chrono::Duration::days(2) {
+                return fail("Not allowed to delete.  This deposit is already attached to an accounting transaction.  You will need to detach it from within the accounting section of the program.");
+            }
+            if self.db.rows("SELECT COUNT(*) FROM journalentry WHERE TransactionNum = ? AND ReconcileNum != 0", (t.transaction_num,))?.first().is_some_and(|r| r[0].as_i64() > 0) {
+                return fail("Not allowed to delete.  This deposit is attached to an accounting transaction that has been reconciled.  You will need to detach it from within the accounting section of the program.");
+            }
+            self.db.execute("DELETE FROM journalentry WHERE TransactionNum = ?", (t.transaction_num,))?;
+            self.db.execute("DELETE FROM transaction WHERE TransactionNum = ?", (t.transaction_num,))?;
         }
         self.db.execute("UPDATE payment SET DepositNum=0 WHERE DepositNum = ?", (num,))?;
         self.db.execute("UPDATE claimpayment SET DepositNum=0 WHERE DepositNum = ?", (num,))?;
         self.db.execute("DELETE FROM deposit WHERE DepositNum = ?", (num,))?;
         Ok(())
+    }
+}
+
+impl Session {
+    /// Accounts.DepositsLinked (this program's accounting): the deposit accounts offered, or none.
+    fn deposit_accounts_linked(&mut self) -> Result<Vec<(i64, String)>> {
+        if self.db.pref("AccountingSoftware")?.as_deref().is_some_and(|x| x != "0") {
+            return Ok(vec![]);
+        }
+        let deps = self.db.pref("AccountingDepositAccounts")?.unwrap_or_default();
+        let income = self.db.pref("AccountingIncomeAccount")?.and_then(|x| x.parse::<i64>().ok()).unwrap_or(0);
+        if deps.is_empty() || income == 0 {
+            return Ok(vec![]);
+        }
+        let mut out = vec![];
+        for n in deps.split(',').filter_map(|x| x.parse::<i64>().ok()) {
+            // Accounts.GetDescript.
+            let d = self.db.select_one::<Account>(n)?.map(|a| a.description).unwrap_or_default();
+            out.push((n, d));
+        }
+        Ok(out)
     }
 }

@@ -804,3 +804,87 @@ impl Session {
         Ok(())
     }
 }
+
+/// FormAccountingSetup's choices.
+#[derive(Clone, Debug, Default)]
+pub struct AcctSetup {
+    pub deposit_accounts: Vec<i64>,
+    pub income_account: i64,
+    pub cash_income_account: i64,
+    pub auto_pays: Vec<AccountingAutoPay>,
+}
+
+impl Session {
+    pub fn accounting_setup(&mut self) -> Result<AcctSetup> {
+        let deps = self.db.pref("AccountingDepositAccounts")?.unwrap_or_default();
+        let num = |s: &mut Session, p: &str| -> Result<i64> { Ok(s.db.pref(p)?.and_then(|x| x.parse().ok()).unwrap_or(0)) };
+        Ok(AcctSetup {
+            deposit_accounts: deps.split(',').filter(|x| !x.is_empty()).filter_map(|x| x.parse().ok()).collect(),
+            income_account: num(self, "AccountingIncomeAccount")?,
+            cash_income_account: num(self, "AccountingCashIncomeAccount")?,
+            auto_pays: self.db.select::<AccountingAutoPay>("ORDER BY AccountingAutoPayNum", ())?,
+        })
+    }
+
+    /// AccountingAutoPays.GetPickListDesc.
+    pub fn auto_pay_desc(&mut self, a: &AccountingAutoPay) -> Result<String> {
+        let mut out = vec![];
+        for n in a.pick_list.split(',').filter(|x| !x.is_empty()) {
+            let d = self.db.select_one::<Account>(n.parse::<i64>().unwrap_or(0))?.map(|a| a.description).unwrap_or_default();
+            out.push(d);
+        }
+        Ok(out.join("\r\n"))
+    }
+
+    /// FormAccountingAutoPayEdit's checks.
+    pub fn auto_pay_check(pay_type: i64, accounts: &[i64]) -> Result<()> {
+        if pay_type == 0 {
+            return fail("Please select a pay type first.");
+        }
+        if accounts.is_empty() {
+            return fail("Please add at least one account to the pick list first.");
+        }
+        Ok(())
+    }
+
+    /// Save: the deposit, income and cash income accounts, and the auto pays (deleted and inserted again, as
+    /// AccountingAutoPays.SaveList does).
+    pub fn accounting_setup_save(&mut self, s: &AcctSetup) -> Result<()> {
+        let set = |x: &mut Session, name: &str, v: String| -> Result<()> {
+            if x.db.pref(name)?.as_deref() != Some(v.as_str()) {
+                x.db.execute("UPDATE preference SET ValueString = ? WHERE PrefName = ?", (v, name.to_string()))?;
+            }
+            Ok(())
+        };
+        set(self, "AccountingDepositAccounts", s.deposit_accounts.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(","))?;
+        set(self, "AccountingIncomeAccount", s.income_account.to_string())?;
+        self.db.execute("DELETE FROM accountingautopay", ())?;
+        for a in &s.auto_pays {
+            let mut n = AccountingAutoPay { accounting_auto_pay_num: 0, ..a.clone() };
+            self.db.insert(&mut n)?;
+        }
+        set(self, "AccountingCashIncomeAccount", s.cash_income_account.to_string())?;
+        Ok(())
+    }
+
+    /// Lock: the accounting lock date (SecurityAdmin), with its entry.
+    pub fn accounting_lock_date(&mut self) -> Result<String> {
+        self.require(EnumPermType::SecurityAdmin)?;
+        let d = self.db.pref("AccountingLockDate")?.and_then(|x| NaiveDate::parse_from_str(&x, "%Y-%m-%d").ok());
+        Ok(d.filter(|d| d.year() > 1880).map(crate::format::short_date_raw).unwrap_or_default())
+    }
+
+    pub fn accounting_lock_save(&mut self, text: &str) -> Result<()> {
+        // POut.Date(PIn.Date(text),false): blank is 0001-01-01.
+        let v = if text.trim().is_empty() {
+            "0001-01-01".to_string()
+        } else {
+            crate::format::parse_short_date(text).ok_or_else(|| crate::Error("Please fix error first.".into()))?.format("%Y-%m-%d").to_string()
+        };
+        if self.db.pref("AccountingLockDate")?.as_deref() != Some(v.as_str()) {
+            self.db.execute("UPDATE preference SET ValueString = ? WHERE PrefName = 'AccountingLockDate'", (v,))?;
+        }
+        let user = self.user.clone();
+        security_log::write(&mut self.db, &user, EnumPermType::SecurityAdmin, 0, "Accounting Lock Changed", 0)
+    }
+}

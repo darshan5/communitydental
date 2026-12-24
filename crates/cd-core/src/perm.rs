@@ -40,6 +40,13 @@ impl Session {
         if rows.is_empty() {
             return Err(not_authorized(perm));
         }
+        // Accounting transactions on or before the accounting lock date (Manage > Accounting > Lock).
+        if perm == EnumPermType::AccountingCreate || perm == EnumPermType::AccountingEdit {
+            let lock = self.db.pref("AccountingLockDate")?.and_then(|x| chrono::NaiveDate::parse_from_str(&x, "%Y-%m-%d").ok()).unwrap_or(cd_model::table::MIN_DATE);
+            if date <= lock {
+                return Err(Error("Locked by Administrator.".into()));
+            }
+        }
         self.global_date_lock_with(perm, date, code_num, fee)?;
         let today = self.db.now()?.date();
         let limit = date_limit(&rows, today);

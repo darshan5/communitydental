@@ -167,6 +167,22 @@ fn show_edit(s: &mut cd_core::Session, d: &mut DepositsState, ctx: &egui::Contex
                     ui.label("Batch #");
                     ui.add(TextEdit::singleline(&mut f.batch).desired_width(120.0));
                     ui.end_row();
+                    // Linked to accounting: the account a new deposit goes into, or where an existing one went.
+                    if v.is_new && !v.deposit_accounts.is_empty() {
+                        ui.label("Deposit into Account");
+                        let name = v.deposit_accounts.get(v.deposit_account).map(|x| x.1.clone()).unwrap_or_default();
+                        egui::ComboBox::from_id_salt("dep_acct").width(180.0).selected_text(name).show_ui(ui, |ui| {
+                            for (i, (_, d)) in v.deposit_accounts.iter().enumerate() {
+                                ui.selectable_value(&mut v.deposit_account, i, d);
+                            }
+                        });
+                        ui.end_row();
+                    }
+                    if let Some(t) = &v.deposited_into {
+                        ui.label("Deposited into Account");
+                        ui.label(t);
+                        ui.end_row();
+                    }
                     let (n, amt) = v.totals();
                     ui.label("Item Count");
                     ui.label(n.to_string());
