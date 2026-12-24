@@ -2502,3 +2502,27 @@ fn spell_check_note() {
     h.run_steps(3);
     assert_eq!(h.state(), "patient");
 }
+
+#[test]
+fn spell_check_setup() {
+    // Setup > Spell Check: a custom word added (punctuation dropped) and deleted again.
+    let mut h = started("cd-test-spellsetup");
+    main(&mut h).session.db.execute("DELETE FROM dictcustom WHERE WordText LIKE 'Zztest%'", ()).unwrap();
+    main(&mut h).open_spell_setup().unwrap();
+    main(&mut h).spell_setup.as_mut().unwrap().v.new_word = "Zztest,word".into();
+    h.run_steps(2);
+    h.get_by_role_and_label(Role::Button, "Add").click();
+    h.run_steps(3);
+    let k = main(&mut h).spell_setup.as_ref().unwrap().v.words.iter().position(|w| w.word_text == "Zztestword").expect("added without the comma");
+    let n = main(&mut h).session.db.rows("SELECT COUNT(*) FROM dictcustom WHERE WordText='Zztestword'", ()).unwrap()[0][0].as_i64();
+    assert_eq!(n, 1);
+    let mut v = std::mem::take(&mut main(&mut h).spell_setup.as_mut().unwrap().v);
+    main(&mut h).session.spell_setup_delete(&mut v, Some(k)).unwrap();
+    let n = main(&mut h).session.db.rows("SELECT COUNT(*) FROM dictcustom WHERE WordText='Zztestword'", ()).unwrap()[0][0].as_i64();
+    assert_eq!(n, 0);
+    main(&mut h).spell_setup.as_mut().unwrap().v = v;
+    h.run_steps(2);
+    click(&mut h, "Close");
+    h.run_steps(3);
+    assert!(main(&mut h).spell_setup.is_none());
+}

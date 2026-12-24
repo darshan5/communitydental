@@ -135,8 +135,102 @@ impl Session {
     }
 }
 
+/// Setup > Spell Check (FormSpellCheck): the enable box (off and locked when IME composition compatibility is on)
+/// and the custom words.
+#[derive(Clone, Debug, Default)]
+pub struct SpellSetup {
+    pub enabled: bool,
+    pub locked: bool,
+    pub words: Vec<DictCustom>,
+    pub new_word: String,
+}
+
+/// 24.3's clean-up of a typed word: no spaces, and no punctuation or symbols except ' and -.
+pub fn clean_word(t: &str) -> String {
+    static R: OnceLock<regex::Regex> = OnceLock::new();
+    R.get_or_init(|| regex::Regex::new(r"[\s]|[\p{P}\p{S}&&[^'\-]]").unwrap()).replace_all(t, "").into_owned()
+}
+
+impl Session {
+    pub fn spell_setup_open(&mut self) -> Result<SpellSetup> {
+        let locked = self.db.pref("ImeCompositionCompatibility")?.as_deref() == Some("1");
+        let enabled = !locked && self.db.pref("SpellCheckIsEnabled")?.as_deref() == Some("1");
+        Ok(SpellSetup { enabled, locked, words: self.db.select::<DictCustom>("ORDER BY WordText", ())?, new_word: String::new() })
+    }
+
+    fn dict_signal(&mut self) -> Result<()> {
+        let mut sig = cd_model::Signalod { i_type: cd_model::InvalidType::DictCustoms, f_key_type: "Undefined".into(), ..Default::default() };
+        self.db.insert(&mut sig)?;
+        Ok(())
+    }
+
+    /// Add: the typed word cleaned up, refused when empty or already listed (any case).
+    pub fn spell_setup_add(&mut self, v: &mut SpellSetup) -> Result<()> {
+        if v.new_word.is_empty() {
+            return crate::fail("Please enter a custom word first.");
+        }
+        let w = clean_word(&v.new_word);
+        if v.words.iter().any(|d| d.word_text.to_lowercase() == w.to_lowercase()) {
+            v.new_word.clear();
+            return crate::fail(format!("The word {w} is already in the custom word list."));
+        }
+        let mut d = DictCustom { word_text: w, ..Default::default() };
+        self.db.insert(&mut d)?;
+        self.dict_signal()?;
+        v.new_word.clear();
+        v.words = self.db.select::<DictCustom>("ORDER BY WordText", ())?;
+        Ok(())
+    }
+
+    /// The edit box after OK: unchanged does nothing, empty deletes, else the cleaned word (refused if listed exactly).
+    pub fn spell_setup_edit(&mut self, v: &mut SpellSetup, i: usize, text: &str) -> Result<()> {
+        let Some(orig) = v.words.get(i).cloned() else { return Ok(()) };
+        if text == orig.word_text {
+            return Ok(());
+        }
+        if text.is_empty() {
+            self.db.execute("DELETE FROM dictcustom WHERE DictCustomNum=?", (orig.dict_custom_num,))?;
+        } else {
+            let w = clean_word(text);
+            if v.words.iter().any(|d| d.word_text == w) {
+                return crate::fail(format!("The word {w} is already in the custom word list."));
+            }
+            let mut n = orig.clone();
+            n.word_text = w;
+            self.db.update(&n, &orig)?;
+        }
+        self.dict_signal()?;
+        v.words = self.db.select::<DictCustom>("ORDER BY WordText", ())?;
+        Ok(())
+    }
+
+    pub fn spell_setup_delete(&mut self, v: &mut SpellSetup, i: Option<usize>) -> Result<()> {
+        let Some(d) = i.and_then(|i| v.words.get(i).cloned()) else { return crate::fail("Select a word to delete first.") };
+        self.db.execute("DELETE FROM dictcustom WHERE DictCustomNum=?", (d.dict_custom_num,))?;
+        self.dict_signal()?;
+        v.words = self.db.select::<DictCustom>("ORDER BY WordText", ())?;
+        Ok(())
+    }
+
+    /// Closing: the enable box saved when it changed.
+    pub fn spell_setup_close(&mut self, v: &SpellSetup) -> Result<()> {
+        let cur = self.db.pref("SpellCheckIsEnabled")?.as_deref() == Some("1");
+        if cur != v.enabled {
+            self.db.execute(&format!("UPDATE preference SET ValueString='{}' WHERE PrefName='SpellCheckIsEnabled'", if v.enabled { 1 } else { 0 }), ())?;
+            let mut sig = cd_model::Signalod { i_type: cd_model::InvalidType::Prefs, f_key_type: "Undefined".into(), ..Default::default() };
+            self.db.insert(&mut sig)?;
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn clean_word_keeps_apostrophes_and_hyphens() {
+        assert_eq!(super::clean_word("re-ch eck's!@#$%(x)"), "re-check'sx");
+    }
+
     use super::*;
 
     #[test]

@@ -162,3 +162,109 @@ impl Main {
 pub fn speller_for_test(sp: Speller) {
     set_speller(Some(sp));
 }
+
+/// Setup > Spell Check.
+#[derive(Default)]
+pub(super) struct SpellSetupState {
+    pub(super) v: cd_core::spell::SpellSetup,
+    selected: Option<usize>,
+    editing: Option<(usize, String)>,
+    notice: Option<String>,
+}
+
+impl Main {
+    pub(super) fn open_spell_setup(&mut self) -> super::Outcome<()> {
+        let v = self.session.spell_setup_open().map_err(|e| e.0)?;
+        self.spell_setup = Some(Box::new(SpellSetupState { v, ..Default::default() }));
+        Ok(())
+    }
+
+    pub(super) fn show_spell_setup(&mut self, ctx: &egui::Context) {
+        let Some(st) = &mut self.spell_setup else { return };
+        let s = &mut self.session;
+        if let Some(m) = st.notice.clone() {
+            egui::Modal::new(egui::Id::unique("spell_setup_notice")).show(ctx, |ui| {
+                ui.label(&m);
+                if ui.button("OK").clicked() {
+                    st.notice = None;
+                }
+            });
+            return;
+        }
+        if let Some((i, text)) = &mut st.editing {
+            let mut answer = None;
+            egui::Modal::new(egui::Id::unique("spell_setup_edit")).show(ctx, |ui| {
+                ui.label("Edit word");
+                ui.add(TextEdit::singleline(text).desired_width(240.0));
+                ui.horizontal(|ui| {
+                    if ui.button("OK").clicked() {
+                        answer = Some(true);
+                    }
+                    if ui.button("Cancel").clicked() {
+                        answer = Some(false);
+                    }
+                });
+            });
+            if let Some(ok) = answer {
+                let (i, text) = (*i, text.clone());
+                st.editing = None;
+                if ok {
+                    if let Err(e) = s.spell_setup_edit(&mut st.v, i, &text) {
+                        st.notice = Some(e.0);
+                    }
+                }
+            }
+            return;
+        }
+        let mut open = true;
+        let (mut add, mut delete, mut close) = (false, false, false);
+        let mut dbl: Option<usize> = None;
+        egui::Window::new("Spell Check").id(egui::Id::unique("spell_setup")).default_size([360.0, 480.0]).open(&mut open).show(ctx, |ui| {
+            ui.add_enabled(!st.v.locked, egui::Checkbox::new(&mut st.v.enabled, "Spell Check Enabled"));
+            if st.v.locked {
+                ui.label(egui::RichText::new("Spell check is disabled while the foreign language input method editor compatibility is on.").color(Color32::DARK_RED));
+            }
+            ui.label("Custom Words");
+            egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+                for (i, w) in st.v.words.iter().enumerate() {
+                    let r = ui.selectable_label(st.selected == Some(i), &w.word_text);
+                    if r.clicked() {
+                        st.selected = Some(i);
+                    }
+                    if r.double_clicked() {
+                        dbl = Some(i);
+                    }
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.add(TextEdit::singleline(&mut st.v.new_word).desired_width(180.0));
+                add = ui.button("Add").clicked();
+            });
+            ui.horizontal(|ui| {
+                delete = ui.button("Delete").clicked();
+                close = ui.button("Close").clicked();
+            });
+        });
+        if add {
+            if let Err(e) = s.spell_setup_add(&mut st.v) {
+                st.notice = Some(e.0);
+            }
+        }
+        if delete {
+            match s.spell_setup_delete(&mut st.v, st.selected) {
+                Ok(()) => st.selected = None,
+                Err(e) => st.notice = Some(e.0),
+            }
+        }
+        if let Some(i) = dbl {
+            st.editing = Some((i, st.v.words[i].word_text.clone()));
+        }
+        if !open || close {
+            if let Err(e) = s.spell_setup_close(&st.v) {
+                self.info = Some(e.0);
+            }
+            self.spell_setup = None;
+            set_speller(self.session.speller().ok());
+        }
+    }
+}

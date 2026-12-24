@@ -86,6 +86,7 @@ pub(super) struct Main {
     pub billing: Option<Box<super::billing::BillingState>>,
     pub claims_send: Option<Box<super::claims_send::SendState>>,
     pub email: Option<Box<super::email::EmailState>>,
+    pub spell_setup: Option<Box<super::spell::SpellSetupState>>,
     pub time_manage: Option<Box<super::time_card::TimeManageWindow>>,
     pub sched_win: Option<Box<super::schedule::ScheduleState>>,
     pub accounting: Option<Box<super::accounting::AcctState>>,
@@ -185,6 +186,7 @@ impl Main {
             billing: None,
             claims_send: None,
             email: None,
+            spell_setup: None,
             time_manage: None,
             sched_win: None,
             accounting: None,
@@ -286,6 +288,7 @@ impl Main {
         result = result.and(self.show_claims_send(ui.ctx()));
         result = result.and(self.show_email(ui.ctx()));
         self.show_spell(ui.ctx());
+        self.show_spell_setup(ui.ctx());
         result = result.and(self.show_commlog(ui.ctx()));
         result = result.and(self.show_ask(ui.ctx()));
         self.show_info(ui.ctx());
@@ -304,12 +307,19 @@ impl Main {
     fn show_menu(&mut self, ui: &mut egui::Ui) -> bool {
         let busy = self.busy();
         let mut log_off = false;
+        let mut open_spell = false;
         egui::Panel::top("menu").show(ui, |ui| {
             egui::MenuBar::new().ui(ui, |ui| {
                 log_off = ui.add_enabled(!busy, Button::new("Log Off")).on_disabled_hover_text(FINISH_FIRST).clicked();
                 ui.menu_button("File", |ui| {
                     if ui.add_enabled(!busy, Button::new("Exit")).on_disabled_hover_text(FINISH_FIRST).clicked() {
                         ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                });
+                ui.menu_button("Setup", |ui| {
+                    if ui.add_enabled(!busy, Button::new("Spell Check")).clicked() {
+                        open_spell = true;
+                        ui.close();
                     }
                 });
                 ui.menu_button("Help", |ui| {
@@ -322,6 +332,11 @@ impl Main {
                 });
             });
         });
+        if open_spell {
+            if let Err(e) = self.open_spell_setup() {
+                self.info = Some(e);
+            }
+        }
         log_off
     }
 
