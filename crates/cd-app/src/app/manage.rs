@@ -45,6 +45,7 @@ impl Main {
             self.manage_ui.reload(&mut self.session, true);
         }
         let mut clock: Option<bool> = None;
+        let mut card: Option<bool> = None;
         let mut pick: Option<usize> = None;
         let mut refilter = false;
         ui.add_space(6.0);
@@ -94,6 +95,10 @@ impl Main {
                     if let Some(i) = r.clicked {
                         pick = Some(i);
                     }
+                    if let Some(i) = r.double_clicked {
+                        pick = Some(i);
+                        card = Some(false);
+                    }
                     ui.vertical(|ui| {
                         let b = m.buttons;
                         let sel = m.selected.is_some();
@@ -111,9 +116,11 @@ impl Main {
                             }
                         });
                         ui.add_space(6.0);
-                        ui.add_enabled(false, Button::new("View Time Card").min_size(vec2(130.0, 26.0))).on_disabled_hover_text("The time card window is not built yet in this program.");
-                        if m.allow_break {
-                            ui.add_enabled(false, Button::new("View Breaks").min_size(vec2(130.0, 26.0))).on_disabled_hover_text("The breaks window is not built yet in this program.");
+                        if ui.add_enabled(sel && b.time_card, Button::new("View Time Card").min_size(vec2(130.0, 26.0))).clicked() {
+                            card = Some(false);
+                        }
+                        if m.allow_break && ui.add_enabled(sel && b.breaks, Button::new("View Breaks").min_size(vec2(130.0, 26.0))).clicked() {
+                            card = Some(true);
                         }
                         ui.add_enabled(false, Button::new("View Schedule").min_size(vec2(130.0, 26.0))).on_disabled_hover_text("Not built yet in this program.");
                         ui.add_enabled(false, Button::new("Manage").min_size(vec2(130.0, 26.0))).on_disabled_hover_text("Managing time cards is not built yet in this program.");
@@ -149,6 +156,14 @@ impl Main {
                 let keep = m.message.clone();
                 m.reload(s, true);
                 m.message = keep;
+            }
+        }
+        if let Some(breaks) = card {
+            // A double-click opens it only when View Time Card is enabled (time card security).
+            if let Some(emp) = self.manage_ui.selected.and_then(|i| self.manage_ui.emps.get(i)).map(|e| e.0.employee_num) {
+                if self.manage_ui.buttons.time_card {
+                    self.open_time_card(emp, breaks)?;
+                }
             }
         }
         if open_deposits {
@@ -667,6 +682,7 @@ impl ManageUi {
     }
 }
 
+#[cfg(test)]
 impl Main {
     /// The time clock filled again with a first-name filter (as typing in Filter by Name does).
     pub(super) fn manage_filter(&mut self, filter: &str) {

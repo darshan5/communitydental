@@ -1781,6 +1781,14 @@ fn time_clock() {
     let mut h = started("cd-test-timeclock");
     let emp = {
         let db = &mut main(&mut h).session.db;
+        // A run that failed part way leaves its employee: take it away first.
+        for sql in [
+            "DELETE c FROM clockevent c JOIN employee e ON e.EmployeeNum=c.EmployeeNum WHERE e.FName='Zztest'",
+            "DELETE t FROM timeadjust t JOIN employee e ON e.EmployeeNum=t.EmployeeNum WHERE e.FName='Zztest'",
+            "DELETE FROM employee WHERE FName='Zztest'",
+        ] {
+            db.execute(sql, ()).unwrap();
+        }
         let mut e = cd_model::Employee { f_name: "Zztest".into(), l_name: "Clock".into(), ..Default::default() };
         db.insert(&mut e).unwrap();
         e.employee_num
@@ -1818,6 +1826,31 @@ fn time_clock() {
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].clock_status, cd_model::TimeClockStatus::Lunch);
     assert!(chrono::Datelike::year(&events[0].time_displayed2) > 1880);
+    // View Time Card: today's event in this pay period; a pay period note saved.
+    m.manage_filter("Zztest");
+    m.manage_select(0);
+    h.run_steps(2);
+    h.get_by_label("View Time Card").click();
+    h.run_steps(4);
+    {
+        let m = main(&mut h);
+        let w = m.time_card.as_mut().expect("the time card");
+        assert_eq!(w.view.title, "Time Card for Zztest Clock");
+        assert_eq!(w.view.rows.len(), 1);
+        assert_eq!(w.view.rows[0].cells[4].is_empty(), false, "the event's total shows");
+        w.view.note_text = "Test note".into();
+    }
+    h.run_steps(2);
+    h.get_by_label("Save").click();
+    h.run_steps(4);
+    h.get_by_label("Close").click();
+    h.run_steps(4);
+    let m = main(&mut h);
+    assert!(m.time_card.is_none());
+    let notes = m.session.db.select::<cd_model::TimeAdjust>("WHERE EmployeeNum = ?", (emp,)).unwrap();
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0].note, "Test note");
+    m.session.db.execute("DELETE FROM timeadjust WHERE EmployeeNum = ?", (emp,)).unwrap();
     m.session.db.execute("DELETE FROM clockevent WHERE EmployeeNum = ?", (emp,)).unwrap();
     m.session.db.execute("DELETE FROM employee WHERE EmployeeNum = ?", (emp,)).unwrap();
 }
