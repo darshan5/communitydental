@@ -216,7 +216,7 @@ impl Session {
         if pay_plan_version == 2 || pay_plan_version == 3 {
             let links = self.db.rows(&format!("SELECT COUNT(*) FROM payplanlink INNER JOIN payplan ON payplan.PayPlanNum=payplanlink.PayPlanNum WHERE payplan.PatNum IN ({fam}) OR payplan.Guarantor IN ({fam})"), ())?;
             if links.first().is_some_and(|r| r[0].as_i64() > 0) {
-                return fail("The Account module for a family with dynamic payment plans is not built yet in this program.");
+                return fail("The Account module for a family with dynamic payment plans, when payment plans age by credits or not at all (Setup, PayPlansVersion), is not built yet in this program.");
             }
         }
         self.compute_aging(p0.guarantor)?;

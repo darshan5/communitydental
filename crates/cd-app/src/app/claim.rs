@@ -330,7 +330,7 @@ impl Main {
                 }
             }
         } else {
-            let (mut save, mut delete, mut cancel, mut by_proc, mut finalize, mut by_total, mut supp, mut split) = (false, false, false, false, false, false, false, false);
+            let (mut save, mut delete, mut cancel, mut by_proc, mut finalize, mut by_total, mut supp, mut split, mut batch) = (false, false, false, false, false, false, false, false, false);
             let mut status_refused = false;
             let v = &w.view;
             let f = &mut w.fields;
@@ -453,10 +453,10 @@ impl Main {
                         supp = ui.add_enabled(!v.is_new, Button::new("Supplemental").min_size(vec2(95.0, 22.0))).on_hover_text("An additional payment on the selected received procedures").clicked();
                         ui.separator();
                         finalize = ui.add(Button::new("Finalize Payment - This Claim Only")).clicked();
-                        ui.add_enabled(false, Button::new("Batch")).on_disabled_hover_text("Batch insurance is not built yet in this program.");
+                        batch = ui.add(Button::new("Batch")).on_hover_text("Finalize every received claim's unattached payments on one check").clicked();
                     }
                 });
-                ui.weak("Batch insurance, sending, printing, attachments and the other tabs are not built yet. Electronic claim data checks are not run.");
+                ui.weak("Sending, printing, attachments and the other tabs are not built yet. Electronic claim data checks are not run.");
                 if let Some(e) = &w.error {
                     ui.colored_label(Color32::DARK_RED, e);
                 }
@@ -468,11 +468,11 @@ impl Main {
                     });
                 });
             });
-            if finalize {
+            if finalize || batch {
                 w.error = None;
                 w.stamp = w.view.claim.sec_date_t_edit;
                 s.db.ensure_connected().map_err(|e| e.to_string())?;
-                match s.claim_finalize_start(&mut w.view, &w.fields) {
+                match s.claim_finalize_start(&mut w.view, &w.fields, !batch) {
                     Ok(c) => {
                         let f = s.check_fields(&c);
                         w.check = Some((c, f, false));
@@ -788,7 +788,7 @@ impl Main {
         }
         if save {
             w.error = None;
-            let claim_num = w.view.claim.claim_num;
+            let claim_num = c.only_claim;
             match s.check_batch_save(c, claim_num) {
                 Ok(()) => {
                     w.check = None;

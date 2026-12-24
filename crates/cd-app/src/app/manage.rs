@@ -300,7 +300,7 @@ impl Main {
             }
             return Ok(());
         }
-        let (mut save, mut close, mut delete, mut attach, mut detach, mut up, mut down, mut edit, mut refresh) = (false, false, false, false, false, false, false, false, false);
+        let (save, mut close, mut delete, mut attach, mut detach, mut up, mut down, mut edit, mut refresh) = (false, false, false, false, false, false, false, false, false);
         let mut open_claim: Option<i64> = None;
         let partial = w.check.is_partial;
         egui::Modal::new(egui::Id::unique("bi_batch")).show(ctx, |ui| {
@@ -330,7 +330,9 @@ impl Main {
             ui.horizontal(|ui| {
                 up = ui.button("Up").clicked();
                 down = ui.button("Down").clicked();
-                detach = ui.button("Detach").clicked();
+                if partial {
+                    detach = ui.button("Detach").clicked();
+                }
                 ui.label(format!("Total: {total:.2}"));
             });
             if partial {
@@ -369,8 +371,8 @@ impl Main {
             ui.horizontal(|ui| {
                 delete = ui.button("Delete").clicked();
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    // Opened from Batch Insurance, 24.3 shows Close only.
                     close = ui.add(Button::new("Close").min_size(vec2(75.0, 24.0))).clicked();
-                    save = ui.add(Button::new(RichText::new("Save").strong()).min_size(vec2(75.0, 24.0))).clicked();
                 });
             });
         });

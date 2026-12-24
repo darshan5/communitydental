@@ -19,6 +19,11 @@ fn started(folder: &str) -> Ui {
     let mut h = Harness::builder().with_size([1360.0, 880.0]).with_step_dt(0.02).build_ui_state(|ui, app: &mut App| app.show(ui), app);
     h.run_steps(3);
     log_on(&mut h);
+    // The test server's clock is UTC; an office's server runs on local time, as this computer does.
+    if let Screen::Main(m) = &mut h.state_mut().screen {
+        let offset = chrono::Local::now().format("%:z").to_string();
+        m.session.db.execute(&format!("SET time_zone = '{offset}'"), ()).unwrap();
+    }
     h
 }
 fn log_on(h: &mut Ui) {
@@ -1293,7 +1298,7 @@ fn claim_receive_by_procedure() {
     h.run_steps(4);
     h.query_all_by_label("Save").next().unwrap().click();
     h.run_steps(6);
-    assert!(main(&mut h).claim.as_ref().unwrap().check.as_ref().is_some_and(|c| c.2), "the batch window shows");
+    assert!(main(&mut h).claim.as_ref().unwrap().check.as_ref().is_some_and(|c| c.2), "the batch window shows: {:?}", main(&mut h).claim.as_ref().unwrap().error);
     h.query_all_by_label("Save").next().unwrap().click();
     h.run_steps(6);
     if main(&mut h).claim.as_ref().is_some_and(|w| w.secondary_prompt) {
@@ -1672,10 +1677,8 @@ fn batch_insurance() {
         assert!(b.batch.as_ref().unwrap().attached.is_empty());
         assert!(b.error.as_deref().is_some_and(|e| e.contains("no valid received payments")), "{:?}", b.error);
     }
-    // Save refuses (amounts differ); Close keeps it partial and returns to the list, which shows it.
-    h.query_all_by_label("Save").last().unwrap().click();
-    h.run_steps(4);
-    assert_eq!(main(&mut h).batch_ins.as_ref().unwrap().error.as_deref(), Some("Amounts do not match."));
+    // Close keeps it partial (amounts differ) and returns to the list, which shows it.
+    assert!(h.query_by_label("Save").is_none(), "no Save from Batch Insurance");
     h.get_by_label("Close").click();
     h.run_steps(6);
     {

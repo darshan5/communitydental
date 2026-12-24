@@ -1,5 +1,5 @@
 //! Finalize Payment, This Claim Only, on cdtest (to compare with the reference program):
-//! claim_final claimfinal "claimNum|checkNum|amount|Y or N"...
+//! claim_final claimfinal "claimNum|checkNum|amount|Y or N|B for Batch"...
 use cd_core::{auth, open};
 use cd_db::Settings;
 
@@ -11,7 +11,7 @@ fn main() {
         let mut v = s.claim_open(f[0].parse().unwrap(), false).unwrap();
         let stamp = v.claim.sec_date_t_edit;
         let fl = s.claim_fields(&v);
-        let mut c = match s.claim_finalize_start(&mut v, &fl) {
+        let mut c = match s.claim_finalize_start(&mut v, &fl, f.get(4) != Some(&"B")) {
             Ok(c) => c,
             Err(e) => {
                 println!("refused {a}: {}", e.0);
@@ -38,7 +38,8 @@ fn main() {
                 continue;
             }
         }
-        match s.check_batch_save(&mut c, v.claim.claim_num) {
+        let only = c.only_claim;
+        match s.check_batch_save(&mut c, only) {
             Ok(()) => {
                 s.claim_finalize_done(&mut v, stamp).unwrap();
                 println!("finalized {a}");
