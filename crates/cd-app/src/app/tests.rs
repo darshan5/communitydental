@@ -3125,3 +3125,58 @@ fn setup_appointments_windows() {
     assert_eq!(before, after);
     main(&mut h).session.db.execute("DELETE FROM signalod WHERE SignalNum>? AND IType=27 AND FKey=0", (max_sig,)).unwrap();
 }
+
+#[test]
+fn setup_fees_windows() {
+    // Lists > Procedure Codes with a fixture fee schedule in column 1: a fee typed into the grid is saved when the
+    // window closes (with its two audit entries); Setup > Fee Schedules adds and renames a schedule. Fixture rows
+    // (fee schedules 9690-9699 and their fees) are removed before and after.
+    let mut h = started("cd-test-setupfees");
+    let clean = |m: &mut Main| {
+        let db = &mut m.session.db;
+        db.execute("DELETE FROM fee WHERE FeeSched BETWEEN 9690 AND 9699", ()).unwrap();
+        db.execute("DELETE FROM feesched WHERE FeeSchedNum BETWEEN 9690 AND 9699 OR Description LIKE 'Zztest%'", ()).unwrap();
+    };
+    clean(main(&mut h));
+    let max = main(&mut h).session.db.rows("SELECT IFNULL(MAX(SecurityLogNum),0) FROM securitylog", ()).unwrap()[0][0].as_i64();
+    main(&mut h).session.db.execute("INSERT INTO feesched (FeeSchedNum,Description,FeeSchedType,ItemOrder,IsHidden,IsGlobal,SecUserNumEntry,SecDateEntry) VALUES (9690,'Zztest Sched',0,(SELECT n FROM (SELECT IFNULL(MAX(ItemOrder),0)+1 n FROM feesched) x),0,1,0,'2026-01-01')", ()).unwrap();
+    let code = main(&mut h).session.db.rows("SELECT CodeNum FROM procedurecode WHERE ProcCode='T1356'", ()).unwrap()[0][0].as_i64();
+    {
+        let m = main(&mut h);
+        let mut v = m.session.proc_codes_open().unwrap();
+        m.session.proc_codes_set_column(&mut v, 0, cd_core::setup_fees::FeeColumn { fee_sched: 9690, prov: 0 }).unwrap();
+        let shown = m.session.proc_codes_edit_fee(&mut v, code, 0, "123.4").unwrap();
+        assert_eq!(shown, "123.40");
+        assert!(v.needs_synch);
+        m.setup_fees.codes = Some(v);
+    }
+    h.run_steps(3);
+    assert!(h.query_all_by_label("Fee Schedules").count() > 0, "the window is drawn");
+    {
+        // Closing (FormProcedures_Closing): the typed fee is saved.
+        let m = main(&mut h);
+        let mut v = m.setup_fees.codes.take().unwrap();
+        m.session.proc_codes_close(&mut v).unwrap();
+    }
+    let amt = main(&mut h).session.db.rows("SELECT Amount FROM fee WHERE FeeSched=9690 AND CodeNum=?", (code,)).unwrap()[0][0].as_f64();
+    assert_eq!(amt, 123.4, "saved on close");
+    // Fee Schedules: rename the fixture.
+    {
+        let m = main(&mut h);
+        let mut v = m.session.fee_scheds_open().unwrap();
+        let mut e = m.session.fee_sched_edit_open(&v, Some(9690));
+        e.description = "Zztest Renamed".into();
+        m.session.fee_sched_save(&mut v, &mut e).unwrap();
+        assert!(v.rows().iter().any(|r| r.1[0] == "Zztest Renamed"));
+        m.session.fee_scheds_close(&v).unwrap();
+    }
+    let log = main(&mut h).session.db.rows("SELECT COUNT(*) FROM securitylog WHERE PermType=92 AND LogText='EDIT Fee Schedule: \"Zztest Sched\" to \"Zztest Renamed\"'", ()).unwrap()[0][0].as_i64();
+    assert_eq!(log, 1);
+    let m = main(&mut h);
+    // Only this test's own entries: fee schedule edits and fee edits naming the fixture, and "Fee changed" rows
+    // written after it started.
+    let mine = "(l.PermType IN (64,92) AND l.LogText LIKE '%Zztest%') OR (l.PermType=154 AND l.LogText='Fee changed' AND l.SecurityLogNum>?)";
+    m.session.db.execute(&format!("DELETE h FROM securityloghash h JOIN securitylog l ON l.SecurityLogNum=h.SecurityLogNum WHERE {mine}"), (max,)).unwrap();
+    m.session.db.execute(&format!("DELETE l FROM securitylog l WHERE {mine}"), (max,)).unwrap();
+    clean(m);
+}
