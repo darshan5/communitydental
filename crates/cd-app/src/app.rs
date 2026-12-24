@@ -26,6 +26,7 @@ mod eras;
 mod rx;
 mod perio;
 mod reports;
+mod images;
 mod reports_daily;
 mod reports_monthly;
 mod reports_lists;

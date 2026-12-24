@@ -32,6 +32,7 @@ pub mod report;
 pub mod report_daily;
 pub mod report_monthly;
 pub mod report_lists;
+pub mod images;
 pub mod tasks;
 pub mod tasks_edit;
 pub mod tooth_chart;

@@ -233,9 +233,10 @@ fn family_module_and_member_click() {
     h.run_steps(5);
     assert_eq!(main(&mut h).patient.as_ref().unwrap().pat_num, 20);
     assert_eq!(main(&mut h).family.as_ref().unwrap().patient.pat_num, 20);
-    // Modules not built yet say so.
+    // The Images module opens for her.
     click(&mut h, "Images");
-    h.get_by_label("Not built yet. It comes in a later version.");
+    h.run_steps(3);
+    assert_eq!(main(&mut h).images.as_ref().map(|s| s.v.patient.pat_num), Some(20));
 }
 
 #[test]
@@ -2846,4 +2847,49 @@ fn reports_window() {
     click(&mut h, "Close");
     h.run_steps(2);
     assert!(main(&mut h).reports.is_none());
+}
+
+#[test]
+fn images_module() {
+    // Images: a picture of patient 15 kept in its row (cdtest keeps files in the database) shows in its category;
+    // Rotate R turns it, Info changes its description, Delete (after OK) removes it. Everything made is taken away.
+    let mut h = started("cd-test-images");
+    let mut png = vec![];
+    image::RgbImage::from_pixel(8, 6, image::Rgb([30, 90, 200])).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+    {
+        let db = &mut main(&mut h).session.db;
+        db.execute("DELETE FROM document WHERE DocNum=99831", ()).unwrap();
+        db.execute("INSERT INTO document (DocNum,Description,DateCreated,DocCategory,PatNum,FileName,ImgType,RawBase64,ToothNumbers,Note) VALUES (99831,'Zztest picture','2026-12-01 10:00:00',182,15,'zz.png',2,TO_BASE64(?),'','')", (png,)).unwrap();
+    }
+    main(&mut h).select_patient_num(15).unwrap();
+    main(&mut h).switch_module(super::shell::Module::Images).unwrap();
+    h.run_steps(4);
+    {
+        let st = main(&mut h).images.as_mut().expect("the module opened");
+        assert!(st.v.rows.iter().any(|r| r.doc_num == 99831 && r.doc_category == 182), "listed in Photos");
+        st.sel = Some(super::images::Sel::Doc(99831));
+    }
+    let ctx = h.ctx.clone();
+    main(&mut h).images_load(&ctx).unwrap();
+    h.run_steps(2);
+    h.get_by_label("Rotate R").click();
+    h.run_steps(3);
+    let deg = main(&mut h).session.db.rows("SELECT DegreesRotated FROM document WHERE DocNum=99831", ()).unwrap()[0][0].as_f64();
+    assert_eq!(deg, 90.0);
+    h.get_by_label("Info").click();
+    h.run_steps(3);
+    main(&mut h).images.as_mut().unwrap().info.as_mut().expect("the info window").description = "Zztest renamed".into();
+    h.run_steps(2);
+    click(&mut h, "Save");
+    h.run_steps(3);
+    let d = main(&mut h).session.db.rows("SELECT Description FROM document WHERE DocNum=99831", ()).unwrap()[0][0].as_str();
+    assert_eq!(d, "Zztest renamed");
+    h.get_by_label("Delete").click();
+    h.run_steps(3);
+    click(&mut h, "OK");
+    h.run_steps(3);
+    let left = main(&mut h).session.db.rows("SELECT COUNT(*) FROM document WHERE DocNum=99831", ()).unwrap()[0][0].as_i64();
+    assert_eq!(left, 0, "deleted");
+    let db = &mut main(&mut h).session.db;
+    db.execute("DELETE FROM document WHERE DocNum=99831", ()).unwrap();
 }
