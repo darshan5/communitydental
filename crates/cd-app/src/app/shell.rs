@@ -88,6 +88,7 @@ pub(super) struct Main {
     pub email: Option<Box<super::email::EmailState>>,
     pub eras: Option<Box<super::eras::ErasState>>,
     pub rx: Option<Box<super::rx::RxState>>,
+    pub perio: Option<Box<super::perio::PerioState>>,
     pub recall: Option<Box<super::recall::RecallState>>,
     pub recall_list: Option<Box<super::recall_list::RecallListState>>,
     pub rx_setup: Option<Box<super::rx::RxSetupState>>,
@@ -196,6 +197,7 @@ impl Main {
             email: None,
             eras: None,
             rx: None,
+            perio: None,
             recall: None,
             recall_list: None,
             rx_setup: None,
@@ -305,6 +307,7 @@ impl Main {
         result = result.and(self.show_email(ui.ctx()));
         result = result.and(self.show_eras(ui.ctx()));
         result = result.and(self.show_rx(ui.ctx()));
+        result = result.and(self.show_perio(ui.ctx()));
         result = result.and(self.show_recalls(ui.ctx()));
         result = result.and(self.show_recall_list(ui.ctx()));
         result = result.and(self.show_rx_setup(ui.ctx()));
@@ -399,6 +402,11 @@ impl Main {
                     if let Some(p) = self.patient.as_ref().map(|p| p.pat_num) {
                         if ui.add_enabled(!busy, Button::new("Rx")).on_hover_text("New Prescription").clicked() {
                             if let Err(e) = self.open_rx_select(p) {
+                                self.info = Some(e);
+                            }
+                        }
+                        if ui.add_enabled(!busy, Button::new("Perio Chart")).clicked() {
+                            if let Err(e) = self.open_perio(p) {
                                 self.info = Some(e);
                             }
                         }

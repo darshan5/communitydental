@@ -24,6 +24,7 @@ mod claims_send;
 mod email;
 mod eras;
 mod rx;
+mod perio;
 mod recall;
 mod recall_list;
 mod spell;

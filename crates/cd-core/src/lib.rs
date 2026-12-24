@@ -23,6 +23,7 @@ pub mod billing;
 pub mod claims_send;
 pub mod email;
 pub mod spell;
+pub mod perio;
 pub mod rx;
 pub mod recall_edit;
 pub mod recall_list;

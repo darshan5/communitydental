@@ -2781,3 +2781,53 @@ fn signals_from_other_workstations() {
     assert_eq!(main(&mut h).last_signal, num, "the signal was read");
     main(&mut h).session.db.execute("DELETE FROM signalod WHERE SignalNum=?", (num,)).unwrap();
 }
+
+#[test]
+fn perio_window() {
+    // The Perio Chart for patient 17 (no exams in cdtest): Add makes an exam, typed values go into the first cells and
+    // are saved on Close; then the exam is deleted again. Everything made is taken away after.
+    let mut h = started("cd-test-perio");
+    let clean = |m: &mut Main| {
+        let db = &mut m.session.db;
+        db.execute("DELETE FROM periomeasure WHERE PerioExamNum IN (SELECT PerioExamNum FROM perioexam WHERE PatNum=17)", ()).unwrap();
+        db.execute("DELETE FROM perioexam WHERE PatNum=17", ()).unwrap();
+    };
+    clean(main(&mut h));
+    // The user's two perio choices are saved on Close; put them back as they were after.
+    let prefs_before = main(&mut h).session.db.rows("SELECT UserOdPrefNum FROM userodpref WHERE UserNum=1 AND FkeyType IN (8,19)", ()).unwrap().len();
+    main(&mut h).open_perio(17).unwrap();
+    h.run_steps(2);
+    h.get_by_role_and_label(Role::Button, "Add").click();
+    h.run_steps(3);
+    {
+        let st = main(&mut h).perio.as_mut().expect("the perio chart");
+        assert_eq!(st.v.chart.exams.len(), 1, "an exam was added");
+        assert!(st.v.chart.allow_edit);
+        let (c, r) = st.v.chart.sel[0];
+        assert_eq!((c, r), (1, 5), "the first probing cell of tooth 1");
+    }
+    for n in ["3", "4", "5"] {
+        h.get_by_role_and_label(Role::Button, n).click();
+        h.run_steps(1);
+    }
+    {
+        let st = main(&mut h).perio.as_ref().unwrap();
+        assert_eq!(st.v.chart.cell_text(1, 5), "3");
+        assert_eq!(st.v.chart.cell_text(2, 5), "4");
+        assert_eq!(st.v.chart.cell_text(3, 5), "5");
+        assert_eq!(st.v.chart.sel[0], (4, 5), "advanced to tooth 2");
+    }
+    click(&mut h, "Close");
+    h.run_steps(3);
+    assert!(main(&mut h).perio.is_none());
+    let vals = main(&mut h)
+        .session
+        .db
+        .rows("SELECT DBvalue,Bvalue,MBvalue FROM periomeasure WHERE SequenceType=4 AND IntTooth=1 AND PerioExamNum IN (SELECT PerioExamNum FROM perioexam WHERE PatNum=17)", ())
+        .unwrap();
+    assert_eq!((vals[0][0].as_i64(), vals[0][1].as_i64(), vals[0][2].as_i64()), (3, 4, 5), "saved on Close");
+    clean(main(&mut h));
+    if prefs_before == 0 {
+        main(&mut h).session.db.execute("DELETE FROM userodpref WHERE UserNum=1 AND FkeyType IN (8,19)", ()).unwrap();
+    }
+}
