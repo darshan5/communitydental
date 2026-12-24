@@ -35,25 +35,29 @@ pub(super) struct BatchWin {
     pub secondary: Option<String>,
 }
 
-const BUTTONS: [&str; 12] = ["Daily", "Daily Graph", "Deposits", "Billing", "Accounting", "Backup", "Supply Inventory", "Send Claims", "ERAs", "Import Ins Plans", "Emails", "Tasks"];
+const BUTTONS: [&str; 11] = ["Daily", "Daily Graph", "Billing", "Accounting", "Backup", "Supply Inventory", "Send Claims", "ERAs", "Import Ins Plans", "Emails", "Tasks"];
 
 impl Main {
     pub(super) fn show_manage(&mut self, ui: &mut egui::Ui) -> Outcome<()> {
-        let mut open_batch = false;
+        let (mut open_batch, mut open_deposits) = (false, false);
         ui.add_space(6.0);
         ui.label(RichText::new("Manage").strong().size(16.0));
         ui.add_space(4.0);
         egui::Grid::new("manage_buttons").num_columns(4).spacing([8.0, 8.0]).show(ui, |ui| {
             open_batch = ui.add(Button::new("Batch Ins").min_size(vec2(130.0, 28.0))).on_hover_text("Insurance checks: attach received claims to them").clicked();
+            open_deposits = ui.add(Button::new("Deposits").min_size(vec2(130.0, 28.0))).on_hover_text("Deposit slips").clicked();
             for (i, b) in BUTTONS.iter().enumerate() {
                 ui.add_enabled(false, Button::new(*b).min_size(vec2(130.0, 28.0))).on_disabled_hover_text("Not built yet.");
-                if (i + 2) % 4 == 0 {
+                if (i + 3) % 4 == 0 {
                     ui.end_row();
                 }
             }
         });
         ui.add_space(8.0);
         ui.weak("Time clock, messaging and the other parts of this module are not built yet.");
+        if open_deposits {
+            self.open_deposits()?;
+        }
         if open_batch {
             self.session.db.ensure_connected().map_err(|e| e.to_string())?;
             let today = self.session.today();

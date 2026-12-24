@@ -1708,3 +1708,68 @@ fn batch_insurance() {
     h.run_steps(4);
     assert!(main(&mut h).batch_ins.is_none());
 }
+
+#[test]
+fn deposit_slips() {
+    // Manage > Deposits > Add: nothing selected is refused; one payment saved on a new deposit; reopened and deleted
+    // (the payment comes off again).
+    let mut h = started("cd-test-deposits");
+    main(&mut h).module = super::shell::Module::Manage;
+    h.run_steps(4);
+    h.get_by_label("Deposits").click();
+    h.run_steps(4);
+    assert!(main(&mut h).deposits.is_some(), "{:?}", main(&mut h).info);
+    h.get_by_label("Add").click();
+    h.run_steps(4);
+    let pay_num = {
+        let d = main(&mut h).deposits.as_mut().unwrap();
+        let (v, _) = d.edit.as_mut().expect("the deposit window");
+        assert!(v.is_new);
+        assert!(v.sel_pats.iter().all(|x| *x), "a new deposit starts with every row selected");
+        v.sel_pats.iter_mut().for_each(|x| *x = false);
+        v.sel_ins.iter_mut().for_each(|x| *x = false);
+        v.pats.first().map(|p| p.pay_num)
+    };
+    h.run_steps(2);
+    h.get_by_label("Save").click();
+    h.run_steps(4);
+    assert_eq!(main(&mut h).deposits.as_ref().unwrap().error.as_deref(), Some("Please select at least one payment for this deposit first."));
+    let Some(pay_num) = pay_num else {
+        return; // nothing waiting for a deposit in this database
+    };
+    {
+        let d = main(&mut h).deposits.as_mut().unwrap();
+        let (v, f) = d.edit.as_mut().unwrap();
+        v.sel_pats[0] = true;
+        f.memo = "Test deposit".into();
+    }
+    h.run_steps(2);
+    h.get_by_label("Save").click();
+    h.run_steps(6);
+    let num = {
+        let m = main(&mut h);
+        let d = m.deposits.as_ref().unwrap();
+        assert!(d.edit.is_none(), "saved: {:?}", d.error);
+        let dep = m.session.db.select::<cd_model::Deposit>("WHERE Memo = 'Test deposit' ORDER BY DepositNum DESC", ()).unwrap();
+        let dep = dep.first().expect("the deposit is saved").clone();
+        let p = m.session.db.select_one::<cd_model::Payment>(pay_num).unwrap().unwrap();
+        assert_eq!(p.deposit_num, dep.deposit_num);
+        assert_eq!(dep.amount, p.pay_amt);
+        dep.deposit_num
+    };
+    // Reopened from the list (double-click in 24.3), then deleted.
+    {
+        let m = main(&mut h);
+        let e = m.session.deposit_open(num).unwrap();
+        m.deposits.as_mut().unwrap().edit = Some(e);
+    }
+    h.run_steps(4);
+    h.get_by_label("Delete").click();
+    h.run_steps(4);
+    click(&mut h, "OK");
+    h.run_steps(6);
+    let m = main(&mut h);
+    assert!(m.deposits.as_ref().unwrap().edit.is_none(), "{:?}", m.deposits.as_ref().unwrap().error);
+    assert!(m.session.db.select_one::<cd_model::Deposit>(num).unwrap().is_none());
+    assert_eq!(m.session.db.select_one::<cd_model::Payment>(pay_num).unwrap().unwrap().deposit_num, 0);
+}
