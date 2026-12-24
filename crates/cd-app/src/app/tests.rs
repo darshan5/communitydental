@@ -2583,7 +2583,8 @@ fn eras_window() {
         for t in ["etrans835attach", "etrans835", "etrans"] {
             s.db.execute(&format!("DELETE FROM {t} WHERE EtransNum=?"), (etrans_num,)).unwrap();
         }
-        s.db.execute("DELETE FROM securitylog WHERE PermType=36 AND LogText LIKE ?", (format!("ERA edit window closed for eTrans number: {etrans_num},%"),)).unwrap();
+        s.db.execute("DELETE FROM securityloghash WHERE SecurityLogNum IN (SELECT SecurityLogNum FROM securitylog WHERE PermType=36 AND LogText LIKE ?)", (format!("ERA edit window closed for eTrans number: {etrans_num},%"),)).unwrap();
+        s.db.execute("DELETE l, h FROM securitylog l LEFT JOIN securityloghash h ON h.SecurityLogNum=l.SecurityLogNum WHERE l.PermType=36 AND l.LogText LIKE ?", (format!("ERA edit window closed for eTrans number: {etrans_num},%"),)).unwrap();
     };
     main(&mut h).switch_module(super::shell::Module::Manage).unwrap();
     h.run_steps(4);
@@ -2768,7 +2769,7 @@ fn recall_list_window() {
     assert_eq!(rows[0][2].as_i64(), 3, "Phone");
     let db = &mut main(&mut h).session.db;
     db.execute("DELETE FROM securityloghash WHERE SecurityLogNum IN (SELECT SecurityLogNum FROM securitylog WHERE PermType=193 AND LogText='' AND PatNum=?)", (pat,)).unwrap();
-    db.execute("DELETE FROM securitylog WHERE PermType=193 AND LogText='' AND PatNum=?", (pat,)).unwrap();
+    db.execute("DELETE l, h FROM securitylog l LEFT JOIN securityloghash h ON h.SecurityLogNum=l.SecurityLogNum WHERE l.PermType=193 AND l.LogText='' AND l.PatNum=?", (pat,)).unwrap();
     db.execute("DELETE FROM commlog WHERE CommlogNum = ?", (rows[0][0].as_i64(),)).unwrap();
     h.run_steps(2);
 }
@@ -2968,7 +2969,7 @@ fn reports_daily_windows() {
     assert!(super::reports_daily::open("ODRoutingSlips", &mut main(&mut h).session).unwrap().is_err(), "routing slips need sheets");
     let db = &mut main(&mut h).session.db;
     db.execute("DELETE h FROM securityloghash h JOIN securitylog l ON l.SecurityLogNum=h.SecurityLogNum WHERE l.SecurityLogNum>? AND l.PermType=22 AND l.LogText IN ('Adjustments report run.','Production and Income report run for today.')", (max,)).unwrap();
-    db.execute("DELETE FROM securitylog WHERE SecurityLogNum>? AND PermType=22 AND LogText IN ('Adjustments report run.','Production and Income report run for today.')", (max,)).unwrap();
+    db.execute("DELETE l, h FROM securitylog l LEFT JOIN securityloghash h ON h.SecurityLogNum=l.SecurityLogNum WHERE l.SecurityLogNum>? AND l.PermType=22 AND l.LogText IN ('Adjustments report run.','Production and Income report run for today.')", (max,)).unwrap();
 }
 
 #[test]
@@ -3220,7 +3221,8 @@ fn setup_providers_window() {
     for (p, o) in orders {
         m.session.db.execute("UPDATE provider SET ItemOrder=? WHERE ProvNum=?", (o, p)).unwrap();
     }
-    m.session.db.execute("DELETE FROM securitylog WHERE PermType=? AND LogText='Provider: ZZTP added.'", (cd_model::EnumPermType::ProviderAdd.0,)).unwrap();
+    m.session.db.execute("DELETE FROM securityloghash WHERE SecurityLogNum IN (SELECT SecurityLogNum FROM securitylog WHERE PermType=? AND LogText='Provider: ZZTP added.')", (cd_model::EnumPermType::ProviderAdd.0,)).unwrap();
+    m.session.db.execute("DELETE l, h FROM securitylog l LEFT JOIN securityloghash h ON h.SecurityLogNum=l.SecurityLogNum WHERE l.PermType=? AND l.LogText='Provider: ZZTP added.'", (cd_model::EnumPermType::ProviderAdd.0,)).unwrap();
     h.run_steps(1);
     press(&mut h, "Close");
     h.run_steps(3);
@@ -3284,7 +3286,7 @@ fn setup_carriers_and_plans() {
     let db = &mut main(&mut h).session.db;
     db.execute(&format!("DELETE FROM inseditlog WHERE InsEditLogNum>{me} AND LogType=1 AND FKey={num}"), ()).unwrap();
     db.execute(&format!("DELETE h FROM securityloghash h JOIN securitylog l ON l.SecurityLogNum=h.SecurityLogNum WHERE l.SecurityLogNum>{ml} AND l.PermType IN (58,224)"), ()).unwrap();
-    db.execute(&format!("DELETE FROM securitylog WHERE SecurityLogNum>{ml} AND PermType IN (58,224)"), ()).unwrap();
+    db.execute(&format!("DELETE l, h FROM securitylog l LEFT JOIN securityloghash h ON h.SecurityLogNum=l.SecurityLogNum WHERE l.SecurityLogNum>{ml} AND l.PermType IN (58,224)"), ()).unwrap();
     db.execute(&format!("DELETE FROM signalod WHERE SignalNum>{mg} AND IType=8 AND FKey=0"), ()).unwrap();
 }
 #[test]
@@ -3367,7 +3369,7 @@ fn setup_quick_paste_window() {
         db.execute("UPDATE quickpastenote SET ItemOrder=? WHERE QuickPasteNoteNum=?", (order, num)).unwrap();
     }
     db.execute("DELETE h FROM securityloghash h JOIN securitylog l USING(SecurityLogNum) WHERE l.SecurityLogNum>? AND l.PermType=60", (max_log,)).unwrap();
-    db.execute("DELETE FROM securitylog WHERE SecurityLogNum>? AND PermType=60", (max_log,)).unwrap();
+    db.execute("DELETE l, h FROM securitylog l LEFT JOIN securityloghash h ON h.SecurityLogNum=l.SecurityLogNum WHERE l.SecurityLogNum>? AND l.PermType=60", (max_log,)).unwrap();
     db.execute("DELETE FROM signalod WHERE SignalNum>? AND IType=18", (max_sig,)).unwrap();
 }
 // Setup > Appointments > Appointment Views, driven on screen. Uses tests.rs' helpers (started, main, press, click).
@@ -3558,7 +3560,7 @@ fn setup_plan_window() {
     let db = &mut main(&mut h).session.db;
     db.execute(&format!("DELETE FROM inseditlog WHERE InsEditLogNum>{me} AND ((LogType=0 AND FKey=9802) OR (LogType=2 AND ParentKey=9802))"), ()).unwrap();
     db.execute(&format!("DELETE h FROM securityloghash h JOIN securitylog l ON l.SecurityLogNum=h.SecurityLogNum WHERE l.SecurityLogNum>{ml} AND l.FKey=9802 AND l.PermType=110"), ()).unwrap();
-    db.execute(&format!("DELETE FROM securitylog WHERE SecurityLogNum>{ml} AND FKey=9802 AND PermType=110"), ()).unwrap();
+    db.execute(&format!("DELETE l, h FROM securitylog l LEFT JOIN securityloghash h ON h.SecurityLogNum=l.SecurityLogNum WHERE l.SecurityLogNum>{ml} AND l.FKey=9802 AND l.PermType=110"), ()).unwrap();
     db.execute("DELETE FROM benefit WHERE PlanNum=9802", ()).unwrap();
     db.execute("DELETE FROM insplan WHERE PlanNum=9802", ()).unwrap();
 }

@@ -4,38 +4,46 @@
 //! formats (Prefs.UpdateBool / UpdateLong / UpdateString / UpdateDouble). Closing the window (Save or Cancel) sends the
 //! Prefs signal when anything was written and makes the "Preferences" Setup entry.
 //!
-//! Pages built: Appointment - General and Appearance, Family - General and Insurance, Account - General.
+//! Pages built: Main Window - General and Miscellaneous, Appointment - General and Appearance, Family - General and Insurance, every Account page, Treat' Plan - General and
+//! Frequency Limitations, Chart - General and Procedures.
 use crate::{fail, security_log, Result, Session};
 use chrono::{NaiveDate, NaiveDateTime};
 use cd_model::*;
 use std::collections::HashMap;
 
 pub mod account;
+pub mod account2;
+pub mod replacements;
+pub mod tp_chart;
 pub mod appts;
 pub mod family;
+pub mod main_misc;
 
 pub use account::AccountGeneral;
+pub use account2::{AccountAdjustments, AccountClaimReceive, AccountClaimSend, AccountPayments, AccountRecRep};
 pub use appts::{ApptAppearance, ApptGeneral};
+pub use tp_chart::{ChartGeneral, ChartProcedures, TreatPlanFreqLimit, TreatPlanGeneral};
 pub use family::{FamilyGeneral, FamilyInsurance};
+pub use main_misc::{MainWindowGeneral, MainWindowMisc};
 
 /// The pages of 24.3's tree, in order, with whether this program has them yet. Children are indented.
 pub const PAGES: &[(&str, bool, bool)] = &[
-    ("Main Window - General", false, false),
-    ("Miscellaneous", true, false),
+    ("Main Window - General", false, true),
+    ("Miscellaneous", true, true),
     ("Appointment - General", false, true),
     ("Appearance", true, true),
     ("Family - General", false, true),
     ("Insurance", true, true),
     ("Account - General", false, true),
-    ("Adjustments", true, false),
-    ("Claim - Send", true, false),
-    ("Claim - Receive", true, false),
-    ("Payments", true, false),
-    ("Recurring and Repeating Charges", true, false),
-    ("Treat' Plan - General", false, false),
-    ("Frequency Limitations", true, false),
-    ("Chart - General", false, false),
-    ("Procedures", true, false),
+    ("Adjustments", true, true),
+    ("Claim - Send", true, true),
+    ("Claim - Receive", true, true),
+    ("Payments", true, true),
+    ("Recurring and Repeating Charges", true, true),
+    ("Treat' Plan - General", false, true),
+    ("Frequency Limitations", true, true),
+    ("Chart - General", false, true),
+    ("Procedures", true, true),
     ("Imaging - General", false, false),
     ("Manage - General", false, false),
     ("Billing and Statements", true, false),
@@ -47,17 +55,30 @@ pub const PAGES: &[(&str, bool, bool)] = &[
 /// A choice in a list: its value and what the list shows.
 pub type Choice = (i64, String);
 
-/// The preferences shared by more than one page (PrefValSync): kept as the raw text, written with UpdateString at the
-/// end of the save.
+/// The preferences shared by more than one page (PrefValSync), in SaveSyncedPrefs' order: kept as the raw text,
+/// written with UpdateString at the end of the save. Those on pages not built yet keep the loaded text, so they're
+/// never written.
 pub const SYNCED: &[&str] = &[
+    "ProcessSigsIntervalInSecs",
+    "SignalInactiveMinutes",
+    "PatientPhoneUsePhonenumberTable",
+    "PatientSelectFilterRestrictedClinics",
+    "EnterpriseAllowRefreshWhileTyping",
+    "AgingServiceTimeDue",
+    "PaymentClinicSetting",
+    "PaymentsPromptForPayType",
+    "ClaimIdPrefix",
+    "PayPlansVersion",
+    "BillingElectBatchMax",
     "ApptsRequireProc",
     "ApptSecondaryProviderConsiderOpOnly",
-    "PatientPhoneUsePhonenumberTable",
     "ClaimSnapshotRunTime",
     "ClaimSnapshotTriggerType",
     "ShowFeatureSuperfamilies",
     "CloneCreateSuperFamily",
-    "AgingServiceTimeDue",
+    "ReportingServerCompName",
+    "ReportingServerURI",
+    "ShowFeaturePatientClone",
 ];
 
 /// The Preferences window.
@@ -68,11 +89,26 @@ pub struct PrefsWindow {
     /// The shared preferences' values (raw text), by name.
     pub synced: HashMap<String, String>,
     pub clinics: bool,
+    pub main_win: MainWindowGeneral,
+    pub misc: MainWindowMisc,
     pub appt: ApptGeneral,
     pub appear: ApptAppearance,
     pub fam: FamilyGeneral,
     pub ins: FamilyInsurance,
     pub acct: AccountGeneral,
+    pub adj: AccountAdjustments,
+    pub claim_send: AccountClaimSend,
+    pub claim_recv: AccountClaimReceive,
+    pub pay: AccountPayments,
+    pub recrep: AccountRecRep,
+    pub tp: TreatPlanGeneral,
+    pub freq: TreatPlanFreqLimit,
+    pub chart: ChartGeneral,
+    pub procs: ChartProcedures,
+    /// A question a page's save is waiting on (the save stopped with an empty message).
+    pub question: Option<SaveQuestion>,
+    /// The answers given so far in this save.
+    pub answers: SaveAnswers,
     /// Some preference was written (the pages' Changed flags).
     pub changed: bool,
     /// The day the window opened, for times typed without a date.
@@ -110,9 +146,229 @@ impl PrefsWindow {
     }
 }
 
+/// A question asked in the middle of the save.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SaveQuestion {
+    /// Plans still carry the old default note (how many): Yes changes them, No leaves them, Cancel stops the save.
+    TreatNotes(usize),
+    /// Invalid codes on Treat' Plan - General (the list): Yes saves anyway, No stops.
+    TreatCodes(String),
+    /// Invalid codes on Frequency Limitations.
+    FreqCodes(String),
+    /// Miscellaneous: the signal interval blanked (Yes / No).
+    MiscNoSignals,
+    /// Miscellaneous: the inactive time isn't longer than the refresh time (Yes / No).
+    MiscSignalTimes,
+}
+
+impl SaveQuestion {
+    /// The text, and whether it has a Cancel button (Yes / No / Cancel).
+    pub fn text(&self) -> (String, bool) {
+        match self {
+            SaveQuestion::TreatNotes(n) => (tp_chart::tp_notes_question(*n), true),
+            SaveQuestion::TreatCodes(e) | SaveQuestion::FreqCodes(e) => (tp_chart::invalid_codes_question(e), false),
+            SaveQuestion::MiscNoSignals => (main_misc::NO_SIGNALS_QUESTION.into(), false),
+            SaveQuestion::MiscSignalTimes => (main_misc::SIGNAL_TIMES_QUESTION.into(), false),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Ask3 {
+    Yes,
+    No,
+    Cancel,
+}
+
+/// The answers to the save's questions.
+#[derive(Clone, Debug, Default)]
+pub struct SaveAnswers {
+    pub tp_notes: Option<Ask3>,
+    pub tp_codes: Option<bool>,
+    pub freq_codes: Option<bool>,
+    pub misc_no_signals: Option<bool>,
+    pub misc_signal_times: Option<bool>,
+}
+
+impl PrefsWindow {
+    /// Answers the waiting question; the caller then saves again.
+    pub fn answer(&mut self, a: Ask3) {
+        match self.question.take() {
+            Some(SaveQuestion::TreatNotes(_)) => self.answers.tp_notes = Some(a),
+            Some(SaveQuestion::TreatCodes(_)) => self.answers.tp_codes = Some(a == Ask3::Yes),
+            Some(SaveQuestion::FreqCodes(_)) => self.answers.freq_codes = Some(a == Ask3::Yes),
+            Some(SaveQuestion::MiscNoSignals) => self.answers.misc_no_signals = Some(a == Ask3::Yes),
+            Some(SaveQuestion::MiscSignalTimes) => self.answers.misc_signal_times = Some(a == Ask3::Yes),
+            None => {}
+        }
+    }
+}
+
+/// A 24.3 list of keyed items (UI.ComboBox with SetSelectedKey / SetSelectedDefNum / SetSelectedProvNum): a key
+/// the list doesn't hold leaves nothing selected but is remembered, shown as `other`, and given back by `get`.
+#[derive(Clone, Debug, Default)]
+pub struct KeyPick {
+    pub items: Vec<Choice>,
+    pub sel: Option<usize>,
+    pub key: i64,
+    pub other: String,
+}
+
+impl KeyPick {
+    pub fn new(items: Vec<Choice>) -> Self {
+        KeyPick { items, ..Default::default() }
+    }
+
+    /// GetSelectedKey.
+    pub fn get(&self) -> i64 {
+        self.sel.map_or(self.key, |i| self.items[i].0)
+    }
+
+    /// The text the box shows.
+    pub fn text(&self) -> String {
+        self.sel.map_or(self.other.clone(), |i| self.items[i].1.clone())
+    }
+
+    /// The user picked a row.
+    pub fn select(&mut self, i: usize) {
+        self.sel = Some(i);
+        self.other.clear();
+    }
+
+    /// The row holding a key, selected; false when there is none.
+    fn find(&mut self, key: i64) -> bool {
+        self.sel = self.items.iter().position(|c| c.0 == key);
+        self.key = 0;
+        self.other.clear();
+        self.sel.is_some()
+    }
+}
+
+/// A ValidTime box: its Validating event rewrites a readable time as a long time ("9:00:00 AM") and marks anything
+/// else as an error, which IsValid reports.
+#[derive(Clone, Debug, Default)]
+pub struct TimeBox {
+    pub text: String,
+    pub enabled: bool,
+    pub error: bool,
+    /// Typed in since the box last checked its text.
+    pub dirty: bool,
+}
+
+impl TimeBox {
+    pub fn new(text: String, enabled: bool) -> Self {
+        TimeBox { text, enabled, ..Default::default() }
+    }
+
+    /// ValidTime_Validating.
+    pub fn validate(&mut self, today: NaiveDate) {
+        self.dirty = false;
+        if self.text.is_empty() {
+            self.error = false;
+            return;
+        }
+        match parse_time_text(&self.text, today) {
+            Some(d) => {
+                self.text = d.format("%-I:%M:%S %p").to_string();
+                self.error = false;
+            }
+            None => self.error = true,
+        }
+    }
+
+    pub fn is_valid(&self) -> bool {
+        !self.error
+    }
+
+    /// PIn.DateT of the text: None (DateTime.MinValue) when it doesn't read as a time.
+    pub fn pin(&self, today: NaiveDate) -> Option<NaiveDateTime> {
+        parse_time_text(&self.text, today)
+    }
+}
+
+/// double.TryParse in en-US (Float and AllowThousands): spaces around, a sign, thousands commas before the point, an
+/// exponent.
+pub fn parse_double(text: &str) -> Option<f64> {
+    let t = text.trim();
+    match t {
+        "Infinity" => return Some(f64::INFINITY),
+        "-Infinity" => return Some(f64::NEG_INFINITY),
+        "NaN" => return Some(f64::NAN),
+        _ => {}
+    }
+    let (mant, exp) = match t.find(['e', 'E']) {
+        Some(i) => (&t[..i], Some(&t[i + 1..])),
+        None => (t, None),
+    };
+    let (int, frac) = match mant.find('.') {
+        Some(i) => (&mant[..i], &mant[i..]),
+        None => (mant, ""),
+    };
+    if frac.contains(',') {
+        return None;
+    }
+    let (sign, digits) = match int.strip_prefix(['-', '+']) {
+        Some(rest) => (&int[..1], rest),
+        None => ("", int),
+    };
+    let digits = digits.replace(',', "");
+    if !digits.chars().all(|c| c.is_ascii_digit()) || !frac.chars().skip(1).all(|c| c.is_ascii_digit()) || (digits.is_empty() && frac.len() < 2) {
+        return None;
+    }
+    let mut s = format!("{sign}{}{frac}", if digits.is_empty() { "0" } else { &digits });
+    if let Some(e) = exp {
+        let ok = e.strip_prefix(['-', '+']).unwrap_or(e);
+        if ok.is_empty() || !ok.chars().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        s = format!("{s}e{e}");
+    }
+    s.parse().ok()
+}
+
+/// double.ToString() in .NET Framework, en-US: 15 significant digits, scientific below 1E-04 or from 1E+15.
+pub fn g15(x: f64) -> String {
+    if x.is_nan() {
+        return "NaN".into();
+    }
+    if x.is_infinite() {
+        return if x > 0.0 { "Infinity" } else { "-Infinity" }.into();
+    }
+    if x == 0.0 {
+        return "0".into();
+    }
+    let sci = format!("{:.14e}", x);
+    let (m, e) = sci.split_once('e').unwrap();
+    let e: i32 = e.parse().unwrap();
+    let neg = m.starts_with('-');
+    let digits: String = m.chars().filter(|c| c.is_ascii_digit()).collect();
+    let digits = digits.trim_end_matches('0');
+    let sign = if neg { "-" } else { "" };
+    // Fixed notation when the exponent is greater than -5 and less than the precision.
+    if !(-4..15).contains(&e) {
+        let rest = &digits[1..];
+        let m = if rest.is_empty() { digits[..1].to_string() } else { format!("{}.{}", &digits[..1], rest) };
+        return format!("{sign}{m}E{}{:02}", if e < 0 { '-' } else { '+' }, e.abs());
+    }
+    if e < 0 {
+        return format!("{sign}0.{}{}", "0".repeat((-e - 1) as usize), digits);
+    }
+    let point = e as usize + 1;
+    if digits.len() <= point {
+        format!("{sign}{}{}", digits, "0".repeat(point - digits.len()))
+    } else {
+        format!("{sign}{}.{}", &digits[..point], &digits[point..])
+    }
+}
+
 /// A list's selection set from a preference: out of range selects nothing (-1), as 24.3's list ignores it.
 pub fn sel(v: i64, count: usize) -> i64 {
     if v >= 0 && (v as usize) < count { v } else { -1 }
+}
+
+/// PIn.Long: blank or unreadable is 0.
+pub fn pin_long(s: &str) -> i64 {
+    s.trim().parse().unwrap_or(0)
 }
 
 /// PIn.Bool.
@@ -169,7 +425,7 @@ pub(crate) struct Saver<'a> {
 }
 
 impl Saver<'_> {
-    fn cur(&self, name: &str) -> String {
+    pub(crate) fn cur(&self, name: &str) -> String {
         self.cache.get(name).cloned().unwrap_or_default()
     }
 
@@ -205,6 +461,23 @@ impl Saver<'_> {
         self.write(name, v.into())
     }
 
+    /// Prefs.UpdateDouble(name, v, doRounding: false): written as double.ToString().
+    pub fn double_unrounded(&mut self, name: &str, v: f64) -> Result<bool> {
+        let cur = parse_double(&self.cur(name)).unwrap_or(0.0);
+        if cur == v {
+            return Ok(false);
+        }
+        self.write(name, g15(v))
+    }
+
+    /// Prefs.UpdateDateT: None is DateTime.MinValue.
+    pub fn date_t(&mut self, name: &str, v: Option<NaiveDateTime>) -> Result<bool> {
+        if pin_date_t(&self.cur(name)) == v {
+            return Ok(false);
+        }
+        self.write(name, v.map(pout_date_t).unwrap_or_else(|| "0001-01-01 00:00:00".into()))
+    }
+
     /// Prefs.UpdateDouble (rounded, en-US).
     pub fn double(&mut self, name: &str, v: f64) -> Result<bool> {
         let c = self.cur(name);
@@ -229,9 +502,12 @@ impl Session {
             let v = w.raw(n).to_string();
             w.synced.insert((*n).into(), v);
         }
+        self.prefs_fill_main_misc(&mut w)?;
         self.prefs_fill_appts(&mut w)?;
         self.prefs_fill_family(&mut w)?;
         self.prefs_fill_account(&mut w)?;
+        self.prefs_fill_account2(&mut w)?;
+        self.prefs_fill_tp_chart(&mut w)?;
         Ok(w)
     }
 
@@ -245,14 +521,41 @@ impl Session {
         if w.acct.aging_dirty {
             account::aging_time_validating(w);
         }
+        account2::claim_id_prefix_validating(w);
+        // The signal boxes' messages show as focus leaves them; an invalid one then stops the save with its own message.
+        if w.misc.process_sigs.dirty {
+            main_misc::process_sigs_validating(w);
+        }
+        if w.misc.signal_inactive.dirty {
+            main_misc::signal_inactive_validating(w);
+        }
+        let today = w.today;
+        for b in [&mut w.pay.run_time, &mut w.recrep.recurring_time, &mut w.recrep.repeating_time] {
+            if b.dirty {
+                b.validate(today);
+            }
+        }
         let mut cache = std::mem::take(&mut w.cache);
         let r = (|| -> Result<()> {
             let mut sv = Saver { s: self, cache: &mut cache };
+            w.changed |= main_misc::save_main_window(&mut sv, &w.main_win)?;
+            // Miscellaneous sends its own signals; 24.3 never sets its Changed flag, so it alone sends no Prefs
+            // signal when the window closes.
+            main_misc::save_misc(&mut sv, w)?;
             w.changed |= appts::save_general(&mut sv, &w.appt)?;
             w.changed |= appts::save_appearance(&mut sv, &w.appear)?;
             w.changed |= family::save_general(&mut sv, &w.fam, FamilyGeneral::super_visible_raw(&w.synced), w.today)?;
             w.changed |= family::save_insurance(&mut sv, &w.ins)?;
+            w.changed |= account2::save_adjustments(&mut sv, &w.adj)?;
             w.changed |= account::save_general(&mut sv, &w.acct, w.today)?;
+            w.changed |= account2::save_claim_send(&mut sv, &w.claim_send)?;
+            w.changed |= account2::save_claim_receive(&mut sv, &w.claim_recv)?;
+            w.changed |= account2::save_payments(&mut sv, &w.pay, w.today)?;
+            w.changed |= account2::save_rec_rep(&mut sv, &w.recrep, w.today)?;
+            w.changed |= tp_chart::save_treat_plan(&mut sv, w)?;
+            w.changed |= tp_chart::save_freq_limit(&mut sv, w)?;
+            w.changed |= tp_chart::save_chart_general(&mut sv, &w.chart)?;
+            w.changed |= tp_chart::save_chart_procedures(&mut sv, &w.procs)?;
             // SaveSyncedPrefs. 24.3 keeps these changes out of its Changed flags (so no Prefs signal for them alone);
             // here they count, so other workstations reload.
             for n in SYNCED {
@@ -262,6 +565,10 @@ impl Session {
             Ok(())
         })();
         w.cache = cache;
+        // A finished save (or one stopped by a message) forgets its answers; one waiting on a question keeps them.
+        if w.question.is_none() {
+            w.answers = SaveAnswers::default();
+        }
         r
     }
 
@@ -287,6 +594,33 @@ impl Session {
         Ok(defs.into_iter().filter(|d| !plus_only || d.item_value == "+").map(|d| (d.def_num, d.item_name)).collect())
     }
 
+    /// SetSelectedDefNum: 0 selects a "none" row when the list has one and otherwise shows "none"; a definition the
+    /// list doesn't hold shows its name (with "(hidden)").
+    pub(crate) fn prefs_set_def(&mut self, p: &mut KeyPick, num: i64) -> Result<()> {
+        if !p.find(num) {
+            p.key = num;
+            p.other = if num == 0 { "none".into() } else { self.prefs_def_name(num)? };
+        }
+        Ok(())
+    }
+
+    /// SetSelectedProvNum: like SetSelectedDefNum, showing a provider the list doesn't hold by its abbreviation.
+    pub(crate) fn prefs_set_prov(&mut self, p: &mut KeyPick, num: i64) -> Result<()> {
+        if !p.find(num) {
+            p.key = num;
+            p.other = if num == 0 {
+                "none".into()
+            } else {
+                match self.db.select_one::<Provider>(num)? {
+                    Some(pr) if pr.is_hidden => format!("{} (hidden)", pr.abbr),
+                    Some(pr) => pr.abbr,
+                    None => String::new(),
+                }
+            };
+        }
+        Ok(())
+    }
+
     /// Defs.GetNameWithHidden: what a list shows for a definition it doesn't hold.
     pub(crate) fn prefs_def_name(&mut self, num: i64) -> Result<String> {
         if num == 0 {
@@ -303,4 +637,53 @@ impl Session {
 /// Unused-value guard for the pages: a failure with 24.3's message.
 pub(crate) fn stop<T>(msg: &str) -> Result<T> {
     fail(msg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn doubles_read_and_print_like_dotnet() {
+        assert_eq!(parse_double(" 1,234.5 "), Some(1234.5));
+        assert_eq!(parse_double("-.5"), Some(-0.5));
+        assert_eq!(parse_double("1e3"), Some(1000.0));
+        assert_eq!(parse_double("1.2,3"), None);
+        assert_eq!(parse_double("abc"), None);
+        assert_eq!(parse_double(""), None);
+        assert_eq!(g15(8.875), "8.875");
+        assert_eq!(g15(0.1 + 0.2), "0.3");
+        assert_eq!(g15(1234.5), "1234.5");
+        assert_eq!(g15(100.0), "100");
+        assert_eq!(g15(0.00001), "1E-05");
+        assert_eq!(g15(0.0001), "0.0001");
+        assert_eq!(g15(1e15), "1E+15");
+        assert_eq!(g15(-2.5), "-2.5");
+        assert_eq!(g15(8.1f32 as f64), "8.10000038146973");
+    }
+
+    #[test]
+    fn popup_timespans_parse_exactly() {
+        use main_misc::{parse_popup_span, timespan_c};
+        assert_eq!(parse_popup_span("", ""), Some(0));
+        assert_eq!(parse_popup_span("2", "01:30:05").map(timespan_c), Some("2.01:30:05".into()));
+        assert_eq!(parse_popup_span("0", "10:00:00").map(timespan_c), Some("10:00:00".into()));
+        assert_eq!(parse_popup_span("1", "1:30:00"), None);
+        assert_eq!(parse_popup_span("1", "24:00:00"), None);
+        assert_eq!(parse_popup_span("-1", "01:00:00"), None);
+    }
+
+    #[test]
+    fn time_boxes_check_like_valid_time() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 24).unwrap();
+        let mut b = TimeBox::new("2:30 pm".into(), true);
+        b.validate(today);
+        assert_eq!((b.text.as_str(), b.is_valid()), ("2:30:00 PM", true));
+        b.text = "noon-ish".into();
+        b.validate(today);
+        assert!(!b.is_valid());
+        b.text = String::new();
+        b.validate(today);
+        assert!(b.is_valid());
+    }
 }

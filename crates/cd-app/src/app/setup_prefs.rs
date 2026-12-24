@@ -4,7 +4,9 @@
 //! ask the same questions and act at once here.
 use super::shell::Main;
 use super::Outcome;
-use cd_core::setup_prefs::{account, appts, family, Choice, PrefsWindow, PAGES};
+use cd_core::setup_prefs::main_misc::{self, NumBox};
+use cd_core::setup_prefs::tp_chart::{self, PickKind};
+use cd_core::setup_prefs::{account, account2, appts, family, replacements, Ask3, Choice, KeyPick, PrefsWindow, TimeBox, PAGES};
 use cd_core::Session;
 use eframe::egui::{self, vec2, Button, Color32, ComboBox, RichText, TextEdit};
 
@@ -20,6 +22,7 @@ enum Ask {
     Ucr,
     Cob(i64),
     ClearAging,
+    Locking,
 }
 
 /// The group's open windows.
@@ -32,6 +35,52 @@ pub(super) struct State {
     ask: Option<Ask>,
     /// The window closed by Save: the current module is refreshed.
     saved: bool,
+    /// The bad debt Edit picker.
+    bad_debt: Option<BadDebtPicker>,
+    /// The replacement fields window and what it inserts into.
+    repl: Option<(Repl, Option<usize>)>,
+    /// The Payment Plan Terms and Conditions editor's text.
+    terms: Option<String>,
+    /// A question was answered: the save runs again.
+    resave: bool,
+    /// Where the cursor last was in the claim prefix box and the terms editor (characters).
+    prefix_cursor: usize,
+    terms_cursor: usize,
+    /// The indicator / ICD code picker: what it lists, the search text, its rows and the selected row.
+    picker: Option<(PickKind, String, Vec<(i64, String, String)>, Option<usize>)>,
+    /// The password box for backdated estimates (its text).
+    password: Option<String>,
+}
+
+/// The Definition Picker for bad debt adjustment types.
+struct BadDebtPicker {
+    rows: Vec<account2::DefRow>,
+    selected: Vec<i64>,
+    show_hidden: bool,
+}
+
+/// Who opened the replacement fields window.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Repl {
+    ClaimIdPrefix,
+    Terms,
+}
+
+impl Repl {
+    /// The field types the caller supports, and whether it allows protected health information.
+    fn kinds(self) -> (&'static [&'static str], bool) {
+        match self {
+            Repl::ClaimIdPrefix => (&["Patient"], true),
+            Repl::Terms => (&["PaymentPlan"], false),
+        }
+    }
+}
+
+/// Inserts text at a character position (clamped to the end).
+fn insert_at(text: &mut String, at: usize, ins: &str) -> usize {
+    let byte = text.char_indices().nth(at).map_or(text.len(), |(b, _)| b);
+    text.insert_str(byte, ins);
+    at + ins.chars().count()
 }
 
 /// Something a page asked for.
@@ -39,6 +88,11 @@ enum Act {
     Ask(Ask),
     Notice(&'static str),
     PhoneSyncNow,
+    BadDebt,
+    Repl(Repl),
+    Terms,
+    Pick(PickKind),
+    Password,
 }
 
 const PHONE_SYNC_QUESTION: &str = "When enabling the use of the phonenumber table a one-time sync of patient phone numbers needs to take place.  This could take a couple minutes.  Continue?";
@@ -387,8 +441,514 @@ fn page_account_general(ui: &mut egui::Ui, w: &mut PrefsWindow) -> Option<Act> {
     act
 }
 
+/// A keyed list (24.3's UI.ComboBox): a remembered key the list doesn't hold shows its text. True when picked.
+fn key_pick(ui: &mut egui::Ui, id: &str, label: &str, p: &mut KeyPick) -> bool {
+    let mut picked = None;
+    ui.horizontal(|ui| {
+        ui.label(label);
+        ComboBox::from_id_salt(id).width(220.0).selected_text(p.text()).show_ui(ui, |ui| {
+            for (i, c) in p.items.iter().enumerate() {
+                if ui.selectable_label(p.sel == Some(i), &c.1).clicked() {
+                    picked = Some(i);
+                }
+            }
+        });
+    });
+    if let Some(i) = picked {
+        p.select(i);
+    }
+    picked.is_some()
+}
+
+/// A ValidTime box: checks its text as focus leaves it, with 24.3's error mark. Returns true when focus left it.
+fn time_box(ui: &mut egui::Ui, label: &str, b: &mut TimeBox, today: chrono::NaiveDate, label_grey: bool) -> bool {
+    ui.horizontal(|ui| {
+        if label_grey {
+            ui.label(RichText::new(label).color(Color32::GRAY));
+        } else {
+            ui.label(label);
+        }
+        let r = ui.add_enabled(b.enabled, TextEdit::singleline(&mut b.text).desired_width(90.0));
+        if r.changed() {
+            b.dirty = true;
+        }
+        let left = r.lost_focus();
+        if left {
+            b.validate(today);
+        }
+        if b.error {
+            ui.label(RichText::new("!").color(Color32::RED).strong()).on_hover_text("Invalid time");
+        }
+        left
+    })
+    .inner
+}
+
+fn page_account_adjustments(ui: &mut egui::Ui, w: &mut PrefsWindow) -> Option<Act> {
+    let mut act = None;
+    let a = &mut w.adj;
+    group(ui, "Adjustments", |ui| {
+        pick(ui, "pf_negadj", "Negative Adjustments", &mut a.negative_adj, &account2::NEGATIVE_ADJ);
+        key_pick(ui, "pf_finadj", "Finance charge adj type", &mut a.finance_charge);
+        key_pick(ui, "pf_billadj", "Billing charge adj type", &mut a.billing_charge);
+        key_pick(ui, "pf_lateadj", "Late charge adj type", &mut a.late_charge);
+        key_pick(ui, "pf_ppadj", "Payment Plan adj type", &mut a.pay_plan_adj);
+    });
+    group(ui, "Bad Debt Adjustments", |ui| {
+        ui.horizontal_top(|ui| {
+            ui.label("Current Bad Debt adj types:");
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.set_min_size(vec2(200.0, 60.0));
+                for c in &a.bad_debt {
+                    ui.label(&c.1);
+                }
+            });
+            if ui.button("Edit").clicked() {
+                act = Some(Act::BadDebt);
+            }
+        });
+    });
+    group(ui, "Sales Tax", |ui| {
+        key_pick(ui, "pf_taxadj", "Sales Tax adj type", &mut a.sales_tax_adj);
+        text_row(ui, "Sales Tax percentage", &mut a.tax_percent, 80.0);
+        key_pick(ui, "pf_taxprov", "Sales Tax default provider", &mut a.sales_tax_prov);
+        chk(ui, &mut a.automate_sales_tax, "Automate Sales Tax");
+    });
+    act
+}
+
+fn page_account_claim_send(ui: &mut egui::Ui, w: &mut PrefsWindow, cursor: &mut usize) -> Option<Act> {
+    let mut act = None;
+    let mut prefix_left = false;
+    let a = &mut w.claim_send;
+    group(ui, "Claims Send", |ui| {
+        chk(ui, &mut a.ppo_use_ucr, "Use UCR fee for billed fee even if PPO fee is higher");
+        chk(ui, &mut a.sig_on_file, "Claim form treating provider shows 'Signature On File' rather than name");
+        chk(ui, &mut a.separate_treat_prov, "On e-claims, send treating provider info for each separate procedure");
+        chk(ui, &mut a.subsc_id_uses_pat_id, "On e-claims, use Optional Patient ID instead of Subscriber ID");
+        chk(ui, &mut a.validate_acn, "Require ACN# in remarks on claims with ADDP group name");
+        chk(ui, &mut a.pri_hold, "Allow primary claim status to be 'Hold Until Pri Received'");
+        chk(ui, &mut a.require_no_missing, "Require claims to have no missing data");
+        text_row(ui, "Claim attachment export path", &mut a.attach_path, 260.0);
+        pick(ui, "pf_zero", "Creating claims with $0 procedures", &mut a.zero_dollar, &account2::ZERO_DOLLAR);
+        text_row(ui, "PPO write-off description (blank for \"Write-off\")", &mut a.writeoff_descript, 160.0);
+    });
+    group(ui, "Claims Medical", |ui| {
+        chk(ui, &mut a.med_type_inst, "Set medical claims to institutional when using medical insurance");
+        chk(ui, &mut a.med_prov_as_ordering, "On medical e-claims, send treating provider as ordering provider by default");
+    });
+    group(ui, "Claim Identification Prefix", |ui| {
+        ui.horizontal(|ui| {
+            let out = TextEdit::singleline(&mut a.claim_id_prefix).desired_width(220.0).show(ui);
+            if let Some(c) = out.cursor_range {
+                *cursor = c.primary.index.into();
+            }
+            prefix_left = out.response.lost_focus();
+            if ui.button("Replacements").clicked() {
+                act = Some(Act::Repl(Repl::ClaimIdPrefix));
+            }
+        });
+    });
+    if prefix_left {
+        account2::claim_id_prefix_validating(w);
+    }
+    act
+}
+
+fn page_account_claim_receive(ui: &mut egui::Ui, w: &mut PrefsWindow) -> Option<Act> {
+    let a = &mut w.claim_recv;
+    group(ui, "Claims Receive", |ui| {
+        chk(ui, &mut a.provider_income_shows, "Show provider income transfer window after entering insurance payment");
+        chk(ui, &mut a.tracking_exclude_none, "Exclude 'None' as an option on Custom Tracking Status");
+        chk(ui, &mut a.est_recalc_received, "Recalculate estimates for received claim procedures");
+        chk(ui, &mut a.show_pay_tracking, "Show Payment Tracking column in the Edit Claim/Payment windows");
+        chk(ui, &mut a.show_pat_resp, "Show Patient Responsibility column in the Edit Claim/Payment windows");
+        chk(ui, &mut a.prompt_secondary, "Prompt for secondary claims");
+        chk(ui, &mut a.force_secondary_status, "Remove 'Do Nothing' for secondary claims with 'Hold until Pri received'");
+        chk(ui, &mut a.recalc_secondary, "Auto update secondary claim estimates when primary is received");
+        chk(ui, &mut a.auto_receive_no_assign, "Auto receive claims with no assignment of benefits");
+        chk(ui, &mut a.finalize_warning, "Warn users to finalize payments for received claims");
+    });
+    group(ui, "Claims Payments", |ui| {
+        chk(ui, &mut a.allow_proc_adj, "Allow procedure adjustments from Edit Claim window");
+        chk(ui, &mut a.no_writeoff_more_than_proc, "Disallow write-offs greater than the adjusted procedure fee");
+        chk(ui, &mut a.no_initial_primary_more_than_proc, "Initial primary insurance payment and write-off cannot exceed adjusted proc fee");
+        chk(ui, &mut a.pick_statement_type, "Claim payments prompt for Payment Type");
+        pick(ui, "pf_claimcredit", "Payment exceeds procedure balance", &mut a.claim_credit, &account2::CLAIM_CREDIT);
+    });
+    group(ui, "Claims Medical", |ui| {
+        chk(ui, &mut a.med_prompt_primary, "Prompt for primary claims");
+        chk(ui, &mut a.med_force_primary, "Remove 'Do Nothing' for primary claims with 'Hold Until Pri Received' or 'Unsent'");
+    });
+    None
+}
+
+fn page_account_payments(ui: &mut egui::Ui, w: &mut PrefsWindow) -> Option<Act> {
+    let mut act = None;
+    let today = w.today;
+    let (mut clinic, mut prompt, mut version) = (None, None, None);
+    let p = &mut w.pay;
+    group(ui, "Payments", |ui| {
+        let mut c = p.pay_clinic;
+        if pick(ui, "pf_payclinic", "Default Clinic for patient payments", &mut c, &account2::PAY_CLINIC) {
+            clinic = Some(c);
+        }
+        let mut on = p.prompt_pay_type;
+        if chk(ui, &mut on, "Payments prompt for Payment Type") {
+            prompt = Some(on);
+        }
+        chk(ui, &mut p.store_cc_tokens, "Automatically store credit card tokens");
+        chk(ui, &mut p.email_cc_receipt, "Allow emailing credit card receipts");
+        chk(ui, &mut p.neg_prod_as_income, "Income transfers treat negative production as income");
+        chk(ui, &mut p.disable_merchant_buttons, "Disable merchant buttons for completed payments");
+        chk(ui, &mut p.online_mark_processed, "Mark online payments as processed");
+    });
+    group(ui, "Unearned Income", |ui| {
+        key_pick(ui, "pf_unalloc", "Default unearned type for unallocated paysplits", &mut p.unallocated);
+        chk(ui, &mut p.prepay_provider, "Allow assigning unearned income to providers");
+        chk(ui, &mut p.allocate_unearned_prompt, "Prompt user to allocate unearned income after creating a claim");
+    });
+    group(ui, "Pay Plans", |ui| {
+        let mut v = p.version;
+        if pick(ui, "pf_ppver", "Pay Plan charge logic", &mut v, &account2::PAY_PLAN_VERSIONS) {
+            version = Some(v);
+        }
+        if p.hide_due_now_visible {
+            chk(ui, &mut p.hide_due_now, "Hide \"Due Now\" in Payment Plans Grid");
+        }
+        key_pick(ui, "pf_dpp", "Payment plan unearned type", &mut p.dpp_unearned);
+        time_box(ui, "Pay Plan run time", &mut p.run_time, today, false);
+        chk(ui, &mut p.use_sheets, "Pay Plans use Sheets for printing");
+        chk(ui, &mut p.exclude_past_activity, "Payment Plans exclude past activity by default");
+        chk(ui, &mut p.save_signed_pdf, "In eClipboard and ODTouch, save signed Payment Plans as PDF");
+        chk(ui, &mut p.require_lock_apr, "Require permanent lock to save a Payment Plan if there is an APR entered");
+        chk(ui, &mut p.item_date_show_proc, "Use date of production as date showing");
+        ui.horizontal(|ui| {
+            ui.label("Payment Plan Terms and Conditions");
+            if ui.button("Edit").clicked() {
+                act = Some(Act::Terms);
+            }
+        });
+    });
+    if let Some(c) = clinic {
+        account2::pay_clinic_changed(w, c);
+    }
+    if let Some(on) = prompt {
+        account2::prompt_pay_type_clicked(w, on);
+    }
+    if let Some(v) = version {
+        account2::pay_plans_version_changed(w, v);
+    }
+    act
+}
+
+fn page_account_rec_rep(ui: &mut egui::Ui, w: &mut PrefsWindow) -> Option<Act> {
+    let today = w.today;
+    let mut left = false;
+    let r = &mut w.recrep;
+    group(ui, "Recurring Charges (payments)", |ui| {
+        key_pick(ui, "pf_cctype", "Pay type for CC", &mut r.pay_type);
+        chk(ui, &mut r.use_pri_prov, "Recurring charges use primary provider instead of FIFO");
+        ui.weak("only used when Paysplit allocations is set to 'Rigorous'");
+        chk(ui, &mut r.use_trans_date, "Recurring charges use transaction date");
+        ui.weak("otherwise, use the date the charge is scheduled to process");
+        chk(ui, &mut r.show_inactive, "Recurring charges show inactive charges by default");
+        chk(ui, &mut r.allow_no_pat_bal, "Allow recurring charges to run even if no family balance present");
+        chk(ui, &mut r.inactivate_declined, "Automatically inactivate declined cards");
+        ui.weak("recommend checked");
+        if chk(ui, &mut r.recurring_automated, "Recurring charges run automatically") {
+            account2::recurring_automated_clicked(r);
+        }
+        let grey = !r.recurring_time.enabled;
+        left |= time_box(ui, "Recurring charges run time", &mut r.recurring_time, today, grey);
+        ui.weak("this should be set to run after Repeating charges");
+    });
+    group(ui, "Repeating Charges (procedures)", |ui| {
+        ui.add_enabled_ui(!r.repeat_hidden, |ui| {
+            chk(ui, &mut r.repeating_run_aging, "Run aging after posting charges");
+            if chk(ui, &mut r.repeating_automated, "Repeating charges run automatically") {
+                account2::repeating_automated_clicked(r);
+            }
+        });
+        let grey = !r.repeating_time.enabled;
+        left |= time_box(ui, "Repeating charges run time", &mut r.repeating_time, today, grey);
+        ui.weak("this should be set to run before Recurring charges");
+    });
+    // The Leave event runs before the box checks its text; the check above already rewrote it, which compares the same.
+    if left {
+        if let Some(m) = account2::rec_rep_times_leave(&w.recrep, today) {
+            return Some(Act::Notice(m));
+        }
+    }
+    None
+}
+
+/// A ValidNum box with its error mark. Returns true when focus left it.
+fn num_box(ui: &mut egui::Ui, label: &str, b: &mut NumBox) -> bool {
+    ui.horizontal(|ui| {
+        ui.label(label);
+        let r = ui.add(TextEdit::singleline(&mut b.text).desired_width(80.0));
+        if r.changed() {
+            b.dirty = true;
+        }
+        let e = b.error();
+        if !e.is_empty() {
+            ui.label(RichText::new("!").color(Color32::RED).strong()).on_hover_text(e);
+        }
+        r.lost_focus()
+    })
+    .inner
+}
+
+fn page_main_window(ui: &mut egui::Ui, w: &mut PrefsWindow) -> Option<Act> {
+    let (mut filter, mut refresh_typing) = (None, None);
+    let m = &mut w.main_win;
+    group(ui, "Main Window Title", |ui| {
+        text_row(ui, "Title Text", &mut m.title, 260.0);
+        pick(ui, "pf_showid", "Show ID in title bar", &mut m.show_id, &main_misc::SHOW_ID);
+        chk(ui, &mut m.show_specialty, "Show patient specialty in main title bar and Account, Select Patient area");
+        chk(ui, &mut m.show_site, "Show Site (public health must also be turned on)");
+        if m.clinics {
+            chk(ui, &mut m.clinic_abbr, "Use clinic abbreviation in main title bar (clinics must be turned on)");
+        }
+    });
+    group(ui, "Select Patient Window", |ui| {
+        chk(ui, &mut m.refresh, "New computers default to \u{2018}Refresh while typing\u{2019} in Select Patient window");
+        let mut on = m.allow_refresh_typing;
+        if chk(ui, &mut on, "Allow \u{2018}Refresh while typing\u{2019} in Select Patient window") {
+            refresh_typing = Some(on);
+        }
+        chk(ui, &mut m.pref_fname, "Search for preferred name in first name field in Select Patient window");
+        chk(ui, &mut m.show_inactive, "Show Inactive patients by default");
+        chk(ui, &mut m.show_get_all, "Show Get All button in Select Patient window");
+        if m.clinics {
+            let mut on = m.filter_restricted;
+            if chk(ui, &mut on, "Hide patients from restricted clinics when viewing \"All\" clinics") {
+                filter = Some(on);
+            }
+        }
+    });
+    group(ui, "Popups Disable Timespan", |ui| {
+        text_row(ui, "Default number of days until disabled", &mut m.popup_days, 60.0);
+        text_row(ui, "Default timespan (hh:mm:ss) until disabled", &mut m.popup_time, 90.0);
+    });
+    if let Some(on) = refresh_typing {
+        main_misc::allow_refresh_typing_clicked(w, on);
+    }
+    if let Some(on) = filter {
+        main_misc::filter_restricted_clicked(w, on);
+    }
+    None
+}
+
+fn page_misc(ui: &mut egui::Ui, w: &mut PrefsWindow) -> Option<Act> {
+    let (mut sigs_left, mut inactive_left) = (false, false);
+    let m = &mut w.misc;
+    group(ui, "Signal Interval", |ui| {
+        sigs_left = num_box(ui, "Process signal interval in seconds.  Leave blank to disable", &mut m.process_sigs);
+        inactive_left = num_box(ui, "Disable signal interval after this many minutes of user inactivity", &mut m.signal_inactive);
+        num_box(ui, "Check alert interval in seconds", &mut m.alert_interval);
+        num_box(ui, "Disable alert interval after this many minutes of user inactivity", &mut m.inactive_alert);
+    });
+    group(ui, "Language", |ui| {
+        ui.horizontal(|ui| {
+            ui.label("Languages used by patients");
+            ui.add_enabled(false, Button::new("Edit Languages")).on_disabled_hover_text("Not built yet in this program");
+        });
+        ui.horizontal(|ui| {
+            ui.label("Language and region used by program");
+            ui.add_enabled(false, TextEdit::singleline(&mut m.language_region.clone()).desired_width(200.0));
+            ui.add_enabled(false, Button::new("...")).on_disabled_hover_text("Not built yet in this program");
+        });
+        chk(ui, &mut m.ime, "Text boxes use foreign language Input Method Editor (IME) composition");
+    });
+    ui.horizontal(|ui| {
+        ui.label("Currency number of digits after decimal");
+        ui.add_enabled(false, TextEdit::singleline(&mut m.num_decimals.clone()).desired_width(40.0));
+        ui.add_enabled(false, Button::new("...")).on_disabled_hover_text("Not built yet in this program");
+    });
+    ui.horizontal(|ui| {
+        ui.label("Sync code for CEMT");
+        ui.add(TextEdit::singleline(&mut m.sync_code).desired_width(160.0));
+        if ui.button("Clear").clicked() {
+            m.sync_code.clear();
+        }
+    });
+    text_row(ui, "Update Server", &mut m.web_service_server, 200.0);
+    num_box(ui, "Alert when within this value of the maximum allowed Cloud Sessions", &mut m.cloud_sessions);
+    if m.clinics {
+        pick(ui, "pf_trackclinic", "Track Last Clinic By", &mut m.track_clinic, &main_misc::TRACK_CLINIC);
+    }
+    chk(ui, &mut m.submit_exceptions, "Automatically submit unhandled exceptions");
+    num_box(ui, "Number of Audit Trail entries displayed", &mut m.audit_entries);
+    if m.audit_reporting_visible {
+        chk(ui, &mut m.audit_reporting_server, "Audit Trail uses Reporting Server");
+    }
+    chk(ui, &mut m.backup_indexes_disabled, "Disable indexes to speed up automatic backups");
+    let mut msg = None;
+    if sigs_left {
+        msg = main_misc::process_sigs_validating(w);
+    }
+    if inactive_left {
+        msg = msg.or(main_misc::signal_inactive_validating(w));
+    }
+    msg.map(Act::Notice)
+}
+
+fn page_treat_plan(ui: &mut egui::Ui, w: &mut PrefsWindow) -> Option<Act> {
+    let mut act = None;
+    let mut sort = None;
+    let t = &mut w.tp;
+    group(ui, "Treatment Plan", |ui| {
+        ui.label("Default Note");
+        ui.add(TextEdit::multiline(&mut t.note).desired_rows(4).desired_width(520.0));
+        if t.show_completed_visible {
+            chk(ui, &mut t.show_completed, "Show completed work on graphical tooth chart");
+        }
+        chk(ui, &mut t.itemized, "Show itemized fees");
+        chk(ui, &mut t.save_signed, "Save signed Treatment Plans to PDF");
+        chk(ui, &mut t.prompt_save, "When saving Treatment Plans, prompt for name change");
+    });
+    if !t.random_keys {
+        group(ui, "Sort procedures by", |ui| {
+            ui.horizontal(|ui| {
+                if ui.radio(t.sort_tooth, "Tooth").clicked() {
+                    sort = Some(true);
+                }
+                if ui.radio(!t.sort_tooth, "Order Entered").clicked() {
+                    sort = Some(false);
+                }
+            });
+        });
+    }
+    group(ui, "Discounts", |ui| {
+        key_pick(ui, "pf_tpdisc", "Procedure discount adj type", &mut t.discount_type);
+        text_row(ui, "Default Procedure discount percentage", &mut t.discount_percent, 80.0);
+    });
+    group(ui, "Insurance History", |ui| {
+        egui::Grid::new("pf_inshist").num_columns(2).show(ui, |ui| {
+            for ((_, label), text) in tp_chart::INS_HIST.iter().zip(t.ins_hist.iter_mut()) {
+                ui.label(*label);
+                ui.add(TextEdit::singleline(text).desired_width(160.0));
+                ui.end_row();
+            }
+        });
+    });
+    if let Some(tooth) = sort {
+        if let Some(m) = tp_chart::tp_sort_clicked(w, tooth) {
+            act = Some(Act::Notice(m));
+        }
+    }
+    act
+}
+
+fn page_freq_limit(ui: &mut egui::Ui, w: &mut PrefsWindow) -> Option<Act> {
+    let f = &mut w.freq;
+    chk(ui, &mut f.check_frequency, "Enable Insurance Frequency Checking");
+    group(ui, "Discount Plan Frequency Limitations", |ui| {
+        ui.weak("(all codes should be comma separated)");
+        egui::Grid::new("pf_freq").num_columns(2).show(ui, |ui| {
+            for ((_, label), text) in tp_chart::FREQ_CODES.iter().zip(f.codes.iter_mut()) {
+                ui.label(*label);
+                ui.add(TextEdit::singleline(text).desired_width(200.0));
+                ui.end_row();
+            }
+        });
+    });
+    None
+}
+
+/// A read-only box with a "..." button.
+fn pick_row(ui: &mut egui::Ui, label: &str, text: &str, kind: PickKind, act: &mut Option<Act>) {
+    ui.horizontal(|ui| {
+        ui.label(label);
+        ui.add_enabled(false, TextEdit::singleline(&mut text.to_string()).desired_width(180.0));
+        if ui.button("...").on_hover_text(label).clicked() {
+            *act = Some(Act::Pick(kind));
+        }
+    });
+}
+
+fn page_chart_general(ui: &mut egui::Ui, w: &mut PrefsWindow) -> Option<Act> {
+    let mut act = None;
+    let c = &mut w.chart;
+    group(ui, "Functionality", |ui| {
+        if !c.medical {
+            pick(ui, "pf_tooth", "Tooth Nomenclature", &mut c.tooth_nomenclature, &tp_chart::TOOTH_NOMENCLATURE);
+        }
+        chk(ui, &mut c.auto_clear_entry, "Reset entry status to 'TreatPlan' when switching patients");
+        chk(ui, &mut c.prov_color, "Use provider color in chart");
+        pick(ui, "pf_codesort", "Procedure Code List sort", &mut c.proc_code_sort, &tp_chart::PROC_CODE_SORT);
+        text_row(ui, "Medication Order default days until stop date", &mut c.med_stop_days, 60.0);
+        chk(ui, &mut c.screenings_sheets, "Screenings use Sheets");
+        if c.clinics {
+            chk(ui, &mut c.rx_clinic_selected, "Rx use selected clinic from Clinics menu instead of selected patient's default clinic");
+        }
+        chk(ui, &mut c.alert_radiology, "OpenDentalService alerts for scheduled non-CPOE radiology procedures");
+        chk(ui, &mut c.ortho_checkboxes, "Automatically check and uncheck ortho mode and show grid checkboxes based on selection of Ortho tab ");
+    });
+    group(ui, "Perio", |ui| {
+        chk(ui, &mut c.perio_skip_missing, "Perio exams always skip missing teeth");
+        chk(ui, &mut c.perio_implants, "Perio exams treat implants as not missing");
+    });
+    group(ui, "Appointments", |ui| {
+        chk(ui, &mut c.non_patient_warn, "Non-Patient warning");
+        chk(ui, &mut c.planned_prompt, "Prompt for Planned Appointment");
+    });
+    group(ui, "EHR Medical History", |ui| {
+        pick_row(ui, "Indicator patient has no problems", &c.problems_text, PickKind::Problems, &mut act);
+        pick_row(ui, "Indicator patient has no medications", &c.meds_text, PickKind::Medications, &mut act);
+        pick_row(ui, "Indicator patient has no allergies", &c.allergies_text, PickKind::Allergies, &mut act);
+    });
+    group(ui, "Medical Codes", |ui| {
+        chk(ui, &mut c.medical_fee, "Use medical fee for new procedures");
+        chk(ui, &mut c.icd10, "Use ICD-10 Diagnosis Codes");
+        let kind = if c.icd10 { PickKind::Icd10 } else { PickKind::Icd9 };
+        let label = c.icd_label();
+        ui.horizontal(|ui| {
+            ui.label(label);
+            ui.add(TextEdit::singleline(&mut c.icd_default).desired_width(90.0));
+            if ui.button("...").on_hover_text("Diagnosis code").clicked() {
+                act = Some(Act::Pick(kind));
+            }
+        });
+    });
+    act
+}
+
+fn page_chart_procedures(ui: &mut egui::Ui, w: &mut PrefsWindow) -> Option<Act> {
+    let mut act = None;
+    let p = &mut w.procs;
+    group(ui, "Procedures", |ui| {
+        chk(ui, &mut p.prov_changes_cp, "Changing treating provider updates Claim Proc provider");
+        chk(ui, &mut p.allow_complete, "Allow setting procedures complete");
+        chk(ui, &mut p.require_auto_codes, "Require use of suggested auto codes");
+        if chk(ui, &mut p.backdate_estimates, "Allow estimates to be created for backdated completed procedures") && p.backdate_estimates {
+            act = Some(Act::Password);
+        }
+        pick(ui, "pf_feeupd", "Procedure fee update behavior", &mut p.fee_update_prompt, &tp_chart::FEE_UPDATE_PROMPT);
+        if chk(ui, &mut p.locking_allowed, "Procedure locking is allowed") {
+            act = Some(if p.locking_allowed { Act::Ask(Ask::Locking) } else { Act::Notice(tp_chart::LOCKING_OFF_NOTICE) });
+        }
+    });
+    group(ui, "Procedure Notes", |ui| {
+        chk(ui, &mut p.sigs_blocked, "Block procedure note signatures when there are uncompleted auto note prompts");
+        chk(ui, &mut p.prompt_auto_note, "Procedures Prompt For Auto Note");
+        chk(ui, &mut p.signature_digital, "Allow digital signatures");
+        chk(ui, &mut p.group_note_aggregate, "When creating a Group Note, aggregate procedure notes");
+        chk(ui, &mut p.provider_sig_only, "Notes can only be signed by providers");
+        chk(ui, &mut p.note_concurrency_merge, "Procedure notes merge together when concurrency issues occur");
+    });
+    act
+}
+
 /// The answer to a question: runs the action. Returns a message to show.
 fn answer(s: &mut Session, w: &mut PrefsWindow, a: Ask, yes: bool) -> Option<String> {
+    if a == Ask::Locking {
+        // OK keeps the box checked; Cancel unchecks it.
+        w.procs.locking_allowed = yes;
+        return None;
+    }
     if !yes {
         return None;
     }
@@ -399,6 +959,7 @@ fn answer(s: &mut Session, w: &mut PrefsWindow, a: Ask, yes: bool) -> Option<Str
         Ask::Ucr => s.prefs_set_all_plans_ucr().map(|n| Some(format!("Plans affected: {n}"))),
         Ask::Cob(rule) => s.prefs_set_all_cob_rule(rule).map(|_| None),
         Ask::ClearAging => s.prefs_clear_aging_begin(w).map(|_| None),
+        Ask::Locking => Ok(None),
     };
     match r {
         Ok(m) => m,
@@ -415,6 +976,7 @@ fn question(a: Ask) -> (&'static str, bool) {
         Ask::Ucr => ("Would you like to immediately change all plans to show office UCR fees on claims?", true),
         Ask::Cob(_) => ("Would you like to change the COB rule for all existing insurance plans?", true),
         Ask::ClearAging => (account::CLEAR_AGING_QUESTION, true),
+        Ask::Locking => (tp_chart::LOCKING_QUESTION, false),
     }
 }
 
@@ -428,7 +990,7 @@ impl Main {
             match self.session.prefs_open() {
                 Ok(w) => {
                     st.win = Some(w);
-                    st.page = 2;
+                    st.page = 0;
                 }
                 Err(e) => st.notice = Some(e.0),
             }
@@ -454,6 +1016,251 @@ impl Main {
             return Ok(());
         }
         let Some(w) = st.win.as_mut() else { return Ok(()) };
+        if let Some(q) = w.question.clone() {
+            let (text, cancel) = q.text();
+            let mut ans = None;
+            egui::Modal::new(egui::Id::unique("pf_saveq")).show(ctx, |ui| {
+                ui.set_max_width(520.0);
+                ui.label(text.replace("\r\n", "\n"));
+                ui.horizontal(|ui| {
+                    if ui.button("Yes").clicked() {
+                        ans = Some(Ask3::Yes);
+                    }
+                    if ui.button("No").clicked() {
+                        ans = Some(Ask3::No);
+                    }
+                    if cancel && ui.button("Cancel").clicked() {
+                        ans = Some(Ask3::Cancel);
+                    }
+                });
+            });
+            if let Some(a) = ans {
+                w.answer(a);
+                st.resave = true;
+            }
+            return Ok(());
+        }
+        if let Some((kind, search, rows, row)) = st.picker.as_mut() {
+            let kind = *kind;
+            let (mut ok, mut cancel, mut refresh) = (false, false, false);
+            egui::Modal::new(egui::Id::unique("pf_picker")).show(ctx, |ui| {
+                ui.set_width(560.0);
+                ui.heading(match kind {
+                    PickKind::Problems => "Problems",
+                    PickKind::Medications => "Medications",
+                    PickKind::Allergies => "Allergies",
+                    PickKind::Icd9 => "ICD9s",
+                    PickKind::Icd10 => "ICD10s",
+                });
+                if matches!(kind, PickKind::Icd9 | PickKind::Icd10) {
+                    ui.horizontal(|ui| {
+                        ui.label("Code or description");
+                        ui.add(TextEdit::singleline(search).desired_width(200.0));
+                        refresh = ui.button("Search").clicked();
+                    });
+                }
+                egui::ScrollArea::vertical().max_height(380.0).show(ui, |ui| {
+                    egui::Grid::new("pf_pick_grid").striped(true).num_columns(2).show(ui, |ui| {
+                        for (i, r) in rows.iter().enumerate() {
+                            let b = ui.add(Button::selectable(*row == Some(i), &r.1));
+                            if b.clicked() {
+                                *row = Some(i);
+                            }
+                            if b.double_clicked() {
+                                *row = Some(i);
+                                ok = true;
+                            }
+                            ui.label(&r.2);
+                            ui.end_row();
+                        }
+                    });
+                });
+                ui.horizontal(|ui| {
+                    ok |= ui.add_enabled(row.is_some(), Button::new("OK")).clicked();
+                    cancel = ui.button("Cancel").clicked();
+                });
+            });
+            if refresh {
+                match s.prefs_pick_rows(kind, search) {
+                    Ok(r) => {
+                        *rows = r;
+                        *row = None;
+                    }
+                    Err(e) => st.notice = Some(e.0),
+                }
+            } else if ok {
+                if let Some(r) = row.and_then(|i| rows.get(i)).cloned() {
+                    if let Err(e) = s.prefs_picked(w, kind, &r) {
+                        st.notice = Some(e.0);
+                    }
+                }
+                st.picker = None;
+            } else if cancel {
+                st.picker = None;
+            }
+            return Ok(());
+        }
+        if let Some(pw) = st.password.as_mut() {
+            let mut ans = None;
+            egui::Modal::new(egui::Id::unique("pf_password")).show(ctx, |ui| {
+                ui.label("Please enter password");
+                ui.add(TextEdit::singleline(pw).password(true).desired_width(220.0));
+                ui.horizontal(|ui| {
+                    if ui.button("OK").clicked() {
+                        ans = Some(Some(pw.clone()));
+                    }
+                    if ui.button("Cancel").clicked() {
+                        ans = Some(None);
+                    }
+                });
+            });
+            if let Some(a) = ans {
+                st.password = None;
+                if let Some(m) = tp_chart::backdate_password(w, a.as_deref()) {
+                    st.notice = Some(m.into());
+                }
+            }
+            return Ok(());
+        }
+        if let Some((target, row)) = st.repl.as_mut() {
+            let (kinds, allow_phi) = target.kinds();
+            let target = *target;
+            let (mut ok, mut close, mut picked) = (false, false, None);
+            egui::Modal::new(egui::Id::unique("pf_repl")).show(ctx, |ui| {
+                ui.set_width(640.0);
+                ui.heading("Replacement Fields");
+                egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
+                    egui::Grid::new("pf_repl_grid").striped(true).num_columns(3).show(ui, |ui| {
+                        ui.strong("Type");
+                        ui.strong("Replacement");
+                        ui.strong("Description");
+                        ui.end_row();
+                        for (i, (t, f, d)) in replacements::FIELDS.iter().enumerate() {
+                            let color = if !kinds.contains(t) {
+                                Color32::RED
+                            } else if !allow_phi && replacements::is_phi(f) {
+                                Color32::from_rgb(47, 79, 79)
+                            } else {
+                                ui.visuals().text_color()
+                            };
+                            let r = ui.add(Button::selectable(*row == Some(i), RichText::new(*t).color(color)));
+                            if r.clicked() {
+                                *row = Some(i);
+                            }
+                            if r.double_clicked() {
+                                picked = Some(i);
+                            }
+                            ui.label(RichText::new(*f).color(color));
+                            ui.label(RichText::new(*d).color(color));
+                            ui.end_row();
+                        }
+                    });
+                });
+                ui.horizontal(|ui| {
+                    // OK shows only in selection mode (the claim prefix); the terms editor picks by double-click.
+                    if target == Repl::ClaimIdPrefix && ui.button("OK").clicked() {
+                        ok = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        close = true;
+                    }
+                });
+            });
+            let choice = if ok { Some(*row) } else { picked.map(Some) };
+            if let Some(r) = choice {
+                match replacements::pick(r, kinds, allow_phi) {
+                    Ok(field) => {
+                        match target {
+                            Repl::ClaimIdPrefix => {
+                                st.prefix_cursor = insert_at(&mut w.claim_send.claim_id_prefix, st.prefix_cursor, field);
+                            }
+                            Repl::Terms => {
+                                if let Some(t) = st.terms.as_mut() {
+                                    st.terms_cursor = insert_at(t, st.terms_cursor, field);
+                                }
+                            }
+                        }
+                        st.repl = None;
+                    }
+                    Err(m) => st.notice = Some(m.into()),
+                }
+            } else if close {
+                st.repl = None;
+            }
+            return Ok(());
+        }
+        if let Some(t) = st.terms.as_mut() {
+            let (mut save, mut cancel, mut repl) = (false, false, false);
+            egui::Modal::new(egui::Id::unique("pf_terms")).show(ctx, |ui| {
+                ui.set_width(560.0);
+                ui.heading("Payment Plan Terms and Conditions");
+                let out = TextEdit::multiline(t).desired_rows(12).desired_width(540.0).show(ui);
+                if let Some(c) = out.cursor_range {
+                    st.terms_cursor = c.primary.index.into();
+                }
+                ui.horizontal(|ui| {
+                    repl = ui.button("Replacements").clicked();
+                    save = ui.button("Save").clicked();
+                    cancel = ui.button("Cancel").clicked();
+                });
+            });
+            if repl {
+                st.repl = Some((Repl::Terms, None));
+            } else if save {
+                w.pay.terms = st.terms.take().unwrap_or_default();
+            } else if cancel {
+                st.terms = None;
+            }
+            return Ok(());
+        }
+        if let Some(bp) = st.bad_debt.as_mut() {
+            let (mut ok, mut cancel) = (false, false);
+            egui::Modal::new(egui::Id::unique("pf_baddebt")).show(ctx, |ui| {
+                ui.set_width(420.0);
+                ui.heading("Definition Picker");
+                ui.label("AdjTypes");
+                egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+                    egui::Grid::new("pf_bd_grid").striped(true).num_columns(3).show(ui, |ui| {
+                        ui.strong("Definition");
+                        ui.strong("ItemValue");
+                        ui.strong("Hidden");
+                        ui.end_row();
+                        for r in bp.rows.iter().filter(|r| bp.show_hidden || !r.3) {
+                            let on = bp.selected.contains(&r.0);
+                            if ui.add(Button::selectable(on, &r.1)).clicked() {
+                                if on {
+                                    bp.selected.retain(|x| *x != r.0);
+                                } else {
+                                    bp.selected.push(r.0);
+                                }
+                            }
+                            ui.label(&r.2);
+                            ui.label(if r.3 { "X" } else { "" });
+                            ui.end_row();
+                        }
+                    });
+                });
+                ui.horizontal(|ui| {
+                    if ui.checkbox(&mut bp.show_hidden, "Show hidden").clicked() && !bp.show_hidden {
+                        // Rows that stop showing lose their selection, as the grid refills.
+                        let hidden: Vec<i64> = bp.rows.iter().filter(|r| r.3).map(|r| r.0).collect();
+                        bp.selected.retain(|x| !hidden.contains(x));
+                    }
+                    if ui.button("None").clicked() {
+                        bp.selected.clear();
+                    }
+                    ok = ui.button("OK").clicked();
+                    cancel = ui.button("Cancel").clicked();
+                });
+            });
+            if ok {
+                w.adj.bad_debt = account2::bad_debt_picked(&bp.rows, &bp.selected, bp.show_hidden);
+                st.bad_debt = None;
+            } else if cancel {
+                st.bad_debt = None;
+            }
+            return Ok(());
+        }
         if let Some(a) = st.ask {
             let (text, yes_no) = question(a);
             let mut ans = None;
@@ -506,11 +1313,22 @@ impl Main {
                     egui::ScrollArea::vertical().id_salt("pf_page").max_height(560.0).auto_shrink([false, false]).show(ui, |ui| {
                         ui.heading(PAGES[st.page].0);
                         act = match PAGES[st.page].0 {
+                            "Main Window - General" => page_main_window(ui, w),
+                            "Miscellaneous" => page_misc(ui, w),
                             "Appointment - General" => page_appt_general(ui, w),
                             "Appearance" => page_appt_appearance(ui, w),
                             "Family - General" => page_family_general(ui, w),
                             "Insurance" => page_family_insurance(ui, w),
                             "Account - General" => page_account_general(ui, w),
+                            "Adjustments" => page_account_adjustments(ui, w),
+                            "Claim - Send" => page_account_claim_send(ui, w, &mut st.prefix_cursor),
+                            "Claim - Receive" => page_account_claim_receive(ui, w),
+                            "Payments" => page_account_payments(ui, w),
+                            "Recurring and Repeating Charges" => page_account_rec_rep(ui, w),
+                            "Treat' Plan - General" => page_treat_plan(ui, w),
+                            "Frequency Limitations" => page_freq_limit(ui, w),
+                            "Chart - General" => page_chart_general(ui, w),
+                            "Procedures" => page_chart_procedures(ui, w),
                             _ => None,
                         };
                     });
@@ -538,6 +1356,24 @@ impl Main {
             },
             Some(Act::Ask(a)) => st.ask = Some(a),
             Some(Act::Notice(m)) => st.notice = Some(m.into()),
+            Some(Act::BadDebt) => match s.prefs_bad_debt_picker() {
+                Ok(rows) => {
+                    let show_hidden = account2::bad_debt_show_hidden(&rows, &w.adj.bad_debt);
+                    let selected = w.adj.bad_debt.iter().map(|c| c.0).collect();
+                    st.bad_debt = Some(BadDebtPicker { rows, selected, show_hidden });
+                }
+                Err(e) => st.notice = Some(e.0),
+            },
+            Some(Act::Repl(r)) => st.repl = Some((r, None)),
+            Some(Act::Pick(kind)) => match s.prefs_pick_rows(kind, "") {
+                Ok(rows) => st.picker = Some((kind, String::new(), rows, None)),
+                Err(e) => st.notice = Some(e.0),
+            },
+            Some(Act::Password) => st.password = Some(String::new()),
+            Some(Act::Terms) => {
+                st.terms_cursor = w.pay.terms.chars().count();
+                st.terms = Some(w.pay.terms.clone());
+            }
             Some(Act::PhoneSyncNow) => {
                 st.notice = Some(match s.prefs_sync_phone_numbers(w) {
                     Ok(()) => "Done".into(),
@@ -546,7 +1382,7 @@ impl Main {
             }
             None => {}
         }
-        if save {
+        if save || std::mem::take(&mut st.resave) {
             match s.prefs_save(w) {
                 Ok(()) => {
                     let r = s.prefs_close(w);
@@ -554,6 +1390,8 @@ impl Main {
                     st.saved = true;
                     r.map_err(|e| e.0)?;
                 }
+                // An empty message: a question is waiting, or the user stopped the save.
+                Err(e) if e.0.is_empty() => {}
                 Err(e) => st.notice = Some(e.0),
             }
         } else if cancel || !open {

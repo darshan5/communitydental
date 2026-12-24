@@ -24,6 +24,11 @@ fn test_patient(s: &mut Session) -> i64 {
 
 fn clean_up(s: &mut Session, pat: i64) {
     for t in ["procnote", "claimproc", "procedurelog", "histappointment", "appointment", "toothinitial", "recall", "securitylog", "patient"] {
+        if t == "securitylog" {
+            // The audit entries go with their hashes.
+            s.db.execute("DELETE l, h FROM securitylog l LEFT JOIN securityloghash h ON h.SecurityLogNum = l.SecurityLogNum WHERE l.PatNum = ?", (pat,)).unwrap();
+            continue;
+        }
         s.db.execute(&format!("DELETE FROM {t} WHERE PatNum = ?"), (pat,)).unwrap();
     }
 }

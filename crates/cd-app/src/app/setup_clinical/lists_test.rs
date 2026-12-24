@@ -125,6 +125,6 @@ fn setup_lists_windows() {
     db.execute("DELETE FROM employer WHERE EmployerNum>?", (me,)).unwrap();
     db.execute("DELETE FROM inseditlog WHERE InsEditLogNum>? AND LogType=3 AND Description='Zztest Employer'", (mie,)).unwrap();
     db.execute("DELETE h FROM securityloghash h JOIN securitylog l USING(SecurityLogNum) WHERE l.SecurityLogNum>? AND l.PermType=205", (msl,)).unwrap();
-    db.execute("DELETE FROM securitylog WHERE SecurityLogNum>? AND PermType=205", (msl,)).unwrap();
+    db.execute("DELETE l, h FROM securitylog l LEFT JOIN securityloghash h ON h.SecurityLogNum=l.SecurityLogNum WHERE l.SecurityLogNum>? AND l.PermType=205", (msl,)).unwrap();
     db.execute("DELETE FROM signalod WHERE SignalNum>? AND IType=44", (msg,)).unwrap();
 }
