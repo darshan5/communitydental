@@ -2483,3 +2483,22 @@ fn email_window() {
         db.execute(q, ()).unwrap();
     }
 }
+
+#[test]
+fn spell_check_note() {
+    // A note box underlines "patiant"; right-clicking it offers suggestions, and choosing "patient" replaces the word.
+    super::spell::speller_for_test(cd_core::spell::Speller::new(true, vec![]));
+    let mut h = Harness::new_ui_state(
+        |ui, text: &mut String| {
+            let l = ui.label("Note");
+            super::spell::note(ui, text, |t| t.desired_rows(1).desired_width(60.0)).labelled_by(l.id);
+        },
+        "patiant".to_string(),
+    );
+    h.run_steps(2);
+    h.get_by_role(Role::MultilineTextInput).click_secondary();
+    h.run_steps(3);
+    h.get_by_role_and_label(Role::Button, "patient").click();
+    h.run_steps(3);
+    assert_eq!(h.state(), "patient");
+}

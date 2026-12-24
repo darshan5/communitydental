@@ -441,7 +441,7 @@ impl Main {
                     ));
                 });
                 ui.label(if preauth { "Preauth Note (this will show on the preauth when submitted)" } else { "Claim Note" });
-                ui.add(TextEdit::multiline(&mut f.note).desired_width(960.0).desired_rows(3));
+                super::spell::note(ui, &mut f.note, |t| t.desired_width(960.0).desired_rows(3));
                 ui.horizontal(|ui| {
                     // groupEnterPayment is off on a new claim.
                     ui.label(if preauth { "Enter Estimate" } else { "Enter Payment" });
@@ -723,7 +723,7 @@ impl Main {
                     });
                     ui.end_row();
                     ui.label("Note");
-                    ui.add(TextEdit::multiline(&mut f.note).desired_width(220.0).desired_rows(3));
+                    super::spell::note(ui, &mut f.note, |t| t.desired_width(220.0).desired_rows(3));
                     ui.end_row();
                 });
                 if let Some(e) = &w.error {

@@ -290,7 +290,7 @@ impl Main {
                     });
                     ui.end_row();
                     ui.label("Note");
-                    ui.add(TextEdit::multiline(&mut f.note).desired_width(220.0).desired_rows(3));
+                    super::spell::note(ui, &mut f.note, |t| t.desired_width(220.0).desired_rows(3));
                     ui.end_row();
                 });
                 if let Some(e) = &b.error {

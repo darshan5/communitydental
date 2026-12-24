@@ -91,9 +91,9 @@ impl Main {
                 ui.add_space(4.0);
                 ui.label(format!("{} - {}", form.view.code.proc_code, form.view.code.descript));
                 let l = ui.label("Procedure Notes");
-                ui.add(TextEdit::multiline(&mut form.chart_note).desired_rows(6).desired_width(f32::INFINITY)).labelled_by(l.id);
+                super::spell::note(ui, &mut form.chart_note, |t| t.desired_rows(6).desired_width(f32::INFINITY)).labelled_by(l.id);
                 let l = ui.label("Account Notes");
-                ui.add(TextEdit::multiline(&mut form.account_note).desired_rows(4).desired_width(f32::INFINITY)).labelled_by(l.id);
+                super::spell::note(ui, &mut form.account_note, |t| t.desired_rows(4).desired_width(f32::INFINITY)).labelled_by(l.id);
                 if let Some(e) = &form.error {
                     ui.colored_label(egui::Color32::DARK_RED, e);
                 }

@@ -203,7 +203,7 @@ impl TreatPlanView {
                         });
                     ui.end_row();
                     ui.label("Note");
-                    ui.add(egui::TextEdit::multiline(&mut w.note).desired_rows(3).desired_width(800.0));
+                    super::spell::note(ui, &mut w.note, |t| t.desired_rows(3).desired_width(800.0));
                     ui.end_row();
                 });
             }
@@ -507,7 +507,8 @@ impl Main {
         });
         // The note.
         let read_only = v.plan().is_none_or(note_read_only);
-        let r = ui.add_enabled(!read_only, egui::TextEdit::multiline(&mut v.note).desired_rows(3).desired_width(ui.available_width() - side - 8.0));
+        let w_note = ui.available_width() - side - 8.0;
+        let r = super::spell::note_enabled(ui, !read_only, &mut v.note, |t| t.desired_rows(3).desired_width(w_note));
         if r.changed() {
             v.note_changed = true;
         }

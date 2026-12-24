@@ -232,7 +232,7 @@ impl Main {
             ui.vertical(|ui| {
                 ui.set_width(side);
                 ui.label(RichText::new("Fam Urgent Fin Note").small().strong());
-                let r = ui.add(TextEdit::multiline(&mut v.urgent).desired_rows(4).desired_width(side).text_color(Color32::from_rgb(0xB2, 0x22, 0x22)));
+                let r = super::spell::note_colored(ui, &mut v.urgent, Some(Color32::from_rgb(0xB2, 0x22, 0x22)), |t| t.desired_rows(4).desired_width(side));
                 if r.lost_focus() {
                     if let Err(e) = v.save_notes(session) {
                         v.error = Some(e.to_string());
@@ -249,7 +249,7 @@ impl Main {
                 });
                 ui.add_space(4.0);
                 ui.label(RichText::new("Fin Note").small().strong());
-                let r = ui.add(TextEdit::multiline(&mut v.fin).desired_rows(6).desired_width(side));
+                let r = super::spell::note(ui, &mut v.fin, |t| t.desired_rows(6).desired_width(side));
                 if r.lost_focus() {
                     if let Err(e) = v.save_notes(session) {
                         v.error = Some(e.to_string());

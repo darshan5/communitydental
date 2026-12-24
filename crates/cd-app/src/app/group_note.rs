@@ -3,7 +3,7 @@ use super::shell::Main;
 use super::Outcome;
 use cd_core::group_note::GroupNote;
 use cd_core::format::short_date;
-use eframe::egui::{self, vec2, Button, Color32, RichText, TextEdit};
+use eframe::egui::{self, vec2, Button, Color32, RichText};
 
 pub(super) struct GroupNoteWindow {
     pub view: GroupNote,
@@ -74,7 +74,7 @@ impl Main {
                     ui.label(format!("{}  #{} {}  {:.2}", short_date(p.proc_date), p.tooth_num, p.surf, p.proc_fee));
                 }
                 ui.label(RichText::new("Notes").strong());
-                ui.add_enabled(v.can_edit && !v.signed, TextEdit::multiline(&mut w.note).desired_width(620.0).desired_rows(8));
+                super::spell::note_enabled(ui, v.can_edit && !v.signed, &mut w.note, |t| t.desired_width(620.0).desired_rows(8));
                 if v.signed {
                     ui.weak("Signed note: changing a signed note, signatures, locking, Rx and exam sheets are not built yet in this program.");
                 }

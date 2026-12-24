@@ -482,7 +482,7 @@ fn show_edit(ctx: &egui::Context, w: &mut TaskEditWin) -> EditAct {
                 // Right: description and notes.
                 ui.vertical(|ui| {
                     ui.label("Description");
-                    ui.add_enabled(e.can_edit_text && !e.deleted, TextEdit::multiline(&mut e.descript).desired_width(f32::INFINITY).desired_rows(7));
+                    super::spell::note_enabled(ui, e.can_edit_text && !e.deleted, &mut e.descript, |t| t.desired_width(f32::INFINITY).desired_rows(7));
                     ui.horizontal(|ui| {
                         ui.label("Override");
                         ui.add_enabled(e.can_edit_text && !e.deleted, TextEdit::singleline(&mut e.descript_override).desired_width(f32::INFINITY));
@@ -560,7 +560,7 @@ fn show_edit(ctx: &egui::Context, w: &mut TaskEditWin) -> EditAct {
                 ui.label(&n.user);
                 ui.end_row();
             });
-            ui.add(TextEdit::multiline(&mut n.text).desired_width(440.0).desired_rows(6));
+            super::spell::note(ui, &mut n.text, |t| t.desired_width(440.0).desired_rows(6));
             ui.horizontal(|ui| {
                 if ui.button("Delete").clicked() {
                     match n.num {

@@ -360,7 +360,7 @@ impl ProcEditWindow {
                     ui.set_min_width(450.0);
                     ui.set_max_width(450.0);
                     ui.label(RichText::new("Notes").strong());
-                    ui.add_enabled(can_note, TextEdit::multiline(&mut f.note).desired_width(440.0).desired_rows(7));
+                    super::spell::note_enabled(ui, can_note, &mut f.note, |t| t.desired_width(440.0).desired_rows(7));
                     if v.signed {
                         ui.weak("Signed note: changing a signed note is not built yet in this program.");
                     } else if !v.can_edit_note {

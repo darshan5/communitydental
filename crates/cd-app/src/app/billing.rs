@@ -392,7 +392,7 @@ impl Main {
                             }
                         });
                         ui.label("General Message (in addition to any dunning messages below)");
-                        ui.add(TextEdit::multiline(&mut o.note).desired_width(440.0).desired_rows(3));
+                        super::spell::note(ui, &mut o.note, |t| t.desired_width(440.0).desired_rows(3));
                         ui.label(RichText::new("Dunning Messages").strong());
                         let mut g = Grid::new("", &[("Billing Type", 80.0), ("Aging", 70.0), ("Ins", 40.0), ("Message", 120.0), ("Bold Message", 100.0), ("Email", 40.0)]);
                         for r in &lists.dunning_rows {

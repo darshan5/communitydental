@@ -1,0 +1,164 @@
+//! Note boxes with 24.3's spell check: misspelled words underlined in red, and a right-click menu with up to five
+//! suggestions (or "No Spelling Suggestions"), Add to Dictionary and Disable Spell Check.
+use super::shell::Main;
+use cd_core::spell::Speller;
+use eframe::egui::{self, text::LayoutJob, Color32, FontSelection, Stroke, TextEdit, TextFormat};
+use std::sync::Mutex;
+
+/// The session's checker, shared by every note box.
+static SPELLER: Mutex<Option<Speller>> = Mutex::new(None);
+
+/// What a note box's menu asked for that needs the database.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SpellAct {
+    Add(String),
+    Disable,
+}
+static ACTIONS: Mutex<Vec<SpellAct>> = Mutex::new(Vec::new());
+
+pub fn set_speller(s: Option<Speller>) {
+    *SPELLER.lock().unwrap() = s;
+}
+
+fn misspelled(text: &str) -> Vec<(usize, usize)> {
+    let mut g = SPELLER.lock().unwrap();
+    match g.as_mut() {
+        Some(sp) => sp.misspelled(text).into_iter().map(|w| (w.start, w.start + w.text.len())).collect(),
+        None => vec![],
+    }
+}
+
+/// A multiline note box with spell check. `build` sets its size and the rest.
+pub fn note(ui: &mut egui::Ui, text: &mut String, build: impl FnOnce(TextEdit) -> TextEdit) -> egui::Response {
+    note_colored(ui, text, None, build)
+}
+
+/// As [`note`], greyed out (read only) unless `enabled`.
+pub fn note_enabled(ui: &mut egui::Ui, enabled: bool, text: &mut String, build: impl FnOnce(TextEdit) -> TextEdit) -> egui::Response {
+    ui.add_enabled_ui(enabled, |ui| note(ui, text, build)).inner
+}
+
+/// As [`note`], filling a rectangle (for windows laid out as 24.3's).
+pub fn note_at(ui: &mut egui::Ui, rect: egui::Rect, text: &mut String, build: impl FnOnce(TextEdit) -> TextEdit) -> egui::Response {
+    ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| note(ui, text, |t| build(t).desired_width(rect.width()))).inner
+}
+
+/// As [`note`], with a text color.
+pub fn note_colored(ui: &mut egui::Ui, text: &mut String, color: Option<Color32>, build: impl FnOnce(TextEdit) -> TextEdit) -> egui::Response {
+    let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, wrap: f32| {
+        let s = buf.as_str();
+        let font = FontSelection::default().resolve(ui.style());
+        let color = color.unwrap_or_else(|| ui.visuals().text_color());
+        let plain = TextFormat::simple(font.clone(), color);
+        let mut bad = plain.clone();
+        bad.underline = Stroke::new(1.5, Color32::from_rgb(220, 38, 38));
+        let mut job = LayoutJob::default();
+        let mut at = 0;
+        for (a, b) in misspelled(s) {
+            job.append(&s[at..a], 0.0, plain.clone());
+            job.append(&s[a..b], 0.0, bad.clone());
+            at = b;
+        }
+        job.append(&s[at..], 0.0, plain);
+        job.wrap.max_width = wrap;
+        ui.fonts_mut(|f| f.layout_job(job))
+    };
+    let out = build(TextEdit::multiline(text)).layouter(&mut layouter).show(ui);
+    let resp = out.response.response.clone();
+    let id = resp.id.with("spell_word");
+    // Where the right click was: the misspelled word under it, if any.
+    if resp.secondary_clicked() {
+        let word = ui.ctx().pointer_interact_pos().and_then(|p| {
+            let c = out.galley.cursor_from_pos(p - out.galley_pos).index.0;
+            let s = text.as_str();
+            let byte = s.char_indices().nth(c).map_or(s.len(), |x| x.0);
+            misspelled(s).into_iter().find(|(a, b)| *a <= byte && byte < *b)
+        });
+        ui.ctx().data_mut(|d| d.insert_temp(id, word));
+    }
+    let word: Option<(usize, usize)> = ui.ctx().data(|d| d.get_temp(id)).flatten();
+    if let Some((a, b)) = word.filter(|(a, b)| *b <= text.len() && text.is_char_boundary(*a) && text.is_char_boundary(*b)) {
+        let w = text[a..b].to_string();
+        let mut replace: Option<String> = None;
+        resp.context_menu(|ui| {
+            let sugg = SPELLER.lock().unwrap().as_ref().map(|s| s.suggest(&w)).unwrap_or_default();
+            if sugg.is_empty() {
+                ui.add_enabled(false, egui::Button::new("No Spelling Suggestions"));
+            }
+            for s in sugg {
+                if ui.button(&s).clicked() {
+                    replace = Some(s);
+                    ui.close();
+                }
+            }
+            ui.separator();
+            if ui.button("Add to Dictionary").clicked() {
+                ACTIONS.lock().unwrap().push(SpellAct::Add(w.clone()));
+                ui.close();
+            }
+            if ui.button("Disable Spell Check").clicked() {
+                ACTIONS.lock().unwrap().push(SpellAct::Disable);
+                ui.close();
+            }
+        });
+        if let Some(r) = replace {
+            text.replace_range(a..b, &r);
+            ui.ctx().data_mut(|d| d.remove::<Option<(usize, usize)>>(id));
+        }
+    }
+    resp
+}
+
+/// The disable question, open while it is asked.
+static ASK_DISABLE: Mutex<bool> = Mutex::new(false);
+
+impl Main {
+    /// Carries out what note boxes asked: Add to Dictionary, and Disable Spell Check after OK.
+    pub(super) fn show_spell(&mut self, ctx: &egui::Context) {
+        let acts: Vec<SpellAct> = std::mem::take(&mut *ACTIONS.lock().unwrap());
+        for a in acts {
+            match a {
+                SpellAct::Add(w) => {
+                    let mut g = SPELLER.lock().unwrap();
+                    if let Some(sp) = g.as_mut() {
+                        if let Err(e) = self.session.spell_add_word(sp, &w) {
+                            self.info = Some(e.0);
+                        }
+                    }
+                }
+                SpellAct::Disable => *ASK_DISABLE.lock().unwrap() = true,
+            }
+        }
+        if *ASK_DISABLE.lock().unwrap() {
+            let mut answer = None;
+            egui::Modal::new(egui::Id::unique("spell_disable")).show(ctx, |ui| {
+                ui.set_max_width(440.0);
+                ui.label("This will disable spell checking.  To re-enable, go to Setup | Spell Check and check the \"Spell Check Enabled\" box.");
+                ui.horizontal(|ui| {
+                    if ui.button("OK").clicked() {
+                        answer = Some(true);
+                    }
+                    if ui.button("Cancel").clicked() {
+                        answer = Some(false);
+                    }
+                });
+            });
+            if let Some(yes) = answer {
+                *ASK_DISABLE.lock().unwrap() = false;
+                if yes {
+                    let mut g = SPELLER.lock().unwrap();
+                    if let Some(sp) = g.as_mut() {
+                        if let Err(e) = self.session.spell_disable(sp) {
+                            self.info = Some(e.0);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+pub fn speller_for_test(sp: Speller) {
+    set_speller(Some(sp));
+}

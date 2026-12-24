@@ -149,6 +149,7 @@ pub(super) struct CommlogForm {
 
 impl Main {
     pub fn new(mut session: Session, settings: Settings, kept: Option<Box<Chart>>) -> Main {
+        super::spell::set_speller(session.speller().ok());
         let minutes = session.db.pref("SecurityLogOffAfterMinutes").ok().flatten().and_then(|x| x.parse().ok()).unwrap_or(0u64);
         let allowed = Module::ALL.into_iter().filter(|m| session.has_permission(m.permission()).unwrap_or(false)).collect();
         Main {
@@ -284,6 +285,7 @@ impl Main {
         result = result.and(self.show_billing(ui.ctx()));
         result = result.and(self.show_claims_send(ui.ctx()));
         result = result.and(self.show_email(ui.ctx()));
+        self.show_spell(ui.ctx());
         result = result.and(self.show_commlog(ui.ctx()));
         result = result.and(self.show_ask(ui.ctx()));
         self.show_info(ui.ctx());
@@ -580,7 +582,7 @@ impl Main {
                 ui.end_row();
             });
             let label = ui.label("Note");
-            ui.add(TextEdit::multiline(&mut form.note).desired_rows(8).desired_width(f32::INFINITY)).labelled_by(label.id);
+            super::spell::note(ui, &mut form.note, |t| t.desired_rows(8).desired_width(f32::INFINITY)).labelled_by(label.id);
             ui.horizontal(|ui| {
                 save = ui.add_enabled(!form.note.trim().is_empty(), Button::new("Save")).clicked();
                 close = ui.button("Cancel").clicked();

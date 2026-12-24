@@ -22,6 +22,7 @@ mod tasks;
 mod billing;
 mod claims_send;
 mod email;
+mod spell;
 mod schedule;
 mod accounting;
 mod backup;

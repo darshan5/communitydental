@@ -264,7 +264,7 @@ impl Main {
                         }
                     });
                     ui.label("Note");
-                    ui.add(TextEdit::multiline(&mut f.note).desired_width(290.0).desired_rows(5));
+                    super::spell::note(ui, &mut f.note, |t| t.desired_width(290.0).desired_rows(5));
                 });
             });
             ui.add_space(4.0);
