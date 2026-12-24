@@ -10,7 +10,8 @@ use egui_kittest::{kittest::Queryable, Harness};
 
 type Ui = Harness<'static, App>;
 
-static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+// Required Fields saves a preference, so these take turns with the Preferences tests, which compare the whole table.
+use crate::app::setup_prefs::prefs_test::TURN;
 
 fn started() -> Ui {
     let mut app = App::new(None);

@@ -12,7 +12,7 @@ use eframe::egui::{self, vec2, Button, Color32, ComboBox, RichText, TextEdit};
 
 #[cfg(test)]
 #[path = "setup_prefs/prefs_test.rs"]
-mod prefs_test;
+pub(crate) mod prefs_test;
 #[path = "setup_prefs/pages3.rs"]
 mod pages3;
 

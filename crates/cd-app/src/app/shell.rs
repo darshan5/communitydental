@@ -6,7 +6,7 @@ use super::{entered, Outcome, FINISH_FIRST};
 use cd_core::chart::MAX_FOUND;
 use cd_core::family::FamilyModule;
 use cd_core::format::{age_string, patient_lf, short_date};
-use cd_core::grid::{cells, Grid};
+use cd_core::grid::Grid;
 use cd_core::Session;
 use cd_db::Settings;
 use cd_model::table::MIN_DATE;
@@ -142,6 +142,8 @@ pub(super) struct Find {
     pub found: Vec<Patient>,
     pub selected: Option<usize>,
     pub is_new: bool,
+    /// The grid for `found`, with the office's Patient Select display fields; made again after each search.
+    pub grid: Option<cd_core::patient_select::PatSelGrid>,
 }
 
 /// A yes or no question, and what each answer does.
@@ -631,11 +633,18 @@ impl Main {
     /// The Select Patient window.
     fn show_find(&mut self, ctx: &egui::Context) -> Outcome<()> {
         let Some(find) = &mut self.find else { return Ok(()) };
+        if find.grid.is_none() {
+            self.session.db.ensure_connected().map_err(|e| e.to_string())?;
+            find.grid = Some(self.session.patient_select_grid(&find.found).map_err(|e| e.to_string())?);
+        }
         let mut search = find.is_new;
+        // FrmPatientSelect's grid takes the columns' widths; the window grows with them, to the screen's width.
+        let cols_width: f32 = find.grid.as_ref().map_or(0.0, |g| g.columns.iter().map(|c| c.width as f32).sum());
+        let width = (cols_width + 24.0).clamp(720.0, (ctx.content_rect().width() - 60.0).max(720.0));
         let mut chosen: Option<usize> = None;
         let mut close = false;
         let modal = egui::Modal::new(Id::unique("select_patient")).show(ctx, |ui| {
-            ui.set_width(720.0);
+            ui.set_width(width);
             ui.heading("Select Patient");
             ui.add_space(4.0);
             ui.horizontal(|ui| {
@@ -654,11 +663,14 @@ impl Main {
                 MAX_FOUND => format!("The first {MAX_FOUND} are shown. Type more of the name."),
                 n => format!("{n} found"),
             });
-            let mut grid = Grid::new("", &[("Last Name", 140.0), ("First Name", 120.0), ("Preferred", 90.0), ("Birthdate", 90.0), ("Status", 80.0), ("Hm Phone", 120.0)]);
-            for p in &find.found {
-                grid.add(cells([p.l_name.clone(), p.f_name.clone(), p.preferred.clone(), short_date(p.birthdate), p.pat_status.name().to_string(), p.hm_phone.clone()]));
+            let mut grid = Grid::default();
+            if let Some(g) = &find.grid {
+                grid.columns = g.columns.iter().map(|c| cd_core::grid::GridColumn { heading: c.heading.clone(), width: c.width as f32 }).collect();
+                for r in &g.rows {
+                    grid.add(r.iter().map(|t| t.clone().into()).collect());
+                }
             }
-            ui.allocate_ui(egui::vec2(720.0, 360.0), |ui| {
+            ui.allocate_ui(egui::vec2(width, 360.0), |ui| {
                 let r = widgets::grid(ui, "found", &grid, find.selected);
                 if let Some(i) = r.double_clicked {
                     chosen = Some(i);
@@ -677,6 +689,7 @@ impl Main {
             self.session.db.ensure_connected().map_err(|e| e.to_string())?;
             let text = find.text.clone();
             find.found = self.session.find_patients(&text).map_err(|e| e.to_string())?;
+            find.grid = Some(self.session.patient_select_grid(&find.found).map_err(|e| e.to_string())?);
             find.selected = (!find.found.is_empty()).then_some(0);
         }
         if close || modal.should_close() {

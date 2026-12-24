@@ -288,3 +288,5 @@ fn entered(ui: &egui::Ui, r: &egui::Response) -> bool {
 mod tests;
 #[cfg(test)]
 mod display_grids_test;
+#[cfg(test)]
+mod patsel_display_test;

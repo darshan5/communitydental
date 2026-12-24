@@ -10,8 +10,8 @@ use egui_kittest::{kittest::Queryable, Harness};
 
 type Ui = Harness<'static, App>;
 
-/// The tests change the same preferences, so they take turns.
-static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// The tests change the same preferences, so they take turns (with any other test that saves a preference).
+pub(crate) static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
 fn turn() -> std::sync::MutexGuard<'static, ()> {
     TURN.lock().unwrap_or_else(|e| e.into_inner())
 }
