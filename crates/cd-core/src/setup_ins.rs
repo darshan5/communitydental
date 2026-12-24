@@ -2,6 +2,8 @@
 //! FormInsCatEdit and FormInsSpanEdit) and Insurance Filing Codes (FormInsFilingCodes, FormInsFilingCodeEdit and its
 //! subtypes); Insurance Carriers and Insurance Plans in setup_ins/carriers.rs.
 mod carriers;
+mod plan;
+pub use plan::*;
 pub use carriers::*;
 
 use crate::{fail, Result, Session};

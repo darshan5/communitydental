@@ -1,4 +1,7 @@
 //! Clinical setup windows: Quick Paste Notes (FrmQuickPaste with its category and note windows).
+mod lists;
+pub use lists::*;
+
 use crate::{fail, security_log, Result, Session};
 use cd_model::*;
 

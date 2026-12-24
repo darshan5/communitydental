@@ -10,6 +10,8 @@ use eframe::egui::{self, vec2, Button, ComboBox, RichText, TextEdit};
 
 #[path = "setup_ins_car.rs"]
 pub(crate) mod car;
+#[path = "setup_ins_plan.rs"]
+pub(crate) mod plan;
 
 /// The span window: the span, its From and To boxes, and whether the ADA question is open.
 struct SpanEdit {

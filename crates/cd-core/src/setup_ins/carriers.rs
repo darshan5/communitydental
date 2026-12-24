@@ -38,7 +38,7 @@ pub struct CarrierEdit {
 }
 
 /// .NET's Color.ToString for a color read from the database (FromArgb), or the named Black of a new carrier.
-fn color_text(argb: i32, named_black: bool) -> String {
+pub(super) fn color_text(argb: i32, named_black: bool) -> String {
     if named_black {
         return "Color [Black]".into();
     }
@@ -46,7 +46,7 @@ fn color_text(argb: i32, named_black: bool) -> String {
     format!("Color [A={}, R={}, G={}, B={}]", v >> 24, (v >> 16) & 255, (v >> 8) & 255, v & 255)
 }
 
-fn tf(b: bool) -> String {
+pub(super) fn tf(b: bool) -> String {
     if b { "True" } else { "False" }.into()
 }
 
@@ -59,7 +59,7 @@ fn can_sup_text(t: CanSupTransTypes) -> String {
     }
 }
 
-fn trusted_text(t: TrustedEtransTypes) -> String {
+pub(super) fn trusted_text(t: TrustedEtransTypes) -> String {
     match t.0 {
         0 => "None".into(),
         1 => "RealTimeEligibility".into(),
@@ -69,7 +69,7 @@ fn trusted_text(t: TrustedEtransTypes) -> String {
 
 /// Carrier's logged fields in 24.3's declaration order, as their ToString (InsEditLogs skips the entry and time stamp
 /// columns).
-fn carrier_fields(c: &Carrier, named_black: bool) -> Vec<(&'static str, String)> {
+pub(super) fn carrier_fields(c: &Carrier, named_black: bool) -> Vec<(&'static str, String)> {
     vec![
         ("CarrierNum", c.carrier_num.to_string()),
         ("CarrierName", c.carrier_name.clone()),
@@ -101,7 +101,7 @@ fn carrier_fields(c: &Carrier, named_black: bool) -> Vec<(&'static str, String)>
 const BLACK: i32 = -16777216;
 
 impl Session {
-    fn ins_edit_log(&mut self, field: &str, old: &str, new: &str, log_type: InsEditLogType, f_key: i64, parent: i64, descript: &str) -> Result<()> {
+    pub(super) fn ins_edit_log(&mut self, field: &str, old: &str, new: &str, log_type: InsEditLogType, f_key: i64, parent: i64, descript: &str) -> Result<()> {
         let mut l = InsEditLog {
             f_key,
             log_type,

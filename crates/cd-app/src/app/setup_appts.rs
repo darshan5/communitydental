@@ -1,4 +1,4 @@
-//! Setup > Appointments: Operatories, Appointment Types and Recall Types. `setup_appts_menu` adds the submenu to the
+//! Setup > Appointments: Operatories, Appointment Types, Recall Types and Appointment Views. `setup_appts_menu` adds the submenu to the
 //! Setup menu; `setup_appts_show` draws the open windows.
 use super::shell::Main;
 use super::widgets;
@@ -6,6 +6,7 @@ use super::Outcome;
 use cd_core::grid::{cells, Grid};
 use cd_core::setup_appts::appt_types::{ApptTypeEdit, ApptTypesSetup};
 use cd_core::setup_appts::recall_types::{RecallTypeEdit, RecallTypesSetup, SPECIALS};
+use cd_core::setup_appts::views::{self as av, Area, Source, ViewEdit, ViewsSetup};
 use cd_core::setup_appts::{OpEdit, OpsSetup};
 use cd_core::Session;
 use eframe::egui::{self, vec2, Button, Color32, ComboBox, RichText, TextEdit};
@@ -17,6 +18,7 @@ enum Ask {
     DeleteRecalls,
     ResetIntervals,
     SyncRecalls,
+    DeleteView,
 }
 
 /// The group's open windows.
@@ -39,6 +41,16 @@ pub(super) struct State {
     proc_sel: Option<usize>,
     ask: Option<Ask>,
     pub(super) notice: Option<String>,
+    pub(super) views: Option<ViewsSetup>,
+    pub(super) view_sel: Option<usize>,
+    pub(super) view_edit: Option<ViewEdit>,
+    /// The selected shown element (one list at a time, as 24.3 clears the others' selection).
+    el_sel: Option<(Area, usize)>,
+    /// The selected available element, appointment field or patient field.
+    src_sel: Option<Source>,
+    /// The element being edited (FrmApptViewItemEdit): list, row, color, alignment.
+    item_edit: Option<(Area, usize, i32, usize)>,
+    item_picked: bool,
 }
 
 fn argb(c: i32) -> Color32 {
@@ -86,6 +98,16 @@ impl Main {
                 }
                 ui.close();
             }
+            if ui.button("Appointment Views").clicked() {
+                match s.views_setup_open() {
+                    Ok(v) => {
+                        st.views = Some(v);
+                        st.view_sel = None;
+                    }
+                    Err(e) => st.notice = Some(e.0),
+                }
+                ui.close();
+            }
         });
     }
 
@@ -109,6 +131,7 @@ impl Main {
                 Ask::DeleteRecalls => "Are you absolutely sure you want to delete all recalls of this type?",
                 Ask::ResetIntervals => "Default interval has been changed.  Please note that this change will not affect patients with intervals that were set manually.\nReset all other current patient intervals of this type?",
                 Ask::SyncRecalls => "Recalls for all patients should be synchronized.  Synchronize now?",
+                Ask::DeleteView => "Delete this view?",
             };
             let yes_no = matches!(a, Ask::Recolor | Ask::ResetIntervals | Ask::SyncRecalls);
             let mut ans = None;
@@ -168,6 +191,15 @@ impl Main {
                         }
                     }
                 }
+                Ask::DeleteView => {
+                    if yes {
+                        if let (Some(v), Some(e)) = (&mut st.views, st.view_edit.take()) {
+                            if let Err(err) = s.view_delete(v, &e) {
+                                st.notice = Some(err.0);
+                            }
+                        }
+                    }
+                }
                 Ask::SyncRecalls => {
                     st.recalls = None;
                     if yes {
@@ -180,6 +212,10 @@ impl Main {
         show_ops(ctx, st, s);
         show_types(ctx, st, s);
         show_recalls(ctx, st, s);
+        if show_views(ctx, st, s) {
+            // The appointment book reads the views again.
+            self.schedule.day = None;
+        }
         Ok(())
     }
 }
@@ -673,4 +709,380 @@ fn show_recalls(ctx: &egui::Context, st: &mut State, s: &mut Session) {
             st.recalls = None;
         }
     }
+}
+
+fn to_argb(c: Color32) -> i32 {
+    (0xFF00_0000u32 | (c.r() as u32) << 16 | (c.g() as u32) << 8 | c.b() as u32) as i32
+}
+
+/// A list of checkable rows (24.3's multi-select list boxes), bounded in height.
+fn multi_list(ui: &mut egui::Ui, id: &str, rows: &[(i64, String)], sel: &mut [bool], height: f32, width: f32) {
+    egui::Frame::group(ui.style()).show(ui, |ui| {
+        ui.set_width(width);
+        egui::ScrollArea::vertical().id_salt(id).max_height(height).auto_shrink([false, true]).show(ui, |ui| {
+            for (i, (_, name)) in rows.iter().enumerate() {
+                if ui.selectable_label(sel[i], name).clicked() {
+                    sel[i] = !sel[i];
+                }
+            }
+        });
+    });
+}
+
+/// A single-choice list.
+fn one_list(ui: &mut egui::Ui, items: &[&str], val: &mut i64) {
+    egui::Frame::group(ui.style()).show(ui, |ui| {
+        for (i, t) in items.iter().enumerate() {
+            if ui.selectable_label(*val == i as i64, *t).clicked() {
+                *val = i as i64;
+            }
+        }
+    });
+}
+
+/// One element list: rows in their color (the background-color elements on their color). Returns a double-click.
+fn element_list(ui: &mut egui::Ui, e: &ViewEdit, a: Area, title: &str, sel: &mut Option<(Area, usize)>, height: f32) -> Option<usize> {
+    let mut dbl = None;
+    ui.vertical(|ui| {
+        ui.label(RichText::new(title).strong());
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.set_width(170.0);
+            egui::ScrollArea::vertical().id_salt(("av_el", title)).max_height(height).min_scrolled_height(height).auto_shrink([false, false]).show(ui, |ui| {
+                for (i, (text, color, bg)) in e.rows(a).into_iter().enumerate() {
+                    let rt = if bg { RichText::new(&text).background_color(argb(color)).color(Color32::BLACK) } else { RichText::new(&text).color(argb(color)) };
+                    let r = ui.selectable_label(*sel == Some((a, i)), rt);
+                    if r.clicked() {
+                        *sel = Some((a, i));
+                    }
+                    if r.double_clicked() {
+                        dbl = Some(i);
+                    }
+                }
+            });
+        });
+    });
+    dbl
+}
+
+fn source_list(ui: &mut egui::Ui, title: &str, rows: &[(usize, String)], make: fn(usize) -> Source, sel: &mut Option<Source>, height: f32) {
+    ui.vertical(|ui| {
+        ui.label(RichText::new(title).strong());
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.set_width(190.0);
+            egui::ScrollArea::vertical().id_salt(("av_src", title)).max_height(height).min_scrolled_height(height).auto_shrink([false, false]).show(ui, |ui| {
+                for (i, text) in rows {
+                    let src = make(*i);
+                    if ui.selectable_label(*sel == Some(src), text).clicked() {
+                        *sel = Some(src);
+                    }
+                }
+            });
+        });
+    });
+}
+
+/// Setup > Appointments > Appointment Views (FormApptViews) and the view window (FormApptViewEdit). Returns true
+/// when the list closes, so the appointment book loads the views again.
+fn show_views(ctx: &egui::Context, st: &mut State, s: &mut Session) -> bool {
+    if let Some((a, row, mut color, mut align)) = st.item_edit {
+        let Some(e) = &mut st.view_edit else {
+            st.item_edit = None;
+            return false;
+        };
+        let desc = e.rows(a).get(row).map(|r| r.0.clone()).unwrap_or_default();
+        let (mut ok, mut cancel, mut picked) = (false, false, false);
+        egui::Modal::new(egui::Id::unique("av_item_edit")).show(ctx, |ui| {
+            ui.set_max_width(360.0);
+            ui.heading("Edit Appointment View Item");
+            ui.label(&desc);
+            if desc != "ProcsColored" {
+                ui.horizontal(|ui| {
+                    ui.label("Color");
+                    let mut c = argb(color);
+                    if ui.color_edit_button_srgba(&mut c).changed() {
+                        color = to_argb(c);
+                        picked = true;
+                    }
+                });
+            }
+            ui.label("Alignment");
+            let mut al = align as i64;
+            one_list(ui, &av::ALIGN, &mut al);
+            align = al as usize;
+            let (o, c) = ok_cancel(ui, "Save");
+            ok = o;
+            cancel = c;
+        });
+        st.item_edit = Some((a, row, color, align));
+        if picked {
+            st.item_picked = true;
+        }
+        if ok {
+            // The color changes only when one was picked (24.3's color dialog OK).
+            let new_color = st.item_picked.then_some(color);
+            st.item_picked = false;
+            if let Some(m) = e.edit_item(a, row, new_color, align) {
+                st.notice = Some(m.into());
+            }
+            st.item_edit = None;
+            st.el_sel = None;
+        }
+        if cancel {
+            st.item_edit = None;
+            st.item_picked = false;
+        }
+        return false;
+    }
+    if let Some(e) = &mut st.view_edit {
+        let mut open = true;
+        let (mut save, mut delete) = (false, false);
+        let mut dbl = None;
+        egui::Window::new("Appointment View Edit").id(egui::Id::unique("av_edit")).default_size([1120.0, 720.0]).max_size([1300.0, 820.0]).resizable(false).open(&mut open).show(ctx, |ui| {
+            egui::ScrollArea::vertical().id_salt("av_edit_scroll").max_height(760.0).show(ui, |ui| {
+                ui.horizontal_top(|ui| {
+                    ui.vertical(|ui| {
+                        egui::Grid::new("av_fields").num_columns(2).spacing([8.0, 5.0]).show(ui, |ui| {
+                            ui.label("Description");
+                            ui.add(TextEdit::singleline(&mut e.description).desired_width(200.0));
+                            ui.end_row();
+                            ui.label("Rows per time increment (usually 1)");
+                            if ui.add(TextEdit::singleline(&mut e.rows_per_incr).desired_width(40.0)).lost_focus() {
+                                if let Err(err) = Session::view_rows_valid(e) {
+                                    st.notice = Some(err.0);
+                                }
+                            }
+                            ui.end_row();
+                            ui.label("Minimum Op width (default 0) (turns on hscroll)");
+                            ui.add(TextEdit::singleline(&mut e.width_op_minimum).desired_width(50.0));
+                            ui.end_row();
+                            ui.label("View start time on load");
+                            ui.add(TextEdit::singleline(&mut e.scroll_time).desired_width(70.0));
+                            ui.end_row();
+                            ui.label("Clinic");
+                            ui.add_enabled(false, Button::new("none")).on_disabled_hover_text("Clinics are not built yet in this program.");
+                            ui.end_row();
+                        });
+                        ui.checkbox(&mut e.dynamic_scroll, "Dynamic start time based on schedule");
+                        ui.checkbox(&mut e.bubbles_disabled, "Disable appointment bubbles");
+                    });
+                    ui.add_space(12.0);
+                    ui.vertical(|ui| {
+                        ui.label("Waiting Room Name Format");
+                        one_list(ui, &av::WAITING_RM, &mut e.waiting_rm);
+                    });
+                    ui.add_space(12.0);
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new("Show Operatories in Day View").strong());
+                        egui::Frame::group(ui.style()).show(ui, |ui| {
+                            ui.checkbox(&mut e.only_sched_provs, "Only show ops for scheduled provs");
+                            ui.add_enabled_ui(e.only_sched_provs, |ui| {
+                                egui::Grid::new("av_times").num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
+                                    ui.label("Only if before time");
+                                    ui.add(TextEdit::singleline(&mut e.before_time).desired_width(80.0));
+                                    ui.end_row();
+                                    ui.label("Only if after time");
+                                    ui.add(TextEdit::singleline(&mut e.after_time).desired_width(80.0));
+                                    ui.end_row();
+                                });
+                            });
+                            ui.checkbox(&mut e.only_sched_prov_days, "In Week View, only show days that have scheduled provs or appts");
+                        });
+                    });
+                });
+                ui.separator();
+                let h = 300.0;
+                ui.horizontal_top(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new("View Operatories").strong());
+                        multi_list(ui, "av_ops", &e.ops, &mut e.ops_sel, 150.0, 180.0);
+                        ui.label(RichText::new("View Provider Bars").strong());
+                        multi_list(ui, "av_provs", &e.provs, &mut e.provs_sel, 150.0, 180.0);
+                    });
+                    let (el, af, pf) = e.available();
+                    ui.vertical(|ui| {
+                        source_list(ui, "Available Rows", &el, Source::Element, &mut st.src_sel, 170.0);
+                        source_list(ui, "Appt Field Defs", &af, Source::ApptField, &mut st.src_sel, 60.0);
+                        source_list(ui, "Patient Field Defs", &pf, Source::PatField, &mut st.src_sel, 60.0);
+                    });
+                    ui.vertical(|ui| {
+                        ui.add_space(110.0);
+                        if ui.add(Button::new(">>").min_size(vec2(40.0, 26.0))).on_hover_text("Show the selected row").clicked() {
+                            if let Some(src) = st.src_sel.take() {
+                                let main_sel = st.el_sel.and_then(|(a, r)| (a == Area::Main).then_some(r));
+                                if let Some(r) = e.add(src, main_sel) {
+                                    st.el_sel = Some((Area::Main, r));
+                                }
+                            }
+                        }
+                        if ui.add(Button::new("<<").min_size(vec2(40.0, 26.0))).on_hover_text("Stop showing the selected row").clicked() {
+                            if let Some((a, r)) = st.el_sel.take() {
+                                e.remove(a, r);
+                            }
+                        }
+                    });
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new("Rows Displayed (double click to edit or to move to another corner)").strong());
+                        egui::Frame::group(ui.style()).show(ui, |ui| {
+                            ui.horizontal_top(|ui| {
+                                ui.vertical(|ui| {
+                                    if let Some(i) = element_list(ui, e, Area::Main, "Main List", &mut st.el_sel, h - 30.0) {
+                                        dbl = Some((Area::Main, i));
+                                    }
+                                    ui.horizontal(|ui| {
+                                        ui.label("Move any item within its own list:");
+                                    });
+                                    ui.horizontal(|ui| {
+                                        for (label, up) in [("Up", true), ("Down", false)] {
+                                            if ui.add(Button::new(label).min_size(vec2(70.0, 24.0))).clicked() {
+                                                if let Some((a, r)) = st.el_sel {
+                                                    if let Some(n) = e.move_row(a, r, up) {
+                                                        st.el_sel = Some((a, n));
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    });
+                                });
+                                ui.vertical(|ui| {
+                                    if let Some(i) = element_list(ui, e, Area::Ur, "Upper Right Corner", &mut st.el_sel, 110.0) {
+                                        dbl = Some((Area::Ur, i));
+                                    }
+                                    ui.horizontal(|ui| {
+                                        ui.label("UR stack behavior");
+                                        one_list(ui, &av::STACK, &mut e.stack_ur);
+                                    });
+                                    ui.horizontal(|ui| {
+                                        ui.label("LR stack behavior");
+                                        one_list(ui, &av::STACK, &mut e.stack_lr);
+                                    });
+                                    if let Some(i) = element_list(ui, e, Area::Lr, "Lower Right Corner", &mut st.el_sel, 80.0) {
+                                        dbl = Some((Area::Lr, i));
+                                    }
+                                });
+                            });
+                        });
+                    });
+                });
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    delete = ui.add(Button::new("Delete").min_size(vec2(80.0, 26.0))).clicked();
+                    ui.add_enabled(false, Button::new("Mobile View").min_size(vec2(90.0, 26.0))).on_disabled_hover_text("Mobile views are not built yet in this program.");
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        save = ui.add(Button::new(RichText::new("Save").strong()).min_size(vec2(90.0, 26.0))).clicked();
+                    });
+                });
+            });
+        });
+        if let Some((a, i)) = dbl {
+            if let Some(r) = e.rows(a).get(i) {
+                let align = match a {
+                    Area::Main => 0,
+                    Area::Ur => 1,
+                    Area::Lr => 2,
+                };
+                st.item_edit = Some((a, i, r.1, align));
+            }
+        }
+        if delete {
+            st.ask = Some(Ask::DeleteView);
+        }
+        if save {
+            if let Some(v) = &mut st.views {
+                match s.view_save(v, e) {
+                    Ok(()) => st.view_edit = None,
+                    Err(err) => st.notice = Some(err.0),
+                }
+            }
+        } else if !open {
+            // A new view was saved when Add was pressed; Cancel takes it out again.
+            if let (Some(v), Some(e)) = (&mut st.views, st.view_edit.take()) {
+                if e.is_new {
+                    if let Err(err) = s.view_delete(v, &e) {
+                        st.notice = Some(err.0);
+                    }
+                }
+            }
+        }
+        return false;
+    }
+    let Some(v) = &mut st.views else { return false };
+    let mut open = true;
+    let (mut add, mut up, mut down, mut close) = (false, false, false, false);
+    let mut dbl = None;
+    egui::Window::new("Appointment Views").id(egui::Id::unique("av_list")).resizable(false).max_size([520.0, 640.0]).open(&mut open).show(ctx, |ui| {
+        ui.horizontal_top(|ui| {
+            ui.vertical(|ui| {
+                ui.label(RichText::new("Views").strong());
+                egui::Frame::group(ui.style()).show(ui, |ui| {
+                    ui.set_width(220.0);
+                    egui::ScrollArea::vertical().id_salt("av_views").max_height(360.0).min_scrolled_height(360.0).auto_shrink([false, false]).show(ui, |ui| {
+                        for (i, r) in v.rows().into_iter().enumerate() {
+                            let resp = ui.selectable_label(st.view_sel == Some(i), r);
+                            if resp.clicked() {
+                                st.view_sel = Some(i);
+                            }
+                            if resp.double_clicked() {
+                                dbl = Some(i);
+                            }
+                        }
+                    });
+                });
+                ui.label(RichText::new("F1 to F12 pick a view in the appointment book.").weak());
+            });
+            ui.vertical(|ui| {
+                ui.add_space(20.0);
+                add = ui.add(Button::new("Add").min_size(vec2(80.0, 26.0))).clicked();
+                up = ui.add(Button::new("Up").min_size(vec2(80.0, 26.0))).clicked();
+                down = ui.add(Button::new("Down").min_size(vec2(80.0, 26.0))).clicked();
+                ui.add_space(12.0);
+                egui::Frame::group(ui.style()).show(ui, |ui| {
+                    ui.label("Time Increments");
+                    ui.radio_value(&mut v.increment, 5, "5 Min");
+                    ui.radio_value(&mut v.increment, 10, "10 Min");
+                    ui.radio_value(&mut v.increment, 15, "15 Min");
+                });
+                ui.add_space(12.0);
+                ui.add_enabled(false, Button::new("Proc Colors").min_size(vec2(80.0, 26.0))).on_disabled_hover_text("Procedure colors are not built yet in this program.");
+            });
+        });
+        ui.horizontal(|ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                close = ui.add(Button::new("Close").min_size(vec2(80.0, 26.0))).clicked();
+            });
+        });
+    });
+    if up || down {
+        match s.views_move(v, st.view_sel, up) {
+            Ok(n) => st.view_sel = n,
+            Err(e) => st.notice = Some(e.0),
+        }
+    }
+    if add {
+        match s.view_add(v) {
+            Ok(e) => {
+                st.el_sel = None;
+                st.src_sel = None;
+                st.view_edit = Some(e);
+            }
+            Err(e) => st.notice = Some(e.0),
+        }
+    }
+    if let Some(i) = dbl {
+        match s.view_open(v, i) {
+            Ok(e) => {
+                st.el_sel = None;
+                st.src_sel = None;
+                st.view_edit = Some(e);
+            }
+            Err(e) => st.notice = Some(e.0),
+        }
+    }
+    if close || !open {
+        if let Err(e) = s.views_setup_close(v) {
+            st.notice = Some(e.0);
+        }
+        st.views = None;
+        return true;
+    }
+    false
 }

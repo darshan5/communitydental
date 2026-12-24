@@ -113,6 +113,126 @@ fn main() {
                 }
             }
         }
+        "views" => {
+            use cd_core::setup_appts::views::{Area, Source};
+            let mut v = s.views_setup_open().unwrap();
+            let print_views = |v: &cd_core::setup_appts::views::ViewsSetup| println!("VIEWS {}", v.rows().join(" | "));
+            for a in &args[1..] {
+                let f: Vec<&str> = a.split('|').collect();
+                match f[0] {
+                    "list" => print_views(&v),
+                    "inc" => v.increment = f[1].parse().unwrap(),
+                    "up" | "down" => {
+                        s.views_move(&mut v, Some(f[1].parse().unwrap()), f[0] == "up").unwrap();
+                        print_views(&v);
+                    }
+                    "close" => s.views_setup_close(&v).unwrap(),
+                    "del" => {
+                        let e = s.view_open(&v, f[1].parse().unwrap()).unwrap();
+                        s.view_delete(&mut v, &e).unwrap();
+                        print_views(&v);
+                    }
+                    "cancelnew" => {
+                        let e = s.view_add(&v).unwrap();
+                        s.view_delete(&mut v, &e).unwrap();
+                        print_views(&v);
+                    }
+                    _ => {
+                        let is_new = f[0] == "add";
+                        let mut e = if is_new { s.view_add(&v).unwrap() } else { s.view_open(&v, f[1].parse().unwrap()).unwrap() };
+                        {
+                            let yn = |b: bool| if b { "Y" } else { "N" };
+                            let sel = |v: &[bool]| v.iter().enumerate().filter(|x| *x.1).map(|x| x.0.to_string()).collect::<Vec<_>>().join(",");
+                            println!(
+                                "FIELDS {}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+                                e.description, e.rows_per_incr, e.width_op_minimum, e.scroll_time, yn(e.dynamic_scroll), yn(e.bubbles_disabled), yn(e.only_sched_provs), yn(e.only_sched_prov_days),
+                                e.before_time, e.after_time, sel(&e.ops_sel), sel(&e.provs_sel), e.waiting_rm, e.stack_ur, e.stack_lr
+                            );
+                            let names = |v: &[(i64, String)]| v.iter().map(|x| x.1.clone()).collect::<Vec<_>>().join(",");
+                            println!("LISTS {} / {}", names(&e.ops), names(&e.provs));
+                        }
+                        let spec = f.get(if is_new { 1 } else { 2 }).copied().unwrap_or("");
+                        let area = |x: &str| match x {
+                            "M" => Area::Main,
+                            "U" => Area::Ur,
+                            _ => Area::Lr,
+                        };
+                        let idx = |t: &str| t.split(',').filter(|x| !x.is_empty()).map(|x| x.parse::<usize>().unwrap()).collect::<Vec<_>>();
+                        for (k, val) in kv(spec) {
+                            match k.as_str() {
+                                "desc" => e.description = val,
+                                "rows" => e.rows_per_incr = val,
+                                "width" => e.width_op_minimum = val,
+                                "scroll" => e.scroll_time = val,
+                                "dyn" => e.dynamic_scroll = val == "Y",
+                                "bub" => e.bubbles_disabled = val == "Y",
+                                "osp" => e.only_sched_provs = val == "Y",
+                                "ospd" => e.only_sched_prov_days = val == "Y",
+                                "before" => e.before_time = val,
+                                "after" => e.after_time = val,
+                                "ops" => {
+                                    let i = idx(&val);
+                                    e.ops_sel = (0..e.ops.len()).map(|x| i.contains(&x)).collect();
+                                }
+                                "provs" => {
+                                    let i = idx(&val);
+                                    e.provs_sel = (0..e.provs.len()).map(|x| i.contains(&x)).collect();
+                                }
+                                "wr" => e.waiting_rm = val.parse().unwrap(),
+                                "sur" => e.stack_ur = val.parse().unwrap(),
+                                "slr" => e.stack_lr = val.parse().unwrap(),
+                                "addel" | "addaf" | "addpf" => {
+                                    let (i, sel) = match val.split_once('@') {
+                                        Some((a, b)) => (a.parse::<usize>().unwrap(), Some(b.parse::<usize>().unwrap())),
+                                        None => (val.parse().unwrap(), None),
+                                    };
+                                    let (el, af, pf) = e.available();
+                                    let src = match k.as_str() {
+                                        "addel" => Source::Element(el[i].0),
+                                        "addaf" => Source::ApptField(af[i].0),
+                                        _ => Source::PatField(pf[i].0),
+                                    };
+                                    e.add(src, sel);
+                                }
+                                "rem" | "up" | "down" => {
+                                    let (a, r) = val.split_once(':').unwrap();
+                                    let r: usize = r.parse().unwrap();
+                                    if k == "rem" {
+                                        e.remove(area(a), r);
+                                    } else {
+                                        e.move_row(area(a), r, k == "up");
+                                    }
+                                }
+                                "item" => {
+                                    let p: Vec<&str> = val.split(':').collect();
+                                    let color = p.get(3).map(|c| c.parse::<i32>().unwrap());
+                                    if let Some(m) = e.edit_item(area(p[0]), p[1].parse().unwrap(), color, p[2].parse().unwrap()) {
+                                        println!("MSG {m}");
+                                    }
+                                }
+                                x => panic!("{x}"),
+                            }
+                        }
+                        for (name, a) in [("Main", Area::Main), ("UR", Area::Ur), ("LR", Area::Lr)] {
+                            let cells: Vec<String> = e.rows(a).into_iter().map(|(t, c, bg)| format!("{t}#{}{c}", if bg { "b" } else { "t" })).collect();
+                            println!("grid{name}: {}", cells.join(" | "));
+                        }
+                        let (el, af, pf) = e.available();
+                        for (name, l) in [("gridAvailable", el), ("gridApptFieldDefs", af), ("gridPatFieldDefs", pf)] {
+                            println!("{name}: {}", l.into_iter().map(|x| x.1).collect::<Vec<_>>().join(" | "));
+                        }
+                        match s.view_save(&mut v, &mut e) {
+                            Ok(()) => println!("SAVED OK"),
+                            Err(err) => {
+                                println!("MSG {err}");
+                                println!("SAVED None");
+                            }
+                        }
+                        print_views(&v);
+                    }
+                }
+            }
+        }
         "recall" => {
             for a in &args[1..] {
                 let f: Vec<&str> = a.split('|').collect();

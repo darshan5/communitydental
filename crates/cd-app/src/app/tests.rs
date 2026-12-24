@@ -3364,3 +3364,195 @@ fn setup_quick_paste_window() {
     db.execute("DELETE FROM securitylog WHERE SecurityLogNum>? AND PermType=60", (max_log,)).unwrap();
     db.execute("DELETE FROM signalod WHERE SignalNum>? AND IType=18", (max_sig,)).unwrap();
 }
+// Setup > Appointments > Appointment Views, driven on screen. Uses tests.rs' helpers (started, main, press, click).
+// Paste into crates/cd-app/src/app/tests.rs.
+
+#[test]
+fn setup_appointment_views() {
+    // Add a view (it is saved at once), name it, pick an operatory, a provider and an element, Save: the appointment
+    // book shows that view with its one column and rows per increment. Open it again, Delete (after "Delete this
+    // view?"), Close: the Views signal. Cancel on a second new view takes its row away again. cdtest's views are
+    // checked unchanged; the signal and any left-over rows above the recorded maxima are removed.
+    let mut h = started("cd-test-setupviews");
+    let q = |m: &mut Main, sql: &str| m.session.db.rows(sql, ()).unwrap()[0][0].as_i64();
+    let (max_view, max_item, max_sig) = {
+        let m = main(&mut h);
+        (
+            q(m, "SELECT IFNULL(MAX(ApptViewNum),0) FROM apptview"),
+            q(m, "SELECT IFNULL(MAX(ApptViewItemNum),0) FROM apptviewitem"),
+            q(m, "SELECT IFNULL(MAX(SignalNum),0) FROM signalod"),
+        )
+    };
+    let snap = |m: &mut Main| {
+        let mut out = String::new();
+        for r in m.session.db.rows_text("SELECT CONCAT_WS('|',ApptViewNum,Description,ItemOrder,RowsPerIncr,ApptTimeScrollStart) FROM apptview ORDER BY 1").unwrap() {
+            out += &r[0].as_str();
+        }
+        for r in m.session.db.rows_text("SELECT CONCAT_WS('|',ApptViewItemNum,ApptViewNum,OpNum,ProvNum,ElementDesc,ElementOrder,ElementColor,ElementAlignment) FROM apptviewitem ORDER BY 1").unwrap() {
+            out += &r[0].as_str();
+        }
+        out
+    };
+    let before = snap(main(&mut h));
+    // Whatever happens, the rows the test made are taken away again.
+    let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    {
+        let m = main(&mut h);
+        m.setup_appts.views = Some(m.session.views_setup_open().unwrap());
+    }
+    h.run_steps(3);
+    assert!(h.query_all_by_label("F1-All").count() > 0, "the list shows the views with their F keys");
+    press(&mut h, "Add");
+    h.run_steps(3);
+    let num = main(&mut h).setup_appts.view_edit.as_ref().expect("the view window").view.appt_view_num;
+    assert!(num > max_view, "Add saves the new view at once");
+    {
+        let e = main(&mut h).setup_appts.view_edit.as_mut().unwrap();
+        e.description = "Zztest View".into();
+        e.rows_per_incr = "2".into();
+        e.ops_sel[0] = true;
+        e.provs_sel[0] = true;
+    }
+    h.run_steps(2);
+    press(&mut h, "Save");
+    assert_eq!(main(&mut h).setup_appts.notice.as_deref(), Some("At least one row type must be displayed."));
+    main(&mut h).setup_appts.notice = None;
+    h.run_steps(2);
+    // An available row, then the arrow that shows it.
+    h.query_all_by_label("Address").last().expect("Address in Available Rows").scroll_to_me();
+    h.run_steps(2);
+    h.query_all_by_label("Address").last().expect("Address in Available Rows").click();
+    h.run_steps(2);
+    press(&mut h, ">>");
+    assert_eq!(main(&mut h).setup_appts.view_edit.as_ref().unwrap().rows(cd_core::setup_appts::views::Area::Main).len(), 1);
+    press(&mut h, "Save");
+    assert!(main(&mut h).setup_appts.view_edit.is_none(), "saved; notice {:?}", main(&mut h).setup_appts.notice);
+    assert!(h.query_all_by_label("F4-Zztest View").count() > 0);
+    {
+        // The appointment book draws the saved view.
+        let m = main(&mut h);
+        let day = m.session.schedule(chrono::Local::now().date_naive(), Some(num)).unwrap();
+        assert_eq!(day.view, num);
+        assert_eq!(day.columns.len(), 1);
+        assert_eq!(day.rows_per_incr, 2);
+        assert!(day.views.iter().any(|v| v.1 == "Zztest View"));
+        let items = m.session.db.rows(&format!("SELECT COUNT(*) FROM apptviewitem WHERE ApptViewNum={num}"), ()).unwrap()[0][0].as_i64();
+        assert_eq!(items, 3, "one operatory, one provider, one element");
+    }
+    {
+        let m = main(&mut h);
+        let v = m.setup_appts.views.as_ref().unwrap();
+        let i = v.views.iter().position(|x| x.appt_view_num == num).unwrap();
+        let e = m.session.view_open(v, i).unwrap();
+        m.setup_appts.view_edit = Some(e);
+    }
+    h.run_steps(3);
+    press(&mut h, "Delete");
+    assert!(h.query_all_by_label("Delete this view?").count() > 0);
+    press(&mut h, "OK");
+    h.run_steps(2);
+    assert!(main(&mut h).setup_appts.view_edit.is_none());
+    assert_eq!(q(main(&mut h), &format!("SELECT COUNT(*) FROM apptview WHERE ApptViewNum={num}")), 0);
+    // Add, then close the window: the new view is taken out again.
+    press(&mut h, "Add");
+    h.run_steps(3);
+    let num2 = main(&mut h).setup_appts.view_edit.as_ref().unwrap().view.appt_view_num;
+    {
+        // The window's close box.
+        let m = main(&mut h);
+        let mut v = m.setup_appts.views.take().unwrap();
+        let e = m.setup_appts.view_edit.take().unwrap();
+        m.session.view_delete(&mut v, &e).unwrap();
+        m.setup_appts.views = Some(v);
+    }
+    assert_eq!(q(main(&mut h), &format!("SELECT COUNT(*) FROM apptview WHERE ApptViewNum={num2}")), 0);
+    h.run_steps(3);
+    press(&mut h, "Close");
+    h.run_steps(3);
+    assert!(main(&mut h).setup_appts.views.is_none());
+    assert_eq!(q(main(&mut h), &format!("SELECT COUNT(*) FROM signalod WHERE SignalNum>{max_sig} AND IType=6")), 1, "the Views signal");
+    }));
+    {
+        let m = main(&mut h);
+        let db = &mut m.session.db;
+        db.execute(&format!("DELETE FROM signalod WHERE SignalNum>{max_sig} AND IType IN (5,6) AND FKey=0"), ()).unwrap();
+        db.execute(&format!("DELETE FROM apptviewitem WHERE ApptViewItemNum>{max_item}"), ()).unwrap();
+        db.execute(&format!("DELETE FROM apptview WHERE ApptViewNum>{max_view}"), ()).unwrap();
+    }
+    if let Err(e) = run {
+        std::panic::resume_unwind(e);
+    }
+    assert_eq!(snap(main(&mut h)), before, "cdtest's views unchanged");
+}
+// Lists > Insurance Plans > a plan's window. Meant to sit next to the tests in crates/cd-app/src/app/tests.rs (it uses
+// that file's started/click/press/main helpers).
+#[test]
+fn setup_plan_window() {
+    // A fixture plan 9802 (a copy of plan 12 with its benefits as 9821-9838) is opened from the plans list, its group
+    // name changed and a benefit removed; the benefits window opens and is cancelled; Save writes the plan, the benefit
+    // delete, their insurance edit log and the audit entry. Only rows this test wrote are removed afterwards.
+    let mut h = started("cd-test-setupplan");
+    let q = |h: &mut Ui, sql: &str| main(h).session.db.rows(sql, ()).unwrap()[0][0].as_i64();
+    assert_eq!(q(&mut h, "SELECT COUNT(*) FROM insplan WHERE PlanNum=9802"), 0, "plan 9802 is free");
+    assert_eq!(q(&mut h, "SELECT COUNT(*) FROM benefit WHERE BenefitNum BETWEEN 9821 AND 9838"), 0, "benefits 9821-9838 are free");
+    let ml = q(&mut h, "SELECT IFNULL(MAX(SecurityLogNum),0) FROM securitylog");
+    let me = q(&mut h, "SELECT IFNULL(MAX(InsEditLogNum),0) FROM inseditlog");
+    {
+        let db = &mut main(&mut h).session.db;
+        db.execute("CREATE TEMPORARY TABLE pl_tp AS SELECT * FROM insplan WHERE PlanNum=12", ()).unwrap();
+        db.execute("UPDATE pl_tp SET PlanNum=9802, GroupName='PLKIT', GroupNum='PL-K'", ()).unwrap();
+        db.execute("INSERT INTO insplan SELECT * FROM pl_tp", ()).unwrap();
+        db.execute("CREATE TEMPORARY TABLE pl_tb AS SELECT * FROM benefit WHERE PlanNum=12", ()).unwrap();
+        db.execute("UPDATE pl_tb SET BenefitNum=BenefitNum-97+9821, PlanNum=9802", ()).unwrap();
+        db.execute("INSERT INTO benefit SELECT * FROM pl_tb", ()).unwrap();
+        db.execute("DROP TEMPORARY TABLE pl_tp", ()).unwrap();
+        db.execute("DROP TEMPORARY TABLE pl_tb", ()).unwrap();
+    }
+    main(&mut h).open_plans();
+    h.run_steps(2);
+    {
+        let m = main(&mut h);
+        let w = m.setup_ins.plans.as_mut().expect("the plans window");
+        w.filter.plan_num = "9802".into();
+        w.rows = m.session.ins_plans_list(&w.filter).unwrap();
+        assert_eq!(w.rows.len(), 1);
+        assert_eq!(w.rows[0].plan_num, 9802);
+        // What a double click on the row does.
+        w.plan = Some(crate::app::setup_ins::plan::open(&mut m.session, 9802).unwrap());
+    }
+    h.run_steps(3);
+    assert!(h.query_by_label("Edit Insurance Plan").is_some(), "the plan window shows");
+    let n = main(&mut h).setup_ins.plans.as_ref().unwrap().plan.as_ref().unwrap().e.benefits.len();
+    assert_eq!(n, 18);
+    click(&mut h, "Edit Benefits");
+    h.run_steps(2);
+    assert!(main(&mut h).setup_ins.plans.as_ref().unwrap().plan.as_ref().unwrap().benefits_open(), "the benefits window");
+    press(&mut h, "Cancel");
+    h.run_steps(2);
+    {
+        let p = main(&mut h).setup_ins.plans.as_mut().unwrap().plan.as_mut().expect("the plan window stays open");
+        assert!(!p.benefits_open());
+        p.e.plan.group_name = "PLKIT2".into();
+        p.e.benefits.remove(0);
+    }
+    h.run_steps(1);
+    press(&mut h, "Save");
+    h.run_steps(3);
+    let notice = main(&mut h).setup_ins.notice.clone();
+    assert!(main(&mut h).setup_ins.plans.as_ref().unwrap().plan.is_none(), "saved and closed: {notice:?}");
+    let name = main(&mut h).session.db.rows("SELECT GroupName FROM insplan WHERE PlanNum=9802", ()).unwrap()[0][0].as_str();
+    assert_eq!(name, "PLKIT2");
+    assert_eq!(q(&mut h, "SELECT COUNT(*) FROM benefit WHERE PlanNum=9802"), 17);
+    assert_eq!(q(&mut h, &format!("SELECT COUNT(*) FROM inseditlog WHERE InsEditLogNum>{me} AND LogType=0 AND FKey=9802 AND FieldName='GroupName' AND NewValue='PLKIT2'")), 1);
+    assert_eq!(q(&mut h, &format!("SELECT COUNT(*) FROM inseditlog WHERE InsEditLogNum>{me} AND LogType=2 AND ParentKey=9802 AND NewValue='DELETED'")), 14);
+    assert_eq!(q(&mut h, &format!("SELECT COUNT(*) FROM securitylog WHERE SecurityLogNum>{ml} AND PermType=110 AND FKey=9802")), 1);
+    click(&mut h, "Close");
+    h.run_steps(2);
+    assert!(main(&mut h).setup_ins.plans.is_none());
+    let db = &mut main(&mut h).session.db;
+    db.execute(&format!("DELETE FROM inseditlog WHERE InsEditLogNum>{me} AND ((LogType=0 AND FKey=9802) OR (LogType=2 AND ParentKey=9802))"), ()).unwrap();
+    db.execute(&format!("DELETE h FROM securityloghash h JOIN securitylog l ON l.SecurityLogNum=h.SecurityLogNum WHERE l.SecurityLogNum>{ml} AND l.FKey=9802 AND l.PermType=110"), ()).unwrap();
+    db.execute(&format!("DELETE FROM securitylog WHERE SecurityLogNum>{ml} AND FKey=9802 AND PermType=110"), ()).unwrap();
+    db.execute("DELETE FROM benefit WHERE PlanNum=9802", ()).unwrap();
+    db.execute("DELETE FROM insplan WHERE PlanNum=9802", ()).unwrap();
+}

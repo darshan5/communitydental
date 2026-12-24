@@ -1,5 +1,7 @@
 //! Clinical setup windows: Setup > Quick Paste Notes (categories, notes, Up/Down, Alphabetize, the category and note
 //! windows, Save).
+mod lists;
+
 use super::shell::Main;
 use super::widgets;
 use super::Outcome;
@@ -41,11 +43,13 @@ pub(super) struct State {
     by_abbrev: bool,
     ask: Option<Ask>,
     notice: Option<String>,
+    lists: lists::State,
 }
 
 impl Main {
     pub(super) fn setup_clinical_menu(&mut self, ui: &mut egui::Ui, lists: bool) {
         if lists {
+            self.setup_lists_menu(ui);
             return;
         }
         if ui.button("Quick Paste Notes").clicked() {
@@ -58,6 +62,7 @@ impl Main {
     }
 
     pub(super) fn setup_clinical_show(&mut self, ctx: &egui::Context) -> Outcome<()> {
+        self.setup_lists_show(ctx)?;
         let st = &mut self.setup_clinical;
         let s = &mut self.session;
         let Some(v) = &mut st.quick_paste else { return Ok(()) };

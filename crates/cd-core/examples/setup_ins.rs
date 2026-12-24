@@ -1,6 +1,7 @@
 //! Insurance setup windows on cdtest, as the reference program SetupInsRef: cats ; cat|num or new|desc|pct|hidden|eben ;
 //! move|catnum|up/down ; span|spannum or new:catnum|from|to ; spandel|spannum ; codes ; fmove|idx|up/down ;
-//! fcode|num or new|desc|eclaim|group|excl ; fdel|num ; fsub|codenum|desc.
+//! fcode|num or new|desc|eclaim|group|excl ; fdel|num ; fsub|codenum|desc ; planshow|num ; plan|num|key=value;... (see apply_plan).
+use cd_core::setup_ins::{PlanEdit, PlanSave};
 use cd_core::{auth, open, Session};
 use cd_db::Settings;
 use cd_model::*;
@@ -161,7 +162,117 @@ fn main() {
                 println!("UNUSED {}", s.ins_plans_unused_count().unwrap());
                 s.ins_plans_hide_unused().unwrap();
             }
+            "planshow" => {
+                let e = s.ins_plan_open(f[1].parse().unwrap()).unwrap();
+                show_plan(&e);
+            }
+            "plan" => {
+                let mut e = match s.ins_plan_open(f[1].parse().unwrap()) {
+                    Ok(e) => e,
+                    Err(err) => {
+                        println!("MSG {err}");
+                        continue;
+                    }
+                };
+                apply_plan(&mut s, &mut e, f.get(2).copied().unwrap_or(""));
+                let mut yes = vec![];
+                loop {
+                    match s.ins_plan_save(&mut e, &yes) {
+                        Ok(PlanSave::Saved) => {
+                            println!("SAVED OK");
+                            break;
+                        }
+                        Ok(PlanSave::Ask(k, text)) => {
+                            println!("ASK {text}");
+                            yes.push(k);
+                        }
+                        Err(err) => {
+                            println!("MSG {err}");
+                            break;
+                        }
+                    }
+                }
+            }
             x => panic!("{x}"),
+        }
+    }
+}
+
+fn show_plan(e: &PlanEdit) {
+    let p = &e.plan;
+    println!(
+        "PLAN {} | car {} | {} | emp {} | grp {} | {} | type {} | fee {} | copay {} | out {} | form {} | filing {} | cob {} | linked {} | pv {} {}",
+        p.plan_num, e.car.name, e.car.phone, e.employer, p.group_name, p.group_num, e.plan_type, p.fee_sched, p.copay_fee_sched, p.allowed_fee_sched, p.claim_form_num, p.filing_code, p.cob_rule.0, e.linked, e.per_visit_pat, e.per_visit_ins
+    );
+    println!("BENEFITS");
+    for r in e.benefit_rows() {
+        println!("{}", r.join(" | "));
+    }
+}
+
+/// Plan window edits: grpname grpnum note emp carname carphone caraddr fee copay outnet claimform filing cob hidden ucr
+/// alt type pvpat pvins billtype zwomax dontverify pickcar month bdel(i) bpct(i:v) bamt(i:v)
+/// badd(type:cat:pct:amt:period:qty:qual:level).
+fn apply_plan(s: &mut Session, e: &mut PlanEdit, spec: &str) {
+    for kv in spec.split(';').filter(|x| !x.is_empty()) {
+        let (k, v) = kv.split_once('=').unwrap();
+        let n = || v.parse::<i64>().unwrap();
+        match k {
+            "grpname" => e.plan.group_name = v.into(),
+            "grpnum" => e.plan.group_num = v.into(),
+            "note" => e.plan.plan_note = v.into(),
+            "emp" => e.employer = v.into(),
+            "carname" => e.car.name = v.into(),
+            "carphone" => e.car.phone = v.into(),
+            "caraddr" => e.car.address = v.into(),
+            "fee" => e.fee_sched_picked(n()),
+            "copay" => e.plan.copay_fee_sched = n(),
+            "outnet" => e.plan.allowed_fee_sched = n(),
+            "claimform" => e.plan.claim_form_num = n(),
+            "filing" => {
+                e.plan.filing_code = n();
+                e.plan.filing_code_subtype = 0;
+            }
+            "cob" => e.plan.cob_rule = EnumCobRule(n()),
+            "hidden" => e.plan.is_hidden = v == "Y",
+            "ucr" => e.plan.claims_use_ucr = v == "Y",
+            "alt" => e.plan.use_alt_code = v == "Y",
+            "dontverify" => e.plan.hide_from_verify_list = v == "Y",
+            "type" => e.set_plan_type(n() as usize),
+            "pvpat" => e.per_visit_pat = v.into(),
+            "pvins" => e.per_visit_ins = v.into(),
+            "billtype" => e.plan.billing_type = n(),
+            "zwomax" => e.plan.ins_plans_zero_write_offs_on_annual_max_override = YN(n()),
+            "pickcar" => s.ins_plan_pick_carrier(e, n()).unwrap(),
+            "month" => e.plan.month_renew = n() as u8,
+            "bdel" => {
+                e.benefits.remove(n() as usize);
+            }
+            "bpct" | "bamt" => {
+                let (i, x) = v.split_once(':').unwrap();
+                let b = &mut e.benefits[i.parse::<usize>().unwrap()];
+                if k == "bpct" {
+                    b.percent = x.parse().unwrap();
+                } else {
+                    b.monetary_amt = x.parse().unwrap();
+                }
+            }
+            "badd" => {
+                let a: Vec<i64> = v.split(':').map(|x| x.parse().unwrap()).collect();
+                e.benefits.push(Benefit {
+                    plan_num: e.plan.plan_num,
+                    benefit_type: InsBenefitType(a[0]),
+                    cov_cat_num: a[1],
+                    percent: a[2] as i32,
+                    monetary_amt: a[3] as f64,
+                    time_period: BenefitTimePeriod(a[4]),
+                    quantity: a[5] as u8,
+                    quantity_qualifier: BenefitQuantity(a[6]),
+                    coverage_level: BenefitCoverageLevel(a[7]),
+                    ..Default::default()
+                });
+            }
+            _ => panic!("{k}"),
         }
     }
 }

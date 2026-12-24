@@ -1,5 +1,5 @@
 //! Lists > Insurance Carriers (the list, Add, Combine, the carrier window) and Lists > Insurance Plans (the search
-//! list, Hide Unused). Opening a plan's own window and merging plans are not built yet.
+//! list, Hide Unused, a plan's window in setup_ins_plan.rs). Merging plans is not built yet.
 use super::widgets;
 use cd_core::grid::{cells, Grid};
 use cd_core::setup_ins::{carrier_typed, phone_auto_format, CarrierEdit, CarrierFilter, CarrierRow, PlanFilter, PlanRow};
@@ -33,6 +33,7 @@ pub(crate) struct PlansWin {
     pub(crate) rows: Vec<PlanRow>,
     selected: Option<usize>,
     ask_hide: Option<i64>,
+    pub(crate) plan: Option<super::plan::PlanWin>,
 }
 
 pub(crate) fn carriers_open(s: &mut Session) -> Result<CarriersWin, String> {
@@ -394,7 +395,19 @@ pub(crate) fn show_plans(ctx: &egui::Context, s: &mut Session, w: &mut PlansWin,
     }
     let mut open = true;
     let (mut changed, mut get_all, mut hide, mut close) = (false, false, false, false);
-    let mut dbl = false;
+    let mut dbl = None;
+    if let Some(pw) = &mut w.plan {
+        let (mut plan_closed, mut saved) = (false, false);
+        msg = super::plan::show(ctx, s, pw, &mut plan_closed, &mut saved);
+        if plan_closed {
+            w.plan = None;
+        }
+        if saved {
+            if let Ok(r) = s.ins_plans_list(&w.filter) {
+                w.rows = r;
+            }
+        }
+    }
     egui::Window::new("Insurance Plans").id(egui::Id::unique("ins_plans")).default_size([1100.0, 600.0]).max_size([1300.0, 700.0]).open(&mut open).show(ctx, |ui| {
         ui.horizontal(|ui| {
             for (label, v, wd) in [
@@ -429,7 +442,7 @@ pub(crate) fn show_plans(ctx: &egui::Context, s: &mut Session, w: &mut PlansWin,
         if let Some(i) = r.clicked {
             w.selected = Some(i);
         }
-        dbl = r.double_clicked.is_some();
+        dbl = r.double_clicked;
         ui.horizontal(|ui| {
             ui.add_enabled(false, Button::new("Merge")).on_disabled_hover_text("Merging insurance plans is not built yet in this program.");
             hide = ui.button("Hide Unused").clicked();
@@ -446,8 +459,18 @@ pub(crate) fn show_plans(ctx: &egui::Context, s: &mut Session, w: &mut PlansWin,
         }
         w.filter.all = false;
     }
-    if dbl {
-        msg = Some("The insurance plan window is not built yet in this program.".into());
+    if let Some(i) = dbl {
+        w.selected = Some(i);
+        match super::plan::open(s, w.rows[i].plan_num) {
+            Ok(p) => w.plan = Some(p),
+            Err(e) => {
+                // "Insurance plan selected no longer exists." and the list refilled.
+                msg = Some(e);
+                if let Ok(r) = s.ins_plans_list(&w.filter) {
+                    w.rows = r;
+                }
+            }
+        }
     }
     if hide {
         match s.ins_plans_unused_count() {
