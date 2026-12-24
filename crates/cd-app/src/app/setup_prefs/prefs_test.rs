@@ -351,3 +351,65 @@ fn preferences_main_window_and_misc() {
     assert_eq!(got, vec!["1.01:30:00".to_string(), "750".into(), "0".into()]);
     assert!(closed);
 }
+
+#[test]
+fn preferences_later_pages() {
+    let _turn = turn();
+    let mut h = started();
+    let _restore = Restore::new(&mut h);
+    let desc = one(&mut h, "SELECT ValueString FROM preference WHERE PrefName='ImagingOrderDescending'");
+    let mingle = one(&mut h, "SELECT ValueString FROM preference WHERE PrefName='IntermingleFamilyDefault'");
+    let w = main(&mut h).session.prefs_open().unwrap();
+    let enterprise = w.enterprise;
+    main(&mut h).setup_prefs.win = Some(w);
+    main(&mut h).setup_prefs.page = 0;
+    h.run_steps(4);
+    // The Enterprise pages are in the tree only when the feature is on.
+    assert_eq!(h.query_by_label("Enterprise - General").is_some(), enterprise);
+    for (page, label) in [
+        ("Imaging - General", "Sort images by date descending"),
+        ("Manage - General", "ERA allow total payments"),
+        ("Billing Statements", "Show procedure breakdown"),
+        ("Ortho", "Consolidate Ortho Insurance Payments"),
+        ("Server Connections - General", "Use read-only server"),
+        ("Experimental", "Aging applies credits to the most recent procedures first (LIFO)"),
+    ] {
+        press(&mut h, page);
+        assert!(h.query_by_label(label).is_some(), "{page}");
+    }
+    main(&mut h).setup_prefs.win.as_mut().unwrap().enterprise = true;
+    h.run_steps(2);
+    for _ in 0..3 {
+        h.query_all_by_role_and_label(Role::Button, "Enterprise - General").last().unwrap().scroll_to_me();
+        h.run_steps(3);
+    }
+    h.query_all_by_role_and_label(Role::Button, "Enterprise - General").last().unwrap().click();
+    h.run_steps(4);
+    assert!(h.query_by_label("Passwords must be strong").is_some(), "page {} notice {:?}", PAGES[main(&mut h).setup_prefs.page].0, main(&mut h).setup_prefs.notice);
+    // Each page's checks stop the save with 24.3's message; the window stays open.
+    let bad: [(fn(&mut PrefsWindow, bool), &str); 3] = [
+        (|w, bad| w.manage.claims_received_days.text = if bad { "0".into() } else { String::new() }, "Show claims received after days must be a positive integer (max 50,000) or blank."),
+        (|w, bad| w.ortho.months_treat.text = if bad { "abc".into() } else { "24".into() }, "Default months treatment must be between 0 and 255 months."),
+        (|w, bad| w.ent.exact_digits.text = if bad { "0".into() } else { "10".into() }, "Please fix the following errors:\r\nThe number of phone digits for exact match searching must be between 1 and 25.\r\n"),
+    ];
+    for (set, msg) in bad {
+        set(main(&mut h).setup_prefs.win.as_mut().unwrap(), true);
+        press(&mut h, "Save");
+        assert_eq!(main(&mut h).setup_prefs.notice.as_deref(), Some(msg));
+        assert!(main(&mut h).setup_prefs.win.is_some());
+        press(&mut h, "OK");
+        set(main(&mut h).setup_prefs.win.as_mut().unwrap(), false);
+    }
+    // Two boxes changed: saved, and the window closes.
+    press(&mut h, "Imaging - General");
+    h.get_by_label("Sort images by date descending").click();
+    h.run_steps(2);
+    press(&mut h, "Billing Statements");
+    h.get_by_label("Account Module statements default to intermingled mode").click();
+    h.run_steps(2);
+    press(&mut h, "Save");
+    assert!(main(&mut h).setup_prefs.win.is_none(), "{:?}", main(&mut h).setup_prefs.notice);
+    let flip = |v: &str| if v == "1" { "0" } else { "1" };
+    assert_eq!(one(&mut h, "SELECT ValueString FROM preference WHERE PrefName='ImagingOrderDescending'"), flip(&desc));
+    assert_eq!(one(&mut h, "SELECT ValueString FROM preference WHERE PrefName='IntermingleFamilyDefault'"), flip(&mingle));
+}

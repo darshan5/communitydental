@@ -13,6 +13,8 @@ use eframe::egui::{self, vec2, Button, Color32, ComboBox, RichText, TextEdit};
 #[cfg(test)]
 #[path = "setup_prefs/prefs_test.rs"]
 mod prefs_test;
+#[path = "setup_prefs/pages3.rs"]
+mod pages3;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Ask {
@@ -50,6 +52,8 @@ pub(super) struct State {
     picker: Option<(PickKind, String, Vec<(i64, String, String)>, Option<usize>)>,
     /// The password box for backdated estimates (its text).
     password: Option<String>,
+    /// The later pages' pickers and questions.
+    p3: pages3::State3,
 }
 
 /// The Definition Picker for bad debt adjustment types.
@@ -1016,6 +1020,10 @@ impl Main {
             return Ok(());
         }
         let Some(w) = st.win.as_mut() else { return Ok(()) };
+        if let Some(m) = pages3::modals(ctx, s, w, &mut st.p3) {
+            st.notice = m;
+            return Ok(());
+        }
         if let Some(q) = w.question.clone() {
             let (text, cancel) = q.text();
             let mut ans = None;
@@ -1288,12 +1296,16 @@ impl Main {
         let mut open = true;
         let (mut save, mut cancel) = (false, false);
         let mut act = None;
+        let mut act3 = None;
         egui::Window::new("Preferences").id(egui::Id::unique("pf_win")).default_size([1000.0, 640.0]).max_size([1200.0, 760.0]).open(&mut open).show(ctx, |ui| {
             ui.horizontal_top(|ui| {
                 ui.vertical(|ui| {
                     ui.set_width(230.0);
                     egui::ScrollArea::vertical().id_salt("pf_tree").max_height(560.0).show(ui, |ui| {
                         for (i, (name, child, built)) in PAGES.iter().enumerate() {
+                            if !cd_core::setup_prefs::page_visible(w, name) {
+                                continue;
+                            }
                             ui.horizontal(|ui| {
                                 if *child {
                                     ui.add_space(16.0);
@@ -1329,7 +1341,24 @@ impl Main {
                             "Frequency Limitations" => page_freq_limit(ui, w),
                             "Chart - General" => page_chart_general(ui, w),
                             "Procedures" => page_chart_procedures(ui, w),
-                            _ => None,
+                            _ => {
+                                act3 = match PAGES[st.page].0 {
+                                    "Imaging - General" => pages3::page_imaging(ui, w),
+                                    "Manage - General" => pages3::page_manage(ui, s, w),
+                                    "Billing Statements" => pages3::page_billing(ui, w),
+                                    "Ortho" => pages3::page_ortho(ui, w, &mut st.p3),
+                                    "Enterprise - General" => pages3::page_ent_general(ui, w),
+                                    "Account" => pages3::page_ent_account(ui, w),
+                                    "Appts" => pages3::page_ent_appts(ui, w),
+                                    "Family" => pages3::page_ent_family(ui, w),
+                                    "Manage" => pages3::page_ent_manage(ui, w),
+                                    "Reports" => pages3::page_ent_reports(ui, w),
+                                    "Server Connections - General" => pages3::page_servers(ui, w),
+                                    "Experimental" => pages3::page_experimental(ui, w),
+                                    _ => None,
+                                };
+                                None
+                            }
                         };
                     });
                 });
@@ -1382,17 +1411,33 @@ impl Main {
             }
             None => {}
         }
+        if let Some(a) = act3 {
+            if let Some(m) = pages3::act(s, w, &mut st.p3, a) {
+                st.notice = Some(m);
+            }
+        }
         if save || std::mem::take(&mut st.resave) {
-            match s.prefs_save(w) {
+            let r = s.prefs_save(w);
+            // The notices a save showed on its way (Ortho's restart notice).
+            let shown = std::mem::take(&mut w.notices).join("\n");
+            match r {
                 Ok(()) => {
+                    let close_program = w.close_program;
                     let r = s.prefs_close(w);
                     st.win = None;
                     st.saved = true;
+                    if !shown.is_empty() {
+                        st.notice = Some(shown);
+                    }
                     r.map_err(|e| e.0)?;
+                    if close_program {
+                        // 24.3 closes the program so the imaging module can switch.
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
                 }
                 // An empty message: a question is waiting, or the user stopped the save.
                 Err(e) if e.0.is_empty() => {}
-                Err(e) => st.notice = Some(e.0),
+                Err(e) => st.notice = Some(if shown.is_empty() { e.0 } else { format!("{shown}\n{}", e.0) }),
             }
         } else if cancel || !open {
             let r = s.prefs_close(w);

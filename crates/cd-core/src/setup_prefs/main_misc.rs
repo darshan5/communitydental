@@ -41,7 +41,7 @@ pub struct NumBox {
 }
 
 impl NumBox {
-    fn new(min: i32, max: i32, show_zero: bool) -> Self {
+    pub(crate) fn new(min: i32, max: i32, show_zero: bool) -> Self {
         NumBox { min, max, show_zero, ..Default::default() }
     }
 
@@ -50,7 +50,7 @@ impl NumBox {
     }
 
     /// Value set: zero shows blank when zero isn't shown.
-    fn set(&mut self, v: i32) {
+    pub(crate) fn set(&mut self, v: i32) {
         self.text = if v == 0 && !self.show_zero { String::new() } else { v.to_string() };
     }
 
@@ -67,7 +67,7 @@ impl NumBox {
     }
 
     /// Value (a valid box): blank is zero.
-    fn value(&self) -> i32 {
+    pub(crate) fn value(&self) -> i32 {
         super::conv_int(&self.text).unwrap_or(0)
     }
 }

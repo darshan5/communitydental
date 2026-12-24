@@ -4,8 +4,8 @@
 //! formats (Prefs.UpdateBool / UpdateLong / UpdateString / UpdateDouble). Closing the window (Save or Cancel) sends the
 //! Prefs signal when anything was written and makes the "Preferences" Setup entry.
 //!
-//! Pages built: Main Window - General and Miscellaneous, Appointment - General and Appearance, Family - General and Insurance, every Account page, Treat' Plan - General and
-//! Frequency Limitations, Chart - General and Procedures.
+//! Every page of 24.3's tree is built. The Enterprise pages show only when ShowFeatureEnterprise is on, but are filled
+//! and saved either way, as in 24.3.
 use crate::{fail, security_log, Result, Session};
 use chrono::{NaiveDate, NaiveDateTime};
 use cd_model::*;
@@ -18,6 +18,8 @@ pub mod tp_chart;
 pub mod appts;
 pub mod family;
 pub mod main_misc;
+pub mod imaging_manage;
+pub mod enterprise;
 
 pub use account::AccountGeneral;
 pub use account2::{AccountAdjustments, AccountClaimReceive, AccountClaimSend, AccountPayments, AccountRecRep};
@@ -25,6 +27,8 @@ pub use appts::{ApptAppearance, ApptGeneral};
 pub use tp_chart::{ChartGeneral, ChartProcedures, TreatPlanFreqLimit, TreatPlanGeneral};
 pub use family::{FamilyGeneral, FamilyInsurance};
 pub use main_misc::{MainWindowGeneral, MainWindowMisc};
+pub use imaging_manage::{Experimental, ImagingGeneral, ManageBilling, ManageGeneral, Ortho, ServerConnections};
+pub use enterprise::{EnterpriseAccount, EnterpriseAppts, EnterpriseFamily, EnterpriseGeneral, EnterpriseManage, EnterpriseReports};
 
 /// The pages of 24.3's tree, in order, with whether this program has them yet. Children are indented.
 pub const PAGES: &[(&str, bool, bool)] = &[
@@ -44,13 +48,27 @@ pub const PAGES: &[(&str, bool, bool)] = &[
     ("Frequency Limitations", true, true),
     ("Chart - General", false, true),
     ("Procedures", true, true),
-    ("Imaging - General", false, false),
-    ("Manage - General", false, false),
-    ("Billing and Statements", true, false),
-    ("Ortho", false, false),
-    ("Server Connections", false, false),
-    ("Experimental", false, false),
+    ("Imaging - General", false, true),
+    ("Manage - General", false, true),
+    ("Billing Statements", true, true),
+    ("Ortho", false, true),
+    ("Enterprise - General", false, true),
+    ("Account", true, true),
+    ("Appts", true, true),
+    ("Family", true, true),
+    ("Manage", true, true),
+    ("Reports", true, true),
+    ("Server Connections - General", false, true),
+    ("Experimental", false, true),
 ];
+
+/// The Enterprise pages: in the tree only when ShowFeatureEnterprise is on.
+pub const ENTERPRISE_PAGES: &[&str] = &["Enterprise - General", "Account", "Appts", "Family", "Manage", "Reports"];
+
+/// Whether the tree shows a page.
+pub fn page_visible(w: &PrefsWindow, name: &str) -> bool {
+    w.enterprise || !ENTERPRISE_PAGES.contains(&name)
+}
 
 /// A choice in a list: its value and what the list shows.
 pub type Choice = (i64, String);
@@ -105,6 +123,24 @@ pub struct PrefsWindow {
     pub freq: TreatPlanFreqLimit,
     pub chart: ChartGeneral,
     pub procs: ChartProcedures,
+    pub imaging: ImagingGeneral,
+    pub manage: ManageGeneral,
+    pub billing: ManageBilling,
+    pub ortho: Ortho,
+    pub ent: EnterpriseGeneral,
+    pub ent_acct: EnterpriseAccount,
+    pub ent_appts: EnterpriseAppts,
+    pub ent_fam: EnterpriseFamily,
+    pub ent_manage: EnterpriseManage,
+    pub ent_reports: EnterpriseReports,
+    pub servers: ServerConnections,
+    pub experimental: Experimental,
+    /// ShowFeatureEnterprise: the Enterprise pages are in the tree.
+    pub enterprise: bool,
+    /// Messages a save showed without stopping (24.3's notices in the middle of the save), for the window to show.
+    pub notices: Vec<String>,
+    /// The old imaging interface preference changed: 24.3 closes the program after the save.
+    pub close_program: bool,
     /// A question a page's save is waiting on (the save stopped with an empty message).
     pub question: Option<SaveQuestion>,
     /// The answers given so far in this save.
@@ -119,6 +155,11 @@ impl PrefsWindow {
     /// PrefC.GetString: the raw value ("" for a preference the database doesn't have).
     pub fn raw(&self, name: &str) -> &str {
         self.cache.get(name).map(|s| s.as_str()).unwrap_or("")
+    }
+
+    /// The database has the preference (Prefs.GetOne doesn't throw).
+    pub fn has(&self, name: &str) -> bool {
+        self.cache.contains_key(name)
     }
 
     /// PrefC.GetBool.
@@ -328,6 +369,11 @@ pub fn parse_double(text: &str) -> Option<f64> {
 
 /// double.ToString() in .NET Framework, en-US: 15 significant digits, scientific below 1E-04 or from 1E+15.
 pub fn g15(x: f64) -> String {
+    gn(x, 15)
+}
+
+/// The "G" format with a precision: scientific below 1E-04 or from 1E+precision.
+pub fn gn(x: f64, prec: i32) -> String {
     if x.is_nan() {
         return "NaN".into();
     }
@@ -337,7 +383,7 @@ pub fn g15(x: f64) -> String {
     if x == 0.0 {
         return "0".into();
     }
-    let sci = format!("{:.14e}", x);
+    let sci = format!("{:.*e}", (prec - 1) as usize, x);
     let (m, e) = sci.split_once('e').unwrap();
     let e: i32 = e.parse().unwrap();
     let neg = m.starts_with('-');
@@ -345,7 +391,7 @@ pub fn g15(x: f64) -> String {
     let digits = digits.trim_end_matches('0');
     let sign = if neg { "-" } else { "" };
     // Fixed notation when the exponent is greater than -5 and less than the precision.
-    if !(-4..15).contains(&e) {
+    if !(-4..prec).contains(&e) {
         let rest = &digits[1..];
         let m = if rest.is_empty() { digits[..1].to_string() } else { format!("{}.{}", &digits[..1], rest) };
         return format!("{sign}{m}E{}{:02}", if e < 0 { '-' } else { '+' }, e.abs());
@@ -508,6 +554,10 @@ impl Session {
         self.prefs_fill_account(&mut w)?;
         self.prefs_fill_account2(&mut w)?;
         self.prefs_fill_tp_chart(&mut w)?;
+        w.enterprise = w.bool("ShowFeatureEnterprise");
+        self.prefs_fill_imaging_manage(&mut w)?;
+        self.prefs_fill_enterprise(&mut w)?;
+        fill_synced3(&mut w);
         Ok(w)
     }
 
@@ -529,6 +579,28 @@ impl Session {
         if w.misc.signal_inactive.dirty {
             main_misc::signal_inactive_validating(w);
         }
+        if w.ent.process_sigs.dirty {
+            enterprise::ent_process_sigs_validating(w);
+        }
+        if w.ent.signal_inactive.dirty {
+            enterprise::ent_signal_inactive_validating(w);
+        }
+        if w.ent_fam.snapshot_dirty {
+            enterprise::ent_snapshot_validating(w);
+        }
+        for ent in [false, true] {
+            let b = if ent { &mut w.ent_acct.batch_max } else { &mut w.billing.batch_max };
+            if b.dirty {
+                b.dirty = false;
+                let b = b.clone();
+                imaging_manage::batch_max_validating(w, b);
+            }
+        }
+        if w.ent_acct.receive_time.dirty {
+            let today = w.today;
+            w.ent_acct.receive_time.validate(today);
+        }
+        w.notices.clear();
         let today = w.today;
         for b in [&mut w.pay.run_time, &mut w.recrep.recurring_time, &mut w.recrep.repeating_time] {
             if b.dirty {
@@ -556,12 +628,35 @@ impl Session {
             w.changed |= tp_chart::save_freq_limit(&mut sv, w)?;
             w.changed |= tp_chart::save_chart_general(&mut sv, &w.chart)?;
             w.changed |= tp_chart::save_chart_procedures(&mut sv, &w.procs)?;
+            w.changed |= imaging_manage::save_imaging(&mut sv, &mut w.imaging)?;
+            w.changed |= imaging_manage::save_manage(&mut sv, &w.manage)?;
+            w.changed |= imaging_manage::save_billing(&mut sv, &w.billing)?;
+            let (c, notice) = imaging_manage::save_ortho(&mut sv, &w.ortho, w.sync_bool("ShowFeaturePatientClone"))?;
+            if notice {
+                w.notices.push(imaging_manage::PAT_CLONE_RESTART.into());
+            }
+            w.changed |= c;
+            w.changed |= enterprise::save_general(&mut sv, &w.ent)?;
+            w.changed |= enterprise::save_account(&mut sv, &w.ent_acct, w.today)?;
+            w.changed |= enterprise::save_appts(&mut sv, &mut w.ent_appts)?;
+            w.changed |= enterprise::save_family(&mut sv, &w.ent_fam, w.today)?;
+            w.changed |= enterprise::save_manage(&mut sv, &w.ent_manage)?;
+            w.changed |= enterprise::save_reports(&mut sv, &mut w.ent_reports)?;
+            w.changed |= imaging_manage::save_servers(&mut sv, &mut w.servers)?;
+            w.changed |= imaging_manage::save_experimental(&mut sv, &w.experimental)?;
             // SaveSyncedPrefs. 24.3 keeps these changes out of its Changed flags (so no Prefs signal for them alone);
             // here they count, so other workstations reload.
             for n in SYNCED {
                 let v = w.synced.get(*n).cloned().unwrap_or_default();
                 w.changed |= sv.string(n, &v)?;
             }
+            // The read-only server settings changed: connections are rebuilt everywhere.
+            if w.servers.changed {
+                sv.s.prefs_signal_type(InvalidType::ConnectionStoreClear)?;
+                let user = sv.s.user.clone();
+                security_log::write(&mut sv.s.db, &user, EnumPermType::Setup, 0, "Read-Only Server settings have been changed.", 0)?;
+            }
+            w.close_program = w.imaging.do_swap;
             Ok(())
         })();
         w.cache = cache;
@@ -632,6 +727,16 @@ impl Session {
             None => String::new(),
         })
     }
+}
+
+/// FormPreferences.FillSynced for the pages that keep their own copy of a shared preference's box (the Enterprise
+/// pages and Billing Statements): run after any of them changes a shared preference.
+pub(crate) fn fill_synced3(w: &mut PrefsWindow) {
+    enterprise::fill_synced(w);
+    // Claim - Send's prefix box shows the shared value too (and copies itself back when Save is clicked).
+    w.claim_send.claim_id_prefix = w.sync_raw("ClaimIdPrefix").to_string();
+    let v = conv_int(w.sync_raw("BillingElectBatchMax")).unwrap_or(0);
+    w.billing.batch_max.set(v);
 }
 
 /// Unused-value guard for the pages: a failure with 24.3's message.

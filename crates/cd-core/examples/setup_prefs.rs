@@ -1,6 +1,6 @@
 //! The Preferences pages on cdtest, as the reference program SetupPrefsRef: set|page|control|value, sync|PrefName|value,
 //! validate|page|method, save. Controls go by 24.3's names.
-use cd_core::setup_prefs::{account, account2, family, tp_chart, KeyPick, PrefsWindow};
+use cd_core::setup_prefs::{account, account2, enterprise, family, imaging_manage, tp_chart, KeyPick, PrefsWindow};
 use cd_core::{auth, open};
 use cd_db::Settings;
 
@@ -8,7 +8,121 @@ fn set(w: &mut PrefsWindow, page: &str, c: &str, v: &str) {
     let y = v == "Y";
     let i: i64 = v.parse().unwrap_or(-1);
     let idx = |i: i64| if i < 0 { None } else { Some(i as usize) };
+    let kp = |p: &mut KeyPick, i: i64| {
+        if i >= 0 {
+            p.select(i as usize)
+        }
+    };
     match (page, c) {
+        ("ig", "textDefaultImageImportFolder") => w.imaging.import_folder = v.into(),
+        ("ig", "textAutoImportFolder") => w.imaging.auto_import_folder = v.into(),
+        ("ig", "checkPDFLaunchWindow") => w.imaging.pdf_launch_window = y,
+        ("ig", "checkImagesModuleUsesOld2020") => w.imaging.uses_old_2020 = y,
+        ("ig", "_imageCategoryDefault") => w.imaging.image_category = i,
+        ("ig", "_videoImageCategoryDefault") => w.imaging.video_category = i,
+        ("ig", "textUnits") => w.imaging.units = v.into(),
+        ("ig", "textScale") => w.imaging.scale.text = v.into(),
+        ("ig", "textDecimals") => w.imaging.decimals.text = v.into(),
+        ("ig", "checkImagingOrderDescending") => w.imaging.order_descending = y,
+        ("mg", "textClaimsReceivedDays") => w.manage.claims_received_days.text = v.into(),
+        ("mg", "comboTimeCardOvertimeFirstDayOfWeek") => w.manage.overtime_first_day = i,
+        ("mg", "checkTimeCardADP") => w.manage.adp_includes_name = y,
+        ("mg", "checkClaimsSendWindowValidateOnLoad") => w.manage.claims_send_validate = y,
+        ("mg", "checkScheduleProvEmpSelectAll") => w.manage.schedule_select_all = y,
+        ("mg", "checkClockEventAllowBreak") => w.manage.allow_break = y,
+        ("mg", "checkEraAllowTotalPayment") => w.manage.era_allow_total = y,
+        ("mg", "checkClaimPaymentBatchOnly") => w.manage.claim_payment_batch_only = y,
+        ("mg", "checkEraOneClaimPerPage") => w.manage.era_one_claim_per_page = y,
+        ("mg", "checkIncludeEraWOPercCoPay") => w.manage.era_wo_perc_copay = y,
+        ("mg", "checkShowAutoDeposit") => w.manage.show_auto_deposit = y,
+        ("mg", "comboEraAutomation") => w.manage.era_automation.sel = idx(i),
+        ("mg", "comboDepositSoftware") => w.manage.deposit_software.sel = idx(i),
+        ("mg", "checkRxHideProvsWithoutDEA") => w.manage.rx_hide_no_dea = y,
+        ("mg", "checkAccountingInvoiceAttachmentsSaveInDatabase") => w.manage.invoice_attachments_in_db = y,
+        ("mg", "comboEraWriteoff") => w.manage.era_writeoff.sel = idx(i),
+        ("mg", "checkTimeCardUseLocal") => w.manage.time_card_local = y,
+        ("mg", "comboEraCheckPaymentType") => kp(&mut w.manage.era_chk, i),
+        ("mg", "comboAchPaymentType") => kp(&mut w.manage.era_ach, i),
+        ("mg", "comboFwtPaymentType") => kp(&mut w.manage.era_fwt, i),
+        ("mg", "comboEraDefaultPaymentType") => kp(&mut w.manage.era_default, i),
+        ("mg", "textEraNoAutoProcessCarcCodes") => w.manage.carc_codes = v.into(),
+        ("mb", "checkStatementShowReturnAddress") => w.billing.return_address = y,
+        ("mb", "checkStatementShowNotes") => w.billing.show_notes = y,
+        ("mb", "checkStatementShowAdjNotes") => w.billing.show_adj_notes = y,
+        ("mb", "checkStatementShowProcBreakdown") => w.billing.proc_breakdown = y,
+        ("mb", "comboUseChartNum") => w.billing.use_chart_num = i,
+        ("mb", "checkStatementsAlphabetically") => w.billing.alphabetically = y,
+        ("mb", "textStatementsCalcDueDate") => w.billing.calc_due_date.text = v.into(),
+        ("mb", "textPayPlansBillInAdvanceDays") => w.billing.bill_in_advance.text = v.into(),
+        ("mb", "textBillingElectBatchMax") => w.billing.batch_max.text = v.into(),
+        ("mb", "checkIntermingleDefault") => w.billing.intermingle = y,
+        ("or", "checkOrthoShowInChart") => w.ortho.show_in_chart = y,
+        ("or", "checkOrthoEnabled") => w.ortho.enabled = y,
+        ("or", "checkOrthoFinancialInfoInChart") => w.ortho.case_info_in_chart = y,
+        ("or", "checkOrthoClaimMarkAsOrtho") => w.ortho.claim_mark_as_ortho = y,
+        ("or", "checkOrthoClaimUseDatePlacement") => w.ortho.claim_use_date_placement = y,
+        ("or", "checkDebondOverridesMonthsTreat") => w.ortho.debond_sets_months = y,
+        ("or", "textOrthoMonthsTreat") => w.ortho.months_treat.text = v.into(),
+        ("or", "checkApptModuleShowOrthoChartItem") => w.ortho.appt_show_ortho_chart = y,
+        ("or", "_orthoAutoProcCodeNum") => w.ortho.auto_proc = i,
+        ("or", "checkConsolidateInsPayment") => w.ortho.consolidate_ins_pay = y,
+        ("or", "textBandingCodes") => w.ortho.banding_codes = v.into(),
+        ("or", "textVisitCodes") => w.ortho.visit_codes = v.into(),
+        ("or", "textDebondCodes") => w.ortho.debond_codes = v.into(),
+        ("or", "checkOrthoChartLoggingOn") => w.ortho.chart_logging = y,
+        ("eg", "checkPasswordsMustBeStrong") => w.ent.passwords_strong = y,
+        ("eg", "checkPasswordsStrongIncludeSpecial") => w.ent.passwords_special = y,
+        ("eg", "checkPasswordsWeakChangeToStrong") => w.ent.passwords_weak_change = y,
+        ("eg", "checkSecurityLockIncludesAdmin") => w.ent.lock_includes_admin = y,
+        ("eg", "textSecurityLogOffAfterMinutes") => w.ent.log_off_minutes = v.into(),
+        ("eg", "checkUserNameManualEntry") => w.ent.user_name_manual = y,
+        ("eg", "textPatientSelectSearchMinChars") => w.ent.min_chars.text = v.into(),
+        ("eg", "textPatientSelectSearchPauseMs") => w.ent.pause_ms.text = v.into(),
+        ("eg", "textEnterpriseExactMatchPhoneNumDigits") => w.ent.exact_digits.text = v.into(),
+        ("eg", "checkEnterpriseExactMatchPhone") => w.ent.exact_phone = y,
+        ("eg", "checkEnableEmailAddressAutoComplete") => w.ent.email_autocomplete = y,
+        ("eg", "checkEnterpriseCommlogOmitDefaults") => w.ent.commlog_omit_defaults = y,
+        ("eg", "checkDatabaseGlobalVariablesDontSet") => w.ent.db_globals_dont_set = y,
+        ("eg", "textProcessSigsIntervalInSecs") => w.ent.process_sigs.text = v.into(),
+        ("eg", "textSignalInactiveMinutes") => w.ent.signal_inactive.text = v.into(),
+        ("ea", "checkAgingCalculateOnBatchClaimReceipt") => w.ent_acct.aging_on_batch = y,
+        ("ea", "checkBillingShowTransSinceBalZero") => w.ent_acct.trans_since_zero = y,
+        ("ea", "checkClaimReportReceivedByService") => w.ent_acct.reports_by_service = y,
+        ("ea", "radioReceiveAtAnInterval") => enterprise::ent_interval_changed(&mut w.ent_acct, y),
+        ("ea", "radioReceiveAtASetTime") => enterprise::ent_interval_changed(&mut w.ent_acct, !y),
+        ("ea", "textClaimReportReceiveInterval") => w.ent_acct.interval = v.into(),
+        ("ea", "textClaimReportReceiveTime") => w.ent_acct.receive_time.text = v.into(),
+        ("ea", "comboRigorousAccounting") => w.ent_acct.rigorous_accounting = i,
+        ("ea", "comboRigorousAdjustments") => w.ent_acct.rigorous_adjustments = i,
+        ("ea", "checkPaymentWindowDefaultHideSplits") => w.ent_acct.hide_splits = y,
+        ("ea", "textClaimIdPrefix") => w.ent_acct.claim_prefix = v.into(),
+        ("ea", "textBillingElectBatchMax") => w.ent_acct.batch_max.text = v.into(),
+        // Picked with the event step (its index is the step's fourth part).
+        ("ea", "comboPayPlansVersion") | ("ea", "comboPaymentClinicSetting") | ("ef", "comboClaimSnapshotTriggerType") => {}
+        ("ep", "checkEnterpriseApptList") => w.ent_appts.appt_list = y,
+        ("ep", "checkEnterpriseNoneApptViewDefaultDisabled") => w.ent_appts.none_view_disabled = y,
+        ("ep", "checkEnterpriseHygProcUsePriProvFee") => w.ent_appts.hyg_uses_pri_prov_fee = y,
+        ("ef", "checkShowFeeSchedGroups") => w.ent_fam.fee_sched_groups = y,
+        ("ef", "textClaimSnapshotRunTime") => w.ent_fam.snapshot_time = v.into(),
+        ("em", "checkEraRefreshOnLoad") => w.ent_manage.era_refresh_on_load = y,
+        ("em", "checkEraStrictClaimMatching") => w.ent_manage.era_strict_matching = y,
+        ("em", "checkEraShowStatusAndClinic") => w.ent_manage.era_status_clinic = y,
+        ("em", "checkEnterpriseManualRefreshMainTaskLists") => w.ent_manage.manual_refresh_task_lists = y,
+        ("er", "checkReportingServerCompNameOrURI") => w.ent_reports.use_server = y,
+        ("er", "radioReportServerDirect") => w.ent_reports.direct = y,
+        ("er", "radioReportServerMiddleTier") => w.ent_reports.direct = !y,
+        ("er", "textReportingServerCompName") => w.ent_reports.server = v.into(),
+        ("er", "comboReportingServerDbName") => w.ent_reports.database = v.into(),
+        ("er", "textReportingServerMySqlUser") => w.ent_reports.user = v.into(),
+        ("er", "textReportingServerURI") => w.ent_reports.uri = v.into(),
+        ("sc", "checkUseReadOnlyServer") => w.servers.use_read_only = y,
+        ("sc", "radioReadOnlyServerDirect") => w.servers.direct = y,
+        ("sc", "radioReadOnlyServerMiddleTier") => w.servers.direct = !y,
+        ("sc", "comboServerName") => w.servers.server = v.into(),
+        ("sc", "comboDatabase") => w.servers.database = v.into(),
+        ("sc", "textMysqlUser") => w.servers.user = v.into(),
+        ("sc", "textMiddleTierURI") => w.servers.uri = v.into(),
+        ("sc", "textSkySQL") => w.servers.ssl_ca = v.into(),
         ("ag", "checkBrokenApptAdjustment") => w.appt.broken_adjustment = y,
         ("ag", "checkBrokenApptCommLog") => w.appt.broken_commlog = y,
         ("ag", "comboBrokenApptProc") => w.appt.broken_proc = idx(i).map(|i| w.appt.broken_procs[i].0),
@@ -299,10 +413,26 @@ fn main() {
     let settings = Settings { server: "127.0.0.1".into(), database: "cdtest".into(), user: "root".into(), password: String::new() };
     let mut s = auth::log_on(open(&settings).unwrap(), "admin", "").map_err(|e| e.1).unwrap();
     let mut w = s.prefs_open().unwrap();
+    // The shared check boxes on the new pages: a value set here is what their Click handler copies.
+    let mut pending: std::collections::HashMap<String, bool> = Default::default();
+    const SYNC_CHECKS: &[(&str, &str)] = &[
+        ("checkApptsRequireProc", "ApptsRequireProc"),
+        ("checkApptSecondaryProviderConsiderOpOnly", "ApptSecondaryProviderConsiderOpOnly"),
+        ("checkShowFeatureSuperfamilies", "ShowFeatureSuperfamilies"),
+        ("checkCloneCreateSuperFamily", "CloneCreateSuperFamily"),
+        ("checkShowFeaturePatientClone", "ShowFeaturePatientClone"),
+        ("checkPatClone", "ShowFeaturePatientClone"),
+        ("checkEnterpriseAllowRefreshWhileTyping", "EnterpriseAllowRefreshWhileTyping"),
+        ("checkPatientSelectFilterRestrictedClinics", "PatientSelectFilterRestrictedClinics"),
+        ("checkPaymentsPromptForPayType", "PaymentsPromptForPayType"),
+    ];
     for a in std::env::args().skip(1).filter(|a| a != "--") {
         let f: Vec<&str> = a.split('|').collect();
         match f[0] {
-            "set" => set(&mut w, f[1], f[2], f[3]),
+            "set" if ["eg", "ea", "ep", "ef", "or"].contains(&f[1]) && SYNC_CHECKS.iter().any(|c| c.0 == f[2]) => {
+                pending.insert(f[2].to_string(), f[3] == "Y");
+            }
+            "set" | "text" => set(&mut w, f[1], f[2], f[3]),
             "sync" => {
                 w.synced.insert(f[1].into(), f[2].into());
             }
@@ -315,6 +445,29 @@ fn main() {
                         None
                     }
                     "fg" => family::claim_snapshot_validating(&mut w),
+                    "eg" if f[2] == "textProcessSigsIntervalInSecs_Validating" => enterprise::ent_process_sigs_validating(&mut w),
+                    "eg" => enterprise::ent_signal_inactive_validating(&mut w),
+                    "ef" => enterprise::ent_snapshot_validating(&mut w),
+                    "ea" if f[2] == "textClaimIdPrefix_Validating" => {
+                        enterprise::ent_claim_prefix_validating(&mut w);
+                        None
+                    }
+                    "ea" => {
+                        let b = w.ent_acct.batch_max.clone();
+                        imaging_manage::batch_max_validating(&mut w, b)
+                    }
+                    "mb" => {
+                        let b = w.billing.batch_max.clone();
+                        imaging_manage::batch_max_validating(&mut w, b)
+                    }
+                    "er" if f[2] == "textReportingServerURI_Validating" => {
+                        enterprise::ent_reporting_uri_validating(&mut w);
+                        None
+                    }
+                    "er" => {
+                        enterprise::ent_reporting_server_validating(&mut w);
+                        None
+                    }
                     _ => account::aging_time_validating(&mut w),
                 };
                 if let Some(m) = m {
@@ -326,24 +479,59 @@ fn main() {
                     let i = w.pay.version;
                     account2::pay_plans_version_changed(&mut w, i)
                 }
-                "comboPaymentClinicSetting_ChangeCommitted" => {
+                "comboPaymentClinicSetting_ChangeCommitted" if f[1] == "py" => {
                     let i = w.pay.pay_clinic;
                     account2::pay_clinic_changed(&mut w, i)
                 }
-                "checkPaymentsPromptForPayType_Click" => {
+                "checkPaymentsPromptForPayType_Click" if f[1] == "py" => {
                     let on = w.pay.prompt_pay_type;
                     account2::prompt_pay_type_clicked(&mut w, on)
                 }
                 "checkRecurringChargesAutomated_Click" => account2::recurring_automated_clicked(&mut w.recrep),
                 "checkRepeatingChargesAutomated_Click" => account2::repeating_automated_clicked(&mut w.recrep),
                 "textClaimIdPrefix_Validating" => account2::claim_id_prefix_validating(&mut w),
-                "checkPatientSelectFilterRestrictedClinics_Click" => {
+                "checkPatientSelectFilterRestrictedClinics_Click" if f[1] == "mw" => {
                     let on = w.main_win.filter_restricted;
                     cd_core::setup_prefs::main_misc::filter_restricted_clicked(&mut w, on)
                 }
-                "checkEnterpriseAllowRefreshWhileTyping_Click" => {
+                "checkEnterpriseAllowRefreshWhileTyping_Click" if f[1] == "mw" => {
                     let on = w.main_win.allow_refresh_typing;
                     cd_core::setup_prefs::main_misc::allow_refresh_typing_clicked(&mut w, on)
+                }
+                "checkPatClone_Click" => {
+                    let on = pending.remove("checkPatClone").unwrap_or_else(|| w.sync_bool("ShowFeaturePatientClone"));
+                    imaging_manage::ortho_pat_clone_clicked(&mut w, on)
+                }
+                "comboPaymentClinicSetting_ChangeCommitted" if f[1] == "ea" => {
+                    let i: i64 = f.get(3).and_then(|x| x.parse().ok()).unwrap_or(0);
+                    enterprise::ent_pay_clinic_changed(&mut w, i)
+                }
+                "comboPayPlansVersion_ChangeCommitted" => {
+                    let i: i64 = f.get(3).and_then(|x| x.parse().ok()).unwrap_or(0);
+                    enterprise::ent_pay_plans_version_changed(&mut w, i)
+                }
+                "checkPaymentsPromptForPayType_Click" if f[1] == "ea" => {
+                    let on = pending.remove("checkPaymentsPromptForPayType").unwrap_or_else(|| w.sync_bool("PaymentsPromptForPayType"));
+                    enterprise::ent_sync_clicked(&mut w, "PaymentsPromptForPayType", on)
+                }
+                "checkApptsRequireProc_Click" | "checkApptSecondaryProviderConsiderOpOnly_Click" | "checkShowFeatureSuperFamilies_Click" | "checkCloneCreateSuperFamily_Click" | "checkShowFeaturePatientClone_Click" | "checkEnterpriseAllowRefreshWhileTyping_Click" | "checkPatientSelectFilterRestrictedClinics_Click" => {
+                    let name = match f[2] {
+                        "checkApptsRequireProc_Click" => "ApptsRequireProc",
+                        "checkApptSecondaryProviderConsiderOpOnly_Click" => "ApptSecondaryProviderConsiderOpOnly",
+                        "checkShowFeatureSuperFamilies_Click" => "ShowFeatureSuperfamilies",
+                        "checkCloneCreateSuperFamily_Click" => "CloneCreateSuperFamily",
+                        "checkShowFeaturePatientClone_Click" => "ShowFeaturePatientClone",
+                        "checkEnterpriseAllowRefreshWhileTyping_Click" => "EnterpriseAllowRefreshWhileTyping",
+                        _ => "PatientSelectFilterRestrictedClinics",
+                    };
+                    let check = f[2].trim_end_matches("_Click");
+                    let check = if check == "checkShowFeatureSuperFamilies" { "checkShowFeatureSuperfamilies" } else { check };
+                    let on = pending.remove(check).unwrap_or_else(|| w.sync_bool(name));
+                    enterprise::ent_sync_clicked(&mut w, name, on)
+                }
+                "comboClaimSnapshotTriggerType_ChangeCommitted" => {
+                    let i: usize = f.get(3).and_then(|x| x.parse().ok()).unwrap_or(0);
+                    enterprise::ent_snapshot_trigger_changed(&mut w, i)
                 }
                 x => panic!("unknown event {x}"),
             },
@@ -360,8 +548,31 @@ fn main() {
                 let rows = s.prefs_bad_debt_picker().unwrap();
                 w.adj.bad_debt = account2::bad_debt_picked(&rows, &nums, true);
             }
+            "tri" => {
+                let t = match f[3] {
+                    "Y" => Some(true),
+                    "N" => Some(false),
+                    _ => None,
+                };
+                match f[2] {
+                    "checkAgingProcLifo" => w.experimental.aging_proc_lifo = t,
+                    _ => w.ent.search_empty = t,
+                }
+            }
+            "place" => {
+                let nums: Vec<i64> = f[2].split(',').filter(|x| !x.is_empty()).map(|x| x.parse().unwrap()).collect();
+                w.ortho.placement.clear();
+                for n in nums {
+                    s.prefs_ortho_add_placement(&mut w, n).unwrap();
+                }
+            }
             "save" => match s.prefs_save(&mut w) {
-                Ok(()) => println!("CHANGED {}", if w.changed { "Y" } else { "N" }),
+                Ok(()) => {
+                    if w.close_program {
+                        println!("SWAP");
+                    }
+                    println!("CHANGED {}", if w.changed { "Y" } else { "N" })
+                }
                 Err(e) => println!("FAIL {}", e.0),
             },
             "show" => println!("{:#?}", w.appt.broken_procs),
