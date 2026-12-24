@@ -2831,3 +2831,19 @@ fn perio_window() {
         main(&mut h).session.db.execute("DELETE FROM userodpref WHERE UserNum=1 AND FkeyType IN (8,19)", ()).unwrap();
     }
 }
+
+#[test]
+fn reports_window() {
+    // Reports > Standard: the display reports by category, as the user's groups allow them.
+    let mut h = started("cd-test-reports");
+    main(&mut h).open_reports().unwrap();
+    h.run_steps(2);
+    let st = main(&mut h).reports.as_ref().unwrap();
+    let names: Vec<&str> = st.list.categories.iter().map(|c| c.0).collect();
+    assert_eq!(names[0], "Production and Income");
+    assert!(st.list.categories[2].1.iter().any(|e| e.report.internal_name == "ODAgingAR"), "Aging of A/R is a monthly report");
+    assert!(st.list.categories.iter().flat_map(|c| &c.1).all(|e| e.report.is_hidden == false));
+    click(&mut h, "Close");
+    h.run_steps(2);
+    assert!(main(&mut h).reports.is_none());
+}

@@ -89,6 +89,7 @@ pub(super) struct Main {
     pub eras: Option<Box<super::eras::ErasState>>,
     pub rx: Option<Box<super::rx::RxState>>,
     pub perio: Option<Box<super::perio::PerioState>>,
+    pub reports: Option<Box<super::reports::ReportsState>>,
     pub recall: Option<Box<super::recall::RecallState>>,
     pub recall_list: Option<Box<super::recall_list::RecallListState>>,
     pub rx_setup: Option<Box<super::rx::RxSetupState>>,
@@ -198,6 +199,7 @@ impl Main {
             eras: None,
             rx: None,
             perio: None,
+            reports: None,
             recall: None,
             recall_list: None,
             rx_setup: None,
@@ -308,6 +310,7 @@ impl Main {
         result = result.and(self.show_eras(ui.ctx()));
         result = result.and(self.show_rx(ui.ctx()));
         result = result.and(self.show_perio(ui.ctx()));
+        result = result.and(self.show_reports(ui.ctx()));
         result = result.and(self.show_recalls(ui.ctx()));
         result = result.and(self.show_recall_list(ui.ctx()));
         result = result.and(self.show_rx_setup(ui.ctx()));
@@ -333,6 +336,7 @@ impl Main {
         let mut log_off = false;
         let mut open_spell = false;
         let mut open_recall_list = false;
+        let mut open_reports = false;
         let mut open_rx_setup = false;
         egui::Panel::top("menu").show(ui, |ui| {
             egui::MenuBar::new().ui(ui, |ui| {
@@ -345,6 +349,12 @@ impl Main {
                 ui.menu_button("Lists", |ui| {
                     if ui.add_enabled(!busy, Button::new("Recall")).clicked() {
                         open_recall_list = true;
+                        ui.close();
+                    }
+                });
+                ui.menu_button("Reports", |ui| {
+                    if ui.add_enabled(!busy, Button::new("Standard")).clicked() {
+                        open_reports = true;
                         ui.close();
                     }
                 });
@@ -368,6 +378,11 @@ impl Main {
                 });
             });
         });
+        if open_reports {
+            if let Err(e) = self.open_reports() {
+                self.info = Some(e);
+            }
+        }
         if open_recall_list {
             if let Err(e) = self.open_recall_list() {
                 self.info = Some(e);
