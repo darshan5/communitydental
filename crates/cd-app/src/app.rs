@@ -34,6 +34,7 @@ mod setup_appts;
 mod setup_fees;
 mod setup_security;
 mod setup_clinical;
+mod setup_prefs;
 mod reports_daily;
 mod reports_monthly;
 mod reports_lists;
