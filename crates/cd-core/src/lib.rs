@@ -26,6 +26,7 @@ pub mod spell;
 pub mod rx;
 pub mod recall_edit;
 pub mod recall_list;
+pub mod signals;
 pub mod tasks;
 pub mod tasks_edit;
 pub mod tooth_chart;

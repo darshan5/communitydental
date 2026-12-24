@@ -115,6 +115,9 @@ pub(super) struct Main {
     pub about: bool,
     pub log_off_after: Option<Duration>,
     pub last_input: Instant,
+    /// The newest signal from other workstations already acted on, and when they were last read.
+    pub last_signal: i64,
+    pub signals_read: Instant,
     title: String,
     allowed: Vec<Module>,
 }
@@ -210,6 +213,8 @@ impl Main {
             about: false,
             log_off_after: (minutes > 0).then(|| Duration::from_secs(minutes * 60)),
             last_input: Instant::now(),
+            last_signal: 0,
+            signals_read: Instant::now(),
             title: String::new(),
             allowed,
         }
@@ -265,6 +270,7 @@ impl Main {
     /// True to log off.
     pub fn show(&mut self, ui: &mut egui::Ui, folder: &Path) -> Outcome<bool> {
         let mut result = Ok(());
+        self.poll_signals(ui.ctx());
         let log_off = self.show_menu(ui);
         if let Err(e) = self.show_toolbar(ui) {
             result = Err(e);
@@ -893,6 +899,53 @@ impl Main {
         });
         if ok {
             self.info = None;
+        }
+    }
+
+    /// Every two seconds: the signals other workstations wrote, acted on as 24.3's ProcessSignals does for what this
+    /// program shows (the appointment book, the selected patient's modules, the spell checker).
+    fn poll_signals(&mut self, ctx: &egui::Context) {
+        const EVERY: std::time::Duration = std::time::Duration::from_secs(2);
+        ctx.request_repaint_after(EVERY);
+        if self.signals_read.elapsed() < EVERY {
+            return;
+        }
+        self.signals_read = Instant::now();
+        if self.last_signal == 0 {
+            self.last_signal = self.session.signal_last().unwrap_or(0);
+            return;
+        }
+        let Ok(list) = self.session.signals_since(self.last_signal) else { return };
+        let Some(last) = list.last() else { return };
+        self.last_signal = last.signal_num;
+        use cd_model::InvalidType as T;
+        let pat = self.patient.as_ref().map_or(0, |p| p.pat_num);
+        let (mut book, mut patient, mut speller) = (false, false, false);
+        for s in &list {
+            let t = s.i_type;
+            if [T::Appointment, T::Schedules, T::Operatories, T::Providers, T::AppointmentTypes, T::Views, T::Defs, T::AllLocal].contains(&t)
+                && (s.date_viewing.year() < 1880 || s.date_viewing == self.schedule.date || (t == T::Appointment && s.f_key_type == "PatNum"))
+            {
+                book = true;
+            }
+            if pat != 0 && s.f_key == pat && s.f_key_type == "PatNum" {
+                patient = true;
+            }
+            if [T::AccModule, T::TPModule, T::AllLocal].contains(&t) && (s.f_key == 0 || s.f_key == pat) {
+                patient = true;
+            }
+            if t == T::DictCustoms || t == T::Prefs {
+                speller = true;
+            }
+        }
+        if book {
+            self.schedule.day = None;
+        }
+        if patient && !self.busy() {
+            let _ = self.after_change();
+        }
+        if speller {
+            super::spell::set_speller(self.session.speller().ok());
         }
     }
 

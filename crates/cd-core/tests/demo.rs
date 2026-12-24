@@ -23,7 +23,11 @@ fn hashes_match_the_original() {
 
 #[test]
 fn wrong_password_is_refused() {
+    // Each run counts a failed attempt; five in a row lock the account, so the count is put back before and after.
+    let reset = || open(&settings()).unwrap().execute("UPDATE userod SET FailedAttempts=0, DateTFail='0001-01-01 00:00:00' WHERE UserName='Doctor'", ()).unwrap();
+    reset();
     let (_, e) = auth::log_on(open(&settings()).unwrap(), "Doctor", "wrong").err().unwrap();
+    reset();
     assert_eq!(e.0, "Invalid username or password.");
 }
 

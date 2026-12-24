@@ -2764,3 +2764,20 @@ fn recall_list_window() {
     db.execute("DELETE FROM commlog WHERE CommlogNum = ?", (rows[0][0].as_i64(),)).unwrap();
     h.run_steps(2);
 }
+
+#[test]
+fn signals_from_other_workstations() {
+    // Another workstation changes an appointment on the day shown: its signal makes the book read the day again.
+    let mut h = started("cd-test-signals");
+    h.run_steps(3);
+    main(&mut h).last_signal = main(&mut h).session.signal_last().unwrap();
+    let date = main(&mut h).schedule.date;
+    h.run_steps(2);
+    assert!(main(&mut h).schedule.day.is_some(), "the book is loaded");
+    main(&mut h).session.db.execute(&format!("INSERT INTO signalod (DateViewing,SigDateTime,FKey,FKeyType,IType,RemoteRole,MsgValue) VALUES ('{}',NOW(),0,'Operatory',{},0,'')", date.format("%Y-%m-%d"), cd_model::InvalidType::Appointment.0), ()).unwrap();
+    let num = main(&mut h).session.signal_last().unwrap();
+    main(&mut h).signals_read = std::time::Instant::now() - std::time::Duration::from_secs(3);
+    h.step();
+    assert_eq!(main(&mut h).last_signal, num, "the signal was read");
+    main(&mut h).session.db.execute("DELETE FROM signalod WHERE SignalNum=?", (num,)).unwrap();
+}
