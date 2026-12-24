@@ -36,6 +36,7 @@ mod setup_security;
 mod setup_clinical;
 mod setup_prefs;
 mod setup_display;
+mod setup_misc;
 mod reports_daily;
 mod reports_monthly;
 mod reports_lists;
