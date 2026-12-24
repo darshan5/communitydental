@@ -33,6 +33,7 @@ mod setup_provs;
 mod setup_appts;
 mod setup_fees;
 mod setup_security;
+mod setup_clinical;
 mod reports_daily;
 mod reports_monthly;
 mod reports_lists;
