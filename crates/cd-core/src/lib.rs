@@ -40,6 +40,7 @@ pub mod setup_fees;
 pub mod setup_security;
 pub mod setup_clinical;
 pub mod setup_prefs;
+pub mod setup_display;
 pub mod images;
 pub mod tasks;
 pub mod tasks_edit;
