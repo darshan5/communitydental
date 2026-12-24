@@ -49,6 +49,7 @@ impl Main {
         let mut clock: Option<bool> = None;
         let mut card: Option<bool> = None;
         let mut open_manage = false;
+        let mut open_sched = false;
         let mut pick: Option<usize> = None;
         let mut refilter = false;
         ui.add_space(6.0);
@@ -126,7 +127,9 @@ impl Main {
                         if m.allow_break && ui.add_enabled(sel && b.breaks, Button::new("View Breaks").min_size(vec2(130.0, 26.0))).clicked() {
                             card = Some(true);
                         }
-                        ui.add_enabled(false, Button::new("View Schedule").min_size(vec2(130.0, 26.0))).on_disabled_hover_text("Not built yet in this program.");
+                        if ui.add(Button::new("View Schedule").min_size(vec2(130.0, 26.0))).clicked() {
+                            open_sched = true;
+                        }
                         // RefreshModuleScreen: Manage is enabled for users with TimecardsEditAll.
                         if ui.add_enabled(m.can_manage, Button::new("Manage").min_size(vec2(130.0, 26.0))).clicked() {
                             open_manage = true;
@@ -167,6 +170,11 @@ impl Main {
         }
         if open_manage {
             self.open_time_manage()?;
+        }
+        if open_sched {
+            // The employee selected in the time clock comes in selected.
+            let picked: Vec<i64> = self.manage_ui.selected.and_then(|i| self.manage_ui.emps.get(i)).map(|e| e.0.employee_num).into_iter().collect();
+            self.open_schedule(picked)?;
         }
         if let Some(breaks) = card {
             // A double-click opens it only when View Time Card is enabled (time card security).

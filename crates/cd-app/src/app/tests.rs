@@ -2051,3 +2051,27 @@ fn manage_messaging() {
     m.session.db.execute("DELETE FROM signalod WHERE FKeyType = 'SigMessage' AND FKey = ?", (saved[0].sig_message_num,)).unwrap();
     m.session.db.execute("DELETE FROM sigmessage WHERE SigText = 'Zztest message'", ()).unwrap();
 }
+
+#[test]
+fn view_schedule() {
+    // Manage > View Schedule: admin gets Setup mode (a year from the first of the month); picking provider 1 shows
+    // that provider's hours on the calendar.
+    let mut h = started("cd-test-schedule");
+    main(&mut h).switch_module(super::shell::Module::Manage).unwrap();
+    h.run_steps(4);
+    h.get_by_label("View Schedule").click();
+    h.run_steps(4);
+    let m = main(&mut h);
+    let st = m.sched_win.as_mut().expect("the schedule window");
+    assert!(st.win.setup);
+    assert!(st.rows.len() >= 52, "a year of weeks");
+    st.win.filter.providers = vec![1];
+    st.win.filter.from = "11/1/2027".into();
+    st.win.filter.to = "11/12/2027".into();
+    let s = &mut m.session;
+    let (_, rows) = s.schedule_period(&st.win.filter).unwrap();
+    assert!(rows.iter().flatten().any(|c| c.contains("-")), "a provider time range shows: {rows:?}");
+    h.get_by_label("Close").click();
+    h.run_steps(4);
+    assert!(main(&mut h).sched_win.is_none());
+}
