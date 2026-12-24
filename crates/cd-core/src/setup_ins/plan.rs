@@ -1006,8 +1006,10 @@ impl Session {
         }
         for n in e.benefits.iter_mut().filter(|b| b.benefit_num == 0) {
             self.db.insert(n)?;
-            // 24.3 has no ToothRange; its insert leaves the column NULL.
-            self.db.execute("UPDATE benefit SET ToothRange=NULL WHERE BenefitNum=?", (n.benefit_num,))?;
+            // 24.3 has no ToothRange; its insert leaves the column NULL (when the database has it at all).
+            if self.db.has_column("benefit", "ToothRange") {
+                self.db.execute("UPDATE benefit SET ToothRange=NULL WHERE BenefitNum=?", (n.benefit_num,))?;
+            }
             if n.plan_num != 0 {
                 let descript = e.lists.category(n);
                 self.ins_edit_log("BenefitNum", "NEW", &n.benefit_num.to_string(), InsEditLogType::Benefit, n.benefit_num, n.plan_num, &descript)?;

@@ -58,7 +58,7 @@ impl Db {
         let opts = OptsBuilder::new()
             .ip_or_hostname(Some(host))
             .tcp_port(port)
-            .db_name(Some(&s.database))
+            .db_name(Some(test_database(&s.database)))
             .user(Some(&s.user))
             .pass(Some(&s.password))
             .prefer_socket(false)
@@ -96,6 +96,18 @@ impl Db {
         self.columns.get(table)
     }
 
+    /// The database's name for a model column: the model's name, or the 24.3 name of a column the model knows by
+    /// another name, when the database has that one instead (so a database shared with 24.3 keeps its values).
+    pub fn db_column<'a>(&self, table: &str, column: &'a str) -> Option<&'a str> {
+        if self.has_column(table, column) {
+            return Some(column);
+        }
+        COLUMN_ALIASES
+            .iter()
+            .find(|(t, m, d)| *t == table && m.eq_ignore_ascii_case(column) && self.has_column(table, d))
+            .map(|(_, _, d)| *d)
+    }
+
     pub fn pref(&mut self, name: &str) -> Result<Option<String>> {
         Ok(self.conn.exec_first("SELECT ValueString FROM preference WHERE PrefName = ?", (name,))?)
     }
@@ -127,7 +139,17 @@ impl Db {
         let map: Vec<Option<usize>> = first
             .columns_ref()
             .iter()
-            .map(|c| T::COLS.iter().position(|m| m.name.eq_ignore_ascii_case(&c.name_str())))
+            .map(|c| {
+                let name = c.name_str();
+                T::COLS.iter().position(|m| m.name.eq_ignore_ascii_case(&name)).or_else(|| {
+                    // A 24.3 column the model knows by another name, when the database has no column by the model's name.
+                    let (_, m, _) = COLUMN_ALIASES.iter().find(|(t, _, d)| *t == T::NAME && d.eq_ignore_ascii_case(&name))?;
+                    if self.has_column(T::NAME, m) {
+                        return None;
+                    }
+                    T::COLS.iter().position(|c| c.name.eq_ignore_ascii_case(m))
+                })
+            })
             .collect();
         Ok(rows
             .iter()
@@ -170,10 +192,11 @@ impl Db {
             values.push(Value::Int(key));
         }
         for (i, col) in T::COLS.iter().enumerate() {
-            if i == T::PK || col.on_insert == OnInsert::Skip || !self.has_column(T::NAME, col.name) {
+            if i == T::PK || col.on_insert == OnInsert::Skip {
                 continue;
             }
-            names.push(col.name);
+            let Some(name) = self.db_column(T::NAME, col.name) else { continue };
+            names.push(name);
             if col.on_insert == OnInsert::Now {
                 marks.push("NOW()");
             } else {
@@ -196,8 +219,9 @@ impl Db {
         let mut sets = vec![];
         let mut values = vec![];
         for (i, col) in T::COLS.iter().enumerate() {
-            if col.update && self.has_column(T::NAME, col.name) && new.get(i) != old.get(i) {
-                sets.push(format!("{} = ?", col.name));
+            let Some(name) = self.db_column(T::NAME, col.name) else { continue };
+            if col.update && new.get(i) != old.get(i) {
+                sets.push(format!("{} = ?", name));
                 values.push(to_sql(money(T::NAME, col.name, new.get(i)), col.note));
             }
         }
@@ -241,6 +265,18 @@ impl Db {
         }
     }
 }
+
+/// The test database: the tests and examples ask for "cdtest"; CD_TEST_DB names another copy to run them against
+/// (such as one with exactly 24.3's schema). Any other database name is used as given.
+fn test_database(name: &str) -> String {
+    match std::env::var("CD_TEST_DB") {
+        Ok(d) if name == "cdtest" && !d.is_empty() => d,
+        _ => name.to_string(),
+    }
+}
+
+/// Columns this program's model names differently from 24.3 (table, model name, 24.3 name).
+const COLUMN_ALIASES: &[(&str, &str, &str)] = &[("task", "Category", "TriageCategory"), ("taskhist", "Category", "TriageCategory")];
 
 fn from_sql(value: Option<&Value>) -> Val {
     match value {
