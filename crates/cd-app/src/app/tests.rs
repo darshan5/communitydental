@@ -2914,3 +2914,42 @@ fn report_lists_window() {
     let e = main(&mut h).session.rpt_birthdays("1/1/2026", "1/1/2027").unwrap_err();
     assert_eq!(e.0, "Date range must not exceed 1 year.");
 }
+
+#[test]
+fn reports_daily_windows() {
+    // Reports > Standard: Today runs Production and Income at once; Adjustments opens its options and OK shows the
+    // report. Only Reports audit rows are written (removed again after).
+    let mut h = started("cd-test-rptdaily");
+    let max = main(&mut h).session.db.rows("SELECT IFNULL(MAX(SecurityLogNum),0) FROM securitylog", ()).unwrap()[0][0].as_i64();
+    main(&mut h).open_reports().unwrap();
+    {
+        let m = main(&mut h);
+        let d = super::reports_daily::open("ODToday", &mut m.session).expect("in this group").expect("opens");
+        m.reports.as_mut().unwrap().dialog = Some(d);
+    }
+    h.run_steps(3);
+    {
+        let st = main(&mut h).reports.as_ref().unwrap();
+        assert!(st.dialog.is_none(), "Today closes its window after running");
+        assert_eq!(st.output.as_ref().expect("the report").title, "Daily Production and Income");
+        main(&mut h).reports.as_mut().unwrap().output = None;
+    }
+    {
+        let m = main(&mut h);
+        let d = super::reports_daily::open("ODAdjustments", &mut m.session).unwrap().unwrap();
+        m.reports.as_mut().unwrap().dialog = Some(d);
+    }
+    h.run_steps(2);
+    click(&mut h, "OK");
+    h.run_steps(3);
+    {
+        let st = main(&mut h).reports.as_ref().unwrap();
+        let out = st.output.as_ref().expect("the adjustments report");
+        assert_eq!(out.title, "Daily Adjustments");
+        assert_eq!(out.subtitles[2], "All Providers");
+    }
+    assert!(super::reports_daily::open("ODRoutingSlips", &mut main(&mut h).session).unwrap().is_err(), "routing slips need sheets");
+    let db = &mut main(&mut h).session.db;
+    db.execute("DELETE h FROM securityloghash h JOIN securitylog l ON l.SecurityLogNum=h.SecurityLogNum WHERE l.SecurityLogNum>? AND l.PermType=22 AND l.LogText IN ('Adjustments report run.','Production and Income report run for today.')", (max,)).unwrap();
+    db.execute("DELETE FROM securitylog WHERE SecurityLogNum>? AND PermType=22 AND LogText IN ('Adjustments report run.','Production and Income report run for today.')", (max,)).unwrap();
+}

@@ -1,0 +1,205 @@
+//! The Production and Income and Daily reports on cdtest, printed as the reference program RptDailyRef prints 24.3's:
+//!   report_daily <FormName> "<field=value;...>"   (the 24.3 control names: date1, date2, checkAllProv, listProv=sel:i,...)
+use cd_core::report::ReportOutput;
+use cd_core::{auth, open};
+use cd_db::Settings;
+
+fn sel(v: &str) -> Vec<usize> {
+    v.trim_start_matches("sel:").split(',').filter(|x| !x.is_empty()).map(|x| x.parse().unwrap()).collect()
+}
+
+pub fn dump(out: &ReportOutput) {
+    println!("T|{}", out.title);
+    for s in &out.subtitles {
+        println!("S|{s}");
+    }
+    for t in &out.tables {
+        let mut lines: Vec<&str> = t.title.split('\n').collect();
+        let q = lines.pop().unwrap_or("");
+        for h in lines {
+            println!("H|{h}");
+        }
+        println!("Q|{q}");
+        println!("C|{}", t.columns.iter().map(|c| c.heading.clone()).collect::<Vec<_>>().join("|"));
+        for r in &t.rows {
+            println!("R|{}", r.iter().map(|c| c.replace("\r\n", "~").replace('\n', "~")).collect::<Vec<_>>().join("|"));
+        }
+        if let Some(f) = &t.totals {
+            println!("F|{}", f.join("|"));
+        }
+    }
+    for f in &out.footer {
+        println!("G|{}", f.replace('\t', "|"));
+    }
+}
+
+fn main() {
+    let settings = Settings { server: "127.0.0.1".into(), database: "cdtest".into(), user: "root".into(), password: String::new() };
+    let user = std::env::var("RPT_USER").unwrap_or("Admin".into());
+    let mut s = auth::log_on(open(&settings).unwrap(), &user, "").map_err(|e| e.1).unwrap();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let spec: Vec<(String, String)> = args.get(1).map_or(vec![], |x| {
+        x.split(';').filter(|k| !k.is_empty()).map(|kv| {
+            let (k, v) = kv.split_once('=').unwrap();
+            (k.to_string(), v.to_string())
+        }).collect()
+    });
+    let yes = |v: &str| v == "Y";
+    let mut grid = false;
+    let r = match args[0].as_str() {
+        "FormRpAdjSheet" => {
+            let mut o = s.adj_sheet_open().unwrap();
+            for (k, v) in &spec {
+                match k.as_str() {
+                    "date1" => o.daily.from = v.clone(),
+                    "date2" => o.daily.to = v.clone(),
+                    "checkAllProv" => o.daily.all_provs = yes(v),
+                    "listProv" => o.daily.prov_sel = sel(v),
+                    "checkAllAdjs" => o.all_types = yes(v),
+                    "listType" => o.type_sel = sel(v),
+                    _ => panic!("{k}"),
+                }
+            }
+            s.adj_sheet_run(&o)
+        }
+        "FormRpWriteoffSheet" => {
+            let mut o = s.writeoff_sheet_open().unwrap();
+            for (k, v) in &spec {
+                match k.as_str() {
+                    "date1" => o.daily.from = v.clone(),
+                    "date2" => o.daily.to = v.clone(),
+                    "checkAllProv" => o.daily.all_provs = yes(v),
+                    "listProv" => o.daily.prov_sel = sel(v),
+                    "radioWriteoffPay" if yes(v) => o.by = 0,
+                    "radioWriteoffProc" if yes(v) => o.by = 1,
+                    "radioWriteoffClaim" if yes(v) => o.by = 2,
+                    _ => {}
+                }
+            }
+            s.writeoff_sheet_run(&o)
+        }
+        "FormRpProcSheet" => {
+            let mut o = s.proc_sheet_open().unwrap();
+            for (k, v) in &spec {
+                match k.as_str() {
+                    "date1" => o.daily.from = v.clone(),
+                    "date2" => o.daily.to = v.clone(),
+                    "checkAllProv" => o.daily.all_provs = yes(v),
+                    "listProv" => o.daily.prov_sel = sel(v),
+                    "textCode" => o.code = v.clone(),
+                    "radioIndividual" if yes(v) => o.individual = true,
+                    "radioGrouped" if yes(v) => o.individual = false,
+                    _ => {}
+                }
+            }
+            s.proc_sheet_run(&o)
+        }
+        "FormRpPaySheet" => {
+            let mut o = s.pay_sheet_open().unwrap();
+            for (k, v) in &spec {
+                match k.as_str() {
+                    "date1" => o.daily.from = v.clone(),
+                    "date2" => o.daily.to = v.clone(),
+                    "checkAllProv" => o.daily.all_provs = yes(v),
+                    "listProv" => o.daily.prov_sel = sel(v),
+                    "checkPatientTypes" => o.all_pat_types = yes(v),
+                    "listPatientTypes" => o.pat_type_sel = sel(v),
+                    "checkInsuranceTypes" => o.all_ins_types = yes(v),
+                    "listInsuranceTypes" => o.ins_type_sel = sel(v),
+                    "checkAllClaimPayGroups" => o.all_pay_groups = yes(v),
+                    "listClaimPayGroups" => o.pay_group_sel = sel(v),
+                    "radioPatient" => o.by_patient = yes(v),
+                    "radioCheck" => o.by_patient = !yes(v),
+                    "checkShowProvSeparate" => o.prov_separate = yes(v),
+                    "checkUnearned" => o.unearned = yes(v),
+                    "checkReportDisplayUnearnedTP" => o.unearned_tp = yes(v),
+                    "checkShowOnlinePatientPaymentsSeparately" => o.online_separate = yes(v),
+                    "checkShowCareCreditFees" => o.carecredit_fees = yes(v),
+                    "checkShowPayConnectFees" => o.payconnect_fees = yes(v),
+                    _ => panic!("{k}"),
+                }
+            }
+            s.pay_sheet_run(&o)
+        }
+        "FormRpProdInc" => {
+            use cd_core::report_daily::prod_inc::ProdIncMode;
+            let preset = std::env::var("RPT_PRESET").ok();
+            let mut o = match &preset {
+                Some(p) => s.prod_inc_preset(p).unwrap(),
+                None => s.prod_inc_open(ProdIncMode::Daily).unwrap(),
+            };
+            for (k, v) in &spec {
+                match k.as_str() {
+                    "textDateFrom" => o.from = v.clone(),
+                    "textDateTo" => o.to = v.clone(),
+                    "checkAllProv" => o.all_provs = yes(v),
+                    "listProv" => o.prov_sel = sel(v),
+                    "radioWriteoffPay" if yes(v) => o.writeoff = 0,
+                    "radioWriteoffProc" if yes(v) => o.writeoff = 1,
+                    "radioWriteoffBoth" if yes(v) => o.writeoff = 2,
+                    "checkUnearned" => o.unearned = yes(v),
+                    "radioDaily" if yes(v) => o.mode = ProdIncMode::Daily,
+                    "radioMonthly" if yes(v) => o.mode = ProdIncMode::Monthly,
+                    "radioAnnual" if yes(v) => o.mode = ProdIncMode::Annual,
+                    _ => {}
+                }
+            }
+            s.prod_inc_run(&o)
+        }
+        "FormRpProcNote" => {
+            let mut o = s.proc_note_open().unwrap();
+            for (k, v) in &spec {
+                match k.as_str() {
+                    "dateRangePicker" => {
+                        let (a, b) = v.trim_start_matches("range:").split_once(',').unwrap();
+                        o.from = a.into();
+                        o.to = b.into();
+                    }
+                    "checkNoNotes" => o.no_notes = yes(v),
+                    "checkUnsignedNote" => o.unsigned = yes(v),
+                    "checkShowExcludedCodes" => o.show_excluded = yes(v),
+                    "radioPatient" if yes(v) => o.group_by = 1,
+                    "radioProcDate" if yes(v) => o.group_by = 2,
+                    "radioProc" if yes(v) => o.group_by = 0,
+                    _ => {}
+                }
+            }
+            grid = true;
+            s.proc_note_run(&o)
+        }
+        "FormRpPatPortionUncollected" => {
+            let mut o = s.pat_portion_open().unwrap();
+            for (k, v) in &spec {
+                if k == "odDateRangePicker" {
+                    let (a, b) = v.trim_start_matches("range:").split_once(',').unwrap();
+                    o.from = a.into();
+                    o.to = b.into();
+                }
+            }
+            grid = true;
+            s.pat_portion_run(&o)
+        }
+        "FormRpUnfinalizedInsPay" => {
+            let mut o = s.unfinalized_open().unwrap();
+            for (k, v) in &spec {
+                if k == "textCarrier" {
+                    o.carrier = v.clone();
+                }
+            }
+            grid = true;
+            s.unfinalized_run(&o)
+        }
+        x => panic!("{x}"),
+    };
+    match r {
+        Ok(out) if grid => {
+            let t = &out.tables[0];
+            println!("C|{}", t.columns.iter().map(|c| c.heading.clone()).collect::<Vec<_>>().join("|"));
+            for r in &t.rows {
+                println!("R|{}", r.iter().map(|c| c.replace("\r\n", "~").replace('\n', "~")).collect::<Vec<_>>().join("|"));
+            }
+        }
+        Ok(out) => dump(&out),
+        Err(e) => println!("ERR|{e}"),
+    }
+}

@@ -1,7 +1,7 @@
 //! Reports: the Standard Reports window (FormReportsMore: the display reports by category, [Locked] when the user's
 //! groups lack that report) and what a report gives back to be shown (24.3 lays it out in a print preview; here it is
-//! a set of tables with their totals, which can be exported). Each report fills a [`ReportOutput`]; the report
-//! modules register in [`run_report`] by their internal name.
+//! a set of tables with their totals, which can be exported). Each report fills a [`ReportOutput`]; the app's
+//! reports window finds a report's options window by its internal name (cd-app reports.rs).
 use crate::{fail, Result, Session};
 use cd_model::*;
 
