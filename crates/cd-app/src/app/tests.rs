@@ -2893,3 +2893,24 @@ fn images_module() {
     let db = &mut main(&mut h).session.db;
     db.execute("DELETE FROM document WHERE DocNum=99831", ()).unwrap();
 }
+
+#[test]
+fn report_lists_window() {
+    // Reports > Standard > Insurance Plans: its options window, OK, and the report in the viewer.
+    let mut h = started("cd-test-reportlists");
+    main(&mut h).open_reports().unwrap();
+    {
+        let m = main(&mut h);
+        let d = super::reports_lists::open("ODInsurancePlans", &mut m.session).expect("a Lists report").unwrap();
+        m.reports.as_mut().unwrap().dialog = Some(d);
+    }
+    h.run_steps(2);
+    click(&mut h, "OK");
+    h.run_steps(3);
+    let out = main(&mut h).reports.as_ref().unwrap().output.clone().expect("the report");
+    assert_eq!(out.title, "Insurance Plan List");
+    assert!(out.footer.iter().any(|f| f.starts_with("Total: ")));
+    // A Birthdays range over a year is refused with 24.3's message.
+    let e = main(&mut h).session.rpt_birthdays("1/1/2026", "1/1/2027").unwrap_err();
+    assert_eq!(e.0, "Date range must not exceed 1 year.");
+}
