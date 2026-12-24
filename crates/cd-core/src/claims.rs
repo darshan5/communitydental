@@ -870,6 +870,8 @@ impl Session {
                 self.db.execute("DELETE FROM claimproc WHERE ClaimProcNum = ?", (now.claim_proc_num,))?;
             }
         }
+        // ClaimCrud.ClearFkey.
+        self.db.execute("UPDATE securitylog SET FKey=0 WHERE FKey=? AND PermType IN (95)", (claim_num,))?;
         self.db.execute("DELETE FROM claim WHERE ClaimNum = ?", (claim_num,))?;
         Ok(())
     }

@@ -905,6 +905,8 @@ impl Session {
 
     /// Tasks.Delete: the task and its ancestors, notes, attachments and unread rows.
     fn task_delete_rows(&mut self, n: i64) -> Result<()> {
+        // Tasks.ClearFkey: the audit entries keep their text but no longer point at the task.
+        self.db.execute("UPDATE securitylog SET FKey=0 WHERE FKey=? AND PermType IN (66)", (n,))?;
         for t in ["task", "taskancestor", "tasknote", "taskattachment", "taskunread"] {
             self.db.execute(&format!("DELETE FROM {t} WHERE TaskNum = ?"), (n,))?;
         }
