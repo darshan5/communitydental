@@ -149,6 +149,13 @@ impl Db {
         Ok(rows.iter().map(|r| (0..r.len()).map(|i| from_sql(r.as_ref(i))).collect()).collect())
     }
 
+    /// Rows of a query sent as plain text (no parameters), as 24.3 sends its report queries: MySQL may return rows
+    /// that tie in ORDER BY in another order over the binary (prepared) protocol.
+    pub fn rows_text(&mut self, sql: &str) -> Result<Vec<Vec<Val>>> {
+        let rows: Vec<Row> = self.conn.query(sql)?;
+        Ok(rows.iter().map(|r| (0..r.len()).map(|i| from_sql(r.as_ref(i))).collect()).collect())
+    }
+
     /// Inserts the row, sets its primary key and returns it.
     pub fn insert<T: Table>(&mut self, item: &mut T) -> Result<i64> {
         self.check_writable::<T>()?;
