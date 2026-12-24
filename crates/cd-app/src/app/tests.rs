@@ -3323,3 +3323,44 @@ fn setup_security_window() {
     }
     assert!(main(&mut h).setup_security.view.is_none());
 }
+
+#[test]
+fn setup_quick_paste_window() {
+    // Setup > Quick Paste Notes: opens with cdtest's categories and notes; a note added to the first category and saved
+    // is in the table, then removed again (the cdtest rows are left as found).
+    let mut h = started("cd-test-quickpaste");
+    let db_notes = main(&mut h).session.db.rows("SELECT COUNT(*) FROM quickpastenote", ()).unwrap()[0][0].as_i64();
+    let max_note = main(&mut h).session.db.rows("SELECT IFNULL(MAX(QuickPasteNoteNum),0) FROM quickpastenote", ()).unwrap()[0][0].as_i64();
+    let max_log = main(&mut h).session.db.rows("SELECT IFNULL(MAX(SecurityLogNum),0) FROM securitylog", ()).unwrap()[0][0].as_i64();
+    let max_sig = main(&mut h).session.db.rows("SELECT IFNULL(MAX(SignalNum),0) FROM signalod", ()).unwrap()[0][0].as_i64();
+    let saved: Vec<(i64, i64)> = main(&mut h).session.db.rows("SELECT QuickPasteNoteNum,ItemOrder FROM quickpastenote", ()).unwrap().iter().map(|r| (r[0].as_i64(), r[1].as_i64())).collect();
+    {
+        let m = main(&mut h);
+        let v = m.session.quick_paste_open().unwrap();
+        assert_eq!(v.notes.len() as i64, db_notes);
+        m.setup_clinical.quick_paste = Some(v);
+    }
+    h.run_steps(3);
+    {
+        let v = main(&mut h).setup_clinical.quick_paste.as_mut().unwrap();
+        v.select_cat(0);
+        v.note_sel = None;
+        let cat = v.cats[0].quick_paste_cat_num;
+        v.add_note(cd_model::QuickPasteNote { quick_paste_cat_num: cat, abbreviation: "zzqp".into(), note: "Zztest quick paste".into(), ..Default::default() });
+    }
+    h.run_steps(2);
+    press(&mut h, "Save");
+    h.run_steps(3);
+    assert!(main(&mut h).setup_clinical.quick_paste.is_none(), "closed");
+    let db = &mut main(&mut h).session.db;
+    let n = db.rows("SELECT COUNT(*) FROM quickpastenote WHERE Note='Zztest quick paste'", ()).unwrap()[0][0].as_i64();
+    assert_eq!(n, 1, "saved");
+    // Put cdtest back: the new note, the item orders, our audit entry and signal.
+    db.execute("DELETE FROM quickpastenote WHERE QuickPasteNoteNum>?", (max_note,)).unwrap();
+    for (num, order) in saved {
+        db.execute("UPDATE quickpastenote SET ItemOrder=? WHERE QuickPasteNoteNum=?", (order, num)).unwrap();
+    }
+    db.execute("DELETE h FROM securityloghash h JOIN securitylog l USING(SecurityLogNum) WHERE l.SecurityLogNum>? AND l.PermType=60", (max_log,)).unwrap();
+    db.execute("DELETE FROM securitylog WHERE SecurityLogNum>? AND PermType=60", (max_log,)).unwrap();
+    db.execute("DELETE FROM signalod WHERE SignalNum>? AND IType=18", (max_sig,)).unwrap();
+}
