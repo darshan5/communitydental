@@ -23,6 +23,7 @@ mod billing;
 mod claims_send;
 mod email;
 mod eras;
+mod rx;
 mod spell;
 mod schedule;
 mod accounting;

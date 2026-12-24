@@ -87,6 +87,7 @@ pub(super) struct Main {
     pub claims_send: Option<Box<super::claims_send::SendState>>,
     pub email: Option<Box<super::email::EmailState>>,
     pub eras: Option<Box<super::eras::ErasState>>,
+    pub rx: Option<Box<super::rx::RxState>>,
     pub spell_setup: Option<Box<super::spell::SpellSetupState>>,
     pub time_manage: Option<Box<super::time_card::TimeManageWindow>>,
     pub sched_win: Option<Box<super::schedule::ScheduleState>>,
@@ -188,6 +189,7 @@ impl Main {
             claims_send: None,
             email: None,
             eras: None,
+            rx: None,
             spell_setup: None,
             time_manage: None,
             sched_win: None,
@@ -290,6 +292,7 @@ impl Main {
         result = result.and(self.show_claims_send(ui.ctx()));
         result = result.and(self.show_email(ui.ctx()));
         result = result.and(self.show_eras(ui.ctx()));
+        result = result.and(self.show_rx(ui.ctx()));
         self.show_spell(ui.ctx());
         self.show_spell_setup(ui.ctx());
         result = result.and(self.show_commlog(ui.ctx()));
@@ -355,6 +358,15 @@ impl Main {
                 if ui.add_enabled(can_commlog, Button::new("Commlog")).on_hover_text("New Commlog Entry").clicked() {
                     self.open_commlog();
                 }
+                if self.module == Module::Chart {
+                    if let Some(p) = self.patient.as_ref().map(|p| p.pat_num) {
+                        if ui.add_enabled(!busy, Button::new("Rx")).on_hover_text("New Prescription").clicked() {
+                            if let Err(e) = self.open_rx_select(p) {
+                                self.info = Some(e);
+                            }
+                        }
+                    }
+                }
                 ui.separator();
                 if let Some(p) = &self.patient {
                     ui.label(RichText::new(patient_lf(p)).strong().size(16.0));
@@ -417,6 +429,11 @@ impl Main {
                 let r = chart.show(ui, &mut self.session, folder);
                 if let Some(m) = self.chart.as_mut().and_then(|c| c.not_built_note.take()) {
                     self.info = Some(m);
+                }
+                if let Some(n) = self.chart.as_mut().and_then(|c| c.open_rx.take()) {
+                    if let Err(e) = self.open_rx_edit(n) {
+                        self.info = Some(e);
+                    }
                 }
                 if let Some(n) = self.chart.as_mut().and_then(|c| c.open_proc.take()) {
                     // A group note opens its own window.

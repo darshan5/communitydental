@@ -2622,3 +2622,43 @@ fn eras_window() {
     assert!(main(&mut h).eras.is_none());
     clean(&mut main(&mut h).session);
 }
+
+#[test]
+fn rx_window() {
+    // The Rx list for patient 15: Zovirax (no alerts) chosen, saved as a prescription with its medication order;
+    // then opened again from its number and deleted. Everything made is taken away after.
+    let mut h = started("cd-test-rx");
+    main(&mut h).open_rx_select(15).unwrap();
+    let def = main(&mut h).rx.as_ref().unwrap().select.as_ref().unwrap().defs.iter().find(|d| d.drug.starts_with("Zovirax")).expect("a Zovirax prescription").rx_def_num;
+    h.run_steps(2);
+    h.get_by_label("Zovirax 200 mg").click();
+    h.run_steps(2);
+    click(&mut h, "OK");
+    h.run_steps(3);
+    {
+        let st = main(&mut h).rx.as_mut().unwrap();
+        let e = st.edit.as_mut().expect("the Rx window opened");
+        assert_eq!(e.rx.drug, "Zovirax 200 mg");
+        assert_eq!(e.from_def, Some(def));
+        e.rx.notes = "Zztest rx".into();
+    }
+    h.run_steps(2);
+    click(&mut h, "Save");
+    h.run_steps(3);
+    assert!(main(&mut h).rx.is_none(), "closed after saving");
+    let num = main(&mut h).session.db.rows("SELECT RxNum FROM rxpat WHERE Notes='Zztest rx'", ()).unwrap()[0][0].as_i64();
+    let med = main(&mut h).session.db.rows("SELECT COUNT(*) FROM medicationpat WHERE PatNum=15 AND MedDescript='Zovirax 200 mg'", ()).unwrap()[0][0].as_i64();
+    assert!(med >= 1, "the medication order");
+    main(&mut h).open_rx_edit(num).unwrap();
+    h.run_steps(2);
+    click(&mut h, "Delete");
+    h.run_steps(2);
+    click(&mut h, "OK");
+    h.run_steps(3);
+    assert!(main(&mut h).rx.is_none());
+    let left = main(&mut h).session.db.rows("SELECT COUNT(*) FROM rxpat WHERE RxNum=?", (num,)).unwrap()[0][0].as_i64();
+    assert_eq!(left, 0);
+    let db = &mut main(&mut h).session.db;
+    db.execute("DELETE FROM ehrmeasureevent WHERE FKey IN (SELECT MedicationPatNum FROM medicationpat WHERE PatNum=15 AND MedDescript='Zovirax 200 mg') AND EventType=11", ()).unwrap();
+    db.execute("DELETE FROM medicationpat WHERE PatNum=15 AND MedDescript='Zovirax 200 mg'", ()).unwrap();
+}

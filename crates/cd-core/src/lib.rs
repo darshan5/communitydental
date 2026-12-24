@@ -23,6 +23,7 @@ pub mod billing;
 pub mod claims_send;
 pub mod email;
 pub mod spell;
+pub mod rx;
 pub mod tasks;
 pub mod tasks_edit;
 pub mod tooth_chart;
