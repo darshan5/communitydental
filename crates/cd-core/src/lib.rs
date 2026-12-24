@@ -32,6 +32,8 @@ pub mod report;
 pub mod report_daily;
 pub mod report_monthly;
 pub mod report_lists;
+pub mod setup_core;
+pub mod setup_ins;
 pub mod images;
 pub mod tasks;
 pub mod tasks_edit;

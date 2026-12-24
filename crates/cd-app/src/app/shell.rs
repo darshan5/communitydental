@@ -91,6 +91,8 @@ pub(super) struct Main {
     pub perio: Option<Box<super::perio::PerioState>>,
     pub reports: Option<Box<super::reports::ReportsState>>,
     pub images: Option<Box<super::images::ImagesState>>,
+    pub setup_core: super::setup_core::State,
+    pub setup_ins: super::setup_ins::State,
     pub recall: Option<Box<super::recall::RecallState>>,
     pub recall_list: Option<Box<super::recall_list::RecallListState>>,
     pub rx_setup: Option<Box<super::rx::RxSetupState>>,
@@ -202,6 +204,8 @@ impl Main {
             perio: None,
             reports: None,
             images: None,
+            setup_core: Default::default(),
+            setup_ins: Default::default(),
             recall: None,
             recall_list: None,
             rx_setup: None,
@@ -313,6 +317,8 @@ impl Main {
         result = result.and(self.show_rx(ui.ctx()));
         result = result.and(self.show_perio(ui.ctx()));
         result = result.and(self.show_reports(ui.ctx()));
+        result = result.and(self.setup_core_show(ui.ctx()));
+        result = result.and(self.setup_ins_show(ui.ctx()));
         result = result.and(self.show_recalls(ui.ctx()));
         result = result.and(self.show_recall_list(ui.ctx()));
         result = result.and(self.show_rx_setup(ui.ctx()));
@@ -353,6 +359,10 @@ impl Main {
                         open_recall_list = true;
                         ui.close();
                     }
+                    if !busy {
+                        self.setup_core_menu(ui, true);
+                        self.setup_ins_menu(ui, true);
+                    }
                 });
                 ui.menu_button("Reports", |ui| {
                     if ui.add_enabled(!busy, Button::new("Standard")).clicked() {
@@ -361,6 +371,11 @@ impl Main {
                     }
                 });
                 ui.menu_button("Setup", |ui| {
+                    if !busy {
+                        self.setup_core_menu(ui, false);
+                        self.setup_ins_menu(ui, false);
+                        ui.separator();
+                    }
                     if ui.add_enabled(!busy, Button::new("Prescriptions")).clicked() {
                         open_rx_setup = true;
                         ui.close();

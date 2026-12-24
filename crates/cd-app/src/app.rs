@@ -27,6 +27,8 @@ mod rx;
 mod perio;
 mod reports;
 mod images;
+mod setup_core;
+mod setup_ins;
 mod reports_daily;
 mod reports_monthly;
 mod reports_lists;
