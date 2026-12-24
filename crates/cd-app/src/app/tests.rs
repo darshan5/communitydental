@@ -2400,6 +2400,17 @@ fn claims_send_window() {
         let q = st.v.all.iter().find(|q| q.claim_num == 99811).expect("the claim is waiting again");
         assert_eq!(q.missing_data, "(validated when sending)");
     }
+    // Validate Claims with the claim selected: it is checked for the clearinghouse.
+    main(&mut h).claims_send.as_mut().unwrap().selected = vec![99811];
+    h.run_steps(2);
+    h.get_by_label("Validate Claims").click();
+    h.run_steps(4);
+    {
+        let st = main(&mut h).claims_send.as_ref().unwrap();
+        assert!(st.notice.is_none(), "{:?}", st.notice);
+        let q = st.v.all.iter().find(|q| q.claim_num == 99811).unwrap();
+        assert_ne!(q.missing_data, "(validated when sending)", "validated");
+    }
     // The carrier filter.
     let carrier = main(&mut h).claims_send.as_ref().unwrap().v.all.iter().find(|q| q.claim_num == 99811).unwrap().carrier.clone();
     main(&mut h).claims_send.as_mut().unwrap().v.carrier_filter = "zz no such carrier".into();

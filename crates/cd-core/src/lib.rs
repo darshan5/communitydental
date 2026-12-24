@@ -49,6 +49,7 @@ pub mod recordings;
 pub mod schedule;
 pub mod security_log;
 pub mod wave;
+pub mod x837;
 
 use cd_db::{Db, DbError, Settings};
 use cd_model::Userod;

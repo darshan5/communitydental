@@ -1,15 +1,25 @@
-//! Manage > Send Claims: the claims waiting to be sent (filters, Refresh, Go To Account) and the history of claims
-//! sent and printed (date range, types, Refresh, Undo, Go To Account).
+//! Manage > Send Claims: the claims waiting to be sent (filters, Validate Claims, Send E-Claims to the clearinghouse's
+//! export folder, Refresh, Go To Account) and the history of claims sent and printed (date range, types, Refresh,
+//! Undo, Go To Account).
 use super::shell::Main;
 use super::widgets;
 use super::Outcome;
-use cd_core::claims_send::{history_dates_ok, SendView};
+use cd_core::claims_send::{history_dates_ok, SendAnswers, SendAsk, SendOutcome, SendView};
 use cd_core::grid::{cells, Grid};
 use eframe::egui::{self, vec2, Button, ComboBox, RichText, TextEdit};
 
 #[derive(Clone, Copy, PartialEq)]
 enum Ask {
     Undo,
+    ValidateAll,
+}
+
+/// A Send E-Claims under way: from the window (with the clearinghouse chosen, 0 for the button) or the secondary
+/// claims sent at once.
+#[derive(Clone)]
+enum Sending {
+    Window(i64),
+    Direct(Vec<i64>),
 }
 
 pub(super) struct SendState {
@@ -20,6 +30,20 @@ pub(super) struct SendState {
     pub(super) hist_selected: Vec<usize>,
     ask: Option<Ask>,
     pub(super) notice: Option<String>,
+    /// Messages still to show after this one.
+    queued: Vec<String>,
+    sending: Option<(Sending, SendAnswers, SendAsk)>,
+    /// PromptForPrimaryOrSecondaryClaim after claims were received at no payment.
+    secondaries: Vec<cd_model::Claim>,
+}
+
+impl SendState {
+    fn tell(&mut self, mut messages: Vec<String>) {
+        if self.notice.is_none() && !messages.is_empty() {
+            self.notice = Some(messages.remove(0));
+        }
+        self.queued.extend(messages);
+    }
 }
 
 fn toggle<T: PartialEq + Copy>(list: &mut Vec<T>, x: T, add: bool) {
@@ -43,7 +67,7 @@ impl Main {
         }
         self.session.db.ensure_connected().map_err(|e| e.to_string())?;
         let v = self.session.claims_send_open().map_err(|e| e.0)?;
-        self.claims_send = Some(Box::new(SendState { v, selected: vec![], hist_selected: vec![], ask: None, notice: None }));
+        self.claims_send = Some(Box::new(SendState { v, selected: vec![], hist_selected: vec![], ask: None, notice: None, queued: vec![], sending: None, secondaries: vec![] }));
         Ok(())
     }
 
@@ -56,9 +80,71 @@ impl Main {
                 ui.set_max_width(440.0);
                 ui.label(&msg);
                 if ui.add(Button::new("OK").min_size(vec2(75.0, 24.0))).clicked() {
-                    st.notice = None;
+                    st.notice = if st.queued.is_empty() { None } else { Some(st.queued.remove(0)) };
                 }
             });
+            return Ok(());
+        }
+        // A question from Send E-Claims.
+        if let Some((how, answers, q)) = st.sending.clone() {
+            let mut answer: Option<bool> = None;
+            egui::Modal::new(egui::Id::unique("send_q")).show(ctx, |ui| {
+                ui.set_max_width(460.0);
+                let (text, yes, no) = match &q {
+                    SendAsk::SendAllSelected => ("Send all selected e-claims?".to_string(), "OK", "Cancel"),
+                    SendAsk::Icd9 => ("There are ICD-9 codes attached to a procedure.  Would you like to send the claim without the ICD-9 codes? ".to_string(), "Yes", "No"),
+                    SendAsk::CreateFolder(t) => (t.clone(), "Yes", "No"),
+                };
+                ui.label(text);
+                ui.horizontal(|ui| {
+                    if ui.button(yes).clicked() {
+                        answer = Some(true);
+                    }
+                    if ui.button(no).clicked() {
+                        answer = Some(false);
+                    }
+                });
+            });
+            let Some(a) = answer else { return Ok(()) };
+            let mut answers = answers;
+            match q {
+                SendAsk::SendAllSelected => answers.send_all = Some(a),
+                SendAsk::Icd9 => answers.icd9 = Some(a),
+                SendAsk::CreateFolder(_) => answers.create_folder = Some(a),
+            }
+            st.sending = None;
+            run_send(s, st, how, answers);
+            return Ok(());
+        }
+        // Secondary claims of claims received at no payment.
+        if !st.secondaries.is_empty() {
+            let mut choice: Option<u8> = None;
+            let force = s.db.pref("ClaimPrimaryRecievedForceSecondaryStatus").ok().flatten().as_deref() == Some("1");
+            egui::Modal::new(egui::Id::unique("send_sec_prompt")).show(ctx, |ui| {
+                ui.label(RichText::new("Outstanding secondary claims").strong());
+                ui.label("There is at least one unsent secondary claim for the received procedures.\r\nWould you like to:");
+                if ui.button("Change the claim status to 'Waiting to send'").clicked() {
+                    choice = Some(1);
+                }
+                if ui.button("Send secondary claim(s) now").clicked() {
+                    choice = Some(2);
+                }
+                ui.add_enabled(false, Button::new("Print secondary claim(s) now")).on_disabled_hover_text("Printing claims is not built yet in this program.");
+                if !force && ui.button("Do nothing").clicked() {
+                    choice = Some(0);
+                }
+            });
+            if let Some(c) = choice {
+                let list = std::mem::take(&mut st.secondaries);
+                if c > 0 {
+                    match s.claims_send_set_waiting(&list) {
+                        Err(e) => st.tell(vec![e.0]),
+                        Ok(()) if c == 2 => run_send(s, st, Sending::Direct(list.iter().map(|x| x.claim_num).collect()), SendAnswers::default()),
+                        Ok(()) => {}
+                    }
+                }
+                let _ = s.claims_send_refresh(&mut st.v);
+            }
             return Ok(());
         }
         if let Some(a) = st.ask {
@@ -67,29 +153,36 @@ impl Main {
                 ui.set_max_width(460.0);
                 ui.label(match a {
                     Ask::Undo => "Remove the selected claims from the history list, and change the claim status from 'Sent' back to 'Waiting to Send'?",
+                    Ask::ValidateAll => "Validate all claims?",
                 });
+                let (yes, no) = if a == Ask::Undo { ("Yes", "No") } else { ("OK", "Cancel") };
                 ui.horizontal(|ui| {
-                    if ui.button("Yes").clicked() {
+                    if ui.button(yes).clicked() {
                         answer = Some(true);
                     }
-                    if ui.button("No").clicked() {
+                    if ui.button(no).clicked() {
                         answer = Some(false);
                     }
                 });
             });
             let Some(yes) = answer else { return Ok(()) };
             st.ask = None;
-            if yes {
+            if yes && a == Ask::Undo {
                 let rows = st.hist_selected.clone();
                 match s.claims_send_undo(&mut st.v, &rows) {
                     Ok(()) => st.hist_selected.clear(),
                     Err(e) => st.notice = Some(e.0),
                 }
             }
+            if yes && a == Ask::ValidateAll {
+                st.selected = st.v.filtered().iter().map(|q| q.claim_num).collect();
+                validate(s, st);
+            }
             return Ok(());
         }
         let mut open = true;
         let (mut refresh, mut close, mut hist_refresh, mut undo, mut goto_queue, mut goto_hist) = (false, false, false, false, false, false);
+        let (mut validate_btn, mut send_to): (bool, Option<i64>) = (false, None);
         let mut clicked: Option<(i64, bool)> = None;
         let mut hist_clicked: Option<(usize, bool)> = None;
         let rows = st.v.rows();
@@ -104,8 +197,18 @@ impl Main {
                 off(ui, "Print", "Claim forms are not built yet.");
                 off(ui, "Labels", "Label printing is not built yet.");
                 ui.separator();
-                off(ui, "Send E-Claims", "Being built.");
-                off(ui, "Validate Claims", "Being built.");
+                if ui.button("Send E-Claims").on_hover_text("Send claims Electronically").clicked() {
+                    send_to = Some(0);
+                }
+                ui.menu_button("v", |ui| {
+                    for c in &st.v.clearinghouses {
+                        if ui.button(&c.description).clicked() {
+                            send_to = Some(c.clearinghouse_num);
+                            ui.close();
+                        }
+                    }
+                });
+                validate_btn = ui.button("Validate Claims").on_hover_text("Refresh and Validate Selected Claims").clicked();
                 off(ui, "Get Reports", "Getting reports from clearinghouses needs a live connection, which is not built.");
                 ui.separator();
                 refresh = ui.button("Refresh").on_hover_text("Refresh the Grid").clicked();
@@ -217,6 +320,17 @@ impl Main {
                 st.hist_selected.clear();
             }
         }
+        if validate_btn && !rows.is_empty() {
+            if rows.iter().any(|(n, _)| st.selected.contains(n)) {
+                validate(s, st);
+            } else {
+                st.ask = Some(Ask::ValidateAll);
+            }
+        }
+        if let Some(hq) = send_to {
+            st.selected.retain(|n| rows.iter().any(|(m, _)| m == n));
+            run_send(s, st, Sending::Window(hq), SendAnswers::default());
+        }
         if undo {
             match s.claims_send_undo_check(&st.v, &st.hist_selected) {
                 Ok(()) => st.ask = Some(Ask::Undo),
@@ -247,5 +361,41 @@ impl Main {
             self.switch_module(super::shell::Module::Account)?;
         }
         Ok(())
+    }
+}
+
+/// Refresh and validate the claims chosen.
+fn validate(s: &mut cd_core::Session, st: &mut SendState) {
+    let sel = st.selected.clone();
+    match s.claims_send_validate(&mut st.v, &sel) {
+        Ok(m) => st.tell(m),
+        Err(e) => st.tell(vec![e.0]),
+    }
+    let all: Vec<i64> = st.v.all.iter().map(|q| q.claim_num).collect();
+    st.selected.retain(|n| all.contains(n));
+}
+
+/// One step of Send E-Claims: a question to ask, or the messages and what follows a send.
+fn run_send(s: &mut cd_core::Session, st: &mut SendState, how: Sending, answers: SendAnswers) {
+    let r = match &how {
+        Sending::Window(hq) => s.claims_send_eclaims(&mut st.v, &mut st.selected, *hq, &answers),
+        Sending::Direct(nums) => s.claims_send_direct(nums, &answers),
+    };
+    match r {
+        Err(e) => st.tell(vec![e.0]),
+        Ok(SendOutcome::Ask(q)) => st.sending = Some((how, answers, q)),
+        Ok(SendOutcome::Done { messages, auto_received, .. }) => {
+            st.tell(messages);
+            if matches!(how, Sending::Window(_)) && !auto_received.is_empty() {
+                match s.claims_send_secondaries(&auto_received) {
+                    Ok(list) => st.secondaries = list,
+                    Err(e) => st.tell(vec![e.0]),
+                }
+            }
+            if matches!(how, Sending::Direct(_)) {
+                let _ = s.claims_send_refresh(&mut st.v);
+                let _ = s.claims_send_history(&mut st.v);
+            }
+        }
     }
 }

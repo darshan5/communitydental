@@ -4,7 +4,7 @@ use crate::format::short_date_raw;
 use crate::{fail, Result, Session};
 use cd_model::table::Val;
 use cd_model::*;
-use chrono::{NaiveDate, NaiveDateTime};
+use chrono::{Datelike, NaiveDate, NaiveDateTime};
 use std::collections::HashMap;
 
 pub const NO_PROCS_MESSAGE: &str = "No procedures attached please recreate claim";
@@ -301,6 +301,10 @@ impl Session {
             hist_chosen: vec![true; HIST_TYPES.len()],
             ..Default::default()
         };
+        if self.db.pref("ClaimsSendWindowValidatesOnLoad")?.as_deref() == Some("1") {
+            let nums: Vec<i64> = v.all.iter().map(|q| q.claim_num).collect();
+            self.validate_items(&mut v, &nums)?;
+        }
         self.claims_send_history(&mut v)?;
         Ok(v)
     }
@@ -432,4 +436,583 @@ impl Session {
 pub fn history_dates_ok(v: &SendView) -> bool {
     (v.hist_from.trim().is_empty() || crate::format::parse_short_date(&v.hist_from).is_some())
         && (v.hist_to.trim().is_empty() || crate::format::parse_short_date(&v.hist_to).is_some())
+}
+
+/// A question Send E-Claims asks before going on; the caller shows it and calls again with the answer.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SendAsk {
+    /// Nothing was selected, so the e-claims were: "Send all selected e-claims?" (OK/Cancel).
+    SendAllSelected,
+    /// "There are ICD-9 codes attached to a procedure.  Would you like to send the claim without the ICD-9 codes? " (Yes/No).
+    Icd9,
+    /// "<folder> not found. Attempt to create?" (Yes/No).
+    CreateFolder(String),
+}
+
+/// The answers given so far.
+#[derive(Clone, Debug, Default)]
+pub struct SendAnswers {
+    pub send_all: Option<bool>,
+    pub icd9: Option<bool>,
+    pub create_folder: Option<bool>,
+}
+
+/// Where Send E-Claims stands.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SendOutcome {
+    Ask(SendAsk),
+    /// Finished (or stopped): the messages to show in order, and the claims sent.
+    Done { messages: Vec<String>, sent: Vec<i64>, auto_received: Vec<i64> },
+}
+
+fn done(messages: Vec<String>) -> Result<SendOutcome> {
+    Ok(SendOutcome::Done { messages, sent: vec![], auto_received: vec![] })
+}
+
+impl Session {
+    fn clearinghouse_hq(&mut self, num: i64) -> Result<Option<Clearinghouse>> {
+        Ok(self.hq_clearinghouses()?.into_iter().find(|c| c.clearinghouse_num == num))
+    }
+
+    /// Eclaims.GetMissingData: the claim's missing data and warnings for the clearinghouse (clinic level).
+    fn missing_data(&mut self, ch: Option<&Clearinghouse>, q: &mut QueueItem) -> Result<()> {
+        q.warnings.clear();
+        q.missing_data.clear();
+        q.errors_preventing_save.clear();
+        let Some(ch) = ch else {
+            q.missing_data = if q.med_type == EnumClaimMedType::Dental { "No default dental clearinghouse set." } else { "No default medical/institutional clearinghouse set." }.into();
+            return Ok(());
+        };
+        let Some(claim) = self.db.select_one::<Claim>(q.claim_num)? else {
+            q.missing_data = "Unable to validate claim data: Object reference not set to an instance of an object. Please recreate claim.".into();
+            return Ok(());
+        };
+        if self.db.select_one::<InsPlan>(claim.plan_num)?.is_none() {
+            q.errors_preventing_save = "Claim insurance plan record missing.  Please recreate claim.".into();
+            q.missing_data = q.errors_preventing_save.clone();
+            return Ok(());
+        }
+        if claim.ins_sub_num2 != 0 && self.db.select_one::<InsPlan>(claim.plan_num2)?.is_none() {
+            q.missing_data = "Claim other insurance plan record missing.  Please recreate claim.".into();
+            return Ok(());
+        }
+        if claim.prov_treat == 0 {
+            q.missing_data = "No treating provider set.".into();
+            return Ok(());
+        }
+        let f = ch.eformat;
+        if f == ElectronicClaimFormat::x837D_5010_dental || f == ElectronicClaimFormat::x837_5010_med_inst {
+            match self.x837_validate(ch, q.claim_num, false) {
+                Ok((missing, warnings, errors)) => {
+                    q.missing_data = missing;
+                    q.warnings = warnings;
+                    q.errors_preventing_save = errors;
+                }
+                Err(e) if e.0.contains("not built") => return Err(e),
+                Err(e) => q.missing_data = format!("Unable to validate claim data: {} Please recreate claim.", e.0),
+            }
+        } else if f == ElectronicClaimFormat::x837D_4010 || f == ElectronicClaimFormat::Renaissance || f == ElectronicClaimFormat::Canadian || f == ElectronicClaimFormat::Dutch || f == ElectronicClaimFormat::Ramq {
+            return fail(format!("Claims in the {} format are not built yet in this program.", f.name()));
+        }
+        Ok(())
+    }
+
+    /// FormClaimsSend.ValidateProvidersTerms: providers whose term date is before the date of service.
+    fn provider_terms(&mut self, q: &mut QueueItem) -> Result<()> {
+        let Some(claim) = self.db.select_one::<Claim>(q.claim_num)? else { return Ok(()) };
+        let provs = self.db.select::<Provider>("", ())?;
+        let invalid = |n: i64| provs.iter().any(|p| p.prov_num == n && p.date_term.year() > 1880 && p.date_term < q.date_service);
+        for (n, text) in [(claim.prov_bill, "Billing Provider invalid Term Date"), (claim.prov_treat, "Treating Provider invalid Term Date"), (claim.prov_order_override, "Ordering Provider Override invalid Term Date")] {
+            if invalid(n) {
+                if !q.missing_data.is_empty() {
+                    q.missing_data += ", ";
+                }
+                q.missing_data += text;
+            }
+        }
+        Ok(())
+    }
+
+    /// ValidateClaims: the e-claims not validated yet among those given, with the first one's clearinghouse.
+    fn validate_items(&mut self, v: &mut SendView, nums: &[i64]) -> Result<()> {
+        let todo: Vec<usize> = v.all.iter().enumerate().filter(|(_, q)| nums.contains(&q.claim_num) && !q.is_valid && q.can_send_elect()).map(|(i, _)| i).collect();
+        let Some(&first) = todo.first() else { return Ok(()) };
+        let hq = self.clearinghouse_hq(v.all[first].clearinghouse_num)?;
+        let clin = match &hq {
+            Some(h) => Some(self.clearinghouse_override(h, 0)?),
+            None => None,
+        };
+        for i in todo {
+            let mut q = v.all[i].clone();
+            self.missing_data(clin.as_ref(), &mut q)?;
+            self.provider_terms(&mut q)?;
+            if q.missing_data.is_empty() {
+                q.is_valid = true;
+            }
+            v.all[i] = q;
+        }
+        self.claims_send_refresh(v)
+    }
+
+    /// RefreshAndValidateSelections: the chosen claims read again and validated. Returns the warnings to show.
+    pub fn claims_send_validate(&mut self, v: &mut SendView, selected: &[i64]) -> Result<Vec<String>> {
+        let fresh = self.queue_list(selected)?;
+        let mut messages = vec![];
+        let mut sent_count = 0;
+        let mut redo = vec![];
+        for f in &fresh {
+            if let Some(i) = v.all.iter().position(|q| q.claim_num == f.claim_num) {
+                if v.all[i].claim_status == "S" || v.all[i].claim_status == "R" {
+                    sent_count += 1;
+                } else {
+                    v.all[i] = f.clone();
+                    redo.push(f.claim_num);
+                }
+            }
+        }
+        if sent_count > 0 {
+            messages.push("WARNING: Some of the selected claims have already been sent or received.  They will be removed from the grid.".to_string());
+        }
+        if fresh.len() != selected.len() {
+            messages.push("WARNING: One or more claims were deleted from outside this window.  They will be removed from the grid.".to_string());
+        }
+        if redo.is_empty() {
+            self.claims_send_refresh(v)?;
+        } else {
+            self.validate_items(v, &redo)?;
+        }
+        Ok(messages)
+    }
+
+    /// Validate Claims (toolbar): with nothing selected, all shown after "Validate all claims?" (the caller asks).
+    pub fn claims_send_validate_button(&mut self, v: &mut SendView, selected: &[i64]) -> Result<Vec<String>> {
+        self.claims_send_validate(v, selected)
+    }
+
+    /// Which claims Send E-Claims would choose when none are selected (all e-claims shown; with a clearinghouse from the
+    /// drop-down, those for it, else all e-claims shown).
+    pub fn claims_send_autoselect(&self, v: &SendView, hq: i64) -> Vec<i64> {
+        let shown = v.filtered();
+        let mut sel: Vec<i64> = shown.iter().filter(|q| q.can_send_elect() && (hq == 0 || q.clearinghouse_num == hq)).map(|q| q.claim_num).collect();
+        if hq != 0 && sel.is_empty() {
+            sel = shown.iter().filter(|q| q.can_send_elect()).map(|q| q.claim_num).collect();
+        }
+        sel
+    }
+
+    /// SendEclaimsToClearinghouse with the clearinghouse from the drop-down (0: the button itself). `selected` is
+    /// updated as the grid's selection would be.
+    pub fn claims_send_eclaims(&mut self, v: &mut SendView, selected: &mut Vec<i64>, hq_num: i64, answers: &SendAnswers) -> Result<SendOutcome> {
+        let default = if hq_num == 0 { self.pref_long("ClearinghouseDefaultDent")? } else { hq_num };
+        let ch_default = self.clearinghouse_hq(default)?;
+        if hq_num != 0 && ch_default.is_none() {
+            return done(vec!["Error. Could not locate Clearinghouse.".into()]);
+        }
+        if let Some(c) = &ch_default {
+            if c.isa08 == "113504607" && !tesia_running() {
+                return done(vec!["Please start TesiaLink first.".into()]);
+            }
+        }
+        let format_check = |this: &mut Session, sel: &[i64], v: &SendView| -> Result<Option<String>> {
+            if hq_num == 0 {
+                return Ok(None);
+            }
+            for n in sel {
+                let q = v.all.iter().find(|q| q.claim_num == *n).unwrap();
+                let row = this.clearinghouse_hq(q.clearinghouse_num)?;
+                if ch_default.as_ref().map(|c| c.eformat) != row.map(|c| c.eformat) {
+                    return Ok(Some("The default clearinghouse format does not match the format of the selected clearinghouse.  You may need to change the clearinghouse format.  Or, you may need to add a Payor ID into a clearinghouse.".into()));
+                }
+            }
+            Ok(None)
+        };
+        if selected.is_empty() || answers.send_all.is_some() {
+            if selected.is_empty() {
+                *selected = self.claims_send_autoselect(v, hq_num);
+            }
+            if selected.is_empty() {
+                return done(vec!["No claims to send.".into()]);
+            }
+            if let Some(m) = format_check(self, selected, v)? {
+                return done(vec![m]);
+            }
+            match answers.send_all {
+                None => return Ok(SendOutcome::Ask(SendAsk::SendAllSelected)),
+                Some(false) => {
+                    selected.clear();
+                    return done(vec![]);
+                }
+                Some(true) => {}
+            }
+        } else if let Some(m) = format_check(self, selected, v)? {
+            return done(vec![m]);
+        }
+        let mut messages = self.claims_send_validate(v, selected)?;
+        selected.retain(|n| v.all.iter().any(|q| q.claim_num == *n));
+        if selected.is_empty() {
+            messages.push("No claims to send.".into());
+            return done(messages);
+        }
+        // The grid's order.
+        let items: Vec<QueueItem> = v.filtered().into_iter().filter(|q| selected.contains(&q.claim_num)).cloned().collect();
+        let outcome = self.send_queue_items(items, hq_num, answers, &mut messages)?;
+        let (sent, auto) = match outcome {
+            Some(x) => x,
+            None => return Ok(SendOutcome::Ask(pending_ask(answers, &messages))),
+        };
+        let sent_nums: Vec<i64> = sent.iter().map(|q| q.claim_num).collect();
+        for q in &sent {
+            let user = self.user.clone();
+            crate::security_log::write_full(&mut self.db, &user, EnumPermType::ClaimSend, q.pat_num, "Claim sent from Claims Send Window.", q.claim_num, q.sec_date_t_edit)?;
+        }
+        v.all.retain(|q| !sent_nums.contains(&q.claim_num));
+        selected.clear();
+        self.claims_send_refresh(v)?;
+        self.claims_send_history(v)?;
+        Ok(SendOutcome::Done { messages, sent: sent_nums, auto_received: auto })
+    }
+
+    /// ClaimL.SendClaimSendQueueItems and Eclaims.SendBatch for files saved to disk. None: a question is waiting
+    /// (its text is the last of `messages` for the folder question). Returns the items sent and those received at
+    /// once because benefits are not assigned.
+    fn send_queue_items(&mut self, mut items: Vec<QueueItem>, hq_num: i64, answers: &SendAnswers, messages: &mut Vec<String>) -> Result<Option<(Vec<QueueItem>, Vec<i64>)>> {
+        if items.is_empty() {
+            return Ok(Some((vec![], vec![])));
+        }
+        let ch0 = items[0].clearinghouse_num;
+        let med0 = self.db.select_one::<Claim>(items[0].claim_num)?.map_or(EnumClaimMedType::Dental, |c| c.med_type);
+        for i in 0..items.len() {
+            if items[i].clearinghouse_num != ch0 {
+                messages.push("All claims must be for the same clearinghouse.".into());
+                return Ok(Some((vec![], vec![])));
+            }
+            let med = self.db.select_one::<Claim>(items[i].claim_num)?.map_or(EnumClaimMedType::Dental, |c| c.med_type);
+            if med != med0 {
+                messages.push("All claims must have the same MedType.".into());
+                return Ok(Some((vec![], vec![])));
+            }
+            let Some(ch) = self.clearinghouse_hq(items[i].clearinghouse_num)? else {
+                messages.push("Error. Could not locate Clearinghouse.".into());
+                return Ok(Some((vec![], vec![])));
+            };
+            let f = ch.eformat;
+            if (f == ElectronicClaimFormat::x837D_4010 || f == ElectronicClaimFormat::x837D_5010_dental) && med != EnumClaimMedType::Dental
+                || f == ElectronicClaimFormat::x837_5010_med_inst && med != EnumClaimMedType::Medical && med != EnumClaimMedType::Institutional
+            {
+                messages.push(format!("On claim {i}, the MedType does not match the clearinghouse e-format."));
+                return Ok(Some((vec![], vec![])));
+            }
+            if items[i].has_icd9 {
+                match answers.icd9 {
+                    None => return Ok(None),
+                    Some(false) => return Ok(Some((vec![], vec![]))),
+                    Some(true) => {}
+                }
+            }
+            if !items[i].is_valid {
+                let clin = self.clearinghouse_override(&ch, 0)?;
+                let mut q = items[i].clone();
+                self.missing_data(Some(&clin), &mut q)?;
+                if q.missing_data.is_empty() {
+                    q.is_valid = true;
+                }
+                items[i] = q;
+            }
+            if !items[i].is_valid && items[i].can_send_elect() {
+                messages.push("Not allowed to send e-claims with missing information.".into());
+                return Ok(Some((vec![], vec![])));
+            }
+            if items[i].no_send_elect == NoSendElectType::NoSendElect {
+                messages.push("Not allowed to send e-claims.".into());
+                return Ok(Some((vec![], vec![])));
+            }
+            if items[i].no_send_elect == NoSendElectType::NoSendSecondaryElect && items[i].ordinal != 1 {
+                messages.push("Only allowed to send primary insurance e-claims.".into());
+                return Ok(Some((vec![], vec![])));
+            }
+        }
+        if hq_num != 0 {
+            for q in &mut items {
+                q.clearinghouse_num = hq_num;
+            }
+        }
+        let Some(hq) = self.clearinghouse_hq(items[0].clearinghouse_num)? else {
+            messages.push("Error. Could not locate Clearinghouse.".into());
+            return Ok(Some((vec![], vec![])));
+        };
+        let ch = self.clearinghouse_override(&hq, 0)?;
+        self.send_batch(&ch, &mut items, med0, answers, messages)
+    }
+
+    /// Eclaims.SendBatch with x837Controller.SendBatch: the next batch number, the file in the export folder (and
+    /// its archive copy), the client program started, then the claims marked sent with one message text.
+    fn send_batch(&mut self, ch: &Clearinghouse, items: &mut [QueueItem], med: EnumClaimMedType, answers: &SendAnswers, messages: &mut Vec<String>) -> Result<Option<(Vec<QueueItem>, Vec<i64>)>> {
+        let f = ch.eformat;
+        if f == ElectronicClaimFormat::Canadian {
+            messages.push("Cannot send Canadian claims as part of Eclaims.SendBatch.".into());
+            return Ok(Some((vec![], vec![])));
+        }
+        if f != ElectronicClaimFormat::x837D_5010_dental && f != ElectronicClaimFormat::x837_5010_med_inst {
+            return fail(format!("Sending claims in the {} format is not built yet in this program.", f.name()));
+        }
+        let bridge = ch.comm_bridge;
+        let local = [
+            EclaimsCommBridge::None,
+            EclaimsCommBridge::Renaissance,
+            EclaimsCommBridge::PostnTrack,
+            EclaimsCommBridge::RECS,
+            EclaimsCommBridge::Inmediata,
+            EclaimsCommBridge::AOS,
+            EclaimsCommBridge::ClaimX,
+        ];
+        if !local.contains(&bridge) {
+            return fail(format!(
+                "Sending through {} needs a live connection to the clearinghouse, which is not built in this program. Set the clearinghouse's comm bridge to None to save the claim file to its export folder.",
+                ch.description
+            ));
+        }
+        if ch.sender_tin.trim().is_empty() {
+            // 24.3 would send under its own vendor's submitter ID; here the office's own is required.
+            return fail("Enter the sender TIN, name and telephone for this clearinghouse in its setup before sending claims.");
+        }
+        // The folder question comes after the batch number in 24.3; it is asked first here and the number taken after.
+        let folder = ch.export_path.clone();
+        let mut folder_missing = false;
+        if ch.is_claim_export_allowed && !std::path::Path::new(&folder).is_dir() {
+            folder_missing = true;
+            if answers.create_folder.is_none() {
+                messages.push(format!("{folder} not found. Attempt to create?"));
+                return Ok(None);
+            }
+        }
+        let batch = self.next_batch_number(ch)?;
+        let mut save_file = String::new();
+        if ch.is_claim_export_allowed {
+            if folder_missing {
+                if answers.create_folder == Some(true) {
+                    if std::fs::create_dir_all(&folder).is_ok() {
+                        messages.push("Folder created.".into());
+                    } else {
+                        messages.push(format!("Could not create directory {folder}\r\nGo to Setup, Family/Insurance, Clearinghouses, and double-click the desired clearinghouse to update the path."));
+                        return Ok(Some((vec![], vec![])));
+                    }
+                } else {
+                    messages.push(format!("{folder} not created. \r\nGo to Setup, Family/Insurance, Clearinghouses, and double-click the desired clearinghouse to update the path."));
+                    return Ok(Some((vec![], vec![])));
+                }
+            }
+            if bridge == EclaimsCommBridge::RECS {
+                let p = combine(&folder, "ecs.txt");
+                if std::path::Path::new(&p).exists() {
+                    messages.push("You must send your existing claims from the RECS program before you can create another batch.".into());
+                    return Ok(Some((vec![], vec![])));
+                }
+                save_file = p;
+            } else {
+                save_file = combine(&folder, &format!("claims{batch}.txt"));
+            }
+        }
+        let nums: Vec<i64> = items.iter().map(|q| q.claim_num).collect();
+        let mut text = match self.x837_generate(ch, batch, &nums, med) {
+            Ok(t) => t,
+            Err(e) if e.0.contains("not built") => return Err(e),
+            Err(e) => {
+                messages.push(e.0);
+                return Ok(Some((vec![], vec![])));
+            }
+        };
+        if ch.is_claim_export_allowed {
+            if bridge == EclaimsCommBridge::PostnTrack {
+                text = text.replace(['\r', '\n'], "");
+            }
+            if let Err(e) = std::fs::write(&save_file, text.as_bytes()) {
+                if e.kind() == std::io::ErrorKind::PermissionDenied {
+                    messages.push(format!("{e}  Permissions for that folder need to be changed."));
+                } else {
+                    messages.push(e.to_string());
+                }
+                return Ok(Some((vec![], vec![])));
+            }
+            copy_to_archive(&save_file, messages);
+        }
+        if text.is_empty() {
+            return Ok(Some((vec![], vec![])));
+        }
+        // The client program.
+        if !ch.client_program.is_empty() || matches!(bridge, EclaimsCommBridge::RECS | EclaimsCommBridge::Inmediata | EclaimsCommBridge::AOS | EclaimsCommBridge::ClaimX) {
+            let started = if ch.client_program.is_empty() { Err("The system cannot find the file specified".to_string()) } else { start_program(&ch.client_program) };
+            match bridge {
+                EclaimsCommBridge::None | EclaimsCommBridge::Renaissance | EclaimsCommBridge::PostnTrack => {
+                    if !std::path::Path::new(&ch.client_program).exists() {
+                        messages.push(format!("{} does not exist.", ch.client_program));
+                    } else if started.is_err() {
+                        messages.push("Client program could not be started.  It may already be running. You must open your client program to finish sending claims.".into());
+                    }
+                }
+                EclaimsCommBridge::RECS => {
+                    if let Err(e) = started {
+                        messages.push(format!("Claim file created, but could not launch RECS client.\r\n{e}"));
+                    }
+                }
+                EclaimsCommBridge::Inmediata => {
+                    if let Err(e) = started {
+                        messages.push(format!("Claim file created, but could not launch Inmediata client.\r\n{e}"));
+                    }
+                }
+                EclaimsCommBridge::AOS => {
+                    if let Err(e) = started {
+                        messages.push(format!("Claim file created, but could not launch AOS Communicator.\r\n{e}"));
+                    }
+                }
+                _ => {
+                    if let Err(e) = started {
+                        messages.push(format!("Claim file created, but encountered an error while launching ClaimX Client.:\r\n{e}"));
+                    }
+                }
+            }
+        }
+        // Marked sent, all pointing at one message text.
+        let etype = if f == ElectronicClaimFormat::Renaissance { EtransType::Claim_Ren } else { EtransType::ClaimSent };
+        let mut mt = EtransMessageText { message_text: text, ..Default::default() };
+        self.db.insert(&mut mt)?;
+        let mut auto = vec![];
+        for q in items.iter_mut() {
+            let num = self.set_claim_sent_or_printed(q.claim_num, &q.claim_status, q.pat_num, ch.hq_clearinghouse_num, etype, batch)?;
+            let mut e = self.db.select_one::<Etrans>(num)?.unwrap_or_default();
+            e.etrans_message_text_num = mt.etrans_message_text_num;
+            let old = self.db.select_one::<Etrans>(num)?.unwrap_or_default();
+            self.db.update(&e, &old)?;
+            q.claim_status = "S".into();
+        }
+        for q in items.iter() {
+            if self.receive_as_no_payment_if_needed(q.claim_num)? {
+                auto.push(q.claim_num);
+            }
+        }
+        Ok(Some((items.to_vec(), auto)))
+    }
+
+    /// Clearinghouses.GetNextBatchNumber: 1 to 999 (999999 for Canadian), saved at once.
+    fn next_batch_number(&mut self, ch: &Clearinghouse) -> Result<i32> {
+        let last = self.db.rows("SELECT LastBatchNumber FROM clearinghouse WHERE ClearinghouseNum = ?", (ch.hq_clearinghouse_num,))?.first().map_or(0, |r| r[0].as_i64()) as i32;
+        let max = if ch.eformat == ElectronicClaimFormat::Canadian { 999999 } else { 999 };
+        let batch = if last == max { 1 } else { last + 1 };
+        self.db.execute(&format!("UPDATE clearinghouse SET LastBatchNumber={batch} WHERE ClearinghouseNum = ?"), (ch.hq_clearinghouse_num,))?;
+        Ok(batch)
+    }
+
+    /// Etranss.SetClaimSentOrPrinted (not Canadian): the history entry with the claim's carriers, and the claim sent
+    /// unless received or in process. Returns the new entry's number.
+    pub fn set_claim_sent_or_printed(&mut self, claim_num: i64, claim_status: &str, pat_num: i64, clearinghouse_num: i64, etype: EtransType, batch: i32) -> Result<i64> {
+        let mut e = Etrans { clearing_house_num: clearinghouse_num, etype, claim_num, pat_num, user_num: self.user.user_num, ..Default::default() };
+        let rows = self.db.rows(
+            "SELECT carrier1.CarrierNum,carrier2.CarrierNum AS CarrierNum2 FROM claim \
+            LEFT JOIN insplan insplan1 ON insplan1.PlanNum=claim.PlanNum \
+            LEFT JOIN carrier carrier1 ON carrier1.CarrierNum=insplan1.CarrierNum \
+            LEFT JOIN insplan insplan2 ON insplan2.PlanNum=claim.PlanNum2 \
+            LEFT JOIN carrier carrier2 ON carrier2.CarrierNum=insplan2.CarrierNum \
+            WHERE claim.ClaimNum=?",
+            (claim_num,),
+        )?;
+        match rows.first() {
+            Some(r) => {
+                e.carrier_num = r[0].as_i64();
+                e.carrier_num2 = r[1].as_i64();
+            }
+            None => e.note = "Primry carrier and secondary carrier are unknown due to missing claim.  Invalid ClaimNum.  Claim may have been deleted during sending.".into(),
+        }
+        e.batch_number = batch;
+        if claim_status != "R" && claim_status != "I" {
+            let today = self.db.now()?.date().format("'%Y-%m-%d'").to_string();
+            self.db.execute(
+                &format!("UPDATE claim SET ClaimStatus = 'S',DateSent={today}, DateSentOrig=(CASE WHEN DateSentOrig='0001-01-01' THEN {today} ELSE DateSentOrig END) WHERE ClaimNum = ?"),
+                (claim_num,),
+            )?;
+        }
+        self.db.insert(&mut e)?;
+        Ok(e.etrans_num)
+    }
+}
+
+fn pending_ask(answers: &SendAnswers, messages: &[String]) -> SendAsk {
+    if let Some(m) = messages.last().filter(|m| m.ends_with(" not found. Attempt to create?")) {
+        if answers.create_folder.is_none() {
+            return SendAsk::CreateFolder(m.clone());
+        }
+    }
+    SendAsk::Icd9
+}
+
+/// ODFileUtils.CombinePaths for two parts.
+fn combine(folder: &str, file: &str) -> String {
+    let p = std::path::Path::new(folder).join(file);
+    p.to_string_lossy().into_owned()
+}
+
+/// x837Controller.CopyToArchive: a copy in the export folder's archive subfolder.
+fn copy_to_archive(file: &str, messages: &mut Vec<String>) {
+    let path = std::path::Path::new(file);
+    let dir = path.parent().map(|d| d.join("archive")).unwrap_or_default();
+    let r = std::fs::create_dir_all(&dir).and_then(|_| std::fs::copy(path, dir.join(path.file_name().unwrap_or_default())).map(|_| ()));
+    if let Err(e) = r {
+        messages.push(format!(
+            "Unable to copy file to the archive directory. Check to make sure you have permission to modify the archive located at {}\r\n\r\nError message: {e}",
+            dir.display()
+        ));
+    }
+}
+
+fn start_program(path: &str) -> std::result::Result<(), String> {
+    std::process::Command::new(path).spawn().map(|_| ()).map_err(|e| e.to_string())
+}
+
+/// Whether TesiaLink is running (Process.GetProcessesByName).
+fn tesia_running() -> bool {
+    std::process::Command::new("tasklist")
+        .args(["/FI", "IMAGENAME eq TesiaLink.exe", "/NH"])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).to_lowercase().contains("tesialink"))
+        .unwrap_or(false)
+}
+
+impl Session {
+    /// Claims.GetPrimaryOrSecondaryClaimsNotReceived for the claims just received at no payment: their unsent or held
+    /// secondary claims, for PromptForPrimaryOrSecondaryClaim.
+    pub fn claims_send_secondaries(&mut self, received: &[i64]) -> Result<Vec<Claim>> {
+        let mut out: Vec<Claim> = vec![];
+        for n in received {
+            for c in self.claim_secondaries_waiting(*n)? {
+                if out.iter().all(|o| o.claim_num != c.claim_num) {
+                    out.push(c);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// "Change the claim status to 'Waiting to send'" (and the first step of "Send secondary claim(s) now"): the
+    /// claims set waiting, figured again when ClaimPrimaryReceivedRecalcSecondary is on.
+    pub fn claims_send_set_waiting(&mut self, claims: &[Claim]) -> Result<()> {
+        let recalc = self.db.pref("ClaimPrimaryReceivedRecalcSecondary")?.as_deref() == Some("1");
+        for c in claims {
+            let mut n = c.clone();
+            n.claim_status = "W".into();
+            self.db.update(&n, c)?;
+            if recalc {
+                let data = self.ins_data(n.pat_num)?;
+                self.claim_calculate_and_update(n.claim_num, &data)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// "Send secondary claim(s) now": ClaimL.SendClaimSendQueueItems with the clearinghouse chosen for each claim.
+    pub fn claims_send_direct(&mut self, claim_nums: &[i64], answers: &SendAnswers) -> Result<SendOutcome> {
+        let items = self.queue_list(claim_nums)?;
+        let mut messages = vec![];
+        match self.send_queue_items(items, 0, answers, &mut messages)? {
+            None => Ok(SendOutcome::Ask(pending_ask(answers, &messages))),
+            Some((sent, auto)) => Ok(SendOutcome::Done { messages, sent: sent.iter().map(|q| q.claim_num).collect(), auto_received: auto }),
+        }
+    }
 }

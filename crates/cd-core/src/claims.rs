@@ -933,7 +933,7 @@ impl Session {
     }
 
     /// Claims.ReceiveAsNoPaymentIfNeeded: a claim sent without assignment of benefits is received at no payment.
-    fn receive_as_no_payment_if_needed(&mut self, claim_num: i64) -> Result<bool> {
+    pub(crate) fn receive_as_no_payment_if_needed(&mut self, claim_num: i64) -> Result<bool> {
         let Some(mut claim) = self.db.select_one::<Claim>(claim_num)? else { return Ok(false) };
         let clinic_pref = |s: &mut Session, name: &str, clinic: i64| -> Result<Option<String>> {
             Ok(s.db.select::<ClinicPref>("WHERE PrefName = ? AND ClinicNum = ?", (name.to_string(), clinic))?.pop().map(|p| p.value_string))

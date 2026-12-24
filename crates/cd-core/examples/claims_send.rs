@@ -44,6 +44,25 @@ fn main() {
                 }
             }
             "refresh" => s.claims_send_refresh(&mut v).unwrap(),
+            "validate" => {
+                let nums: Vec<i64> = f[1].split(',').filter(|x| !x.is_empty()).map(|x| x.parse().unwrap()).collect();
+                for m in s.claims_send_validate(&mut v, &nums).unwrap() {
+                    println!("MSG {m}");
+                }
+            }
+            "send" => {
+                let mut sel: Vec<i64> = f[2].split(',').filter(|x| !x.is_empty()).map(|x| x.parse().unwrap()).collect();
+                let answers = cd_core::claims_send::SendAnswers::default();
+                match s.claims_send_eclaims(&mut v, &mut sel, f[1].parse().unwrap(), &answers) {
+                    Ok(cd_core::claims_send::SendOutcome::Ask(a)) => println!("ASK {a:?}"),
+                    Ok(cd_core::claims_send::SendOutcome::Done { messages, .. }) => {
+                        for m in messages {
+                            println!("MSG {m}");
+                        }
+                    }
+                    Err(e) => println!("ERR {e}"),
+                }
+            }
             x => panic!("{x}"),
         }
     }
