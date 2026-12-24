@@ -3281,3 +3281,45 @@ fn setup_carriers_and_plans() {
     db.execute(&format!("DELETE FROM securitylog WHERE SecurityLogNum>{ml} AND PermType IN (58,224)"), ()).unwrap();
     db.execute(&format!("DELETE FROM signalod WHERE SignalNum>{mg} AND IType=8 AND FKey=0"), ()).unwrap();
 }
+#[test]
+fn setup_security_window() {
+    // Setup > Security: the users list and its filters, the User Groups tab with a group's permission tree, and
+    // Global Security Settings opened and cancelled. Nothing is saved (closing writes 24.3's Security signal).
+    let mut h = started("cd-test-setupsecurity");
+    let v = main(&mut h).session.security_open().unwrap();
+    main(&mut h).setup_security.view = Some(v);
+    h.run_steps(3);
+    assert!(h.query_by_label("Admin").is_some(), "the Admin user is listed");
+    {
+        let v = main(&mut h).setup_security.view.as_mut().unwrap();
+        v.search = "adm".into();
+        assert_eq!(v.user_rows().len(), 1);
+        v.search.clear();
+        v.filter = 1;
+        assert!(v.user_rows().iter().all(|r| r.1[0] == "Doctor"), "providers only");
+        v.filter = 0;
+    }
+    click(&mut h, "User Groups");
+    {
+        let v = main(&mut h).setup_security.view.as_mut().unwrap();
+        v.selected_group = Some(1);
+        let t = v.tree(&[1]);
+        assert!(t.iter().any(|r| r.text == "Security Admin" && r.status == 2), "the admin group has Security Admin");
+    }
+    h.run_steps(3);
+    assert!(h.query_all_by_label("Set All").count() == 1, "one group: the tree can be edited");
+    click(&mut h, "Global Security Settings");
+    assert!(main(&mut h).setup_security.global.is_some());
+    press(&mut h, "Cancel");
+    assert!(main(&mut h).setup_security.global.is_none());
+    // The Security window's Close (other screens behind it have their own).
+    let n = h.query_all_by_role_and_label(Role::Button, "Close").count();
+    for i in (0..n).rev() {
+        if main(&mut h).setup_security.view.is_none() {
+            break;
+        }
+        h.query_all_by_role_and_label(Role::Button, "Close").nth(i).unwrap().click();
+        h.run_steps(4);
+    }
+    assert!(main(&mut h).setup_security.view.is_none());
+}
