@@ -2357,3 +2357,61 @@ fn billing_window() {
     let db = &mut main(&mut h).session.db;
     db.execute("DELETE FROM statement WHERE Note LIKE 'Zztest%' OR StatementNum=99801", ()).unwrap();
 }
+
+#[test]
+fn claims_send_window() {
+    // Manage > Send Claims: a waiting claim (its own copy of claim 15) is in the queue, the carrier filter hides it,
+    // and a sent entry in the history is undone (the claim goes back to waiting). Everything made is taken away after.
+    let mut h = started("cd-test-claimsend");
+    let clean = "DELETE FROM claim WHERE ClaimNum=99811; DELETE FROM etrans WHERE EtransNum=99811";
+    {
+        let db = &mut main(&mut h).session.db;
+        for q in clean.split("; ") {
+            db.execute(q, ()).unwrap();
+        }
+        db.execute("CREATE TEMPORARY TABLE zz_claim AS SELECT * FROM claim WHERE ClaimNum=15", ()).unwrap();
+        db.execute("UPDATE zz_claim SET ClaimNum=99811, ClaimStatus='S'", ()).unwrap();
+        db.execute("INSERT INTO claim SELECT * FROM zz_claim", ()).unwrap();
+        db.execute("DROP TEMPORARY TABLE zz_claim", ()).unwrap();
+        db.execute("INSERT INTO etrans (EtransNum,DateTimeTrans,ClearingHouseNum,Etype,ClaimNum,OfficeSequenceNumber,CarrierTransCounter,CarrierTransCounter2,CarrierNum,CarrierNum2,PatNum,BatchNumber,AckCode,TransSetNum,Note,EtransMessageTextNum,AckEtransNum,PlanNum,InsSubNum,TranSetId835,CarrierNameRaw,PatientNameRaw,UserNum) VALUES (99811,NOW(),5,0,99811,0,0,0,0,0,8,0,'',0,'Zztest sent',0,0,0,0,'','','',1)", ()).unwrap();
+    }
+    main(&mut h).switch_module(super::shell::Module::Manage).unwrap();
+    h.run_steps(4);
+    h.get_by_label("Send Claims").click();
+    h.run_steps(4);
+    {
+        let info = main(&mut h).info.clone();
+        let st = main(&mut h).claims_send.as_ref().unwrap_or_else(|| panic!("send claims opened: {info:?}"));
+        assert!(st.v.all.iter().all(|q| q.claim_num != 99811), "a sent claim is not waiting");
+        let k = st.v.history.iter().position(|r| r.etrans_num == 99811).expect("the sent entry is in the history");
+        main(&mut h).claims_send.as_mut().unwrap().hist_selected = vec![k];
+    }
+    h.run_steps(2);
+    h.get_by_label("Undo").click();
+    h.run_steps(4);
+    click(&mut h, "Yes");
+    h.run_steps(4);
+    {
+        let m = main(&mut h);
+        let st = m.claims_send.as_ref().unwrap();
+        assert!(st.notice.is_none(), "{:?}", st.notice);
+        let status = m.session.db.rows("SELECT ClaimStatus FROM claim WHERE ClaimNum=99811", ()).unwrap()[0][0].as_str();
+        assert_eq!(status, "W");
+        let q = st.v.all.iter().find(|q| q.claim_num == 99811).expect("the claim is waiting again");
+        assert_eq!(q.missing_data, "(validated when sending)");
+    }
+    // The carrier filter.
+    let carrier = main(&mut h).claims_send.as_ref().unwrap().v.all.iter().find(|q| q.claim_num == 99811).unwrap().carrier.clone();
+    main(&mut h).claims_send.as_mut().unwrap().v.carrier_filter = "zz no such carrier".into();
+    assert!(main(&mut h).claims_send.as_ref().unwrap().v.filtered().iter().all(|q| q.claim_num != 99811));
+    main(&mut h).claims_send.as_mut().unwrap().v.carrier_filter = carrier.to_uppercase();
+    assert!(main(&mut h).claims_send.as_ref().unwrap().v.filtered().iter().any(|q| q.claim_num == 99811));
+    h.run_steps(2);
+    click(&mut h, "Close");
+    h.run_steps(4);
+    assert!(main(&mut h).claims_send.is_none());
+    let db = &mut main(&mut h).session.db;
+    for q in clean.split("; ") {
+        db.execute(q, ()).unwrap();
+    }
+}
