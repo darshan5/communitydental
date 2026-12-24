@@ -2,20 +2,25 @@
 use super::shell::Main;
 use super::widgets;
 use super::Outcome;
-use cd_core::time_card::TimeCardView;
+use cd_core::time_card::{ClockEventFields, ClockEventView, TimeAdjustFields, TimeAdjustView, TimeCardItem, TimeCardView};
 use eframe::egui::{self, vec2, Button, Color32, RichText, TextEdit};
 
 pub(super) struct TimeCardWindow {
     pub view: TimeCardView,
     pub selected: Option<usize>,
     pub error: Option<String>,
+    /// The clock event window (FormClockEventEdit) or the adjustment window (FormTimeAdjustEdit), over the time card.
+    pub clock: Option<(ClockEventView, ClockEventFields)>,
+    pub adjust: Option<(TimeAdjustView, TimeAdjustFields)>,
+    pub sub_error: Option<String>,
+    pub confirm_delete: bool,
 }
 
 impl Main {
     pub(super) fn open_time_card(&mut self, employee_num: i64, breaks: bool) -> Outcome<()> {
         self.session.db.ensure_connected().map_err(|e| e.to_string())?;
         match self.session.time_card_open(employee_num, breaks) {
-            Ok(view) => self.time_card = Some(Box::new(TimeCardWindow { view, selected: None, error: None })),
+            Ok(view) => self.time_card = Some(Box::new(TimeCardWindow { view, selected: None, error: None, clock: None, adjust: None, sub_error: None, confirm_delete: false })),
             Err(e) => self.manage_ui.message = Some(e.0),
         }
         Ok(())
@@ -24,6 +29,16 @@ impl Main {
     pub(super) fn show_time_card(&mut self, ctx: &egui::Context) -> Outcome<()> {
         let Some(w) = &mut self.time_card else { return Ok(()) };
         let s = &mut self.session;
+        if w.clock.is_some() {
+            show_clock_event(s, w, ctx);
+            return Ok(());
+        }
+        if w.adjust.is_some() {
+            show_adjust(s, w, ctx);
+            return Ok(());
+        }
+        let mut add_adj = false;
+        let mut edit_row: Option<usize> = None;
         let v = &mut w.view;
         let (mut close, mut left, mut right, mut save_note) = (false, false, false, false);
         let mut breaks: Option<bool> = None;
@@ -68,8 +83,8 @@ impl Main {
             if let Some(i) = r.clicked {
                 w.selected = Some(i);
             }
-            if r.double_clicked.is_some() {
-                w.error = Some("Editing clock events and adjustments is not built yet in this program.".into());
+            if let Some(i) = r.double_clicked {
+                edit_row = Some(i);
             }
             if !v.breaks {
                 egui::Grid::new("time_card_totals").num_columns(3).spacing([12.0, 3.0]).show(ui, |ui| {
@@ -89,7 +104,10 @@ impl Main {
                 ui.colored_label(Color32::DARK_RED, e);
             }
             ui.horizontal(|ui| {
-                for b in ["Add Adjustment", "Calc Daily", "Calc Week OT", "Print"] {
+                if !v.breaks {
+                    add_adj = ui.button("Add Adjustment").clicked();
+                }
+                for b in ["Calc Daily", "Calc Week OT", "Print"] {
                     if !v.breaks || b == "Print" {
                         ui.add_enabled(false, Button::new(b)).on_disabled_hover_text("Not built yet in this program.");
                     }
@@ -113,11 +131,296 @@ impl Main {
         if let Err(e) = r {
             w.error = Some(e.0);
         }
+        if add_adj {
+            w.error = None;
+            match s.time_adjust_new(&w.view) {
+                Ok(a) => w.adjust = Some(a),
+                Err(e) => w.error = Some(e.0),
+            }
+        }
+        if let Some(i) = edit_row {
+            w.error = None;
+            let item = w.view.rows.get(i).map(|r| r.item);
+            let r = s.time_card_may_edit(&w.view).and_then(|_| match item {
+                Some(TimeCardItem::Clock(n)) => s.clock_event_open(n).map(|c| w.clock = Some(c)),
+                Some(TimeCardItem::Adjust(n)) => s.time_adjust_open(&w.view, n).map(|a| w.adjust = Some(a)),
+                None => Ok(()),
+            });
+            if let Err(e) = r {
+                w.error = Some(e.0);
+            }
+        }
         if close {
             // 24.3 saves the note only with Save or the arrows; closing refreshes the module.
             self.time_card = None;
             self.manage_ui.loaded = false;
         }
         Ok(())
+    }
+}
+
+/// FormClockEventEdit.
+fn show_clock_event(s: &mut cd_core::Session, w: &mut TimeCardWindow, ctx: &egui::Context) {
+    let Some((v, f)) = &mut w.clock else { return };
+    if w.confirm_delete {
+        let mut answer = None;
+        egui::Modal::new(egui::Id::unique("ce_del")).show(ctx, |ui| {
+            ui.label("Delete this clock event?");
+            ui.horizontal(|ui| {
+                if ui.button("OK").clicked() {
+                    answer = Some(true);
+                }
+                if ui.button("Cancel").clicked() {
+                    answer = Some(false);
+                }
+            });
+        });
+        match answer {
+            Some(true) => {
+                w.confirm_delete = false;
+                match s.clock_event_delete(v) {
+                    Ok(()) => {
+                        w.clock = None;
+                        let _ = s.time_card_fill_main(&mut w.view, true);
+                    }
+                    Err(e) => w.sub_error = Some(e.0),
+                }
+            }
+            Some(false) => w.confirm_delete = false,
+            None => {}
+        }
+        return;
+    }
+    let brk = v.event.clock_status == cd_model::TimeClockStatus::Break;
+    let (mut save, mut cancel, mut delete, mut now1, mut now2, mut clear) = (false, false, false, false, false, false);
+    let mut changed = false;
+    let mut rate_changed: Option<bool> = None;
+    egui::Modal::new(egui::Id::unique("clock_event_edit")).show(ctx, |ui| {
+        ui.set_min_width(620.0);
+        ui.label(RichText::new("Edit Clock Event").strong().size(15.0));
+        ui.horizontal_top(|ui| {
+            for (title, entered, displayed, first) in [
+                (if brk { "Clock Out Date and Time" } else { "Clock In Date and Time" }, v.autos.entered1.clone(), &mut f.displayed1, true),
+                (if brk { "Clock In Date and Time" } else { "Clock Out Date and Time" }, f.entered2.clone(), &mut f.displayed2, false),
+            ] {
+                ui.group(|ui| {
+                    ui.set_width(290.0);
+                    ui.label(RichText::new(title).strong());
+                    egui::Grid::new(title).num_columns(2).show(ui, |ui| {
+                        ui.label("Entered");
+                        ui.label(entered);
+                        ui.end_row();
+                        ui.label("Displayed");
+                        changed |= ui.add(TextEdit::singleline(displayed).desired_width(170.0)).changed();
+                        ui.end_row();
+                    });
+                    ui.horizontal(|ui| {
+                        if ui.add_enabled(v.can_delete, Button::new("Now")).clicked() {
+                            if first {
+                                now1 = true;
+                            } else {
+                                now2 = true;
+                            }
+                        }
+                        if !first && ui.add_enabled(v.can_delete, Button::new("Clear")).clicked() {
+                            clear = true;
+                        }
+                    });
+                });
+            }
+        });
+        ui.horizontal_top(|ui| {
+            ui.vertical(|ui| {
+                ui.label("Status");
+                ui.add_enabled_ui(v.can_change_status, |ui| {
+                    for (i, (_, name)) in v.statuses.iter().enumerate() {
+                        if ui.selectable_label(f.status == i, name).clicked() {
+                            f.status = i;
+                        }
+                    }
+                });
+            });
+            if !brk {
+                ui.group(|ui| {
+                    egui::Grid::new("ce_spans").num_columns(3).spacing([8.0, 4.0]).show(ui, |ui| {
+                        ui.label("");
+                        ui.label(RichText::new("Calculated").weak());
+                        ui.label(RichText::new("Override").weak());
+                        ui.end_row();
+                        ui.label("Clocked Time");
+                        ui.label(&v.autos.clocked);
+                        ui.label("");
+                        ui.end_row();
+                        ui.label("Adjust");
+                        ui.label(&v.autos.adjust_auto);
+                        changed |= ui.add(TextEdit::singleline(&mut f.adjust).desired_width(60.0)).changed();
+                        ui.end_row();
+                        ui.label("Overtime");
+                        ui.label(&v.autos.overtime_auto);
+                        changed |= ui.add(TextEdit::singleline(&mut f.overtime).desired_width(60.0)).changed();
+                        ui.end_row();
+                        ui.label("Regular Time");
+                        ui.label(&v.autos.regular);
+                        ui.end_row();
+                    });
+                });
+                ui.group(|ui| {
+                    egui::Grid::new("ce_rates").num_columns(3).spacing([8.0, 4.0]).show(ui, |ui| {
+                        ui.label("Total Hours");
+                        ui.label(&v.autos.total);
+                        ui.end_row();
+                        ui.label("Rate 1");
+                        ui.label(&v.autos.rate1);
+                        ui.end_row();
+                        ui.label("Rate 2");
+                        ui.label(&v.autos.rate2_auto);
+                        if ui.add(TextEdit::singleline(&mut f.rate2).desired_width(60.0)).changed() {
+                            rate_changed = Some(true);
+                        }
+                        ui.end_row();
+                        ui.label("Rate 3");
+                        ui.label(&v.autos.rate3_auto);
+                        if ui.add(TextEdit::singleline(&mut f.rate3).desired_width(60.0)).changed() {
+                            rate_changed = Some(false);
+                        }
+                        ui.end_row();
+                    });
+                });
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label("Note");
+            ui.add(TextEdit::multiline(&mut f.note).desired_width(520.0).desired_rows(2));
+        });
+        if let Some(e) = &w.sub_error {
+            ui.colored_label(Color32::DARK_RED, e);
+        }
+        ui.horizontal(|ui| {
+            delete = ui.add_enabled(v.can_delete, Button::new("Delete")).clicked();
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                cancel = ui.add(Button::new("Cancel").min_size(vec2(75.0, 24.0))).clicked();
+                save = ui.add(Button::new(RichText::new("Save").strong()).min_size(vec2(75.0, 24.0))).clicked();
+            });
+        });
+    });
+    let r = if now1 {
+        s.clock_event_now1(v, f)
+    } else if now2 {
+        s.clock_event_now2(v, f)
+    } else if clear {
+        s.clock_event_clear(v, f)
+    } else if let Some(r2) = rate_changed {
+        s.clock_event_rate_typed(v, f, r2)
+    } else if changed {
+        s.clock_event_typed(v, f)
+    } else {
+        Ok(())
+    };
+    if let Err(e) = r {
+        w.sub_error = Some(e.0);
+    }
+    if delete {
+        w.confirm_delete = true;
+    }
+    if cancel {
+        w.clock = None;
+        w.sub_error = None;
+    } else if save {
+        w.sub_error = None;
+        match s.clock_event_save(v, f) {
+            Ok(()) => {
+                w.clock = None;
+                let _ = s.time_card_fill_main(&mut w.view, true);
+            }
+            Err(e) => w.sub_error = Some(e.0),
+        }
+    }
+}
+
+/// FormTimeAdjustEdit.
+fn show_adjust(s: &mut cd_core::Session, w: &mut TimeCardWindow, ctx: &egui::Context) {
+    let Some((v, f)) = &mut w.adjust else { return };
+    let (mut save, mut cancel, mut delete) = (false, false, false);
+    let mut leave_click = false;
+    egui::Modal::new(egui::Id::unique("time_adjust_edit")).show(ctx, |ui| {
+        ui.set_min_width(440.0);
+        ui.label(RichText::new("Edit Time Adjustment").strong().size(15.0));
+        egui::Grid::new("ta_fields").num_columns(2).spacing([8.0, 5.0]).show(ui, |ui| {
+            ui.label("Date/Time Entry");
+            ui.add(TextEdit::singleline(&mut f.time_entry).desired_width(170.0));
+            ui.end_row();
+            ui.label("Entered by");
+            ui.label(&v.user);
+            ui.end_row();
+            ui.label("");
+            ui.horizontal(|ui| {
+                ui.radio_value(&mut f.auto, true, "Automatically entered");
+                ui.radio_value(&mut f.auto, false, "Manually entered");
+            });
+            ui.end_row();
+            ui.label("Hours");
+            ui.add(TextEdit::singleline(&mut f.hours).desired_width(80.0));
+            ui.end_row();
+            ui.label("");
+            ui.checkbox(&mut f.overtime, "Overtime Adjustment");
+            ui.end_row();
+            ui.label("");
+            let mut leave = f.unpaid_leave;
+            if ui.checkbox(&mut leave, "Protected Leave").clicked() {
+                leave_click = true;
+            }
+            ui.end_row();
+            ui.label("PTO Type");
+            let name = v.pto_types.iter().find(|x| x.0 == f.pto_def).map_or("None".to_string(), |x| x.1.clone());
+            egui::ComboBox::from_id_salt("ta_pto").width(170.0).selected_text(name).show_ui(ui, |ui| {
+                ui.selectable_value(&mut f.pto_def, 0, "None");
+                for (n, label) in &v.pto_types {
+                    ui.selectable_value(&mut f.pto_def, *n, label);
+                }
+            });
+            ui.end_row();
+            ui.label("Note");
+            ui.add(TextEdit::multiline(&mut f.note).desired_width(260.0).desired_rows(3));
+            ui.end_row();
+        });
+        if let Some(e) = &w.sub_error {
+            ui.colored_label(Color32::DARK_RED, e);
+        }
+        ui.horizontal(|ui| {
+            delete = ui.button("Delete").clicked();
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                cancel = ui.add(Button::new("Cancel").min_size(vec2(75.0, 24.0))).clicked();
+                save = ui.add(Button::new(RichText::new("Save").strong()).min_size(vec2(75.0, 24.0))).clicked();
+            });
+        });
+    });
+    if leave_click {
+        // checkUnpaidProtectedLeave_Click: the change sticks only for the employee or with permission.
+        match s.time_adjust_may_toggle_leave(v) {
+            Ok(true) => f.unpaid_leave = !f.unpaid_leave,
+            Ok(false) => {}
+            Err(e) => w.sub_error = Some(e.0),
+        }
+    }
+    let done = if delete {
+        // 24.3 deletes an adjustment without asking.
+        Some(s.time_adjust_delete(v))
+    } else if save {
+        Some(s.time_adjust_save(v, f))
+    } else {
+        None
+    };
+    match done {
+        Some(Ok(())) => {
+            w.adjust = None;
+            w.sub_error = None;
+            let _ = s.time_card_fill_main(&mut w.view, true);
+        }
+        Some(Err(e)) => w.sub_error = Some(e.0),
+        None => {}
+    }
+    if cancel {
+        w.adjust = None;
+        w.sub_error = None;
     }
 }

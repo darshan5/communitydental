@@ -1840,6 +1840,43 @@ fn time_clock() {
         assert_eq!(w.view.rows[0].cells[4].is_empty(), false, "the event's total shows");
         w.view.note_text = "Test note".into();
     }
+    // Add Adjustment: 1.5 hours, saved; the time card shows it.
+    h.get_by_label("Add Adjustment").click();
+    h.run_steps(4);
+    {
+        let w = main(&mut h).time_card.as_mut().unwrap();
+        let (_, f) = w.adjust.as_mut().expect("the adjustment window");
+        f.hours = "1.5".into();
+        f.note = "test adj".into();
+    }
+    h.run_steps(2);
+    h.query_all_by_label("Save").last().unwrap().click();
+    h.run_steps(4);
+    {
+        let w = main(&mut h).time_card.as_ref().unwrap();
+        assert!(w.adjust.is_none(), "saved: {:?}", w.sub_error);
+        assert_eq!(w.view.rows.len(), 2);
+    }
+    // The clock event's window: a note saved.
+    {
+        let m = main(&mut h);
+        let w = m.time_card.as_mut().unwrap();
+        let i = w.view.rows.iter().position(|r| matches!(r.item, cd_core::time_card::TimeCardItem::Clock(_))).unwrap();
+        let cd_core::time_card::TimeCardItem::Clock(n) = w.view.rows[i].item else { unreachable!() };
+        let (cv, mut cf) = m.session.clock_event_open(n).unwrap();
+        cf.note = "edited".into();
+        w.clock = Some((cv, cf));
+    }
+    h.run_steps(4);
+    h.query_all_by_label("Save").last().unwrap().click();
+    h.run_steps(4);
+    {
+        let m = main(&mut h);
+        let w = m.time_card.as_ref().unwrap();
+        assert!(w.clock.is_none(), "saved: {:?}", w.sub_error);
+        let ev = m.session.db.select::<cd_model::ClockEvent>("WHERE EmployeeNum = ?", (emp,)).unwrap();
+        assert_eq!(ev[0].note, "edited");
+    }
     h.run_steps(2);
     h.get_by_label("Save").click();
     h.run_steps(4);
@@ -1847,9 +1884,8 @@ fn time_clock() {
     h.run_steps(4);
     let m = main(&mut h);
     assert!(m.time_card.is_none());
-    let notes = m.session.db.select::<cd_model::TimeAdjust>("WHERE EmployeeNum = ?", (emp,)).unwrap();
+    let notes = m.session.db.select::<cd_model::TimeAdjust>("WHERE EmployeeNum = ? AND Note = 'Test note'", (emp,)).unwrap();
     assert_eq!(notes.len(), 1);
-    assert_eq!(notes[0].note, "Test note");
     m.session.db.execute("DELETE FROM timeadjust WHERE EmployeeNum = ?", (emp,)).unwrap();
     m.session.db.execute("DELETE FROM clockevent WHERE EmployeeNum = ?", (emp,)).unwrap();
     m.session.db.execute("DELETE FROM employee WHERE EmployeeNum = ?", (emp,)).unwrap();

@@ -43,12 +43,59 @@ pub fn short_time(t: NaiveDateTime) -> String {
     t.format("%-I:%M %p").to_string()
 }
 
-/// ToString("c"): $1,234.56, negative ($1,234.56).
 /// DateTime.ToString() in en-US: "12/23/2026 6:32:16 PM".
 pub fn date_time(t: NaiveDateTime) -> String {
     format!("{} {}", t.format("%-m/%-d/%Y"), t.format("%-I:%M:%S %p"))
 }
 
+/// DateTime.Parse in en-US for what people type: a date (M/D/YYYY or YYYY-MM-DD) optionally followed by a time
+/// (h:mm, h:mm:ss, with or without AM/PM). A date alone is midnight.
+pub fn parse_date_time(text: &str) -> Option<NaiveDateTime> {
+    let t = text.trim();
+    let (d, rest) = match t.split_once(' ') {
+        Some((d, r)) => (d, r.trim()),
+        None => (t, ""),
+    };
+    let date = parse_short_date(d).or_else(|| NaiveDate::parse_from_str(d, "%Y-%m-%d").ok())?;
+    if rest.is_empty() {
+        return date.and_hms_opt(0, 0, 0);
+    }
+    let up = rest.to_uppercase();
+    let (clock, ampm) = if let Some(c) = up.strip_suffix("PM") {
+        (c.trim().to_string(), Some(true))
+    } else if let Some(c) = up.strip_suffix("AM") {
+        (c.trim().to_string(), Some(false))
+    } else {
+        (up.clone(), None)
+    };
+    let parts: Vec<&str> = clock.split(':').collect();
+    if parts.is_empty() || parts.len() > 3 {
+        return None;
+    }
+    let mut h: u32 = parts[0].trim().parse().ok()?;
+    let m: u32 = parts.get(1).map_or(Some(0), |x| x.trim().parse().ok())?;
+    let sec: u32 = parts.get(2).map_or(Some(0), |x| x.trim().parse().ok())?;
+    if parts.len() == 1 && ampm.is_none() {
+        return None;
+    }
+    match ampm {
+        Some(pm) => {
+            if h == 0 || h > 12 {
+                return None;
+            }
+            if h == 12 {
+                h = 0;
+            }
+            if pm {
+                h += 12;
+            }
+        }
+        None => {}
+    }
+    date.and_hms_opt(h, m, sec)
+}
+
+/// ToString("c"): $1,234.56, negative ($1,234.56).
 pub fn currency(x: f64) -> String {
     money(x, 2)
 }
