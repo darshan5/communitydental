@@ -85,6 +85,7 @@ pub(super) struct Main {
     pub time_manage: Option<Box<super::time_card::TimeManageWindow>>,
     pub sched_win: Option<Box<super::schedule::ScheduleState>>,
     pub accounting: Option<Box<super::accounting::AcctState>>,
+    pub backup: Option<Box<super::backup::BackupState>>,
     pub claim: Option<Box<super::claim::ClaimWindow>>,
     /// The next appointment saved in Edit Appointment goes to the pinboard (Make Appt, Create New Appt without a slot).
     pub pin_next_saved: bool,
@@ -178,6 +179,7 @@ impl Main {
             time_manage: None,
             sched_win: None,
             accounting: None,
+            backup: None,
             claim: None,
             book_question: None,
             book_break: None,
@@ -266,6 +268,7 @@ impl Main {
         result = result.and(self.show_deposits(ui.ctx()));
         result = result.and(self.show_sched_win(ui.ctx()));
         result = result.and(self.show_accounting(ui.ctx()));
+        result = result.and(self.show_backup(ui.ctx()));
         result = result.and(self.show_time_manage(ui.ctx()));
         result = result.and(self.show_time_card(ui.ctx()));
         result = result.and(self.show_supplies(ui.ctx()));
