@@ -2288,3 +2288,72 @@ fn tasks_window() {
         db.execute(sql, ()).unwrap();
     }
 }
+
+#[test]
+fn billing_window() {
+    // Manage > Billing: the list opens (an unsent statement is put in first); a statement edited and saved; the options
+    // window's Create List makes statements with the general message; closing answers No. Everything made is taken
+    // away again after.
+    let mut h = started("cd-test-billing");
+    {
+        // Its own unsent statement (the account tests reload statement 9902 at the same time).
+        let db = &mut main(&mut h).session.db;
+        db.execute("DELETE FROM statement WHERE Note LIKE 'Zztest%' OR StatementNum=99801", ()).unwrap();
+        db.execute("INSERT INTO statement (StatementNum,PatNum,DateSent,DateRangeFrom,DateRangeTo,Note,NoteBold,Mode_,IsSent,StatementType) VALUES (99801,8,CURDATE(),'0001-01-01','2200-01-01','Zztest unsent','',0,0,'NotSet')", ()).unwrap();
+    }
+    main(&mut h).switch_module(super::shell::Module::Manage).unwrap();
+    h.run_steps(4);
+    h.get_by_label("Billing").click();
+    h.run_steps(4);
+    {
+        let info = main(&mut h).info.clone();
+        let b = main(&mut h).billing.as_ref().unwrap_or_else(|| panic!("billing opened: {info:?}"));
+        let l = b.list.as_ref().expect("the list opens when unsent statements exist");
+        assert!(l.rows.iter().any(|r| r.statement_num == 99801));
+        assert_eq!(l.selected.len(), l.rows.len(), "all selected at first");
+    }
+    // The statement window: the note changed, saved.
+    {
+        let m = main(&mut h);
+        let mut e = m.session.statement_open(&[99801], false).unwrap();
+        e.note = "Zztest edited".into();
+        m.billing.as_mut().unwrap().stmt = Some(e);
+    }
+    h.run_steps(2);
+    click(&mut h, "Save");
+    h.run_steps(4);
+    {
+        let m = main(&mut h);
+        assert!(m.billing.as_ref().unwrap().stmt.is_none(), "the statement window closed: {:?}", m.billing.as_ref().unwrap().error);
+        let n = m.session.db.rows("SELECT Note FROM statement WHERE StatementNum=99801", ()).unwrap();
+        assert_eq!(n[0][0].as_str(), "Zztest edited");
+    }
+    // The options window: Create List with a message.
+    {
+        let m = main(&mut h);
+        let (mut o, lists) = m.session.billing_options_open().unwrap();
+        o.note = "Zztest message".into();
+        let b = m.billing.as_mut().unwrap();
+        b.list = None;
+        b.options = Some((o, lists));
+    }
+    h.run_steps(2);
+    h.get_by_label("Create List").click();
+    h.run_steps(6);
+    {
+        let m = main(&mut h);
+        let b = m.billing.as_ref().unwrap();
+        assert!(b.options.is_none(), "the options window closed");
+        let made = m.session.db.rows("SELECT COUNT(*) FROM statement WHERE Note LIKE 'Zztest message%' AND IsSent=0", ()).unwrap()[0][0].as_i64();
+        assert!(made > 0, "statements were made");
+        assert!(b.list.as_ref().unwrap().rows.len() as i64 >= made);
+    }
+    // Close: "delete all unsent bills?" No keeps them.
+    h.get_by_label("Close").click();
+    h.run_steps(4);
+    click(&mut h, "No");
+    h.run_steps(4);
+    assert!(main(&mut h).billing.is_none());
+    let db = &mut main(&mut h).session.db;
+    db.execute("DELETE FROM statement WHERE Note LIKE 'Zztest%' OR StatementNum=99801", ()).unwrap();
+}

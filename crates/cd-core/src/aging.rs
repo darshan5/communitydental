@@ -56,6 +56,18 @@ impl Session {
         Ok(aging_query_string(as_of, &fam, &prefs))
     }
 
+    /// Ledgers.GetAgingQueryString for every family (with the HAVING the all-families ComputeAging adds).
+    pub(crate) fn aging_query_all(&mut self, as_of: NaiveDate) -> Result<String> {
+        let prefs = self.aging_prefs()?;
+        Ok(aging_query_string(as_of, "", &prefs) + " HAVING BalOver90!=0 OR Bal_61_90!=0 OR Bal_31_60!=0 OR Bal_0_30!=0 OR BalTotal!=0 OR PayPlanDue!=0 OR InsEst!=0")
+    }
+
+    /// Ledgers.GetTransQueryString(asOf, "" or the patients) with its defaults, as GetGuarDateBals asks for it.
+    pub(crate) fn trans_query_for(&mut self, as_of: NaiveDate, pat_nums: &str) -> Result<String> {
+        let prefs = self.aging_prefs()?;
+        Ok(trans_query(as_of, pat_nums, &prefs, false))
+    }
+
     /// Ledgers.ComputeAging(guarantor, today): the family's aging written to its patient rows (the guarantor's; the
     /// others are zeroed).
     pub fn compute_aging(&mut self, guarantor: i64) -> Result<()> {
