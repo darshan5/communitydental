@@ -422,6 +422,22 @@ impl Main {
                         ui.selectable_value(&mut f.prov_num, *n, d);
                     }
                 });
+                // comboClinicRecalls (clinics on).
+                if let Some(list) = &st.v.clinics {
+                    ui.label("Clinic");
+                    let cname = match f.clinic {
+                        None => "All".to_string(),
+                        Some(c) => list.iter().find(|x| x.0 == c).map(|x| x.1.clone()).unwrap_or_default(),
+                    };
+                    ComboBox::from_id_salt("rl_clinic").width(130.0).selected_text(cname).show_ui(ui, |ui| {
+                        if st.v.clinic_all_allowed {
+                            ui.selectable_value(&mut f.clinic, None, "All");
+                        }
+                        for (n, a) in list {
+                            ui.selectable_value(&mut f.clinic, Some(*n), a);
+                        }
+                    });
+                }
                 if st.v.show_sites {
                     ui.label("Site");
                     let sname = if f.site_num == 0 { "All".to_string() } else { st.v.sites.iter().find(|p| p.0 == f.site_num).map(|p| p.1.clone()).unwrap_or_default() };

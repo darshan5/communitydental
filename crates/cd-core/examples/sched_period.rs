@@ -9,7 +9,7 @@ fn main() {
     let a: Vec<String> = std::env::args().collect();
     let ids = |x: &str| if x == "-" { vec![] } else { x.split(',').map(|n| n.parse().unwrap()).collect() };
     let d = |x: &str| chrono::NaiveDate::parse_from_str(x, "%Y-%m-%d").unwrap().format("%-m/%-d/%Y").to_string();
-    let f = ScheduleFilter { from: d(&a[2]), to: d(&a[3]), providers: ids(&a[4]), employees: ids(&a[5]), practice_notes: a[6] == "Y" };
+    let f = ScheduleFilter { from: d(&a[2]), to: d(&a[3]), providers: ids(&a[4]), employees: ids(&a[5]), practice_notes: a[6] == "Y", ..Default::default() };
     let (_, rows) = s.schedule_period(&f).unwrap();
     for r in rows {
         println!("{}", r.iter().map(|c| c.replace("\r\n", "~")).collect::<Vec<_>>().join("|"));

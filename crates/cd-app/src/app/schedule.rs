@@ -166,6 +166,26 @@ impl Main {
                     });
                     refresh |= ui.button("Refresh").clicked();
                     refresh |= ui.checkbox(&mut st.win.filter.practice_notes, "Show Practice Notes").clicked();
+                    if st.win.clinics_on {
+                        refresh |= ui.checkbox(&mut st.win.filter.clinic_notes, "Show Clinic Notes").clicked();
+                        refresh |= ui.checkbox(&mut st.win.filter.show_clinic_schedules, "Show Clinic Schedules").clicked();
+                        ui.horizontal(|ui| {
+                            ui.label("Clinic");
+                            let name = st.win.clinics.iter().find(|c| c.0 == st.win.filter.clinic_num).map(|c| c.1.clone()).unwrap_or_default();
+                            let mut pick = st.win.filter.clinic_num;
+                            egui::ComboBox::from_id_salt("sch_clinic").selected_text(name).show_ui(ui, |ui| {
+                                for (n, a) in st.win.clinics.clone() {
+                                    ui.selectable_value(&mut pick, n, a);
+                                }
+                            });
+                            if pick != st.win.filter.clinic_num {
+                                if let Err(e) = s.schedule_clinic_changed(&mut st.win, pick) {
+                                    st.error = Some(e.0);
+                                }
+                                refresh = true;
+                            }
+                        });
+                    }
                     ui.horizontal(|ui| {
                         refresh |= ui.radio_value(&mut st.days, 0, "Work Week").clicked();
                         refresh |= ui.radio_value(&mut st.days, 1, "Full Week").clicked();
@@ -321,8 +341,16 @@ impl Main {
                 }
             }
         }
-        if let Some(date) = open_day {
-            match s.schedule_day_open(date) {
+        if let Some(date) = open_day.filter(|_| {
+            // Schedules cannot be edited while clinic schedules are shown.
+            if st.win.filter.show_clinic_schedules {
+                st.error = Some("Schedules cannot be edited in clinic view mode".into());
+                false
+            } else {
+                true
+            }
+        }) {
+            match s.schedule_day_open_for(date, st.win.filter.clinic_num) {
                 Ok(day) => {
                     // A single provider or employee chosen comes in as the search (FormScheduleDayEdit's filter).
                     let provs = &st.win.filter.providers;

@@ -23,6 +23,8 @@ fn main() {
                 fl.include_reminded = f[8] == "Y";
                 fl.show_conflicting = f[9] == "Y";
                 fl.recall_types = nums(f[10]);
+                // An optional 12th field: the clinic (-1 All).
+                fl.clinic = f.get(11).and_then(|c| c.parse::<i64>().ok()).filter(|c| *c >= 0);
                 if let Err(e) = s.recall_list_fill(&mut v) {
                     println!("MSG {e}");
                     continue;

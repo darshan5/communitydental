@@ -238,6 +238,42 @@ impl Main {
                         }
                     });
                 });
+                if u.clinics_on {
+                    // The Clinics tab: User Default Clinic (All or one), the clinics the user is restricted to (only
+                    // with a clinic picked), and the alert clinics.
+                    ui.separator();
+                    ui.columns(3, |c| {
+                        c[0].label("User Default Clinic");
+                        egui::ScrollArea::vertical().id_salt("ss_ucd").max_height(140.0).show(&mut c[0], |ui| {
+                            if ui.selectable_label(u.clinic_default == Some(0), "All").clicked() {
+                                u.clinic_default = Some(0);
+                                u.clinic_multi.iter_mut().for_each(|x| *x = false);
+                            }
+                            for (i, cl) in u.clinics.iter().enumerate() {
+                                if ui.selectable_label(u.clinic_default == Some(i + 1), &cl.abbr).clicked() {
+                                    u.clinic_default = Some(i + 1);
+                                }
+                            }
+                        });
+                        c[1].label("User Restricted to these Clinics");
+                        let multi_on = u.clinic_default.is_some_and(|d| d != 0);
+                        egui::ScrollArea::vertical().id_salt("ss_ucm").max_height(140.0).show(&mut c[1], |ui| {
+                            ui.add_enabled_ui(multi_on, |ui| {
+                                for (i, cl) in u.clinics.iter().enumerate() {
+                                    ui.checkbox(&mut u.clinic_multi[i], &cl.abbr);
+                                }
+                            });
+                        });
+                        c[2].label("Alert Clinics");
+                        egui::ScrollArea::vertical().id_salt("ss_uac").max_height(140.0).show(&mut c[2], |ui| {
+                            ui.checkbox(&mut u.alert_clinics[0], "All");
+                            ui.checkbox(&mut u.alert_clinics[1], "Headquarters");
+                            for (i, cl) in u.clinics.iter().enumerate() {
+                                ui.checkbox(&mut u.alert_clinics[i + 2], &cl.abbr);
+                            }
+                        });
+                    });
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     cancel = ui.add(Button::new("Cancel").min_size(vec2(80.0, 26.0))).clicked();
                     save = ui.add(Button::new("Save").min_size(vec2(80.0, 26.0))).clicked();
@@ -573,9 +609,25 @@ impl Main {
                             ui.label("Search");
                             ui.add(TextEdit::singleline(&mut v.search).desired_width(110.0));
                             ui.checkbox(&mut v.show_hidden, "Show Hidden");
+                            if v.clinics_on {
+                                ui.label("Clinic");
+                                let cl = if v.clinic_filter == 0 { "All Clinics".to_string() } else { v.clinics.get(v.clinic_filter - 1).map(|c| c.1.clone()).unwrap_or_default() };
+                                ComboBox::from_id_salt("ss_clinicf").selected_text(cl).width(110.0).show_ui(ui, |ui| {
+                                    ui.selectable_value(&mut v.clinic_filter, 0, "All Clinics");
+                                    for (i, c) in v.clinics.clone().into_iter().enumerate() {
+                                        ui.selectable_value(&mut v.clinic_filter, i + 1, c.1);
+                                    }
+                                });
+                            }
                         });
                         let rows = v.user_rows();
-                        let mut g = Grid::new("Users", &[("Username", 130.0), ("Employee", 150.0), ("Provider", 190.0), ("Strong Pwd", 70.0)]);
+                        let mut cols: Vec<(&str, f32)> = vec![("Username", 130.0), ("Employee", 150.0), ("Provider", 190.0)];
+                        if v.clinics_on {
+                            cols.push(("Clinic", 80.0));
+                            cols.push(("Clinic Restr", 50.0));
+                        }
+                        cols.push(("Strong Pwd", 70.0));
+                        let mut g = Grid::new("Users", &cols);
                         for (_, c) in &rows {
                             g.add(cells(c.clone()));
                         }

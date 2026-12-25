@@ -54,6 +54,8 @@ pub(super) struct PaymentWindow {
     pub confirm_transfer: bool,
     /// The transfer's errors and warnings (MsgBoxCopyPaste), one at a time.
     pub notices: Vec<String>,
+    /// "Change clinic for all splits?" after comboClinic changed (the clinic chosen).
+    pub clinic_q: Option<i64>,
 }
 
 /// FormPaySplitEdit.
@@ -104,6 +106,7 @@ impl PaymentWindow {
             group_by: 0,
             group_rows: vec![],
             confirm_transfer: false,
+            clinic_q: None,
             notices: vec![],
             tp_allowed: false,
             tp_tab: false,
@@ -209,6 +212,29 @@ impl PaymentWindow {
                 self.confirm_transfer = false;
                 if yes {
                     self.transfer(s)?;
+                }
+            }
+            return Ok(false);
+        }
+        if let Some(clinic) = self.clinic_q {
+            let mut answer = None;
+            egui::Modal::new(egui::Id::unique("pay_clinic_q")).show(ctx, |ui| {
+                ui.label("Change clinic for all splits?");
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.add(Button::new("OK").min_size(vec2(75.0, 24.0))).clicked() {
+                        answer = Some(true);
+                    }
+                    if ui.add(Button::new("Cancel").min_size(vec2(75.0, 24.0))).clicked() {
+                        answer = Some(false);
+                    }
+                });
+            });
+            if let Some(yes) = answer {
+                self.clinic_q = None;
+                if yes {
+                    s.payment_clinic_change(&mut self.form, clinic, Some(true)).map_err(|e| e.to_string())?;
+                    self.fill(s).map_err(|e| e.to_string())?;
                 }
             }
             return Ok(false);
@@ -363,6 +389,7 @@ impl PaymentWindow {
         let mut refill = false;
         let mut open_split: Option<Option<usize>> = None;
         let mut toggle_transfer: Option<bool> = None;
+        let mut clinic_changed: Option<i64> = None;
         let mut type_clicked = false;
         let editable = self.form.can_edit;
         egui::Modal::new(egui::Id::unique("payment")).show(ctx, |ui| {
@@ -410,6 +437,23 @@ impl PaymentWindow {
                                 }
                             });
                             self.form.deposit_sel = sel;
+                            ui.end_row();
+                        }
+                        // comboClinic (clinics on).
+                        if let Some(list) = self.form.clinics.clone() {
+                            ui.label("Clinic");
+                            let cur = list.iter().find(|c| c.0 == self.form.payment.clinic_num).map(|c| c.1.clone()).unwrap_or_default();
+                            let mut sel = self.form.payment.clinic_num;
+                            ui.add_enabled_ui(editable, |ui| {
+                                egui::ComboBox::from_id_salt("pay_clinic").selected_text(cur).show_ui(ui, |ui| {
+                                    for (n, a) in &list {
+                                        ui.selectable_value(&mut sel, *n, a);
+                                    }
+                                });
+                            });
+                            if sel != self.form.payment.clinic_num {
+                                clinic_changed = Some(sel);
+                            }
                             ui.end_row();
                         }
                     });
@@ -640,6 +684,11 @@ impl PaymentWindow {
             // listPayType_Click: the deposit accounts follow the payment type.
             let t = self.input.pay_type;
             s.payment_deposit_accounts(&mut self.form, t).map_err(|e| e.to_string())?;
+        }
+        if let Some(c) = clinic_changed {
+            if s.payment_clinic_change(&mut self.form, c, None).map_err(|e| e.to_string())?.is_some() {
+                self.clinic_q = Some(c);
+            }
         }
         if let Some(on) = toggle_transfer {
             s.payment_set_transfer(&mut self.form, on).map_err(|e| e.to_string())?;

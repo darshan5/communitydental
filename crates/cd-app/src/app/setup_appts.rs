@@ -31,6 +31,7 @@ pub(super) struct State {
     pub(super) op_sel: Option<usize>,
     pub(super) op_edit: Option<OpEdit>,
     op_provs: Vec<(i64, String)>,
+    op_clinics: Vec<(i64, String)>,
     pub(super) types: Option<ApptTypesSetup>,
     pub(super) type_sel: Option<usize>,
     pub(super) type_edit: Option<ApptTypeEdit>,
@@ -246,6 +247,21 @@ fn show_ops(ctx: &egui::Context, st: &mut State, s: &mut Session) {
                 ui.label("");
                 ui.checkbox(&mut o.is_hidden, "Is Hidden");
                 ui.end_row();
+                if !st.op_clinics.is_empty() {
+                    // The clinic box: changing it refills the provider boxes (FillCombosProv), keeping the picks.
+                    ui.label("Clinic");
+                    let name = st.op_clinics.iter().find(|c| c.0 == o.clinic_num).map(|c| c.1.clone()).unwrap_or_default();
+                    let before = o.clinic_num;
+                    ComboBox::from_id_salt("sa_op_clinic").selected_text(name).show_ui(ui, |ui| {
+                        for (n, a) in &st.op_clinics {
+                            ui.selectable_value(&mut o.clinic_num, *n, a);
+                        }
+                    });
+                    if o.clinic_num != before {
+                        st.op_provs = s.op_edit_provs_for(o.clinic_num).unwrap_or_default();
+                    }
+                    ui.end_row();
+                }
                 for (label, val) in [("Provider", &mut o.prov_dentist), ("Hygienist", &mut o.prov_hygienist)] {
                     ui.label(label);
                     let name = st.op_provs.iter().find(|p| p.0 == *val).map(|p| p.1.clone()).unwrap_or_default();
@@ -309,8 +325,29 @@ fn show_ops(ctx: &egui::Context, st: &mut State, s: &mut Session) {
     let (mut add, mut up, mut down, mut close) = (false, false, false, false);
     let mut dbl = None;
     let rows = v.rows();
+    let shown = v.shown();
     egui::Window::new("Operatories").id(egui::Id::unique("sa_ops")).default_size([860.0, 480.0]).max_size([1100.0, 640.0]).open(&mut open).show(ctx, |ui| {
-        let mut g = Grid::new("", &[("Op Name", 265.0), ("Abbrev", 70.0), ("IsHidden", 64.0), ("Provider", 70.0), ("Hygienist", 70.0), ("IsHygiene", 64.0), ("IsWebSched", 74.0), ("IsNewPat", 75.0), ("IsExistPat", 75.0)]);
+        if v.clinics_on {
+            ui.horizontal(|ui| {
+                ui.label("Clinic");
+                let name = v.clinic_choices.iter().find(|c| c.0 == v.clinic_sel).map(|c| c.1.clone()).unwrap_or_default();
+                let before = v.clinic_sel;
+                ComboBox::from_id_salt("sa_ops_clinic").selected_text(name).show_ui(ui, |ui| {
+                    for (n, a) in v.clinic_choices.clone() {
+                        ui.selectable_value(&mut v.clinic_sel, n, a);
+                    }
+                });
+                if v.clinic_sel != before {
+                    st.op_sel = None;
+                }
+            });
+        }
+        let mut cols: Vec<(&str, f32)> = vec![("Op Name", if v.clinics_on { 180.0 } else { 265.0 }), ("Abbrev", 70.0), ("IsHidden", 64.0)];
+        if v.clinics_on {
+            cols.push(("Clinic", 85.0));
+        }
+        cols.extend([("Provider", 70.0), ("Hygienist", 70.0), ("IsHygiene", 64.0), ("IsWebSched", 74.0), ("IsNewPat", 75.0), ("IsExistPat", 75.0)]);
+        let mut g = Grid::new("", &cols);
         for r in &rows {
             g.add(cells(r.clone()));
         }
@@ -341,9 +378,14 @@ fn show_ops(ctx: &egui::Context, st: &mut State, s: &mut Session) {
         }
     }
     if add || dbl.is_some() {
-        st.op_provs = s.op_edit_provs().unwrap_or_default();
+        // The grid's rows are the shown operatories: double-click opens that list row.
+        let dbl = dbl.and_then(|i| shown.get(i).copied());
         match s.op_edit_open(v, dbl, if add { st.op_sel } else { None }) {
-            Ok(e) => st.op_edit = Some(e),
+            Ok(e) => {
+                st.op_provs = s.op_edit_provs_for(e.row.op.clinic_num).unwrap_or_default();
+                st.op_clinics = if v.clinics_on { s.op_edit_clinics().unwrap_or_default() } else { vec![] };
+                st.op_edit = Some(e)
+            }
             Err(e) => st.notice = Some(e.0),
         }
     }
@@ -903,6 +945,21 @@ fn show_views(ctx: &egui::Context, st: &mut State, s: &mut Session) -> bool {
                 let h = 300.0;
                 ui.horizontal_top(|ui| {
                     ui.vertical(|ui| {
+                        if e.clinics_on {
+                            ui.horizontal(|ui| {
+                                ui.label("Clinic");
+                                let name = e.clinic_choices.iter().find(|c| c.0 == e.clinic_num).map(|c| c.1.clone()).unwrap_or_default();
+                                let before = e.clinic_num;
+                                ComboBox::from_id_salt("av_clinic").selected_text(name).width(110.0).show_ui(ui, |ui| {
+                                    for (n, a) in e.clinic_choices.clone() {
+                                        ui.selectable_value(&mut e.clinic_num, n, a);
+                                    }
+                                });
+                                if e.clinic_num != before {
+                                    Session::view_clinic_changed(e);
+                                }
+                            });
+                        }
                         ui.label(RichText::new("View Operatories").strong());
                         multi_list(ui, "av_ops", &e.ops, &mut e.ops_sel, 150.0, 180.0);
                         ui.label(RichText::new("View Provider Bars").strong());
@@ -1020,6 +1077,24 @@ fn show_views(ctx: &egui::Context, st: &mut State, s: &mut Session) -> bool {
     let (mut add, mut up, mut down, mut close) = (false, false, false, false);
     let mut dbl = None;
     egui::Window::new("Appointment Views").id(egui::Id::unique("av_list")).resizable(false).max_size([520.0, 640.0]).open(&mut open).show(ctx, |ui| {
+        if v.clinics_on {
+            ui.horizontal(|ui| {
+                ui.label("Clinic");
+                let name = v.clinic_choices.iter().find(|c| c.0 == v.clinic_sel).map(|c| c.1.clone()).unwrap_or_default();
+                let before = v.clinic_sel;
+                ComboBox::from_id_salt("av_list_clinic").selected_text(name).width(130.0).show_ui(ui, |ui| {
+                    for (n, a) in v.clinic_choices.clone() {
+                        ui.selectable_value(&mut v.clinic_sel, n, a);
+                    }
+                });
+                if v.clinic_sel != before {
+                    st.view_sel = None;
+                    if let Err(e) = s.views_fill(v) {
+                        st.notice = Some(e.0);
+                    }
+                }
+            });
+        }
         ui.horizontal_top(|ui| {
             ui.vertical(|ui| {
                 ui.label(RichText::new("Views").strong());

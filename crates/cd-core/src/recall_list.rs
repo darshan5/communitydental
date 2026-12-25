@@ -37,6 +37,9 @@ pub struct RecallFilter {
     pub show_conflicting: bool,
     /// The recall types chosen (empty: all those offered).
     pub recall_types: Vec<i64>,
+    /// comboClinicRecalls (clinics on): Some(clinic) filters patient.ClinicNum (0 is Unassigned); None is All (and
+    /// without clinics, -1 in 24.3).
+    pub clinic: Option<i64>,
 }
 
 /// A row of the recall grid (the PatRowTag and the cells of the display fields).
@@ -78,6 +81,10 @@ pub struct RecallListView {
     pub remind_from: String,
     pub remind_to: String,
     pub recent: Vec<RecentRow>,
+    /// comboClinicRecalls's items (clinics on): Unassigned (0) and the user's clinics; All is offered unless
+    /// EnterpriseApptList is on. None without clinics.
+    pub clinics: Option<Vec<(i64, String)>>,
+    pub clinic_all_allowed: bool,
 }
 
 /// A commlog to show in the commlog window, then saved for every patient chosen.
@@ -113,9 +120,6 @@ impl Session {
 
     /// FormRecallList_Load: the boxes as 24.3 fills them, then the list.
     pub fn recall_list_open(&mut self) -> Result<RecallListView> {
-        if self.db.pref("EasyNoClinics")?.as_deref() == Some("0") {
-            return fail("The recall list with clinics is not built yet in this program.");
-        }
         let today = self.today();
         let past = self.rl_pref_i64("RecallDaysPast")?;
         let future = self.rl_pref_i64("RecallDaysFuture")?;
@@ -148,6 +152,18 @@ impl Session {
             remind_to: short_date_raw(today),
             ..Default::default()
         };
+        if crate::clinics_more::on(&mut self.db)? {
+            // ComboBoxClinicPicker with IncludeAll (not with EnterpriseApptList) and IncludeUnassigned: the current
+            // clinic chosen.
+            let user = self.user.clone();
+            let mut list = vec![(0, "Unassigned".to_string())];
+            for c in crate::clinics::for_user(&mut self.db, &user, false)? {
+                list.push((c.clinic_num, c.abbr.clone()));
+            }
+            v.clinics = Some(list);
+            v.clinic_all_allowed = !self.rl_pref_on("EnterpriseApptList")?;
+            v.filter.clinic = Some(crate::clinics::current());
+        }
         self.recall_list_fill(&mut v)?;
         Ok(v)
     }
@@ -162,7 +178,7 @@ impl Session {
         let from = parse_short_date(&f.date_from).unwrap_or(NaiveDate::from_ymd_opt(1, 1, 1).unwrap());
         let to = parse_short_date(&f.date_to).unwrap_or(NaiveDate::from_ymd_opt(9999, 12, 31).unwrap());
         let types: Vec<i64> = if f.recall_types.is_empty() { vec![] } else { f.recall_types.clone() };
-        let table = self.recall_list_table(from, to, f.group_families, f.prov_num, f.site_num, f.sort, f.show_reminders, f.include_reminded, &types)?;
+        let table = self.recall_list_table(from, to, f.group_families, f.prov_num, f.clinic, f.site_num, f.sort, f.show_reminders, f.include_reminded, &types)?;
         let conflicting = if f.show_conflicting { self.recall_conflicting(&table.iter().map(|r| r.pat_num).collect::<Vec<_>>())? } else { vec![] };
         let specials = [self.rl_pref_i64("RecallTypeSpecialProphy")?, self.rl_pref_i64("RecallTypeSpecialChildProphy")?, self.rl_pref_i64("RecallTypeSpecialPerio")?];
         v.rows.clear();
@@ -206,7 +222,7 @@ impl Session {
 
     /// Recalls.GetRecallList (not ASAP, not for Web Sched).
     #[allow(clippy::too_many_arguments)]
-    fn recall_list_table(&mut self, from: NaiveDate, to: NaiveDate, group: bool, prov: i64, site: i64, sort: usize, show: usize, show_reminded: bool, types: &[i64]) -> Result<Vec<TableRow>> {
+    fn recall_list_table(&mut self, from: NaiveDate, to: NaiveDate, group: bool, prov: i64, clinic: Option<i64>, site: i64, sort: usize, show: usize, show_reminded: bool, types: &[i64]) -> Result<Vec<TableRow>> {
         let mut sql = "SELECT recall.RecallNum,recall.PatNum,recall.DateDue,recall.DatePrevious,recall.RecallInterval,recall.RecallStatus,recall.Note,\
             recall.DisableUntilBalance,recall.DisableUntilDate,recalltype.Description recalltype,recall.Priority,recall.RecallTypeNum, \
             patient.PatNum,patient.LName,patient.FName,patient.Preferred,patient.Birthdate,patient.HmPhone,patient.WkPhone,\
@@ -242,6 +258,9 @@ impl Session {
         sql += "AND patient.PatStatus=0 ";
         if prov > 0 {
             sql += &format!("AND (patient.PriProv={prov} OR patient.SecProv={prov}) ");
+        }
+        if let Some(c) = clinic {
+            sql += &format!("AND patient.ClinicNum={c} ");
         }
         if site > 0 {
             sql += &format!("AND patient.SiteNum={site} ");

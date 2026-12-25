@@ -109,6 +109,12 @@ pub struct SecurityView {
     /// The groups chosen in the Users tab's group list (the tree shows their permissions).
     pub user_groups_selected: Vec<i64>,
     pub selected_group: Option<i64>,
+    /// Clinics on: the clinic filter's choices (non-hidden clinics, in cache order) and the pick (0 = All Clinics).
+    pub clinics_on: bool,
+    pub clinics: Vec<(i64, String)>,
+    pub clinic_filter: usize,
+    /// Every clinic's abbreviation (hidden ones too), for the Clinic column.
+    pub clinic_abbrs: Vec<(i64, String)>,
 }
 
 impl SecurityView {
@@ -154,6 +160,7 @@ impl SecurityView {
                 _ => true,
             })
             .filter(|u| self.group_filter.is_none_or(|g| self.groups_of(u.user_num).contains(&g)))
+            .filter(|u| !self.clinics_on || self.clinic_filter == 0 || self.clinics.get(self.clinic_filter - 1).is_some_and(|c| c.0 == u.clinic_num))
             .filter(|u| {
                 search.trim().is_empty()
                     || match self.filter {
@@ -165,12 +172,30 @@ impl SecurityView {
             .collect()
     }
 
-    /// FillGridUsers: Username, Employee, Provider, Strong Pwd.
+    /// FillGridUsers: Username, Employee, Provider, then Clinic and Clinic Restr with clinics on, then Strong Pwd.
     pub fn user_rows(&self) -> Vec<(i64, Vec<String>)> {
         self.filtered()
             .iter()
-            .map(|u| (u.user_num, vec![u.user_name.clone(), self.emp_name(u.employee_num), self.long_desc(u.prov_num), if u.password_is_strong { "X".into() } else { String::new() }]))
+            .map(|u| {
+                let mut row = vec![u.user_name.clone(), self.emp_name(u.employee_num), self.long_desc(u.prov_num)];
+                if self.clinics_on {
+                    row.push(self.clinic_abbrs.iter().find(|c| c.0 == u.clinic_num).map(|c| c.1.clone()).unwrap_or_default());
+                    row.push(if u.clinic_is_restricted { "X".into() } else { String::new() });
+                }
+                row.push(if u.password_is_strong { "X".into() } else { String::new() });
+                (u.user_num, row)
+            })
             .collect()
+    }
+
+    /// The user grid's headings.
+    pub fn user_columns(&self) -> Vec<&'static str> {
+        let mut c = vec!["Username", "Employee", "Provider"];
+        if self.clinics_on {
+            c.extend(["Clinic", "Clinic\r\nRestr"]);
+        }
+        c.push("Strong\r\nPwd");
+        c
     }
 
     /// The Users tab's group list: the chosen user's groups, or every group.
@@ -298,6 +323,16 @@ pub struct UserEdit {
     pub password_typed: Option<String>,
     pub domain_enabled: bool,
     pub hide_schools: bool,
+    /// Clinics on: the Clinics tab. `clinics` are the non-hidden clinics in cache order (Clinics.GetDeepCopy(true)).
+    /// `clinic_default` is the User Default Clinic list's pick
+    /// (0 = All, else the clinic's index + 1, None = nothing picked); `clinic_multi` the restricted-to list;
+    /// `alert_clinics` the alert clinic list (0 All, 1 Headquarters, then the clinics).
+    pub clinics_on: bool,
+    pub clinics: Vec<Clinic>,
+    pub clinic_default: Option<usize>,
+    pub clinic_multi: Vec<bool>,
+    pub alert_clinics: Vec<bool>,
+    alert_all_old: Vec<AlertSub>,
 }
 
 /// Global Security Settings.
@@ -339,9 +374,6 @@ impl Session {
     /// Setup > Security: SecurityAdmin, then the window as it loads.
     pub fn security_open(&mut self) -> Result<SecurityView> {
         self.require(EnumPermType::SecurityAdmin)?;
-        if self.db.pref("EasyNoClinics")?.as_deref() == Some("0") {
-            return fail("Security setup with clinics is not built yet in this program.");
-        }
         let mut v = SecurityView::default();
         self.security_refresh(&mut v)?;
         v.selected_group = v.groups.first().map(|g| g.user_group_num);
@@ -359,6 +391,13 @@ impl Session {
         v.hide_schools = self.sec_pref_bool("EasyHideDentalSchools")?;
         v.medical = self.sec_pref_bool("PracticeIsMedicalOnly")?;
         v.daycare = self.sec_pref_bool("ChildDaycare")?;
+        v.clinics_on = crate::clinics::enabled(&mut self.db)?;
+        let all = crate::clinics::all(&mut self.db)?;
+        v.clinic_abbrs = all.iter().map(|c| (c.clinic_num, c.abbr.clone())).collect();
+        v.clinics = all.iter().filter(|c| !c.is_hidden).map(|c| (c.clinic_num, c.abbr.clone())).collect();
+        if v.clinic_filter > v.clinics.len() {
+            v.clinic_filter = 0;
+        }
         Ok(())
     }
 
@@ -664,6 +703,25 @@ impl Session {
         let alert_cats = self.db.select::<AlertCategory>("", ())?;
         let alert_old = if is_new { vec![] } else { self.db.select::<AlertSub>("WHERE UserNum=?", (u.user_num,))? };
         let alert_selected = alert_cats.iter().map(|c| alert_old.iter().any(|a| a.alert_category_num == c.alert_category_num)).collect();
+        let alert_old_copy = alert_old.clone();
+        // The Clinics tab (FormUserEdit's load with clinics on).
+        let clinics_on = crate::clinics::enabled(&mut self.db)?;
+        let clinics: Vec<Clinic> = crate::clinics::all(&mut self.db)?.into_iter().filter(|c| !c.is_hidden).collect();
+        let user_clinics: Vec<i64> = if is_new { vec![] } else { self.db.select::<UserClinic>("WHERE UserNum=?", (u.user_num,))?.into_iter().map(|x| x.clinic_num).collect() };
+        let clinic_default = if u.clinic_num == 0 { Some(0) } else { clinics.iter().position(|c| c.clinic_num == u.clinic_num).map(|i| i + 1) };
+        let clinic_multi = clinics.iter().map(|c| u.clinic_num != 0 && user_clinics.contains(&c.clinic_num)).collect();
+        let all_subscribed = alert_old.iter().any(|a| a.clinic_num == -1);
+        let mut alert_clinics = vec![false; clinics.len() + 2];
+        if all_subscribed {
+            alert_clinics[0] = true;
+        } else if alert_old.iter().any(|a| a.clinic_num == 0) {
+            alert_clinics[1] = true;
+        }
+        for (i, c) in clinics.iter().enumerate() {
+            if !all_subscribed && alert_old.iter().any(|a| a.clinic_num == c.clinic_num) {
+                alert_clinics[i + 2] = true;
+            }
+        }
         let logoff_pref = if is_new { None } else { self.db.select::<UserOdPref>("WHERE UserNum=? AND FkeyType=?", (u.user_num, UserOdFkeyType::LogOffTimerOverride.0))?.into_iter().next() };
         let logoff = logoff_pref.as_ref().map(|p| p.value_string.clone()).unwrap_or_default();
         Ok(UserEdit {
@@ -683,6 +741,12 @@ impl Session {
             password_typed: None,
             domain_enabled: self.sec_pref_bool("DomainLoginEnabled")?,
             hide_schools: self.sec_pref_bool("EasyHideDentalSchools")?,
+            clinics_on,
+            clinics,
+            clinic_default,
+            clinic_multi,
+            alert_clinics,
+            alert_all_old: alert_old_copy,
             user: u,
         })
     }
@@ -778,16 +842,32 @@ impl Session {
         if e.is_new && self.sec_pref_bool("PasswordsMustBeStrong")? && e.password_typed.as_deref().is_none_or(|p| p.trim().is_empty()) {
             return fail("Password may not be blank when the strong password feature is turned on.");
         }
+        if e.clinics_on && e.clinic_default.is_none() {
+            return fail("This user does not have a User Default Clinic set.  Please choose one to continue.");
+        }
         if e.selected_groups.is_empty() {
             return fail("Users must have at least one user group associated. Please select a user group to continue.");
         }
         if !(e.logoff.is_empty() || e.logoff.parse::<i32>().is_ok_and(|m| m >= 0)) {
             return fail("Invalid 'Automatic logoff time in minutes'.\r\nMust be blank, 0, or a positive integer.");
         }
+        // The restricted-to clinics; a default clinic outside them is refused.
+        let restricted: Vec<i64> = if e.clinics_on { e.clinics.iter().zip(&e.clinic_multi).filter(|(_, s)| **s).map(|(c, _)| c.clinic_num).collect() } else { vec![] };
+        if !restricted.is_empty() {
+            let def = e.clinic_default.unwrap_or(0);
+            let def_num = if def == 0 { None } else { e.clinics.get(def - 1).map(|c| c.clinic_num) };
+            if def_num.is_none_or(|d| !restricted.contains(&d)) {
+                // 24.3 indexes the list with "All" picked as -1 and throws; with a clinic picked it refuses.
+                return fail("User cannot have a default clinic that they are not restricted to.");
+            }
+        }
         // The groups in the window's order (the list is by description).
         let groups: Vec<i64> = e.groups.iter().map(|g| g.user_group_num).filter(|g| e.selected_groups.contains(g)).collect();
-        e.user.clinic_num = 0;
-        e.user.clinic_is_restricted = false;
+        e.user.clinic_num = match (e.clinics_on, e.clinic_default) {
+            (true, Some(i)) if i > 0 => e.clinics[i - 1].clinic_num,
+            _ => 0,
+        };
+        e.user.clinic_is_restricted = !restricted.is_empty();
         e.user.employee_num = if e.emp_index == 0 { 0 } else { e.emps[e.emp_index - 1].employee_num };
         // A provider no longer linked (or linked to another) stops being an instructor.
         let new_prov = if e.prov_index == 0 { 0 } else { e.provs[e.prov_index - 1].prov_num };
@@ -837,18 +917,58 @@ impl Session {
                 self.admin_log(&t)?;
             }
         }
+        // UserClinics.Sync: the new rows are inserted, then the old ones deleted.
+        let old_uc = self.db.select::<UserClinic>("WHERE UserNum=? ORDER BY UserClinicNum", (e.user.user_num,))?;
+        for c in &restricted {
+            let mut uc = UserClinic { user_num: e.user.user_num, clinic_num: *c, ..Default::default() };
+            self.db.insert(&mut uc)?;
+        }
+        for uc in &old_uc {
+            self.db.execute("DELETE FROM userclinic WHERE UserClinicNum=?", (uc.user_clinic_num,))?;
+        }
+        if !restricted.is_empty() || !old_uc.is_empty() {
+            self.security_signal(InvalidType::UserClinics)?;
+        }
         self.security_signal(InvalidType::Security)?;
         // Alert subscriptions (no clinics: clinic 0).
         let mut prefs_changed = false;
         let chosen: Vec<i64> = e.alert_cats.iter().zip(&e.alert_selected).filter(|(_, s)| **s).map(|(c, _)| c.alert_category_num).collect();
-        for c in &chosen {
-            if !e.alert_old.iter().any(|a| a.alert_category_num == *c) {
-                let mut a = AlertSub { user_num: e.user.user_num, clinic_num: 0, alert_category_num: *c, ..Default::default() };
-                self.db.insert(&mut a)?;
+        if !e.clinics_on {
+            for c in &chosen {
+                if !e.alert_old.iter().any(|a| a.alert_category_num == *c) {
+                    let mut a = AlertSub { user_num: e.user.user_num, clinic_num: 0, alert_category_num: *c, ..Default::default() };
+                    self.db.insert(&mut a)?;
+                }
             }
-        }
-        for a in e.alert_old.iter().filter(|a| !chosen.contains(&a.alert_category_num)) {
-            self.db.execute("DELETE FROM alertsub WHERE AlertSubNum=?", (a.alert_sub_num,))?;
+            for a in e.alert_old.iter().filter(|a| !chosen.contains(&a.alert_category_num)) {
+                self.db.execute("DELETE FROM alertsub WHERE AlertSubNum=?", (a.alert_sub_num,))?;
+            }
+        } else {
+            // The clinics picked for alerts: All (-1) alone when chosen, Headquarters (0), then the clinics.
+            let mut clinic_nums: Vec<i64> = vec![];
+            for (i, sel) in e.alert_clinics.iter().enumerate() {
+                if !*sel {
+                    continue;
+                }
+                if i == 0 {
+                    clinic_nums.push(-1);
+                    break;
+                }
+                clinic_nums.push(if i == 1 { 0 } else { e.clinics[i - 2].clinic_num });
+            }
+            let old = e.alert_all_old.clone();
+            let kept: Vec<i64> = old.iter().filter(|a| chosen.contains(&a.alert_category_num) && clinic_nums.contains(&a.clinic_num)).map(|a| a.alert_sub_num).collect();
+            for c in &chosen {
+                for cl in &clinic_nums {
+                    if !old.iter().any(|a| a.clinic_num == *cl && a.alert_category_num == *c) {
+                        let mut a = AlertSub { user_num: e.user.user_num, clinic_num: *cl, alert_category_num: *c, ..Default::default() };
+                        self.db.insert(&mut a)?;
+                    }
+                }
+            }
+            for a in old.iter().filter(|a| !kept.contains(&a.alert_sub_num)) {
+                self.db.execute("DELETE FROM alertsub WHERE AlertSubNum=?", (a.alert_sub_num,))?;
+            }
         }
         // The log-off override.
         if e.logoff.is_empty() && !e.logoff_old.is_empty() {
@@ -917,6 +1037,15 @@ impl Session {
         self.db.insert(&mut u)?;
         let groups: Vec<i64> = self.db.select::<UserGroupAttach>("WHERE UserNum=?", (from,))?.into_iter().map(|a| a.user_group_num).collect();
         self.user_sync_groups(u.user_num, &groups)?;
+        // The source's clinic restrictions and alert subscriptions are copied (UserClinics.Sync, AlertSubs.Sync).
+        for uc in self.db.select::<UserClinic>("WHERE UserNum=? ORDER BY UserClinicNum", (from,))? {
+            let mut n = UserClinic { user_num: u.user_num, clinic_num: uc.clinic_num, ..Default::default() };
+            self.db.insert(&mut n)?;
+        }
+        for a in self.db.select::<AlertSub>("WHERE UserNum=? ORDER BY AlertSubNum", (from,))? {
+            let mut n = AlertSub { user_num: u.user_num, clinic_num: a.clinic_num, alert_category_num: a.alert_category_num, ..Default::default() };
+            self.db.insert(&mut n)?;
+        }
         self.security_signal(InvalidType::Security)?;
         self.security_signal(InvalidType::UserClinics)?;
         self.security_refresh(v)?;

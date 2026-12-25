@@ -197,7 +197,7 @@ impl Main {
             self.manage_ui.loaded = false;
             if let Some(m) = &mut self.time_manage {
                 let p = m.periods[m.period].clone();
-                if let Ok(r) = self.session.time_manage_rows(&p) {
+                if let Ok(r) = self.session.time_manage_rows_for(&p, m.clinic_sel) {
                     m.rows = r;
                 }
             }
@@ -485,6 +485,9 @@ pub(super) struct TimeManageWindow {
     /// The folder Export writes to instead of asking (tests), and the last file written.
     pub export_dir: Option<std::path::PathBuf>,
     pub exported: Option<std::path::PathBuf>,
+    /// Clinics on: the clinic box's choices and pick.
+    pub clinics: Vec<(i64, String)>,
+    pub clinic_sel: i64,
 }
 
 impl Main {
@@ -496,8 +499,9 @@ impl Main {
         }
         match self.session.time_manage_periods() {
             Ok((periods, period)) => {
-                let rows = self.session.time_manage_rows(&periods[period]).map_err(|e| e.0)?;
-                self.time_manage = Some(Box::new(TimeManageWindow { periods, period, rows, selected: vec![], error: None, question: None, notice: None, export_dir: None, exported: None }));
+                let (clinics, clinic_sel) = self.session.time_manage_clinics().map_err(|e| e.0)?;
+                let rows = self.session.time_manage_rows_for(&periods[period], clinic_sel).map_err(|e| e.0)?;
+                self.time_manage = Some(Box::new(TimeManageWindow { periods, period, rows, selected: vec![], error: None, question: None, notice: None, export_dir: None, exported: None, clinics, clinic_sel }));
             }
             Err(e) => self.manage_ui.message = Some(e.0),
         }
@@ -555,7 +559,7 @@ impl Main {
                         Ok(n) => w.notice = n,
                         Err(e) => w.error = Some(e.0),
                     }
-                    match s.time_manage_rows(&p) {
+                    match s.time_manage_rows_for(&p, w.clinic_sel) {
                         Ok(r) => w.rows = r,
                         Err(e) => w.error = Some(e.0),
                     }
@@ -567,6 +571,7 @@ impl Main {
         let (mut print_sel, mut print_all) = (false, false);
         let mut export: Option<u8> = None;
         let mut open: Option<usize> = None;
+        let mut clinic_changed = false;
         egui::Modal::new(egui::Id::unique("time_manage")).show(ctx, |ui| {
             ui.set_min_width(900.0);
             ui.label(RichText::new("Manage Time Cards").strong().size(15.0));
@@ -577,6 +582,17 @@ impl Main {
                     ui.label(format!("   Paycheck Date  {}", cd_core::format::short_date_raw(p.date_paycheck)));
                 }
                 right = ui.button(">").clicked();
+                if !w.clinics.is_empty() {
+                    ui.label("   Clinic");
+                    let name = w.clinics.iter().find(|c| c.0 == w.clinic_sel).map(|c| c.1.clone()).unwrap_or_default();
+                    let before = w.clinic_sel;
+                    egui::ComboBox::from_id_salt("tm_clinic").selected_text(name).show_ui(ui, |ui| {
+                        for (n, a) in w.clinics.clone() {
+                            ui.selectable_value(&mut w.clinic_sel, n, a);
+                        }
+                    });
+                    clinic_changed = w.clinic_sel != before;
+                }
             });
             let cols = [("Employee", 140.0), ("Total Hrs", 65.0), ("Rate1", 60.0), ("Rate1 OT", 65.0), ("Rate2", 60.0), ("Rate2 OT", 65.0), ("Rate3", 60.0), ("Rate3 OT", 65.0), ("PTO", 55.0), ("PL Hrs", 60.0), ("Notes", 200.0)];
             let mut g = cd_core::grid::Grid::new("Employees", &cols);
@@ -627,6 +643,13 @@ impl Main {
             });
         });
         w.error = w.error.take().filter(|_| !(left || right));
+        if clinic_changed {
+            match s.time_manage_rows_for(&p, w.clinic_sel) {
+                Ok(r) => w.rows = r,
+                Err(e) => w.error = Some(e.0),
+            }
+            w.selected.clear();
+        }
         if left || right {
             if left && w.period > 0 {
                 w.period -= 1;
@@ -635,7 +658,7 @@ impl Main {
                 w.period += 1;
             }
             let p = w.periods[w.period].clone();
-            match s.time_manage_rows(&p) {
+            match s.time_manage_rows_for(&p, w.clinic_sel) {
                 Ok(r) => w.rows = r,
                 Err(e) => w.error = Some(e.0),
             }
@@ -650,7 +673,7 @@ impl Main {
                     Ok(n) => w.notice = Some(n),
                     Err(e) => w.error = Some(e.0),
                 }
-                if let Ok(r) = s.time_manage_rows(&p) {
+                if let Ok(r) = s.time_manage_rows_for(&p, w.clinic_sel) {
                     w.rows = r;
                 }
             }

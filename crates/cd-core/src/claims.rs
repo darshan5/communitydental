@@ -3269,15 +3269,24 @@ pub struct CheckRow {
 impl Session {
     /// Manage > Batch Insurance (FormClaimPayList): the checks dated in the range, with their pay group filter.
     pub fn check_list(&mut self, from: &str, to: &str, pay_group: i64) -> Result<Vec<CheckRow>> {
+        self.check_list_clinic(from, to, pay_group, 0)
+    }
+
+    /// FormClaimPayList.FillGrid with comboClinic: 0 is All; with clinics on a Clinic column after PayGroup.
+    pub fn check_list_clinic(&mut self, from: &str, to: &str, pay_group: i64, clinic_num: i64) -> Result<Vec<CheckRow>> {
         if !self.has_permission(EnumPermType::InsPayCreate)? && !self.has_permission(EnumPermType::InsPayEdit)? {
             return fail("Not authorized.\r\nA user with the SecurityAdmin permission must grant you access for:\r\nInsurance Payment Create or Insurance Payment Edit");
         }
         let d = |t: &str| crate::format::parse_short_date(t).unwrap_or(cd_model::table::MIN_DATE);
         let mut sql = String::from("WHERE CheckDate >= ? AND CheckDate <= ?");
+        if clinic_num != 0 {
+            sql += &format!(" AND ClinicNum = {clinic_num}");
+        }
         if pay_group != 0 {
             sql += &format!(" AND PayGroup = {pay_group}");
         }
         sql += " ORDER BY CheckDate";
+        let clinics_on = crate::clinics_more::on(&mut self.db)?;
         let checks = self.db.select::<ClaimPayment>(&sql, (d(from).format("%Y-%m-%d").to_string(), d(to).format("%Y-%m-%d").to_string()))?;
         let defs: HashMap<i64, String> = self.db.select::<Def>("", ())?.into_iter().map(|x| (x.def_num, x.item_name)).collect();
         let mut out = vec![];
@@ -3293,6 +3302,10 @@ impl Session {
                 c.note.clone(),
                 if scanned { "X".into() } else { String::new() },
             ];
+            let mut cells = cells;
+            if clinics_on {
+                cells.insert(6, crate::clinics::abbr(&mut self.db, c.clinic_num)?);
+            }
             out.push(CheckRow { payment: c, cells });
         }
         Ok(out)
@@ -3302,7 +3315,9 @@ impl Session {
     pub fn check_new(&mut self) -> Result<CheckView> {
         self.require(EnumPermType::InsPayCreate)?;
         // FormClaimPayList's Add: the computer's date (DateTime.Now), not the server's.
-        let cp = ClaimPayment { check_date: self.today(), is_partial: true, ..Default::default() };
+        // ClinicNum = Clinics.ClinicNum (the current clinic; 0 without clinics).
+        let clinic_num = if crate::clinics_more::on(&mut self.db)? { crate::clinics::current() } else { 0 };
+        let cp = ClaimPayment { check_date: self.today(), is_partial: true, clinic_num, ..Default::default() };
         let mut v = self.check_view(cp)?;
         v.mode = CheckMode::New;
         Ok(v)
@@ -3371,9 +3386,12 @@ impl Session {
              ) outstanding WHERE UnattachedPayCount > 0 OR (AttachedCount=0{attached_cond})) outstanding \
              INNER JOIN patient ON patient.PatNum = outstanding.PatNum"
         );
-        if self.db.pref("EasyNoClinics")?.as_deref() == Some("0") {
-            return not_built("Batch insurance with clinics");
-        }
+        // With clinics on and any clinic, the clinic's description (IFNULL(clinic.Description,'')).
+        let sql = if crate::clinics_more::on(&mut self.db)? && !crate::clinics::all(&mut self.db)?.is_empty() {
+            sql.replacen("'' AS Description", "IFNULL(clinic.Description,'') AS Description", 1) + " LEFT JOIN clinic ON clinic.ClinicNum = outstanding.ClinicNum"
+        } else {
+            sql
+        };
         let mut out: Vec<BatchClaim> = self.db.rows(&sql, ())?.iter().map(batch_claim).collect();
         // OrderByDescending(starts with the name typed).ThenBy(carrier).ThenBy(patient), stable.
         out.sort_by(|a, b| b.carrier.starts_with(carrier).cmp(&a.carrier.starts_with(carrier)).then(a.carrier.cmp(&b.carrier)).then(a.pat_name.cmp(&b.pat_name)));

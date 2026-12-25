@@ -12,7 +12,7 @@ fn main() {
     let ids = |x: &str| -> Vec<i64> { if x == "-" { vec![] } else { x.split(',').map(|n| n.parse().unwrap()).collect() } };
     let from = d(f[0]);
     let mode: u8 = f[1].parse().unwrap();
-    let filt = ScheduleFilter { from: String::new(), to: String::new(), providers: ids(f[2]), employees: ids(f[3]), practice_notes: f[4] == "Y" };
+    let filt = ScheduleFilter { from: String::new(), to: String::new(), providers: ids(f[2]), employees: ids(f[3]), practice_notes: f[4] == "Y", ..Default::default() };
     let (row, col): (usize, usize) = (f[8].parse().unwrap(), f[9].parse().unwrap());
     if f[5] == "clear" {
         if let Some(q) = s.schedule_clear_week(&filt, from, mode, row, false).unwrap() {

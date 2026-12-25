@@ -1832,6 +1832,8 @@ pub struct PaymentForm {
     /// comboDepositAccount (Automatic Payment Entries for the payment type): (account, description). None hides it.
     pub deposit_accounts: Option<Vec<(i64, String)>>,
     pub deposit_sel: Option<usize>,
+    /// comboClinic (clinics on): "None" (0) plus the user's clinics, as (ClinicNum, abbreviation). None hides it.
+    pub clinics: Option<Vec<(i64, String)>>,
 }
 
 /// The questions Save and Delete can ask.
@@ -1920,11 +1922,10 @@ impl Session {
         let patient = self.db.select_one::<Patient>(pat_num)?.ok_or_else(|| crate::Error("The patient no longer exists.".into()))?;
         let today = self.today();
         let pay_types = self.pay_types()?;
-        let clinics_on = self.db.pref("EasyNoClinics")?.as_deref() == Some("0");
-        if clinics_on {
-            return not_built("Payments with clinics turned on");
-        }
-        let mut p = Payment { pay_date: today, pat_num, clinic_num: 0, date_entry: today, pay_type: pay_types.first().map_or(0, |d| d.def_num), pay_amt: amount, ..Default::default() };
+        // ControlAccount's new payment: ClinicNum 0, then with clinics on by PaymentClinicSetting (0 selected clinic,
+        // 1 the patient's default clinic, 2 the selected clinic except headquarters).
+        let clinic_num = crate::clinics_more::new_payment_clinic(&mut self.db, patient.clinic_num)?;
+        let mut p = Payment { pay_date: today, pat_num, clinic_num, date_entry: today, pay_type: pay_types.first().map_or(0, |d| d.def_num), pay_amt: amount, ..Default::default() };
         self.require_dated(EnumPermType::PaymentCreate, today, 0, -1.0)?;
         p.sec_user_num_entry = self.user.user_num;
         self.db.insert(&mut p)?;
@@ -1978,7 +1979,17 @@ impl Session {
             deposit_text: None,
             deposit_accounts: None,
             deposit_sel: None,
+            clinics: None,
         };
+        if crate::clinics_more::on(&mut self.db)? {
+            // comboClinic: the user's clinics with None ("0") first, as FormPayment fills it.
+            let user = self.user.clone();
+            let mut list = vec![(0, "None".to_string())];
+            for c in crate::clinics::for_user(&mut self.db, &user, false)? {
+                list.push((c.clinic_num, c.abbr.clone()));
+            }
+            f.clinics = Some(list);
+        }
         if f.transfer {
             self.payment_reinit(&mut f, false)?;
         }
@@ -2115,6 +2126,26 @@ impl Session {
     }
 
     /// Reinitialize: the charges again, with the window's splits linked (no auto split).
+    /// comboClinic_SelectionChangeCommitted: the payment takes the clinic; with splits, 24.3 asks "Change clinic for all
+    /// splits?" and on OK gives every split the clinic and reinitializes (Cancel keeps the splits as they are).
+    pub fn payment_clinic_change(&mut self, f: &mut PaymentForm, clinic_num: i64, all_splits: Option<bool>) -> Result<Option<&'static str>> {
+        f.payment.clinic_num = clinic_num;
+        if f.splits.is_empty() {
+            return Ok(None);
+        }
+        match all_splits {
+            None => Ok(Some("Change clinic for all splits?")),
+            Some(false) => Ok(None),
+            Some(true) => {
+                for sp in f.splits.iter_mut() {
+                    sp.clinic_num = clinic_num;
+                }
+                self.payment_reinit(f, false)?;
+                Ok(None)
+            }
+        }
+    }
+
     pub fn payment_reinit(&mut self, f: &mut PaymentForm, refresh: bool) -> Result<()> {
         if refresh {
             let with_tp = self.prepay_tp_allowed()? && !f.transfer && f.old.pay_type != 0;

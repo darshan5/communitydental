@@ -12,6 +12,10 @@ pub(super) struct BatchState {
     pub from: String,
     pub to: String,
     pub pay_group: i64,
+    /// comboClinic (clinics on): All (0) and the user's clinics; None hides it. The check window shows the same
+    /// clinics for the check's own clinic.
+    pub clinics: Option<Vec<(i64, String)>>,
+    pub clinic: i64,
     pub rows: Vec<CheckRow>,
     pub selected: Option<usize>,
     /// The check window open over the list or the batch window.
@@ -228,6 +232,14 @@ impl Main {
             self.session.db.ensure_connected().map_err(|e| e.to_string())?;
             let today = self.session.today();
             let mut b = BatchState { from: cd_core::format::short_date(today - chrono::Duration::days(10)), to: cd_core::format::short_date(today), ..Default::default() };
+            if cd_core::clinics_more::on(&mut self.session.db).map_err(|e| e.0)? {
+                let user = self.session.user.clone();
+                let mut list = vec![(0, "All".to_string())];
+                for c in cd_core::clinics::for_user(&mut self.session.db, &user, false).map_err(|e| e.0)? {
+                    list.push((c.clinic_num, c.abbr.clone()));
+                }
+                b.clinics = Some(list);
+            }
             b.rows = self.session.check_list(&b.from, &b.to, 0).map_err(|e| e.0)?;
             self.batch_ins = Some(Box::new(b));
         }
@@ -272,6 +284,7 @@ impl Main {
             }
             return Ok(());
         }
+        let clinics = b.clinics.clone();
         if let Some((c, f)) = &mut b.check {
             let (mut save, mut cancel) = (false, false);
             egui::Modal::new(egui::Id::unique("bi_check")).show(ctx, |ui| {
@@ -302,6 +315,18 @@ impl Main {
                     ui.label("Note");
                     super::spell::note(ui, &mut f.note, |t| t.desired_width(220.0).desired_rows(3));
                     ui.end_row();
+                    // comboClinic (clinics on): saved to the check's ClinicNum.
+                    if let Some(list) = &clinics {
+                        ui.label("Clinic");
+                        let name = list.iter().find(|x| x.0 == c.payment.clinic_num).map(|x| x.1.clone()).unwrap_or_else(|| "None".into());
+                        ComboBox::from_id_salt("bi_check_clinic").width(220.0).selected_text(name).show_ui(ui, |ui| {
+                            ui.selectable_value(&mut c.payment.clinic_num, 0, "None");
+                            for (n, a) in list.iter().filter(|x| x.0 != 0) {
+                                ui.selectable_value(&mut c.payment.clinic_num, *n, a);
+                            }
+                        });
+                        ui.end_row();
+                    }
                 });
                 super::claim::check_deposit_box(ui, c, f);
                 if let Some(e) = &b.error {
@@ -351,9 +376,22 @@ impl Main {
                         ui.selectable_value(&mut b.pay_group, d.def_num, &d.item_name);
                     }
                 });
+                if let Some(list) = &b.clinics {
+                    ui.label("Clinic");
+                    let name = list.iter().find(|c| c.0 == b.clinic).map(|c| c.1.clone()).unwrap_or_default();
+                    ComboBox::from_id_salt("bi_clinic").width(120.0).selected_text(name).show_ui(ui, |ui| {
+                        for (n, a) in list {
+                            ui.selectable_value(&mut b.clinic, *n, a);
+                        }
+                    });
+                }
                 refresh = ui.button("Refresh").clicked();
             });
-            let mut g = cd_core::grid::Grid::new("Insurance Payments", &[("Date", 75.0), ("Type", 90.0), ("Amount", 85.0), ("Partial", 50.0), ("Carrier", 220.0), ("PayGroup", 90.0), ("Note", 200.0), ("Scanned", 55.0)]);
+            let mut cols = vec![("Date", 75.0), ("Type", 90.0), ("Amount", 85.0), ("Partial", 50.0), ("Carrier", 220.0), ("PayGroup", 90.0), ("Note", 200.0), ("Scanned", 55.0)];
+            if b.clinics.is_some() {
+                cols.insert(6, ("Clinic", 80.0));
+            }
+            let mut g = cd_core::grid::Grid::new("Insurance Payments", &cols);
             for r in &b.rows {
                 g.add(cd_core::grid::cells(r.cells.clone()));
             }
@@ -378,7 +416,7 @@ impl Main {
         });
         if refresh {
             b.error = None;
-            match s.check_list(&b.from, &b.to, b.pay_group) {
+            match s.check_list_clinic(&b.from, &b.to, b.pay_group, b.clinic) {
                 Ok(r) => b.rows = r,
                 Err(e) => b.error = Some(e.0),
             }
@@ -654,7 +692,7 @@ impl BatchState {
     }
 
     fn refresh_list(&mut self, s: &mut cd_core::Session) {
-        match s.check_list(&self.from, &self.to, self.pay_group) {
+        match s.check_list_clinic(&self.from, &self.to, self.pay_group, self.clinic) {
             Ok(r) => self.rows = r,
             Err(e) => self.error = Some(e.0),
         }

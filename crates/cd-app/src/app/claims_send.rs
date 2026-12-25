@@ -246,6 +246,29 @@ impl Main {
                 close = ui.button("Close").clicked();
             });
             ui.horizontal(|ui| {
+                // comboClinic (clinics on, multi-select) with each clinic's unsent count.
+                if st.v.clinics.is_some() {
+                    ui.label("Clinic");
+                    let labels = st.v.clinic_labels();
+                    let text = labels.iter().filter(|c| st.v.clinic_sel.contains(&c.0)).map(|c| c.1.clone()).collect::<Vec<_>>().join(", ");
+                    ComboBox::from_id_salt("send_clinic").width(160.0).selected_text(text).show_ui(ui, |ui| {
+                        let mut all = st.v.clinic_sel.len() == labels.len();
+                        if ui.checkbox(&mut all, "All").changed() {
+                            st.v.clinic_sel = if all { labels.iter().map(|c| c.0).collect() } else { vec![] };
+                        }
+                        for (n, a) in &labels {
+                            let mut on = st.v.clinic_sel.contains(n);
+                            if ui.checkbox(&mut on, a).changed() {
+                                if on {
+                                    st.v.clinic_sel.push(*n);
+                                } else {
+                                    st.v.clinic_sel.retain(|x| x != n);
+                                }
+                            }
+                        }
+                    });
+                    ui.separator();
+                }
                 if !st.v.custom_defs.is_empty() {
                     ui.label("Custom Tracking");
                     let name = if st.v.custom_index == 0 { "all".to_string() } else { st.v.custom_defs[st.v.custom_index - 1].item_name.clone() };
@@ -266,7 +289,7 @@ impl Main {
                 ui.separator();
                 goto_queue = ui.button("Go to Account").clicked();
             });
-            let cols: Vec<(&str, f32)> = vec![
+            let mut cols: Vec<(&str, f32)> = vec![
                 ("DateService", 75.0),
                 ("Patient Name", 120.0),
                 ("Carrier Name", 180.0),
@@ -278,6 +301,9 @@ impl Main {
                 ("Ordinal", 50.0),
                 ("ProcCodes", 120.0),
             ];
+            if st.v.clinics.is_some() {
+                cols.insert(3, ("Clinic", 80.0));
+            }
             let mut g = Grid::new("", &cols);
             for (_, c) in &rows {
                 g.add(cells(c.clone()));

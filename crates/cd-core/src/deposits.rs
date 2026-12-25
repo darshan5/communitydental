@@ -39,6 +39,10 @@ pub struct DepositView {
     /// deposit's own when it is among them); empty when the setting is off.
     pub auto_accounts: Vec<(i64, String)>,
     pub auto_account: Option<usize>,
+    /// comboClinic (new deposits, clinics on): "All" (0) and the user's clinics; None hides it.
+    pub clinics: Option<Vec<(i64, String)>>,
+    /// The clinic chosen: 0 is All (IsAllSelected), otherwise the clinic whose payments are listed.
+    pub clinic: i64,
 }
 
 /// The deposit window's boxes.
@@ -84,14 +88,40 @@ impl Session {
             "2" => return not_built("Deposits with QuickBooks Online"),
             _ => {}
         }
-        if self.db.pref("EasyNoClinics")?.as_deref() == Some("0") {
-            return not_built("Deposits with clinics");
-        }
         Ok(())
     }
 
     /// Manage > Deposits (FormDeposits): every deposit by date, with its date and amount cells.
     pub fn deposit_list(&mut self) -> Result<Vec<(Deposit, Vec<String>)>> {
+        let clinics = if crate::clinics_more::on(&mut self.db)? { Some(vec![crate::clinics::current()]) } else { None };
+        self.deposit_list_for(clinics.as_deref())
+    }
+
+    /// FormDeposits.FillGrid: with clinics on, Deposits.GetForClinics for the clinics chosen (none chosen is the
+    /// current clinic), a Clinic column with the clinic's abbreviation ("(None)" for unassigned, "(n)" for several);
+    /// only deposits with payments show, as 24.3's inner join leaves the others out.
+    pub fn deposit_list_for(&mut self, clinic_nums: Option<&[i64]>) -> Result<Vec<(Deposit, Vec<String>)>> {
+        if let Some(nums) = clinic_nums {
+            let today = self.today();
+            self.require_dated(EnumPermType::DepositSlips, today, 0, -1.0)?;
+            let nums: Vec<i64> = if nums.is_empty() { vec![crate::clinics::current()] } else { nums.to_vec() };
+            let list = nums.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(",");
+            let sql = format!(
+                "SELECT deposit.DepositNum,(CASE COUNT(DISTINCT COALESCE(clinic.ClinicNum,0)) WHEN 1 THEN COALESCE(clinic.Abbr,'(None)') ELSE CONCAT('(',COUNT(DISTINCT COALESCE(clinic.ClinicNum,0)),')') END) AS ClinicAbbr \
+                 FROM deposit INNER JOIN ( SELECT DISTINCT DepositNum,ClinicNum FROM payment WHERE DepositNum!=0 AND ClinicNum IN ({list}) \
+                 UNION SELECT DISTINCT DepositNum,ClinicNum FROM claimpayment INNER JOIN definition ON claimpayment.PayType=definition.DefNum AND definition.ItemValue='' \
+                 WHERE DepositNum!=0 AND ClinicNum IN ({list}) ) PayInfo ON PayInfo.DepositNum=deposit.DepositNum \
+                 LEFT JOIN clinic ON clinic.ClinicNum=PayInfo.ClinicNum GROUP BY deposit.DepositNum ORDER BY deposit.DateDeposit"
+            );
+            let mut out = vec![];
+            for r in self.db.rows_text(&sql)? {
+                if let Some(d) = self.db.select_one::<Deposit>(r[0].as_i64())? {
+                    let cells = vec![crate::format::short_date_raw(d.date_deposit), format!("{:.2}", d.amount), format!(" {}", r[1].as_str())];
+                    out.push((d, cells));
+                }
+            }
+            return Ok(out);
+        }
         let today = self.today();
         self.require_dated(EnumPermType::DepositSlips, today, 0, -1.0)?;
         Ok(self
@@ -111,7 +141,15 @@ impl Session {
         self.deposit_checks()?;
         let today = self.today();
         self.require_dated(EnumPermType::DepositSlips, today, 0, -1.0)?;
-        let bank = self.db.pref("PracticeBankNumber")?.unwrap_or_default();
+        let mut bank = self.db.pref("PracticeBankNumber")?.unwrap_or_default();
+        let clinics_on = crate::clinics_more::on(&mut self.db)?;
+        let current = crate::clinics::current();
+        // butAdd_Click: with clinics on, the current clinic's bank number when there is such a clinic.
+        if clinics_on {
+            if let Some(c) = self.db.select_one::<Clinic>(current)? {
+                bank = c.bank_number;
+            }
+        }
         let deposit = Deposit { date_deposit: today, bank_account_info: bank, ..Default::default() };
         let start = self.db.pref("DateDepositsStarted")?.and_then(|x| NaiveDate::parse_from_str(&x, "%Y-%m-%d").ok()).unwrap_or(cd_model::table::MIN_DATE);
         let defs = |s: &mut Session, cat: DefCat| -> Result<Vec<(Def, bool)>> {
@@ -121,6 +159,16 @@ impl Session {
         let deposit_accounts = self.deposit_accounts_linked()?;
         let ins_types = defs(self, DefCat::InsurancePaymentType)?;
         let mut v = DepositView { old: deposit.clone(), deposit, is_new: true, can_edit: true, pay_types, ins_types, deposit_accounts, ..Default::default() };
+        if clinics_on {
+            // comboClinic: All when the current clinic is headquarters, otherwise the current clinic.
+            let user = self.user.clone();
+            let mut list = vec![(0, "All".to_string())];
+            for c in crate::clinics::for_user(&mut self.db, &user, false)? {
+                list.push((c.clinic_num, c.abbr.clone()));
+            }
+            v.clinics = Some(list);
+            v.clinic = current;
+        }
         let f = DepositFields {
             date: crate::format::short_date_raw(today),
             date_start: crate::format::short_date_raw(start),
@@ -175,15 +223,17 @@ impl Session {
             let pt: Vec<String> = v.pay_types.iter().filter(|x| x.1).map(|x| x.0.def_num.to_string()).collect();
             let it: Vec<String> = v.ins_types.iter().filter(|x| x.1).map(|x| x.0.def_num.to_string()).collect();
             let d = start.format("%Y-%m-%d").to_string();
+            // GetForDeposit(dateStart, clinicNum, payTypes): the clinic filter only when one clinic is chosen.
+            let (pclin, cclin) = if v.clinic != 0 { (format!("AND ClinicNum={} ", v.clinic), format!(" AND ClinicNum={}", v.clinic)) } else { (String::new(), String::new()) };
             v.pats = if pt.is_empty() {
                 vec![]
             } else {
-                self.db.select::<Payment>(&format!("WHERE DepositNum = 0 AND PayDate >= ? AND ({}) ORDER BY PayDate,PayNum", pt.iter().map(|x| format!("PayType={x}")).collect::<Vec<_>>().join(" OR ")), (d.clone(),))?
+                self.db.select::<Payment>(&format!("WHERE DepositNum = 0 AND PayDate >= ? {pclin}AND ({}) ORDER BY PayDate,PayNum", pt.iter().map(|x| format!("PayType={x}")).collect::<Vec<_>>().join(" OR ")), (d.clone(),))?
             };
             v.ins = if it.is_empty() {
                 vec![]
             } else {
-                self.claim_payments_where(&format!("DepositNum = 0 AND definition.ItemValue='' AND CheckDate >= '{d}' AND PayType IN ({}) AND IsPartial=0 AND CheckAmt!=0", it.join(",")))?
+                self.claim_payments_where(&format!("DepositNum = 0 AND definition.ItemValue='' AND CheckDate >= '{d}'{cclin} AND PayType IN ({}) AND IsPartial=0 AND CheckAmt!=0", it.join(",")))?
             };
             if v.saved && num > 0 {
                 v.pats.extend(self.db.select::<Payment>("WHERE DepositNum = ? ORDER BY PayDate,PayNum", (num,))?);
@@ -248,7 +298,11 @@ impl Session {
             v.ins_types.iter_mut().for_each(|x| x.1 = true);
         }
         self.deposit_fill(v, start)?;
+        // The practice's bank number, or with clinics on and one clinic chosen that clinic's.
         f.bank = self.db.pref("PracticeBankNumber")?.unwrap_or_default();
+        if crate::clinics_more::on(&mut self.db)? && v.clinic != 0 {
+            f.bank = self.db.select_one::<Clinic>(v.clinic)?.map(|c| c.bank_number).unwrap_or_default();
+        }
         let s = start.format("%Y-%m-%d").to_string();
         if self.db.pref("DateDepositsStarted")?.as_deref() != Some(s.as_str()) {
             self.db.execute("UPDATE preference SET ValueString = ? WHERE PrefName = 'DateDepositsStarted'", (s,))?;

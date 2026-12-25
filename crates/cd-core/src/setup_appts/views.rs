@@ -37,6 +37,10 @@ pub struct ViewsSetup {
     pub increment: i32,
     increment_old: i32,
     pub changed: bool,
+    /// Clinics on: the clinic picker (Headquarters and the user's clinics); the list shows the picked clinic's views.
+    pub clinics_on: bool,
+    pub clinic_choices: Vec<(i64, String)>,
+    pub clinic_sel: i64,
 }
 
 impl ViewsSetup {
@@ -90,6 +94,13 @@ pub struct ViewEdit {
     appt_fields: Vec<ApptFieldDef>,
     pat_fields: Vec<PatFieldDef>,
     hidden_appt_fields: Vec<i64>,
+    /// Clinics on: the view's clinic box (Unassigned and the user's clinics) and its pick; the operatories offered
+    /// follow it (FillOperatories), picked from the view's saved operatories.
+    pub clinics_on: bool,
+    pub clinic_choices: Vec<(i64, String)>,
+    pub clinic_num: i64,
+    all_ops: Vec<(i64, String, i64)>,
+    saved_ops: Vec<i64>,
 }
 
 /// TimeSpan.ToStringHmm: 8:00, 13:30.
@@ -254,25 +265,31 @@ impl ViewEdit {
 }
 
 impl Session {
-    fn views_list(&mut self) -> Result<Vec<ApptView>> {
-        Ok(self.db.select::<ApptView>("WHERE ClinicNum = 0 ORDER BY ClinicNum,ItemOrder", ())?)
+    fn views_list(&mut self, clinic: i64) -> Result<Vec<ApptView>> {
+        Ok(self.db.select::<ApptView>("WHERE ClinicNum = ? ORDER BY ClinicNum,ItemOrder", (clinic,))?)
     }
 
     /// FormApptViews_Load / FillViewList: item orders renumbered 0, 1, 2... (a change counts as a change of views).
     pub fn views_setup_open(&mut self) -> Result<ViewsSetup> {
         self.require(EnumPermType::Setup)?;
-        if self.db.pref("EasyNoClinics")?.as_deref() == Some("0") {
-            return fail("Appointment views with clinics are not built yet in this program.");
-        }
         let inc: i32 = self.db.pref("AppointmentTimeIncrement")?.and_then(|s| s.trim().parse().ok()).unwrap_or(15);
         let increment = if inc == 5 || inc == 10 { inc } else { 15 };
         let mut v = ViewsSetup { increment, increment_old: inc, ..Default::default() };
+        v.clinics_on = crate::clinics::enabled(&mut self.db)?;
+        if v.clinics_on {
+            let user = self.user.clone();
+            let (choices, _) = crate::clinics_setup::picker(&mut self.db, &user, false, true, "Headquarters")?;
+            v.clinic_choices = choices;
+            // FormApptViews_Load: the current clinic.
+            v.clinic_sel = crate::clinics::current();
+        }
         self.views_fill(&mut v)?;
         Ok(v)
     }
 
     pub fn views_fill(&mut self, v: &mut ViewsSetup) -> Result<()> {
-        let mut list = self.views_list()?;
+        let clinic = if v.clinics_on { v.clinic_sel } else { 0 };
+        let mut list = self.views_list(clinic)?;
         for (i, x) in list.iter_mut().enumerate() {
             if x.item_order != i as i32 {
                 let old = x.clone();
@@ -314,16 +331,25 @@ impl Session {
             ..Default::default()
         };
         self.db.insert(&mut view)?;
-        self.view_edit_load(view, true)
+        self.view_edit_load(view, true, v.clinic_sel)
     }
 
     pub fn view_open(&mut self, v: &ViewsSetup, i: usize) -> Result<ViewEdit> {
         let view = v.views.get(i).cloned().ok_or_else(|| crate::Error("Please select a view.".into()))?;
-        self.view_edit_load(view, false)
+        self.view_edit_load(view, false, v.clinic_sel)
+    }
+
+    /// The view window's clinic box changed: the operatories it offers refilled (FillOperatories).
+    pub fn view_clinic_changed(e: &mut ViewEdit) {
+        let c = e.clinic_num;
+        let on = e.clinics_on;
+        let shown: Vec<&(i64, String, i64)> = e.all_ops.iter().filter(|o| !on || c == 0 || o.2 == c).collect();
+        e.ops = shown.iter().map(|o| (o.0, o.1.clone())).collect();
+        e.ops_sel = shown.iter().map(|o| e.saved_ops.contains(&o.0)).collect();
     }
 
     /// FormApptViewEdit_Load.
-    fn view_edit_load(&mut self, view: ApptView, is_new: bool) -> Result<ViewEdit> {
+    fn view_edit_load(&mut self, view: ApptView, is_new: bool, clinic_initial: i64) -> Result<ViewEdit> {
         // 24.3's cache: every item "ORDER BY ElementOrder" over the text protocol, where ties keep the order MySQL
         // returns them in; the view's items are taken from it in that order.
         let order: Vec<i64> = self.db.rows_text("SELECT * from apptviewitem ORDER BY ElementOrder")?.iter().map(|r| r[0].as_i64()).collect();
@@ -347,8 +373,13 @@ impl Session {
             only_sched_prov_days: view.only_scheduled_prov_days,
             before_time: if view.only_sched_before_time > TimeDelta::zero() { short_time(view.only_sched_before_time) } else { String::new() },
             after_time: if view.only_sched_after_time > TimeDelta::zero() { short_time(view.only_sched_after_time) } else { String::new() },
-            ops_sel: ops.iter().map(|o| items_main.iter().any(|x| x.op_num == o.operatory_num)).collect(),
-            ops: ops.iter().map(|o| (o.operatory_num, o.op_name.clone())).collect(),
+            ops_sel: vec![],
+            ops: vec![],
+            all_ops: ops.iter().map(|o| (o.operatory_num, o.op_name.clone(), o.clinic_num)).collect(),
+            saved_ops: items_main.iter().filter(|x| x.op_num != 0).map(|x| x.op_num).collect(),
+            clinics_on: false,
+            clinic_choices: vec![],
+            clinic_num: 0,
             provs_sel: provs.iter().map(|p| items_main.iter().any(|x| x.prov_num == p.prov_num)).collect(),
             provs: provs
                 .iter()
@@ -368,6 +399,14 @@ impl Session {
             view,
             is_new,
         };
+        let mut e = e;
+        e.clinics_on = crate::clinics::enabled(&mut self.db)?;
+        if e.clinics_on {
+            let user = self.user.clone();
+            e.clinic_choices = crate::clinics_setup::picker(&mut self.db, &user, false, true, "Unassigned")?.0;
+            e.clinic_num = clinic_initial;
+        }
+        Self::view_clinic_changed(&mut e);
         Ok(e)
     }
 
@@ -410,7 +449,9 @@ impl Session {
         let num = e.view.appt_view_num;
         self.db.execute("DELETE from apptviewitem WHERE ApptViewNum = ? AND !apptviewitem.IsMobile", (num,))?;
         self.db.execute("DELETE from apptviewitem WHERE ApptViewNum = ? AND apptviewitem.IsMobile", (num,))?;
-        let mobile_clinic = self.db.pref("MobileWebClinicsSignedUp")?.unwrap_or_default().split(',').filter(|x| !x.is_empty()).any(|x| x.trim() == "0");
+        // MobileAppDevices.IsClinicSignedUpForMobileWeb(the view's clinic).
+        let mclinic = if e.clinics_on { e.clinic_num } else { 0 };
+        let mobile_clinic = self.db.pref("MobileWebClinicsSignedUp")?.unwrap_or_default().split(',').filter(|x| !x.is_empty()).any(|x| x.trim() == mclinic.to_string());
         let has_mobile = !e.mobile.is_empty();
         for (i, (op, _)) in e.ops.iter().enumerate() {
             if e.ops_sel[i] {
@@ -470,7 +511,32 @@ impl Session {
         view.only_scheduled_prov_days = e.only_sched_prov_days;
         view.only_sched_before_time = before;
         view.only_sched_after_time = after;
-        view.clinic_num = 0;
+        let clinic_old = view.clinic_num;
+        view.clinic_num = if e.clinics_on { e.clinic_num } else { 0 };
+        // Moved to another clinic while it is this computer's view: the computer's and the user's choice cleared.
+        if view.clinic_num != clinic_old {
+            let comp = std::env::var("COMPUTERNAME").unwrap_or_default();
+            if let Some(cp) = self.db.select::<ComputerPref>("WHERE ComputerName = ?", (comp,))?.into_iter().next() {
+                if cp.appt_view_num == view.appt_view_num {
+                    let mut n = cp.clone();
+                    n.appt_view_num = 0;
+                    self.db.update(&n, &cp)?;
+                    let user = self.user.user_num;
+                    match self.db.select::<UserodApptView>("WHERE UserNum = ? AND ClinicNum = ?", (user, clinic_old))?.into_iter().next() {
+                        None => {
+                            let mut u = UserodApptView { user_num: user, clinic_num: clinic_old, appt_view_num: 0, ..Default::default() };
+                            self.db.insert(&mut u)?;
+                        }
+                        Some(o) if o.appt_view_num != 0 => {
+                            let mut n = o.clone();
+                            n.appt_view_num = 0;
+                            self.db.update(&n, &o)?;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
         self.db.update(&view, &old)?;
         e.view = view;
         e.is_new = false;

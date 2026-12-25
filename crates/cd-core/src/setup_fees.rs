@@ -264,6 +264,8 @@ pub struct FeeColumn {
     /// 0: none (columns 2 and 3 only).
     pub fee_sched: i64,
     pub prov: i64,
+    /// The column's clinic (0 Default; always 0 without clinics or for a global schedule).
+    pub clinic: i64,
 }
 
 /// Lists > Procedure Codes.
@@ -290,6 +292,9 @@ pub struct ProcCodesView {
     pub needs_synch: bool,
     pub can_edit_codes: bool,
     pub codes_changed: bool,
+    /// Clinics on: each column's clinic box offers Default and the user's clinics.
+    pub clinics_on: bool,
+    pub clinic_choices: Vec<(i64, String)>,
 }
 
 /// A grid row: the code and its cells (Category, Description, Abbr, Code, Fee 1, Fee 2, Fee 3), with each fee's
@@ -299,19 +304,26 @@ pub struct ProcCodeRow {
     pub code_num: i64,
     pub cells: Vec<String>,
     pub fee_prov: [bool; 3],
+    /// The fee is a clinic override (24.3's Clinic, or Provider and Clinic, color).
+    pub fee_clinic: [bool; 3],
 }
 
-/// Fees.GetFeeFromList (no clinics): exact, then the provider override, then the default; global schedules only
-/// have the default.
-fn fee_index(fees: &[Fee], code: i64, sched: i64, prov: i64, global: bool) -> Option<usize> {
-    let prov = if global { 0 } else { prov };
-    fees.iter()
-        .position(|f| f.code_num == code && f.fee_sched == sched && f.clinic_num == 0 && f.prov_num == prov)
-        .or_else(|| if global { None } else { fees.iter().position(|f| f.code_num == code && f.fee_sched == sched && f.clinic_num == 0 && f.prov_num == 0) })
+/// Fees.GetFeeFromList: the exact clinic and provider, then the provider override, then the clinic override, then the
+/// default; global schedules only have the default.
+fn fee_index(fees: &[Fee], code: i64, sched: i64, clinic: i64, prov: i64, global: bool) -> Option<usize> {
+    let (clinic, prov) = if global { (0, 0) } else { (clinic, prov) };
+    let find = |c: i64, p: i64| fees.iter().position(|f| f.code_num == code && f.fee_sched == sched && f.clinic_num == c && f.prov_num == p);
+    if let Some(i) = find(clinic, prov) {
+        return Some(i);
+    }
+    if global {
+        return None;
+    }
+    find(0, prov).or_else(|| find(clinic, 0)).or_else(|| find(0, 0))
 }
 
-fn fee_from_list(fees: &[Fee], code: i64, sched: i64, prov: i64, global: bool) -> Option<&Fee> {
-    fee_index(fees, code, sched, prov, global).map(|i| &fees[i])
+fn fee_from_list(fees: &[Fee], code: i64, sched: i64, clinic: i64, prov: i64, global: bool) -> Option<&Fee> {
+    fee_index(fees, code, sched, clinic, prov, global).map(|i| &fees[i])
 }
 
 impl ProcCodesView {
@@ -352,17 +364,19 @@ impl ProcCodesView {
             };
             let mut cells = vec![cat_cell, p.descript.clone(), p.abbr_desc.clone(), p.proc_code.clone()];
             let mut fee_prov = [false; 3];
+            let mut fee_clinic = [false; 3];
             for i in 0..3 {
-                let fee = self.sched(i).and_then(|s| fee_from_list(&self.fees, p.code_num, s.fee_sched_num, self.cols[i].prov, s.is_global));
+                let fee = self.sched(i).and_then(|s| fee_from_list(&self.fees, p.code_num, s.fee_sched_num, self.cols[i].clinic, self.cols[i].prov, s.is_global));
                 match fee {
                     Some(f) if f.amount != -1.0 => {
                         cells.push(fmt_n(f.amount));
                         fee_prov[i] = f.prov_num != 0;
+                        fee_clinic[i] = f.clinic_num != 0;
                     }
                     _ => cells.push(String::new()),
                 }
             }
-            out.push(ProcCodeRow { code_num: p.code_num, cells, fee_prov });
+            out.push(ProcCodeRow { code_num: p.code_num, cells, fee_prov, fee_clinic });
         }
         out
     }
@@ -372,9 +386,6 @@ impl Session {
     /// Lists > Procedure Codes (shown with the Hidden box): the visible schedules, the categories (all chosen), the
     /// first schedule in column 1, the sort and show-hidden preferences.
     pub fn proc_codes_open(&mut self) -> Result<ProcCodesView> {
-        if self.db.pref("EasyNoClinics")?.as_deref() == Some("0") {
-            return fail("The procedure code list with clinics is not built yet in this program.");
-        }
         if self.db.pref("ShowFeeSchedGroups")?.as_deref() == Some("1") {
             return fail("Fee schedule groups are not built yet in this program.");
         }
@@ -389,6 +400,16 @@ impl Session {
         };
         self.proc_codes_fill_cats(&mut v, true)?;
         v.cols[0].fee_sched = v.scheds.first().map_or(0, |s| s.fee_sched_num);
+        v.clinics_on = crate::clinics::enabled(&mut self.db)?;
+        if v.clinics_on {
+            let user = self.user.clone();
+            v.clinic_choices = crate::clinics_setup::picker(&mut self.db, &user, false, true, "Default")?.0;
+            // FillFeeSchedules: a non-global schedule newly chosen takes the current clinic.
+            let cur = crate::clinics::current();
+            if v.sched(0).is_some_and(|s| !s.is_global) {
+                v.cols[0].clinic = cur;
+            }
+        }
         v.codes = self.db.select::<ProcedureCode>("ORDER BY ProcCat,ProcCode", ())?;
         self.proc_codes_fees(&mut v, false)?;
         Ok(v)
@@ -414,10 +435,12 @@ impl Session {
             self.fees_sync(&v.fees, &v.fees_db)?;
             v.needs_synch = false;
         }
-        let mut sql = format!("WHERE (FeeSched={} AND ClinicNum IN(0) AND ProvNum IN(0,{}))", v.cols[0].fee_sched, v.cols[0].prov);
+        // Fees.GetListForSchedsAndClinics: each column's schedule for the default and its clinic.
+        let clinics = |c: &FeeColumn| if v.clinics_on { format!("0,{}", c.clinic) } else { "0".to_string() };
+        let mut sql = format!("WHERE (FeeSched={} AND ClinicNum IN({}) AND ProvNum IN(0,{}))", v.cols[0].fee_sched, clinics(&v.cols[0]), v.cols[0].prov);
         for i in 1..3 {
             if v.cols[i].fee_sched != 0 {
-                sql += &format!(" OR (FeeSched={} AND ClinicNum IN(0) AND ProvNum IN(0,{}))", v.cols[i].fee_sched, v.cols[i].prov);
+                sql += &format!(" OR (FeeSched={} AND ClinicNum IN({}) AND ProvNum IN(0,{}))", v.cols[i].fee_sched, clinics(&v.cols[i]), v.cols[i].prov);
             }
         }
         v.fees = self.db.select::<Fee>(&sql, ())?;
@@ -478,7 +501,20 @@ impl Session {
     }
 
     /// A fee schedule or provider choice changed: edits saved, fees read again.
-    pub fn proc_codes_set_column(&mut self, v: &mut ProcCodesView, i: usize, col: FeeColumn) -> Result<()> {
+    pub fn proc_codes_set_column(&mut self, v: &mut ProcCodesView, i: usize, mut col: FeeColumn) -> Result<()> {
+        // FillFeeSchedules' clinic rules: a global schedule has no clinic; a non-global schedule chosen after a
+        // global one (or none, for column 1) takes the current clinic.
+        if v.clinics_on {
+            let new_global = v.scheds.iter().find(|s| s.fee_sched_num == col.fee_sched).is_some_and(|s| s.is_global);
+            let old_global_or_none = v.cols[i].fee_sched == 0 && i == 0 || v.sched(i).is_none_or(|s| s.is_global);
+            if col.fee_sched == 0 || new_global {
+                col.clinic = 0;
+            } else if col.fee_sched != v.cols[i].fee_sched && old_global_or_none {
+                col.clinic = crate::clinics::current();
+            }
+        } else {
+            col.clinic = 0;
+        }
         v.cols[i] = col;
         let synch = v.needs_synch;
         self.proc_codes_fees(v, synch)
@@ -489,7 +525,8 @@ impl Session {
     pub fn proc_codes_edit_fee(&mut self, v: &mut ProcCodesView, code_num: i64, col: usize, text: &str) -> Result<String> {
         let Some(sched) = (if col == 0 || v.cols[col].fee_sched != 0 { v.sched(col).cloned() } else { None }) else { return Ok(String::new()) };
         let prov = v.cols[col].prov;
-        let idx = fee_index(&v.fees, code_num, sched.fee_sched_num, prov, sched.is_global);
+        let clinic = if v.clinics_on { v.cols[col].clinic } else { 0 };
+        let idx = fee_index(&v.fees, code_num, sched.fee_sched_num, clinic, prov, sched.is_global);
         let shown = |f: Option<&Fee>| match f {
             Some(f) if f.amount != -1.0 => fmt_n(f.amount),
             _ => String::new(),
@@ -515,12 +552,17 @@ impl Session {
         if prov != 0 && !self.has_permission(EnumPermType::ProviderFeeEdit)? {
             return Ok(shown(cur.as_ref()));
         }
-        let new_fee = |amount: f64, prov: i64| Fee { fee_sched: sched.fee_sched_num, code_num, amount, clinic_num: 0, prov_num: prov, ..Default::default() };
+        // FeeL.CanEditFee: a restricted user edits only the current clinic's fees (or a global schedule's default).
+        if self.user.clinic_is_restricted && clinic != crate::clinics::current() && !(clinic == 0 && sched.is_global) {
+            return fail(format!("User is clinic restricted and {} is not global.", sched.description));
+        }
+        let new_fee = |amount: f64, prov: i64| Fee { fee_sched: sched.fee_sched_num, code_num, amount, clinic_num: clinic, prov_num: prov, ..Default::default() };
         let logged: Fee;
         if sched.is_global {
             match idx {
                 None => {
-                    let f = new_fee(amount, 0);
+                    let mut f = new_fee(amount, 0);
+                    f.clinic_num = 0;
                     logged = f.clone();
                     v.fees.push(f);
                 }
@@ -534,14 +576,14 @@ impl Session {
             }
         } else if text.is_empty() {
             let i = idx.unwrap();
-            if v.fees[i].prov_num == 0 && prov != 0 {
+            if v.fees[i].prov_num == 0 && v.fees[i].clinic_num == 0 && (prov != 0 || clinic != 0) {
                 let f = new_fee(-1.0, prov);
                 logged = f.clone();
                 v.fees.push(f);
             } else {
                 logged = v.fees.remove(i);
             }
-        } else if cur.as_ref().is_none_or(|f| f.prov_num != prov) {
+        } else if cur.as_ref().is_none_or(|f| f.prov_num != prov || f.clinic_num != clinic) {
             let f = new_fee(amount, prov);
             logged = f.clone();
             v.fees.push(f);

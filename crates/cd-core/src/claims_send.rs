@@ -72,6 +72,10 @@ pub struct SendView {
     pub hist_types: Vec<EtransType>,
     pub hist_chosen: Vec<bool>,
     pub history: Vec<HistRow>,
+    /// comboClinic (clinics on): "Unassigned/Default" (0, unless the user is restricted) and the user's clinics; the
+    /// ones chosen filter the queue. None without clinics.
+    pub clinics: Option<Vec<(i64, String)>>,
+    pub clinic_sel: Vec<i64>,
 }
 
 pub const HIST_TYPES: [EtransType; 7] = [
@@ -91,6 +95,7 @@ impl SendView {
         let has = |filter: &str, text: &str| filter.trim().is_empty() || text.to_lowercase().trim().contains(&filter.to_lowercase().trim().to_string());
         self.all
             .iter()
+            .filter(|q| self.clinics.is_none() || self.clinic_sel.contains(&q.clinic_num))
             .filter(|q| custom <= 0 || q.custom_tracking == custom)
             .filter(|q| has(&self.carrier_filter, &q.carrier))
             .filter(|q| has(&self.prov_filter, self.provs.get(&q.prov_treat).map_or("", |s| s.as_str())))
@@ -107,6 +112,21 @@ impl SendView {
 
     /// The grid's text (FillGrid): DateService, Patient Name, Carrier Name, Provider, M/D, Clearinghouse, Warnings,
     /// Missing Info, Ordinal, ProcCodes. A claim with no procedures gets " and delete this one" added once.
+    /// The clinic drop-down's items with their unsent claim counts ("Abbr  (n)"), counting the custom tracking chosen.
+    pub fn clinic_labels(&self) -> Vec<(i64, String)> {
+        let custom = if self.custom_index == 0 { 0 } else { self.custom_defs.get(self.custom_index - 1).map_or(0, |d| d.def_num) };
+        let Some(list) = &self.clinics else { return vec![] };
+        list.iter()
+            .map(|(n, a)| {
+                if *n == 0 {
+                    return (0, a.clone());
+                }
+                let count = self.all.iter().filter(|q| q.clinic_num == *n && (custom == 0 || q.custom_tracking == custom)).count();
+                (*n, format!("{a}  ({count})"))
+            })
+            .collect()
+    }
+
     pub fn rows(&mut self) -> Vec<(i64, Vec<String>)> {
         let nums: Vec<i64> = self.filtered().iter().map(|q| q.claim_num).collect();
         let mut out = vec![];
@@ -121,6 +141,12 @@ impl SendView {
                 short_date_raw(q.date_service),
                 q.pat_name.clone(),
                 q.carrier.clone(),
+            ];
+            if let Some(list) = &self.clinics {
+                // The Clinic column (Clinics.GetAbbr: blank for unassigned).
+                cells.push(list.iter().find(|c| c.0 == q.clinic_num && c.0 != 0).map(|c| c.1.clone()).unwrap_or_default());
+            }
+            cells.extend([
                 self.provs.get(&q.prov_treat).cloned().unwrap_or_default(),
                 match q.med_type.0 {
                     0 => "Dent",
@@ -129,7 +155,7 @@ impl SendView {
                     _ => "",
                 }
                 .into(),
-            ];
+            ]);
             if !q.can_send_elect() {
                 cells.extend(["Paper".into(), String::new(), String::new()]);
             } else {
@@ -282,9 +308,6 @@ impl Session {
     /// and the history of the last week.
     pub fn claims_send_open(&mut self) -> Result<SendView> {
         self.require(EnumPermType::ClaimSend)?;
-        if self.db.pref("EasyNoClinics")?.as_deref() == Some("0") {
-            return fail("Send Claims with clinics is not built yet in this program.");
-        }
         let mut all = self.queue_list(&[])?;
         for q in &mut all {
             q.missing_data = NOT_VALIDATED.into();
@@ -301,6 +324,21 @@ impl Session {
             hist_chosen: vec![true; HIST_TYPES.len()],
             ..Default::default()
         };
+        if crate::clinics_more::on(&mut self.db)? {
+            // FillClinicsList: Unassigned/Default first unless the user is restricted, then the user's clinics; the
+            // current clinic is selected (Unassigned at headquarters).
+            let user = self.user.clone();
+            let mut list = vec![];
+            if !user.clinic_is_restricted {
+                list.push((0, "Unassigned/Default".to_string()));
+            }
+            for c in crate::clinics::for_user(&mut self.db, &user, false)? {
+                list.push((c.clinic_num, c.abbr.clone()));
+            }
+            let cur = crate::clinics::current();
+            v.clinic_sel = if list.iter().any(|c| c.0 == cur) { vec![cur] } else { vec![] };
+            v.clinics = Some(list);
+        }
         if self.db.pref("ClaimsSendWindowValidatesOnLoad")?.as_deref() == Some("1") {
             let nums: Vec<i64> = v.all.iter().map(|q| q.claim_num).collect();
             self.validate_items(&mut v, &nums)?;
@@ -554,8 +592,10 @@ impl Session {
         let todo: Vec<usize> = v.all.iter().enumerate().filter(|(_, q)| nums.contains(&q.claim_num) && !q.is_valid && q.can_send_elect()).map(|(i, _)| i).collect();
         let Some(&first) = todo.first() else { return Ok(()) };
         let hq = self.clearinghouse_hq(v.all[first].clearinghouse_num)?;
+        // OverrideFields(clearinghouseHq, Clinics.ClinicNum) (clinic 0 without clinics).
+        let cur = if crate::clinics_more::on(&mut self.db)? { crate::clinics::current() } else { 0 };
         let clin = match &hq {
-            Some(h) => Some(self.clearinghouse_override(h, 0)?),
+            Some(h) => Some(self.clearinghouse_override(h, cur)?),
             None => None,
         };
         for i in todo {
@@ -619,6 +659,9 @@ impl Session {
     /// SendEclaimsToClearinghouse with the clearinghouse from the drop-down (0: the button itself). `selected` is
     /// updated as the grid's selection would be.
     pub fn claims_send_eclaims(&mut self, v: &mut SendView, selected: &mut Vec<i64>, hq_num: i64, answers: &SendAnswers) -> Result<SendOutcome> {
+        if hq_num == 0 && crate::clinics_more::on(&mut self.db)? {
+            return done(vec!["When the Clinics option is enabled, you must use the dropdown list to select the clearinghouse to send to.".into()]);
+        }
         let default = if hq_num == 0 { self.pref_long("ClearinghouseDefaultDent")? } else { hq_num };
         let ch_default = self.clearinghouse_hq(default)?;
         if hq_num != 0 && ch_default.is_none() {
@@ -695,6 +738,18 @@ impl Session {
         if items.is_empty() {
             return Ok(Some((vec![], vec![])));
         }
+        // SendClaimSendQueueItems: with clinics on, all claims for the same clinic.
+        let clinics_on = crate::clinics_more::on(&mut self.db)?;
+        let claim_clinic = self.db.select_one::<Claim>(items[0].claim_num)?.map_or(0, |c| c.clinic_num);
+        if clinics_on {
+            for q in items.iter().skip(1) {
+                if self.db.select_one::<Claim>(q.claim_num)?.map_or(0, |c| c.clinic_num) != claim_clinic {
+                    messages.push("All claims must be for the same clinic.  You can use the combobox at the top to filter.".into());
+                    return Ok(Some((vec![], vec![])));
+                }
+            }
+        }
+        let claim_clinic = if clinics_on { claim_clinic } else { 0 };
         let ch0 = items[0].clearinghouse_num;
         let med0 = self.db.select_one::<Claim>(items[0].claim_num)?.map_or(EnumClaimMedType::Dental, |c| c.med_type);
         for i in 0..items.len() {
@@ -756,7 +811,7 @@ impl Session {
             messages.push("Error. Could not locate Clearinghouse.".into());
             return Ok(Some((vec![], vec![])));
         };
-        let ch = self.clearinghouse_override(&hq, 0)?;
+        let ch = self.clearinghouse_override(&hq, claim_clinic)?;
         self.send_batch(&ch, &mut items, med0, answers, messages)
     }
 

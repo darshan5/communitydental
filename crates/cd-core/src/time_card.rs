@@ -1781,9 +1781,36 @@ impl Session {
     /// ClockEvents.GetTimeCardManage and FillMain: each employee's hours for the pay period, split into rates 1-3
     /// and overtime by week, PTO, protected leave and the note (or the clock event errors).
     pub fn time_manage_rows(&mut self, p: &PayPeriod) -> Result<Vec<ManageRow>> {
-        if self.db.pref("EasyNoClinics")?.as_deref() == Some("0") {
-            return fail("Managing time cards with clinics is not built yet in this program.");
+        let sel = self.time_manage_clinics()?.1;
+        self.time_manage_rows_for(p, sel)
+    }
+
+    /// FormTimeCardManage's clinic box (clinics on): All (unless the user is restricted), Headquarters and the
+    /// user's clinics, starting on the current clinic. Empty without clinics.
+    pub fn time_manage_clinics(&mut self) -> Result<(Vec<(i64, String)>, i64)> {
+        if !crate::clinics::enabled(&mut self.db)? {
+            return Ok((vec![], crate::clinics_setup::ALL));
         }
+        let user = self.user.clone();
+        let (list, _) = crate::clinics_setup::picker(&mut self.db, &user, !user.clinic_is_restricted, true, "Headquarters")?;
+        Ok((list, crate::clinics::current()))
+    }
+
+    /// The rows for the clinic box's pick: All reads every clinic's clock events; headquarters or a clinic reads
+    /// that clinic's, and shows employees with none only when they belong to it (Employees.GetEmpsForClinic).
+    pub fn time_manage_rows_for(&mut self, p: &PayPeriod, clinic_sel: i64) -> Result<Vec<ManageRow>> {
+        let clinics_on = crate::clinics::enabled(&mut self.db)?;
+        let (clinic_num, is_all) = if !clinics_on {
+            (0, true)
+        } else if self.user.clinic_is_restricted {
+            (clinic_sel, false)
+        } else if clinic_sel == crate::clinics_setup::ALL {
+            (0, true)
+        } else {
+            (clinic_sel.max(0), false)
+        };
+        let for_clinic: Vec<i64> = if is_all { vec![] } else { crate::clinics_setup::emps_for_clinic(&mut self.db, clinic_num, false, false)?.into_iter().map(|e| e.employee_num).collect() };
+        let clinic_sql = if is_all { String::new() } else { format!(" AND ClinicNum = {clinic_num}") };
         // FillMain's own format: decimal hours always show (0.00 too); colon formats blank zero.
         let decimal = self.db.pref("TimeCardsUseDecimalInsteadOfColon")?.as_deref() == Some("1");
         let seconds = self.db.pref("TimeCardShowSeconds")?.as_deref() == Some("1");
@@ -1804,14 +1831,17 @@ impl Session {
             weeks.push(w + Duration::days(7));
         }
         let range = (start.format("%Y-%m-%d").to_string(), (stop + Duration::days(1)).format("%Y-%m-%d").to_string(), stop.format("%Y-%m-%d").to_string());
-        let events = self.db.select::<ClockEvent>("WHERE TimeDisplayed1 >= ? AND TimeDisplayed1 < ? AND (ClockStatus = 0 OR ClockStatus = 1) ORDER BY TimeDisplayed1", (range.0.clone(), range.1.clone()))?;
-        let adjusts = self.db.select::<TimeAdjust>("WHERE DATE(TimeEntry) >= ? AND DATE(TimeEntry) <= ? ORDER BY TimeEntry", (range.0.clone(), range.2.clone()))?;
+        let events = self.db.select::<ClockEvent>(&format!("WHERE TimeDisplayed1 >= ? AND TimeDisplayed1 < ?{clinic_sql} AND (ClockStatus = 0 OR ClockStatus = 1) ORDER BY TimeDisplayed1"), (range.0.clone(), range.1.clone()))?;
+        let adjusts = self.db.select::<TimeAdjust>(&format!("WHERE DATE(TimeEntry) >= ? AND DATE(TimeEntry) <= ?{clinic_sql} ORDER BY TimeEntry"), (range.0.clone(), range.2.clone()))?;
         let notes = self.db.select::<TimeAdjust>("WHERE TimeEntry = ? AND isAuto=0 AND RegHours='00:00:00' AND OTimeHours='00:00:00' AND PtoHours='00:00:00'", (start.and_hms_opt(0, 0, 0).unwrap().format("%Y-%m-%d %H:%M:%S").to_string(),))?;
         let neg1 = Duration::hours(-1);
         let mut out = vec![];
         for e in emps {
             let evs: Vec<&ClockEvent> = events.iter().filter(|c| c.employee_num == e.employee_num).collect();
             let adjs: Vec<&TimeAdjust> = adjusts.iter().filter(|a| a.employee_num == e.employee_num).collect();
+            if evs.is_empty() && adjs.is_empty() && !is_all && !for_clinic.contains(&e.employee_num) {
+                continue;
+            }
             let name = format!("{}, {}", e.l_name, e.f_name);
             // ClockEvents.ValidatePayPeriod.
             let mut errs = String::new();

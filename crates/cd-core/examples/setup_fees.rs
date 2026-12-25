@@ -93,7 +93,7 @@ fn main() {
                 let pi: usize = f[3].parse().unwrap();
                 let sched = if c == 0 { v.scheds[si].fee_sched_num } else if si == 0 { 0 } else { v.scheds[si - 1].fee_sched_num };
                 let prov = if pi == 0 { 0 } else { v.provs[pi - 1].prov_num };
-                s.proc_codes_set_column(&mut v, c, FeeColumn { fee_sched: sched, prov }).unwrap();
+                s.proc_codes_set_column(&mut v, c, FeeColumn { fee_sched: sched, prov, clinic: 0 }).unwrap();
             }
             "fee" => {
                 let row: usize = f[1].parse().unwrap();

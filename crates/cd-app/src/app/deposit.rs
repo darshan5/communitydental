@@ -18,13 +18,31 @@ pub(super) struct DepositsState {
     /// The amount and check number searches (rows that match show bold and red).
     pub search_amount: String,
     pub search_check: String,
+    /// comboClinics (clinics on): the clinics offered (All first, Unassigned 0, then the user's clinics) and the ones
+    /// chosen; None hides it.
+    pub clinic_list: Option<Vec<(i64, String)>>,
+    pub clinic_sel: Vec<i64>,
 }
 
 impl Main {
     pub(super) fn open_deposits(&mut self) -> Outcome<()> {
         self.session.db.ensure_connected().map_err(|e| e.to_string())?;
+        let mut st = DepositsState::default();
+        if cd_core::clinics_more::on(&mut self.session.db).unwrap_or(false) {
+            // ComboBoxClinicPicker with IncludeAll and IncludeUnassigned, the current clinic chosen.
+            let user = self.session.user.clone();
+            let mut list = vec![(0, "Unassigned".to_string())];
+            for c in cd_core::clinics::for_user(&mut self.session.db, &user, false).unwrap_or_default() {
+                list.push((c.clinic_num, c.abbr.clone()));
+            }
+            st.clinic_list = Some(list);
+            st.clinic_sel = vec![cd_core::clinics::current()];
+        }
         match self.session.deposit_list() {
-            Ok(rows) => self.deposits = Some(Box::new(DepositsState { rows, ..Default::default() })),
+            Ok(rows) => {
+                st.rows = rows;
+                self.deposits = Some(Box::new(st));
+            }
             Err(e) => self.info = Some(e.0),
         }
         Ok(())
@@ -37,15 +55,44 @@ impl Main {
             return show_edit(s, d, ctx);
         }
         let (mut close, mut add) = (false, false);
+        let mut clinics_changed = false;
         let mut open: Option<usize> = None;
         egui::Modal::new(egui::Id::unique("deposits")).show(ctx, |ui| {
-            ui.set_min_width(260.0);
+            ui.set_min_width(if d.clinic_list.is_some() { 410.0 } else { 260.0 });
             ui.label(RichText::new("Deposit Slips").strong().size(15.0));
-            let mut g = cd_core::grid::Grid::new("Deposit Slips", &[("Date", 80.0), ("Amount", 90.0)]);
+            if let Some(list) = d.clinic_list.clone() {
+                ui.horizontal(|ui| {
+                    ui.label("Clinics");
+                    let text = if d.clinic_sel.len() == list.len() { "All".to_string() } else { list.iter().filter(|c| d.clinic_sel.contains(&c.0)).map(|c| c.1.clone()).collect::<Vec<_>>().join(", ") };
+                    egui::ComboBox::from_id_salt("dep_clinics").selected_text(text).show_ui(ui, |ui| {
+                        let mut all = d.clinic_sel.len() == list.len();
+                        if ui.checkbox(&mut all, "All").changed() {
+                            d.clinic_sel = if all { list.iter().map(|c| c.0).collect() } else { vec![] };
+                            clinics_changed = true;
+                        }
+                        for (n, a) in &list {
+                            let mut on = d.clinic_sel.contains(n);
+                            if ui.checkbox(&mut on, a).changed() {
+                                if on {
+                                    d.clinic_sel.push(*n);
+                                } else {
+                                    d.clinic_sel.retain(|x| x != n);
+                                }
+                                clinics_changed = true;
+                            }
+                        }
+                    });
+                });
+            }
+            let mut cols = vec![("Date", 80.0), ("Amount", 90.0)];
+            if d.clinic_list.is_some() {
+                cols.push(("Clinic", 150.0));
+            }
+            let mut g = cd_core::grid::Grid::new("Deposit Slips", &cols);
             for (_, cells) in &d.rows {
                 g.add(cd_core::grid::cells(cells.clone()));
             }
-            let (rect, _) = ui.allocate_exact_size(vec2(240.0, 380.0), egui::Sense::hover());
+            let (rect, _) = ui.allocate_exact_size(vec2(if d.clinic_list.is_some() { 390.0 } else { 240.0 }, 380.0), egui::Sense::hover());
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::top_down(egui::Align::Min)));
             let r = widgets::grid(&mut child, "deposit_rows", &g, d.selected);
             if let Some(i) = r.clicked {
@@ -64,6 +111,10 @@ impl Main {
                 });
             });
         });
+        if clinics_changed {
+            d.rows = s.deposit_list_for(Some(&d.clinic_sel)).unwrap_or_default();
+            d.selected = None;
+        }
         if add {
             d.error = None;
             match s.deposit_new() {
@@ -124,7 +175,7 @@ fn show_edit(s: &mut cd_core::Session, d: &mut DepositsState, ctx: &egui::Contex
         }
         if done {
             d.edit = None;
-            d.rows = s.deposit_list().unwrap_or_default();
+            d.rows = if d.clinic_list.is_some() { s.deposit_list_for(Some(&d.clinic_sel)).unwrap_or_default() } else { s.deposit_list().unwrap_or_default() };
         }
         return Ok(());
     }
@@ -149,7 +200,7 @@ fn show_edit(s: &mut cd_core::Session, d: &mut DepositsState, ctx: &egui::Contex
                 match s.deposit_delete(v) {
                     Ok(()) => {
                         d.edit = None;
-                        d.rows = s.deposit_list().unwrap_or_default();
+                        d.rows = if d.clinic_list.is_some() { s.deposit_list_for(Some(&d.clinic_sel)).unwrap_or_default() } else { s.deposit_list().unwrap_or_default() };
                     }
                     Err(e) => d.error = Some(e.0),
                 }
@@ -222,6 +273,17 @@ fn show_edit(s: &mut cd_core::Session, d: &mut DepositsState, ctx: &egui::Contex
                             ui.label("Start Date");
                             ui.add(TextEdit::singleline(&mut f.date_start).desired_width(90.0));
                         });
+                        if let Some(list) = v.clinics.clone() {
+                            ui.horizontal(|ui| {
+                                ui.label("Clinic");
+                                let cur = list.iter().find(|c| c.0 == v.clinic).map(|c| c.1.clone()).unwrap_or_default();
+                                egui::ComboBox::from_id_salt("dep_clinic").selected_text(cur).show_ui(ui, |ui| {
+                                    for (n, a) in &list {
+                                        ui.selectable_value(&mut v.clinic, *n, a);
+                                    }
+                                });
+                            });
+                        }
                         ui.label("Patient Payment Types");
                         for (t, on) in &mut v.pay_types {
                             ui.checkbox(on, &t.item_name);
@@ -336,7 +398,7 @@ fn show_edit(s: &mut cd_core::Session, d: &mut DepositsState, ctx: &egui::Contex
     }
     if done {
         d.edit = None;
-        d.rows = s.deposit_list().unwrap_or_default();
+        d.rows = if d.clinic_list.is_some() { s.deposit_list_for(Some(&d.clinic_sel)).unwrap_or_default() } else { s.deposit_list().unwrap_or_default() };
     }
     Ok(())
 }

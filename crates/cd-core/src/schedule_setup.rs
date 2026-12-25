@@ -12,6 +12,10 @@ pub struct ScheduleFilter {
     pub providers: Vec<i64>,
     pub employees: Vec<i64>,
     pub practice_notes: bool,
+    /// Clinics on: Show Clinic Notes, the clinic box's pick (0 Headquarters) and Show Clinic Schedules.
+    pub clinic_notes: bool,
+    pub clinic_num: i64,
+    pub show_clinic_schedules: bool,
 }
 
 /// What the window may do: edit (Schedules permission, Setup mode) or only view.
@@ -22,6 +26,9 @@ pub struct ScheduleWindow {
     pub providers: Vec<(i64, String)>,
     pub employees: Vec<(i64, String)>,
     pub filter: ScheduleFilter,
+    /// Clinics on: the clinic box (Headquarters and the user's clinics).
+    pub clinics_on: bool,
+    pub clinics: Vec<(i64, String)>,
 }
 
 /// Schedules.GetRowCal: the calendar row of a date (rows start on Sunday).
@@ -60,14 +67,17 @@ impl Session {
             let f = today - Duration::days(today.weekday().num_days_from_sunday() as i64);
             (f, crate::pay_plans::add_months_pub(f, 1) - Duration::days(1))
         };
-        if self.db.pref("EasyNoClinics")?.as_deref() == Some("0") {
-            return crate::fail("Schedules with clinics are not built yet in this program.");
-        }
-        let mut employees = vec![(0, "none".to_string())];
-        employees.extend(self.db.select::<Employee>("WHERE IsHidden = 0 ORDER BY FName,LName", ())?.into_iter().map(|e| (e.employee_num, e.f_name)));
-        let mut providers = vec![(0, "none".to_string())];
-        providers.extend(self.db.select::<Provider>("WHERE IsHidden = 0 ORDER BY ItemOrder", ())?.into_iter().map(|p| (p.prov_num, p.abbr)));
-        let mut f = ScheduleFilter { from: crate::format::short_date_raw(from), to: crate::format::short_date_raw(to), practice_notes: true, ..Default::default() };
+        let clinics_on = crate::clinics::enabled(&mut self.db)?;
+        let (clinics, clinic_num) = if clinics_on {
+            let user = self.user.clone();
+            crate::clinics_setup::picker(&mut self.db, &user, false, true, "Headquarters")?
+        } else {
+            (vec![], 0)
+        };
+        let clinic_num = clinic_num.max(0);
+        let (providers, employees) = self.schedule_people(clinic_num)?;
+        // Clinic notes start checked only with clinics on (RefreshClinicData).
+        let mut f = ScheduleFilter { from: crate::format::short_date_raw(from), to: crate::format::short_date_raw(to), practice_notes: true, clinic_notes: clinics_on, clinic_num, ..Default::default() };
         if !employees_picked.is_empty() {
             f.employees = employees_picked.to_vec();
             let users = self.db.select::<Userod>("", ())?;
@@ -76,7 +86,28 @@ impl Session {
             f.employees = employees.iter().skip(1).map(|x| x.0).collect();
             f.providers = providers.iter().skip(1).map(|x| x.0).collect();
         }
-        Ok(ScheduleWindow { setup, providers, employees, filter: f })
+        Ok(ScheduleWindow { setup, providers, employees, filter: f, clinics_on, clinics })
+    }
+
+    /// FillEmployeesAndProviders: "none" first, then the clinic's employees and providers (all of them without
+    /// clinics).
+    pub fn schedule_people(&mut self, clinic_num: i64) -> Result<(Vec<(i64, String)>, Vec<(i64, String)>)> {
+        let mut employees = vec![(0, "none".to_string())];
+        employees.extend(crate::clinics_setup::emps_for_clinic(&mut self.db, clinic_num, false, false)?.into_iter().map(|e| (e.employee_num, e.f_name)));
+        let mut providers = vec![(0, "none".to_string())];
+        providers.extend(crate::clinics_setup::provs_for_clinic(&mut self.db, clinic_num)?.into_iter().map(|p| (p.prov_num, p.abbr)));
+        Ok((providers, employees))
+    }
+
+    /// The clinic box changed: the people lists refilled for that clinic (the picks cleared, as 24.3 refills them).
+    pub fn schedule_clinic_changed(&mut self, w: &mut ScheduleWindow, clinic_num: i64) -> Result<()> {
+        w.filter.clinic_num = clinic_num;
+        let (p, e) = self.schedule_people(clinic_num)?;
+        w.providers = p;
+        w.employees = e;
+        w.filter.providers.retain(|x| w.providers.iter().any(|p| p.0 == *x));
+        w.filter.employees.retain(|x| w.employees.iter().any(|e| e.0 == *x));
+        Ok(())
     }
 
     /// Schedules.GetPeriod: the calendar's cells, a row per week and a column per day (Sunday first).
@@ -91,25 +122,37 @@ impl Session {
             table[row_cal(start, d)][d.weekday().num_days_from_sunday() as usize] = d.format("%b %-d, %Y").to_string();
             d += Duration::days(1);
         }
-        if f.providers.is_empty() && f.employees.is_empty() && !f.practice_notes {
+        if f.providers.is_empty() && f.employees.is_empty() && !f.practice_notes && !f.clinic_notes {
             return Ok((start, table));
         }
+        let clinics_on = crate::clinics::enabled(&mut self.db)?;
+        let by_clinic = f.show_clinic_schedules && f.clinic_num != 0;
         let (s, e) = (start.format("%Y-%m-%d").to_string(), end.format("%Y-%m-%d").to_string());
+        // Show Clinic Schedules with a clinic: only schedules in that clinic's operatories.
+        let (op_join, op_where) = if by_clinic {
+            ("INNER JOIN scheduleop ON schedule.ScheduleNum=scheduleop.ScheduleNum INNER JOIN operatory ON scheduleop.OperatoryNum=operatory.OperatoryNum ".to_string(), format!("AND operatory.ClinicNum={} ", f.clinic_num))
+        } else {
+            (String::new(), String::new())
+        };
         let core = format!(
             "SELECT Abbr,employee.FName,Note,SchedDate,SchedType,Status,StartTime,StopTime,schedule.ClinicNum,provider.ItemOrder FROM schedule \
-             LEFT JOIN provider ON schedule.ProvNum=provider.ProvNum LEFT JOIN employee ON schedule.EmployeeNum=employee.EmployeeNum \
-             WHERE SchedDate BETWEEN '{s}' AND '{e}' "
+             {op_join}LEFT JOIN provider ON schedule.ProvNum=provider.ProvNum LEFT JOIN employee ON schedule.EmployeeNum=employee.EmployeeNum \
+             WHERE SchedDate BETWEEN '{s}' AND '{e}' {op_where}"
         );
         let dynamic = format!(
             "SELECT Abbr,employee.FName,Note,SchedDate,SchedType,Status,StartTime,StopTime,schedule.ClinicNum,provider.ItemOrder FROM schedule \
              LEFT JOIN provider ON schedule.ProvNum=provider.ProvNum \
              LEFT JOIN operatory ON operatory.ProvDentist=provider.ProvNum OR operatory.ProvHygienist=provider.ProvNum \
              LEFT JOIN employee ON schedule.EmployeeNum=employee.EmployeeNum LEFT JOIN scheduleop ON schedule.ScheduleNum=scheduleop.ScheduleNum \
-             WHERE SchedDate BETWEEN '{s}' AND '{e}' AND scheduleop.ScheduleNum IS NULL "
+             WHERE SchedDate BETWEEN '{s}' AND '{e}' AND scheduleop.ScheduleNum IS NULL {op_where}"
         );
         let mut filters = vec![];
         if f.practice_notes {
             filters.push(format!("AND (SchedType={} AND schedule.ClinicNum=0)", ScheduleType::Practice.0));
+        }
+        if f.clinic_notes {
+            let c = if f.clinic_num == 0 { ">0".to_string() } else { format!("={}", f.clinic_num) };
+            filters.push(format!("AND (SchedType={} AND schedule.ClinicNum{c})", ScheduleType::Practice.0));
         }
         let ids = |l: &[i64]| l.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(",");
         if !f.providers.is_empty() {
@@ -127,6 +170,7 @@ impl Session {
         }
         sql += " ORDER BY SchedDate,FName,ItemOrder,StartTime,ClinicNum,Status";
         let raw = self.db.rows(&sql, ())?;
+        let clinic_abbrs: Vec<(i64, String)> = crate::clinics::all(&mut self.db)?.into_iter().map(|c| (c.clinic_num, c.abbr)).collect();
         let midnight = NaiveTime::MIN;
         for (i, r) in raw.iter().enumerate() {
             let (abbr, fname, note) = (r[0].as_str(), r[1].as_str(), r[2].as_str());
@@ -137,11 +181,18 @@ impl Session {
             let cell = &mut table[row_cal(start, date)][date.weekday().num_days_from_sunday() as usize];
             let same = i > 0 && raw[i - 1][0].as_str() == abbr && raw[i - 1][1].as_str() == fname && raw[i - 1][3].as_date() == date;
             let note_or_holiday = st == midnight && sp == midnight;
+            let clinic_label = |c: i64| -> String {
+                let a = clinic_abbrs.iter().find(|x| x.0 == c).map(|x| x.1.clone()).unwrap_or_default();
+                if a.is_empty() { "Headquarters".to_string() } else { a }
+            };
             if same {
                 if note_or_holiday {
-                    if raw[i - 1][5].as_i64() != status {
+                    if (clinics_on && raw[i - 1][8].as_i64() != r[8].as_i64()) || raw[i - 1][5].as_i64() != status {
                         *cell += "\r\n";
                         *cell += if status == 2 { "Holiday" } else { "Note" };
+                        if clinics_on && r[4].as_i64() == 0 {
+                            *cell += &format!(" ({})", clinic_label(r[8].as_i64()));
+                        }
                         *cell += ":";
                     } else {
                         *cell += ",";
@@ -162,6 +213,9 @@ impl Session {
                             *cell += &format!("{fname} ");
                         }
                         *cell += "Note";
+                    }
+                    if clinics_on && r[4].as_i64() == 0 {
+                        *cell += &format!(" ({})", clinic_label(r[8].as_i64()));
                     }
                     *cell += ":";
                 } else {
@@ -199,6 +253,12 @@ pub struct DayEdit {
     pub providers: Vec<Provider>,
     pub employees: Vec<Employee>,
     pub operatories: Vec<Operatory>,
+    /// Clinics on: the day's clinic (0 Headquarters) and the clinics for the note labels and the sort (headquarters
+    /// first with a blank abbreviation, then the user's clinics).
+    pub clinics_on: bool,
+    pub clinic_num: i64,
+    pub clinic_list: Vec<(i64, String)>,
+    pub clinic_abbrs: Vec<(i64, String)>,
 }
 
 /// What a new or edited schedule gets (FormScheduleEdit's boxes).
@@ -224,10 +284,21 @@ pub fn short_tod(t: Duration) -> String {
 impl Session {
     /// The day's schedules (RefreshDayEditForPracticeProvsEmps for every provider and employee).
     pub fn schedule_day_open(&mut self, date: NaiveDate) -> Result<DayEdit> {
-        let providers = self.db.select::<Provider>("WHERE IsHidden = 0 ORDER BY ItemOrder", ())?;
-        let employees = self.db.select::<Employee>("WHERE IsHidden = 0 ORDER BY FName,LName", ())?;
+        self.schedule_day_open_for(date, 0)
+    }
+
+    /// FormScheduleDayEdit for the main window's clinic: that clinic's providers and employees, practice notes plus
+    /// the clinic's notes.
+    pub fn schedule_day_open_for(&mut self, date: NaiveDate, clinic_num: i64) -> Result<DayEdit> {
+        let clinics_on = crate::clinics::enabled(&mut self.db)?;
+        let providers = crate::clinics_setup::provs_for_clinic(&mut self.db, clinic_num)?;
+        let employees = crate::clinics_setup::emps_for_clinic(&mut self.db, clinic_num, false, false)?;
         let operatories = self.db.select::<Operatory>("WHERE IsHidden = 0 ORDER BY ItemOrder", ())?;
-        let mut d = DayEdit { date, providers, employees, operatories, ..Default::default() };
+        let user = self.user.clone();
+        let mut clinic_list = vec![(0, String::new())];
+        clinic_list.extend(crate::clinics::for_user(&mut self.db, &user, false)?.into_iter().map(|c| (c.clinic_num, c.abbr)));
+        let clinic_abbrs = crate::clinics::all(&mut self.db)?.into_iter().map(|c| (c.clinic_num, c.abbr)).collect();
+        let mut d = DayEdit { date, providers, employees, operatories, clinics_on, clinic_num: if clinics_on { clinic_num } else { 0 }, clinic_list, clinic_abbrs, ..Default::default() };
         self.schedule_day_load(&mut d)?;
         Ok(d)
     }
@@ -241,7 +312,11 @@ impl Session {
         if !d.employees.is_empty() {
             ors.push(format!("(SchedType={} AND EmployeeNum IN ({}))", ScheduleType::Employee.0, ids(d.employees.iter().map(|e| e.employee_num).collect())));
         }
-        ors.push(format!("SchedType={}", ScheduleType::Practice.0));
+        if d.clinic_num > 0 {
+            ors.push(format!("(SchedType={} AND ClinicNum IN (0,{}))", ScheduleType::Practice.0, d.clinic_num));
+        } else {
+            ors.push(format!("SchedType={}", ScheduleType::Practice.0));
+        }
         let list = self.db.select::<Schedule>(&format!("WHERE SchedDate = ? AND ({})", ors.join(" OR ")), (d.date.format("%Y-%m-%d").to_string(),))?;
         let mut items = vec![];
         for s in list {
@@ -260,6 +335,7 @@ impl Session {
         let emps = d.employees.clone();
         let order = |p: i64| provs.iter().find(|x| x.prov_num == p).map_or(0, |x| x.item_order);
         let emp = |n: i64| emps.iter().find(|x| x.employee_num == n).cloned().unwrap_or_default();
+        let clinic_list = d.clinic_list.clone();
         crate::dotnet_sort::sort_by(&mut d.items, |x, y| {
             let (a, b) = (&x.sched, &y.sched);
             a.sched_type
@@ -275,6 +351,13 @@ impl Session {
                     }
                 })
                 .then(a.start_time.cmp(&b.start_time))
+                .then_with(|| {
+                    let (ca, cb) = (clinic_list.iter().find(|c| c.0 == a.clinic_num), clinic_list.iter().find(|c| c.0 == b.clinic_num));
+                    match (ca, cb) {
+                        (Some(x), Some(y)) if a.clinic_num != b.clinic_num => x.1.cmp(&y.1),
+                        _ => std::cmp::Ordering::Equal,
+                    }
+                })
                 .then(b.status.0.cmp(&a.status.0))
                 .then(a.note.cmp(&b.note))
                 .then(a.schedule_num.cmp(&b.schedule_num))
@@ -285,8 +368,18 @@ impl Session {
             let blank = s.start_time.is_zero() && s.stop_time.is_zero();
             let ops = it.ops.iter().filter_map(|o| d.operatories.iter().find(|x| x.operatory_num == *o)).map(|o| o.abbrev.clone()).collect::<Vec<_>>().join(",");
             let mut note = String::new();
-            if s.sched_type == ScheduleType::Practice && s.status == SchedStatus::Holiday {
-                note = "Holiday: ".into();
+            if s.sched_type == ScheduleType::Practice {
+                let mut label = String::new();
+                if d.clinics_on {
+                    let a = d.clinic_abbrs.iter().find(|c| c.0 == s.clinic_num).map(|c| c.1.clone()).unwrap_or_default();
+                    label = format!(" ({})", if a.is_empty() { "Headquarters".to_string() } else { a });
+                    if s.status != SchedStatus::Holiday {
+                        note = format!("Note{label}: ");
+                    }
+                }
+                if s.status == SchedStatus::Holiday {
+                    note = format!("Holiday{label}: ");
+                }
             }
             note += &s.note;
             let cells = [
@@ -425,7 +518,8 @@ impl Session {
                 d.items.push(DayItem { sched: Schedule { sched_type: ScheduleType::Employee, employee_num: *e, ..base.clone() }, ops: vec![] });
             }
         } else {
-            d.items.push(DayItem { sched: Schedule { sched_type: ScheduleType::Practice, ..base }, ops: vec![] });
+            // A practice note or holiday belongs to the day's clinic.
+            d.items.push(DayItem { sched: Schedule { sched_type: ScheduleType::Practice, clinic_num: d.clinic_num, ..base }, ops: vec![] });
         }
         Ok(())
     }
@@ -588,11 +682,16 @@ impl Session {
         (first, first + Duration::days(if mode == 0 { 4 } else { 6 }))
     }
 
-    fn sched_where(provs: &[i64], emps: &[i64], notes: bool) -> Option<String> {
+    /// GetSchedulesToDelete's OR clauses; `notes` is (practice notes, clinic notes, clinic).
+    fn sched_where(provs: &[i64], emps: &[i64], notes: (bool, bool, i64)) -> Option<String> {
         let ids = |l: &[i64]| l.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(",");
         let mut ors = vec![];
-        if notes {
+        if notes.0 {
             ors.push(format!("(SchedType={} AND ClinicNum=0)", ScheduleType::Practice.0));
+        }
+        if notes.1 {
+            let c = if notes.2 == 0 { ">0".to_string() } else { format!("={}", notes.2) };
+            ors.push(format!("(SchedType={} AND ClinicNum{c})", ScheduleType::Practice.0));
         }
         if !provs.is_empty() {
             ors.push(format!("schedule.ProvNum IN({})", ids(provs)));
@@ -607,7 +706,7 @@ impl Session {
         }
     }
 
-    fn sched_load(&mut self, from: NaiveDate, to: NaiveDate, provs: &[i64], emps: &[i64], notes: bool, holidays: bool, with_ops: bool) -> Result<Vec<DayItem>> {
+    fn sched_load(&mut self, from: NaiveDate, to: NaiveDate, provs: &[i64], emps: &[i64], notes: (bool, bool, i64), holidays: bool, with_ops: bool) -> Result<Vec<DayItem>> {
         let Some(w) = Self::sched_where(provs, emps, notes) else { return Ok(vec![]) };
         let mut sql = format!("WHERE SchedDate BETWEEN '{}' AND '{}' AND {w}", from.format("%Y-%m-%d"), to.format("%Y-%m-%d"));
         if !holidays {
@@ -679,7 +778,7 @@ impl Session {
         let (a, b) = Self::sched_week(start, mode, row);
         let ranges = if mode == 2 { vec![(a, a), (b, b)] } else { vec![(a, b)] };
         for (x, y) in ranges {
-            let nums: Vec<i64> = self.sched_load(x, y, &f.providers, &f.employees, f.practice_notes, false, false)?.iter().map(|d| d.sched.schedule_num).collect();
+            let nums: Vec<i64> = self.sched_load(x, y, &f.providers, &f.employees, (f.practice_notes, f.clinic_notes, f.clinic_num), false, false)?.iter().map(|d| d.sched.schedule_num).collect();
             self.sched_delete_many(&nums)?;
         }
         Ok(None)
@@ -796,7 +895,7 @@ impl Session {
         if repeat.is_none() && sel_start == clip.start {
             return crate::fail("Not allowed to paste back onto the same date as is on the clipboard.");
         }
-        let copies = Self::sched_filter(self.sched_load(clip.start, clip.end, &f.providers, &f.employees, f.practice_notes, true, true)?, mode, true);
+        let copies = Self::sched_filter(self.sched_load(clip.start, clip.end, &f.providers, &f.employees, (f.practice_notes, f.clinic_notes, f.clinic_num), true, true)?, mode, true);
         if replace && !f.providers.is_empty() {
             let mut with: Vec<i64> = copies.iter().filter(|x| x.sched.prov_num != 0).map(|x| x.sched.prov_num).collect();
             with.sort();
@@ -849,7 +948,7 @@ impl Session {
         let mut last = cd_model::table::MIN_DATE;
         for (r, (a, b)) in spots.iter().enumerate() {
             if replace {
-                let del = Self::sched_filter(self.sched_load(*a, *b, &f.providers, &f.employees, f.practice_notes, true, false)?, mode, true);
+                let del = Self::sched_filter(self.sched_load(*a, *b, &f.providers, &f.employees, (f.practice_notes, f.clinic_notes, f.clinic_num), true, false)?, mode, true);
                 to_delete.extend(del.iter().map(|x| x.sched.schedule_num));
             }
             for c in &copies {

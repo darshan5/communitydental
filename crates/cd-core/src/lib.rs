@@ -12,6 +12,8 @@ pub mod prog_notes;
 pub mod group_note;
 pub mod claims;
 pub mod clinics;
+pub mod clinics_setup;
+pub mod clinics_more;
 pub mod pay_plans;
 pub mod dyn_plans;
 pub mod discount;

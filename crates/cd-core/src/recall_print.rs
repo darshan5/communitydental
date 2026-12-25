@@ -419,6 +419,8 @@ impl Session {
         ret += &format!("{},  {}  {}\r\n{}", self.rp_pref("PracticeCity")?, self.rp_pref("PracticeST")?, self.rp_pref("PracticeZip")?, phone);
         let font = "Microsoft Sans Serif";
         let black = [0, 0, 0];
+        let clinics_on = crate::clinics_more::on(&mut self.db)?;
+        let any_clinic = clinics_on && !crate::clinics::all(&mut self.db)?.is_empty();
         let total = ((rows.len() as f64) / per_sheet.max(1) as f64).ceil() as usize;
         let mut doc = Doc { pages: vec![] };
         let mut i = 0;
@@ -430,9 +432,24 @@ impl Session {
                 let at = |ops: &mut Vec<Op>, t: &str, size: f32, bold: bool, rx: i32, ry: i32, w: i32, h: i32| {
                     draw_text(ops, Mode::Pdf, t, font, size, bold, black, (p(rx as f32), p(ry as f32), p(w as f32), p(h as f32)), Align::Left);
                 };
+                // With clinics on and the patient's clinic found, its return address and tags (pdCards_PrintPage).
+                let clinic = if clinics_on { self.db.select_one::<Clinic>(r.clinic_num)? } else { None };
                 if show_return {
-                    at(&mut ops, &format!("{title}\r\n"), 9.0, true, x + 45, y + 60, 2000, 2000);
-                    at(&mut ops, &ret, 8.0, false, x + 45, y + 75, 2000, 2000);
+                    match &clinic {
+                        Some(c) if any_clinic => {
+                            at(&mut ops, &format!("{}\r\n", c.description), 9.0, true, x + 45, y + 60, 2000, 2000);
+                            let mut cr = format!("{}\r\n", c.address);
+                            if !c.address2.is_empty() {
+                                cr += &format!("{}\r\n", c.address2);
+                            }
+                            cr += &format!("{},  {}  {}\r\n{}", c.city, c.state, c.zip, crate::setup_provs::phone_reformat(&c.phone));
+                            at(&mut ops, &cr, 8.0, false, x + 45, y + 75, 2000, 2000);
+                        }
+                        _ => {
+                            at(&mut ops, &format!("{title}\r\n"), 9.0, true, x + 45, y + 60, 2000, 2000);
+                            at(&mut ops, &ret, 8.0, false, x + 45, y + 75, 2000, 2000);
+                        }
+                    }
                 }
                 let fam = group && !r.fam_list.is_empty();
                 let pref = match (r.num_reminders, fam) {
@@ -449,7 +466,13 @@ impl Session {
                 } else {
                     body = body.replace("[DueDate]", &r.date_due).replace("[NameF]", &r.pat_name_f).replace("[NameFL]", &r.pat_name_fl);
                 }
-                body = body.replace("[ClinicName]", &title).replace("[ClinicPhone]", &phone).replace("[OfficePhone]", &phone);
+                match &clinic {
+                    Some(c) => {
+                        let office = if c.phone.is_empty() { phone.clone() } else { crate::setup_provs::phone_reformat(&c.phone) };
+                        body = body.replace("[ClinicName]", &c.abbr).replace("[ClinicPhone]", &crate::setup_provs::phone_reformat(&c.phone)).replace("[OfficePhone]", &office);
+                    }
+                    None => body = body.replace("[ClinicName]", &title).replace("[ClinicPhone]", &phone).replace("[OfficePhone]", &phone),
+                }
                 body = body.replace("[PracticeName]", &title).replace("[PracticePhone]", &phone);
                 at(&mut ops, &body, 10.0, false, x + 45, y + 180, 250, 190);
                 let mut to = if fam { format!("{} Household\r\n", r.guar_l_name) } else { format!("{}\r\n", r.pat_name_fl) };

@@ -376,7 +376,20 @@ impl Session {
     fn mail_addresses(&mut self) -> Result<Vec<MailAddress>> {
         let user = self.user.user_num;
         let default: i64 = self.db.pref("EmailDefaultAddressNum")?.and_then(|s| s.trim().parse().ok()).unwrap_or(0);
-        let mut list: Vec<EmailAddress> = self.db.select::<EmailAddress>("", ())?.into_iter().filter(|x| x.user_num == user || x.email_address_num == default || x.user_num == 0).collect();
+        // With clinics on, an address with no user shows only when it belongs to one of the user's clinics or to no
+        // clinic at all (FillComboEmail).
+        let (mine, any): (Vec<i64>, Vec<i64>) = if crate::clinics_more::on(&mut self.db)? {
+            let u = self.user.clone();
+            (crate::clinics::for_user(&mut self.db, &u, false)?.into_iter().map(|c| c.email_address_num).collect(), crate::clinics::all(&mut self.db)?.into_iter().map(|c| c.email_address_num).collect())
+        } else {
+            (vec![], vec![])
+        };
+        let mut list: Vec<EmailAddress> = self
+            .db
+            .select::<EmailAddress>("", ())?
+            .into_iter()
+            .filter(|x| x.user_num == user || x.email_address_num == default || (x.user_num == 0 && mine.contains(&x.email_address_num)) || (x.user_num == 0 && !any.contains(&x.email_address_num)))
+            .collect();
         // OrderByDescending(user's) then (default): stable.
         list.sort_by_key(|x| (x.user_num != user, x.email_address_num != default));
         let mut out: Vec<MailAddress> = list
@@ -400,9 +413,6 @@ impl Session {
 
     /// FormEmailInbox_Load: the addresses (refused when there are none), the last month, every manual source chosen.
     pub fn inbox_open(&mut self) -> Result<InboxView> {
-        if self.db.pref("EasyNoClinics")?.as_deref() == Some("0") {
-            return fail("The email inbox with clinics is not built yet in this program.");
-        }
         let addresses = self.mail_addresses()?;
         if addresses.is_empty() {
             return fail("No email addresses available for current user.  Edit email address info in the File menu or Setup menu.");

@@ -3177,7 +3177,7 @@ fn setup_fees_windows() {
     {
         let m = main(&mut h);
         let mut v = m.session.proc_codes_open().unwrap();
-        m.session.proc_codes_set_column(&mut v, 0, cd_core::setup_fees::FeeColumn { fee_sched: 9690, prov: 0 }).unwrap();
+        m.session.proc_codes_set_column(&mut v, 0, cd_core::setup_fees::FeeColumn { fee_sched: 9690, prov: 0, clinic: 0 }).unwrap();
         let shown = m.session.proc_codes_edit_fee(&mut v, code, 0, "123.4").unwrap();
         assert_eq!(shown, "123.40");
         assert!(v.needs_synch);

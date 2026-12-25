@@ -290,23 +290,37 @@ impl Main {
                         let name = |n: i64| v.scheds.iter().find(|x| x.fee_sched_num == n).map_or("None".to_string(), |x| x.description.clone());
                         ComboBox::from_id_salt(("sf_sched", i)).width(180.0).selected_text(name(v.cols[i].fee_sched)).show_ui(ui, |ui| {
                             if i > 0 && ui.selectable_label(v.cols[i].fee_sched == 0, "None").clicked() {
-                                cols_changed = Some((i, FeeColumn { fee_sched: 0, prov: v.cols[i].prov }));
+                                cols_changed = Some((i, FeeColumn { fee_sched: 0, prov: v.cols[i].prov, clinic: v.cols[i].clinic }));
                             }
                             for sc in &v.scheds {
                                 let label = if sc.fee_sched_type.0 == 0 { sc.description.clone() } else { format!("{} ({})", sc.description, sc.fee_sched_type.name()) };
                                 if ui.selectable_label(v.cols[i].fee_sched == sc.fee_sched_num, label).clicked() {
-                                    cols_changed = Some((i, FeeColumn { fee_sched: sc.fee_sched_num, prov: v.cols[i].prov }));
+                                    cols_changed = Some((i, FeeColumn { fee_sched: sc.fee_sched_num, prov: v.cols[i].prov, clinic: v.cols[i].clinic }));
                                 }
                             }
                         });
+                        if v.clinics_on {
+                            // The column's clinic: off for a global schedule (or none).
+                            let global = v.scheds.iter().find(|x| x.fee_sched_num == v.cols[i].fee_sched).is_none_or(|x| x.is_global);
+                            let cname = v.clinic_choices.iter().find(|c| c.0 == v.cols[i].clinic).map_or(String::new(), |c| c.1.clone());
+                            ui.add_enabled_ui(!global, |ui| {
+                                ComboBox::from_id_salt(("sf_clinic", i)).width(180.0).selected_text(format!("Clinic: {cname}")).show_ui(ui, |ui| {
+                                    for (n, a) in &v.clinic_choices {
+                                        if ui.selectable_label(v.cols[i].clinic == *n, a).clicked() {
+                                            cols_changed = Some((i, FeeColumn { fee_sched: v.cols[i].fee_sched, prov: v.cols[i].prov, clinic: *n }));
+                                        }
+                                    }
+                                });
+                            });
+                        }
                         let pname = v.provs.iter().find(|p| p.prov_num == v.cols[i].prov).map_or("None".to_string(), |p| p.abbr.clone());
                         ComboBox::from_id_salt(("sf_prov", i)).width(180.0).selected_text(format!("Provider: {pname}")).show_ui(ui, |ui| {
                             if ui.selectable_label(v.cols[i].prov == 0, "None").clicked() {
-                                cols_changed = Some((i, FeeColumn { fee_sched: v.cols[i].fee_sched, prov: 0 }));
+                                cols_changed = Some((i, FeeColumn { fee_sched: v.cols[i].fee_sched, prov: 0, clinic: v.cols[i].clinic }));
                             }
                             for p in &v.provs {
                                 if ui.selectable_label(v.cols[i].prov == p.prov_num, &p.abbr).clicked() {
-                                    cols_changed = Some((i, FeeColumn { fee_sched: v.cols[i].fee_sched, prov: p.prov_num }));
+                                    cols_changed = Some((i, FeeColumn { fee_sched: v.cols[i].fee_sched, prov: p.prov_num, clinic: v.cols[i].clinic }));
                                 }
                             }
                         });
@@ -342,7 +356,13 @@ impl Main {
                                         commit = st.editing.clone();
                                     }
                                 } else {
-                                    let color = if r.fee_prov[i] { Color32::from_rgb(0, 0, 200) } else { ui.visuals().text_color() };
+                                    // The fee colors: provider, clinic, and provider and clinic overrides.
+                                    let color = match (r.fee_prov[i], r.fee_clinic[i]) {
+                                        (true, true) => Color32::from_rgb(160, 0, 160),
+                                        (false, true) => Color32::from_rgb(0, 130, 0),
+                                        (true, false) => Color32::from_rgb(0, 0, 200),
+                                        _ => ui.visuals().text_color(),
+                                    };
                                     let resp = ui.add(egui::Label::new(RichText::new(&r.cells[4 + i]).color(color)).sense(egui::Sense::click()));
                                     let resp = resp.on_hover_text("Click to type a fee");
                                     if resp.clicked() && (i == 0 || v.cols[i].fee_sched != 0) {
