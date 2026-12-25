@@ -24,14 +24,27 @@ fn main() {
         let mut from_complete = false;
         let mut stop = None;
         let mut delete = false;
+        // One answer per question, in the order they come (Change's and Set Complete's included).
+        let mut i = 0;
         for kv in parts.get(1).unwrap_or(&"").split(';').filter(|x| !x.is_empty()) {
             let (k, val) = kv.split_once('=').unwrap();
             let val = val.replace("\\n", "\r\n");
             match k {
                 "code" => {
                     let n = s.db.select::<cd_model::ProcedureCode>("WHERE ProcCode = ?", (val.clone(),)).unwrap()[0].code_num;
-                    if let Err(e) = s.proc_edit_change_code(&mut v, &mut f, n) {
-                        stop = Some(e.0);
+                    match s.proc_edit_change_code_with(&mut v, &mut f, n, false) {
+                        Ok(Some(q)) => {
+                            let y = answers.get(i).copied().unwrap_or(false);
+                            i += 1;
+                            println!("ask overpaid -> {y}: {q}");
+                            if y {
+                                if let Err(e) = s.proc_edit_change_code_with(&mut v, &mut f, n, true) {
+                                    stop = Some(e.0);
+                                }
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(e) => stop = Some(e.0),
                     }
                 }
                 "date" => f.date = val,
@@ -60,7 +73,24 @@ fn main() {
                 }
                 "complete" => {
                     stop = s.proc_edit_set_complete(&mut v, &mut f).unwrap();
+                    if stop.as_deref() == Some(cd_core::proc_edit::APT_DELETED) {
+                        let y = answers.get(i).copied().unwrap_or(false);
+                        i += 1;
+                        println!("ask apt deleted -> {y}");
+                        stop = if y {
+                            v.apt_deleted_ok = true;
+                            s.proc_edit_set_complete(&mut v, &mut f).unwrap()
+                        } else {
+                            Some("cancelled".into())
+                        };
+                    }
                     from_complete = true;
+                }
+                "range" => f.range = val.split('/').map(String::from).collect(),
+                "anyway" => {
+                    if let Err(e) = s.proc_edit_anyway(&mut v) {
+                        stop = Some(e.0);
+                    }
                 }
                 _ => panic!("key {k}"),
             }
@@ -77,7 +107,6 @@ fn main() {
             continue;
         }
         let mut answered = vec![];
-        let mut i = 0;
         loop {
             match s.proc_edit_save(&mut v, &mut f, &answered, from_complete) {
                 Ok(ProcSave::Done) => {

@@ -6,6 +6,7 @@ pub mod auth;
 pub mod chart;
 pub mod chart_entry;
 pub mod proc_edit;
+pub mod proc_multi;
 pub mod proc_buttons;
 pub mod prog_notes;
 pub mod group_note;

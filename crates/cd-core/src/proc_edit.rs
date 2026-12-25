@@ -45,7 +45,34 @@ pub struct ProcEdit {
     pub can_edit_note: bool,
     /// The auto code question's text, when Save asks it (ProcQuestion::AutoCode).
     pub auto_text: String,
+    /// Attached to a claim or preauthorization when the window opened (_startedAttachedToClaim): most fields are
+    /// locked until Edit Anyway (SetControlsAttachedToClaim).
+    pub started_attached: bool,
+    /// Attached to a claim that isn't a preauthorization: Delete and Add Estimate stay off, and the warning shows.
+    pub attached_claim: bool,
+    /// Edit Anyway was pressed (the locked fields opened, tooth and surfaces still read-only).
+    pub edit_anyway: bool,
+    /// Set Complete's OK to go on when the procedure's appointment was deleted by another user.
+    pub apt_deleted_ok: bool,
+    /// Tooth range codes: the permanent tooth numbers shown (and stored) as primary teeth (_listPriTeeths).
+    pub pri_teeth: Vec<String>,
 }
+
+/// Set Complete's OK/Cancel question when the appointment is gone (the window asks it, then calls Set Complete again).
+pub const APT_DELETED: &str = "Appointment has been deleted by another user. Continue with setting this procedure complete?";
+
+/// Procedures.IsAttachedToClaim with the procedure's claimprocs.
+pub(crate) fn is_attached_to_claim(proc_num: i64, cps: &[ClaimProc], preauth: bool) -> bool {
+    cps.iter().any(|c| {
+        c.proc_num == proc_num
+            && c.claim_num > 0
+            && (matches!(c.status, ClaimProcStatus::CapClaim | ClaimProcStatus::NotReceived | ClaimProcStatus::Received | ClaimProcStatus::Supplemental)
+                || (c.status == ClaimProcStatus::Preauth && preauth))
+    })
+}
+
+/// The message ProcedureL.IsProcCompleteAttachedToClaim shows.
+pub const COMPLETE_ON_CLAIM: &str = "This is a completed procedure that is attached to a claim.  You must remove the procedure from the claim or delete the claim before editing the status.";
 
 /// What the user typed or picked.
 #[derive(Clone, Debug, Default)]
@@ -191,9 +218,8 @@ impl Session {
             return not_built("Canadian lab fees");
         }
         let claim_procs = self.db.select::<ClaimProc>("WHERE ProcNum = ?", (proc_num,))?;
-        if claim_procs.iter().any(|c| c.claim_num != 0) {
-            return not_built("Editing a procedure attached to a claim or preauthorization");
-        }
+        let started_attached = is_attached_to_claim(proc_num, &claim_procs, true);
+        let attached_claim = is_attached_to_claim(proc_num, &claim_procs, false);
         if proc.proc_status == ProcStat::C && is_new && !self.db.select::<OrthoCase>("WHERE PatNum = ? AND IsActive = 1", (proc.pat_num,))?.is_empty() {
             return not_built("Procedures for a patient with an active ortho case");
         }
@@ -247,9 +273,68 @@ impl Session {
             adj_rows: vec![],
             can_edit_note,
             auto_text: String::new(),
+            started_attached,
+            attached_claim,
+            edit_anyway: false,
+            apt_deleted_ok: false,
+            pri_teeth: vec![],
         };
+        if area_range(&v.code) {
+            // ToothInitials.GetPriTeeth, then the range's own teeth: primary ones count as primary, permanent ones not.
+            for t in self.db.select::<ToothInitial>("WHERE PatNum = ? AND InitialType = ?", (v.proc.pat_num, ToothInitialType::Primary.0))? {
+                if t.tooth_num.parse::<i64>().is_ok_and(|n| (1..=32).contains(&n)) {
+                    v.pri_teeth.push(t.tooth_num.clone());
+                }
+            }
+            for t in v.proc.tooth_range.split(',').filter(|t| !t.is_empty()) {
+                if crate::tooth_chart::is_primary(t) {
+                    v.pri_teeth.push(crate::tooth_chart::to_int(t).to_string());
+                } else if let Some(i) = v.pri_teeth.iter().position(|x| x == t) {
+                    v.pri_teeth.remove(i);
+                }
+            }
+        }
         self.proc_edit_rows(&mut v)?;
         Ok(v)
+    }
+
+    /// Edit Anyway (butEditAnyway_Click): HasPermissionsToEditProcWithClaim, then the locked fields open.
+    pub fn proc_edit_anyway(&mut self, v: &mut ProcEdit) -> Result<()> {
+        let claim_nums: Vec<i64> = v.claim_procs.iter().map(|c| c.claim_num).filter(|n| *n != 0).collect();
+        let mut sent_preauth = false;
+        let mut sent_claim = false;
+        for n in &claim_nums {
+            if let Some(c) = self.db.select_one::<Claim>(*n)? {
+                if c.claim_status == "R" || c.claim_status == "S" {
+                    sent_preauth |= c.claim_type == "PreAuth";
+                    sent_claim |= c.claim_type != "PreAuth";
+                }
+            }
+        }
+        // GetOldestClaimDate (without preauths) and GetOldestPreAuth: the oldest date sent, or today.
+        let today = self.today();
+        let mut oldest_claim = today;
+        let mut oldest_preauth = today;
+        for cp in &v.claim_procs {
+            if cp.claim_num == 0 {
+                continue;
+            }
+            let Some(c) = self.db.select_one::<Claim>(cp.claim_num)? else { continue };
+            if matches!(cp.status, ClaimProcStatus::CapClaim | ClaimProcStatus::NotReceived | ClaimProcStatus::Received | ClaimProcStatus::Supplemental) && c.date_sent < oldest_claim {
+                oldest_claim = c.date_sent;
+            }
+            if cp.status == ClaimProcStatus::Preauth && c.date_sent < oldest_preauth {
+                oldest_preauth = c.date_sent;
+            }
+        }
+        if sent_preauth {
+            self.require_dated(EnumPermType::PreAuthSentEdit, oldest_preauth, 0, -1.0)?;
+        }
+        if sent_claim {
+            self.require_dated(EnumPermType::ClaimSentEdit, oldest_claim, 0, -1.0)?;
+        }
+        v.edit_anyway = true;
+        Ok(())
     }
 
     fn proc_edit_rows(&mut self, v: &mut ProcEdit) -> Result<()> {
@@ -285,7 +370,7 @@ impl Session {
             tooth: if matches!(v.code.treat_area, TreatmentArea::Surf | TreatmentArea::Tooth) { p.tooth_num.clone() } else { String::new() },
             surf: if v.code.treat_area == TreatmentArea::Surf { surf_to_db(&p.surf, &p.tooth_num) } else { String::new() },
             area,
-            range: if p.tooth_range.is_empty() { vec![] } else { p.tooth_range.split(',').map(String::from).collect() },
+            range: if p.tooth_range.is_empty() { vec![] } else { p.tooth_range.split(',').map(|t| if crate::tooth_chart::is_primary(t) { crate::tooth_chart::to_int(t).to_string() } else { t.to_string() }).collect() },
             fee: format!("{:.2}", p.proc_fee),
             discount: format!("{:.2}", p.discount),
             status: p.proc_status,
@@ -389,7 +474,14 @@ impl Session {
         let now = self.db.now()?;
         let date = if v.proc.apt_num != 0 {
             match self.db.select_one::<Appointment>(v.proc.apt_num)? {
-                None => return not_built("Setting complete a procedure whose appointment was deleted"),
+                None => {
+                    if !v.apt_deleted_ok {
+                        return Ok(Some(APT_DELETED.into()));
+                    }
+                    // The appointment is detached and the procedure dated now.
+                    v.proc.apt_num = 0;
+                    now.date()
+                }
                 Some(a) => {
                     if a.apt_date_time.date() > now.date() {
                         return Ok(Some(format!("Not allowed because procedure is attached to a future appointment with a date of {}", short_date(a.apt_date_time.date()))));
@@ -513,6 +605,13 @@ impl Session {
         if area == TreatmentArea::Quad && !matches!(f.area.as_str(), "UR" | "UL" | "LR" | "LL") {
             return fail("Please select a quadrant.");
         }
+        // butSave_Click after EntriesAreValid: a completed procedure on a claim keeps its status (the window puts Complete back).
+        if v.proc.proc_status != ProcStat::C && v.old.proc_status == ProcStat::C && is_attached_to_claim(v.old.proc_num, &v.claim_procs, false) {
+            v.proc.proc_status = ProcStat::C;
+            f.status = ProcStat::C;
+            v.edit_anyway = false;
+            return fail(COMPLETE_ON_CLAIM);
+        }
         v.claim_procs = self.db.select::<ClaimProc>("WHERE ProcNum = ?", (v.proc.proc_num,))?;
         if v.old.prov_num != f.prov_num && self.pref_is("ProcProvChangesClaimProcWithClaim", "1")? && v.claim_procs.iter().any(|c| matches!(c.status, ClaimProcStatus::Received | ClaimProcStatus::Supplemental | ClaimProcStatus::CapClaim)) {
             return fail("The provider cannot be changed when this procedure is attached to a claim.");
@@ -631,12 +730,26 @@ impl Session {
             if f.range.is_empty() {
                 return fail("Must pick at least 1 tooth");
             }
+            // ClearAdultToothSelections: a tooth flagged primary that has no primary tooth shows blank and is dropped.
+            let shown = |t: &String| !v.pri_teeth.contains(t) || !crate::tooth_chart::perm_to_pri(t).is_empty();
             // Upper teeth in order, then lower from 32 down, as the two lists give them.
-            let mut upper: Vec<i64> = f.range.iter().filter_map(|t| t.parse().ok()).filter(|n| (1..=16).contains(n)).collect();
-            let mut lower: Vec<i64> = f.range.iter().filter_map(|t| t.parse().ok()).filter(|n| (17..=32).contains(n)).collect();
+            let mut upper: Vec<i64> = f.range.iter().filter(|t| shown(t)).filter_map(|t| t.parse().ok()).filter(|n| (1..=16).contains(n)).collect();
+            let mut lower: Vec<i64> = f.range.iter().filter(|t| shown(t)).filter_map(|t| t.parse().ok()).filter(|n| (17..=32).contains(n)).collect();
             upper.sort();
             lower.sort_by(|a, b| b.cmp(a));
-            p.tooth_range = upper.iter().chain(lower.iter()).map(|n| n.to_string()).collect::<Vec<_>>().join(",");
+            if upper.is_empty() && lower.is_empty() {
+                return fail("Must pick at least 1 tooth");
+            }
+            // Teeth flagged primary are stored as primary teeth.
+            p.tooth_range = upper
+                .iter()
+                .chain(lower.iter())
+                .map(|n| {
+                    let t = n.to_string();
+                    if v.pri_teeth.contains(&t) { crate::tooth_chart::perm_to_pri(&t) } else { t }
+                })
+                .collect::<Vec<_>>()
+                .join(",");
             p.tooth_num = String::new();
             if !v.code.area_also_tooth_range {
                 p.surf = String::new();
@@ -755,7 +868,14 @@ impl Session {
             self.after_procs_set_complete(std::slice::from_ref(&p))?;
         }
         v.proc = p;
-        // FormClosing with OK: the estimates again, without this procedure's own history.
+        // FormClosing with OK: the estimates again, without this procedure's own history; not when the procedure was
+        // attached to a claim (or moved to another one) while the window was open.
+        let fresh = self.db.select::<ClaimProc>("WHERE ProcNum = ?", (v.proc.proc_num,))?;
+        let now_attached = fresh.iter().any(|c| c.claim_num > 0);
+        let moved = v.claim_procs.iter().any(|c| fresh.iter().any(|d| d.claim_proc_num == c.claim_proc_num && d.claim_num != c.claim_num));
+        if v.started_attached != now_attached || moved {
+            return Ok(ProcSave::Done);
+        }
         let data = self.ins_data(v.proc.pat_num)?;
         let mut hist = self.hist_list(&data, v.proc.pat_num, today, -1)?;
         hist.retain(|h| h.proc_num != v.proc.proc_num);
@@ -799,21 +919,10 @@ impl Session {
 
     /// What Save would need that is not ported.
     fn refuse_proc_save(&mut self, v: &ProcEdit, f: &ProcFields) -> Result<()> {
-        let n = v.proc.proc_num;
+
         let status = v.proc.proc_status;
         if f.note != v.note && v.signed {
             return not_built("Changing a signed procedure note (the signature box)");
-        }
-        if status != v.old.proc_status {
-            if !self.db.select::<ProcMultiVisit>("WHERE ProcNum = ?", (n,))?.is_empty() {
-                return not_built("Changing the status of a procedure in a multi-visit group");
-            }
-            if !self.db.select::<PayPlanCharge>("WHERE ProcNum = ?", (n,))?.is_empty() || !self.db.select::<PayPlanLink>("WHERE FKey = ? AND LinkType = ?", (n, PayPlanLinkType::Procedure.0))?.is_empty() {
-                return not_built("Changing the status of a procedure on a payment plan");
-            }
-        }
-        if v.old.proc_status == ProcStat::TP && status == ProcStat::C && self.db.select::<PaySplit>("WHERE ProcNum = ? AND UnearnedType != 0", (n,))?.iter().any(|_| true) {
-            return not_built("Completing a procedure with prepayments attached (the transfer)");
         }
         if status == ProcStat::C {
             self.refuse_sales_tax_transworld()?;
@@ -822,9 +931,6 @@ impl Session {
                     return not_built("Completing a procedure for a patient with an active ortho case");
                 }
             }
-        }
-        if (area_range(&v.code)) && self.db.select::<ToothInitial>("WHERE PatNum = ? AND InitialType = ?", (v.proc.pat_num, ToothInitialType::Primary.0))?.iter().any(|_| true) {
-            return not_built("Tooth ranges for a patient with primary teeth");
         }
         Ok(())
     }
@@ -876,7 +982,9 @@ impl Session {
         } else if p.proc_status != ProcStat::C && p.date_complete == today {
             p.date_complete = cd_model::table::MIN_DATE;
         }
-        self.db.update(&*p, old)?;
+        let changed = self.db.update(&*p, old)?;
+        // Procedures.Update after the row: payment plan charges, prepayments and the multi-visit group follow the status.
+        self.proc_status_followups(p, old, changed)?;
         let (text, user, cleared, old_text, old_user, was_signed) = note;
         if text != old_text || user != old_user || (cleared && was_signed) {
             let mut n = ProcNote { pat_num: p.pat_num, proc_num: p.proc_num, user_num: user, note: text.to_string(), ..Default::default() };
@@ -1058,9 +1166,6 @@ impl Session {
         if count(self, "SELECT COUNT(*) FROM payplancharge WHERE ProcNum = ?")? != 0 || count(self, &format!("SELECT COUNT(*) FROM payplanlink WHERE FKey = ? AND LinkType = {}", PayPlanLinkType::Procedure.0))? != 0 {
             return fail("Not allowed to delete a procedure that is attached to a payment plan.");
         }
-        if !self.db.select::<ProcMultiVisit>("WHERE ProcNum = ?", (proc_num,))?.is_empty() {
-            return not_built("Deleting a procedure in a multi-visit group");
-        }
         for a in self.db.select::<Adjustment>("WHERE ProcNum = ?", (proc_num,))? {
             let pat = self.db.select_one::<Patient>(a.pat_num)?.unwrap_or_default();
             let text = format!("Delete adjustment for patient: {}, {}", crate::format::name_lf(&pat.l_name, &pat.f_name, &pat.preferred, &pat.middle_i), currency(a.adj_amt));
@@ -1070,6 +1175,8 @@ impl Session {
         self.db.execute("DELETE FROM adjustment WHERE ProcNum = ?", (proc_num,))?;
         self.db.execute("DELETE FROM claimproc WHERE ProcNum = ?", (proc_num,))?;
         self.db.execute("UPDATE procedurelog SET ProcNumLab = 0 WHERE ProcNumLab = ?", (proc_num,))?;
+        // ProcMultiVisits.UpdateGroupForProc with Deleted: the procedure leaves its group.
+        self.update_group_for_proc(proc_num, ProcStat::D)?;
         let Some(p) = self.db.select_one::<Procedure>(proc_num)? else { return Ok(()) };
         let reset = if p.date_complete == self.today() { ", DateComplete = '0001-01-01'" } else { "" };
         self.db.execute(&format!("UPDATE procedurelog SET ProcStatus = ?, AptNum = 0, PlannedAptNum = 0{reset} WHERE ProcNum = ?"), (ProcStat::D.0, proc_num))?;
@@ -1100,23 +1207,71 @@ impl Session {
 }
 
 impl Session {
-    /// Appointments.CheckRequiredProcForApptType: appointments whose type needs certain codes are not handled yet.
+    /// Appointments.CheckRequiredProcForApptType: deleting these procedures would leave an appointment without the
+    /// codes its type requires; refused with 24.3's message.
     pub(crate) fn refuse_required_procs(&mut self, procs: &[Procedure]) -> Result<()> {
-        let mut apts: Vec<i64> = procs.iter().flat_map(|p| [p.apt_num, p.planned_apt_num]).filter(|n| *n > 0).collect();
-        apts.sort();
-        apts.dedup();
-        for n in apts {
-            let Some(a) = self.db.select_one::<Appointment>(n)? else { continue };
-            if a.appointment_type_num == 0 {
+        let msg = self.check_required_proc_for_appt_type(procs)?;
+        if msg.is_empty() { Ok(()) } else { fail(msg) }
+    }
+
+    /// The message of Appointments.CheckRequiredProcForApptType, or empty.
+    pub(crate) fn check_required_proc_for_appt_type(&mut self, procs: &[Procedure]) -> Result<String> {
+        let mut nums: Vec<i64> = procs.iter().map(|p| p.apt_num).collect();
+        nums.dedup();
+        let mut planned: Vec<i64> = procs.iter().map(|p| p.planned_apt_num).collect();
+        planned.dedup();
+        nums.extend(planned);
+        nums.retain(|n| *n > 0);
+        if nums.is_empty() {
+            return Ok(String::new());
+        }
+        let list = nums.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(",");
+        let apts = self.db.select::<Appointment>(&format!("WHERE AptNum IN ({list})"), ())?;
+        let cond = nums.iter().map(|n| format!("(AptNum={n} OR PlannedAptNum={n})")).collect::<Vec<_>>().join(" OR ");
+        let procs_mult = self.db.select::<Procedure>(&format!("WHERE {cond}"), ())?;
+        let types = self.db.select::<AppointmentType>("", ())?;
+        let mut names: Vec<String> = vec![];
+        let mut required: Vec<String> = vec![];
+        let mut all_or_some = "";
+        for a in &apts {
+            let Some(t) = types.iter().find(|t| t.appointment_type_num == a.appointment_type_num) else { continue };
+            if t.required_proc_codes_needed == EnumRequiredProcCodesNeeded::None {
                 continue;
             }
-            if let Some(t) = self.db.select_one::<AppointmentType>(a.appointment_type_num)? {
-                if t.required_proc_codes_needed.0 != 0 {
-                    return not_built("Deleting procedures from an appointment whose type requires procedure codes");
+            let deleting: Vec<i64> = procs.iter().filter(|p| p.apt_num == a.apt_num || p.planned_apt_num == a.apt_num).map(|p| p.proc_num).collect();
+            // GetProcsOneApt: the appointment's own procedures (not by planned number), less those being deleted.
+            let mut remaining: Vec<String> = vec![];
+            for p in procs_mult.iter().filter(|p| p.apt_num == a.apt_num && !deleting.contains(&p.proc_num)) {
+                remaining.push(self.db.select_one::<ProcedureCode>(p.code_num)?.map(|c| c.proc_code).unwrap_or_default());
+            }
+            let req: Vec<String> = t.code_str_required.split(',').filter(|x| !x.is_empty()).map(String::from).collect();
+            let mut attached = 0;
+            for r in &req {
+                if let Some(i) = remaining.iter().position(|x| x == r) {
+                    attached += 1;
+                    remaining.remove(i);
                 }
             }
+            let missing = (t.required_proc_codes_needed == EnumRequiredProcCodesNeeded::All && attached != req.len())
+                || (t.required_proc_codes_needed == EnumRequiredProcCodesNeeded::AtLeastOne && attached == 0);
+            if missing && !names.contains(&t.appointment_type_name) {
+                names.push(t.appointment_type_name.clone());
+                required.extend(req.iter().cloned());
+                all_or_some = if t.required_proc_codes_needed == EnumRequiredProcCodesNeeded::All { "all" } else { "at least one" };
+            }
         }
-        Ok(())
+        if names.is_empty() {
+            return Ok(String::new());
+        }
+        if names.len() > 1 {
+            all_or_some = "all or some";
+        }
+        Ok(format!(
+            "Appointment Type(s) \"{}\" requires {} of the following procedures:\r\n{}\r\n\nTo delete these procedures change the Appointment Type to None.",
+            names.join("\", \""),
+            all_or_some,
+            required.join(", ")
+        ))
     }
 
     /// Appointments.Update: the row, a history entry when something changed, and callback alerts cleared.
@@ -1300,15 +1455,6 @@ impl Session {
         }
         // What this program does not do yet, before anything is written.
         for old in &olds {
-            if !self.db.select::<ProcMultiVisit>("WHERE ProcNum = ?", (old.proc_num,))?.is_empty() {
-                return not_built("Changing the status of a procedure in a multi-visit group");
-            }
-            if !self.db.select::<PayPlanCharge>("WHERE ProcNum = ?", (old.proc_num,))?.is_empty() || !self.db.select::<PayPlanLink>("WHERE FKey = ? AND LinkType = ?", (old.proc_num, PayPlanLinkType::Procedure.0))?.is_empty() {
-                return not_built("Changing the status of a procedure on a payment plan");
-            }
-            if old.proc_status == ProcStat::TP && status == ProcStat::C && !self.db.select::<PaySplit>("WHERE ProcNum = ? AND UnearnedType != 0", (old.proc_num,))?.is_empty() {
-                return not_built("Completing a procedure with prepayments attached (the transfer)");
-            }
             let note = self.db.select::<ProcNote>("WHERE ProcNum = ? ORDER BY EntryDateTime DESC, ProcNoteNum DESC LIMIT 1", (old.proc_num,))?.pop().unwrap_or_default();
             if status == ProcStat::C && !note.signature.is_empty() {
                 return not_built("Completing a procedure with a signed note");
@@ -1322,7 +1468,8 @@ impl Session {
         if !self.db.select::<OrthoCase>("WHERE PatNum = ? AND IsActive = 1", (pat_num,))?.is_empty() {
             return not_built("Changing procedure status for a patient with an active ortho case");
         }
-        if !self.db.select::<PayPlan>("WHERE Guarantor = ?", (pat_num,))?.is_empty() {
+        // The Chart's patient data then holds another patient's plan procedures too (not ported); a patient's own plan is fine.
+        if !self.db.select::<PayPlan>("WHERE Guarantor = ? AND PatNum <> ?", (pat_num, pat_num))?.is_empty() {
             return not_built("Changing procedure status for a payment plan guarantor (its plans' procedures in the estimates)");
         }
         let cpoe = self.user_cpoe()?;
@@ -1502,13 +1649,18 @@ impl Session {
     /// Change (butChange_Click): the new code if its treatment area matches, its fee, the default quadrant, sextant or
     /// arch, and the estimates made again.
     pub fn proc_edit_change_code(&mut self, v: &mut ProcEdit, f: &mut ProcFields, code_num: i64) -> Result<()> {
+        self.proc_edit_change_code_with(v, f, code_num, true).map(|_| ())
+    }
+
+    /// As `proc_edit_change_code`; with payments or adjustments on the procedure, a new fee below their total asks
+    /// 24.3's Overpaid Procedure Warning: without `overpaid_ok` the old code is put back and the question returned
+    /// (Yes calls this again with `overpaid_ok`).
+    pub fn proc_edit_change_code_with(&mut self, v: &mut ProcEdit, f: &mut ProcFields, code_num: i64, overpaid_ok: bool) -> Result<Option<String>> {
         let new_code = self.db.select_one::<ProcedureCode>(code_num)?.unwrap_or_default();
         if v.code.treat_area != new_code.treat_area || v.code.area_also_tooth_range != new_code.area_also_tooth_range {
             return fail("Not allowed due to treatment area mismatch.");
         }
-        if !v.splits.is_empty() || !v.adjustments.is_empty() {
-            return not_built("Changing the code of a procedure with payments or adjustments attached (the overpaid warning)");
-        }
+        let proc_old = v.proc.clone();
         v.proc.code_num = code_num;
         let data = self.ins_data(v.patient.pat_num)?;
         let pat = v.patient.clone();
@@ -1527,11 +1679,45 @@ impl Session {
         let proc = v.proc.clone();
         self.compute_estimates(&proc, &mut cps, true, &data, None, true)?;
         v.claim_procs = self.db.select::<ClaimProc>("WHERE ProcNum = ?", (v.proc.proc_num,))?;
+        // New Procedure Code Overallocated.
+        if (!v.splits.is_empty() || !v.adjustments.is_empty()) && !overpaid_ok {
+            let n = v.proc.proc_num;
+            let qty = |p: &Procedure| (p.base_units + p.unit_qty).max(1) as f64;
+            let fee_old = proc_old.proc_fee * qty(&proc_old);
+            let fee_new = v.proc.proc_fee * qty(&v.proc);
+            let counted = |c: &&ClaimProc| c.proc_num == n && !matches!(c.status, ClaimProcStatus::Preauth | ClaimProcStatus::CapEstimate | ClaimProcStatus::CapComplete | ClaimProcStatus::Estimate | ClaimProcStatus::InsHist);
+            let writeoff: f64 = v.claim_procs.iter().filter(counted).map(|c| c.write_off).sum();
+            let ins_paid: f64 = v.claim_procs.iter().filter(counted).map(|c| c.ins_pay_amt).sum();
+            let not_received: f64 = v.claim_procs.iter().filter(|c| c.proc_num == n && c.status == ClaimProcStatus::NotReceived).map(|c| c.ins_pay_est).sum();
+            let adjs: f64 = v.adjustments.iter().filter(|a| a.proc_num == n).map(|a| a.adj_amt).sum();
+            let splits: f64 = v.splits.iter().filter(|s| s.proc_num == n).map(|s| s.split_amt).sum();
+            let credits = writeoff + ins_paid + not_received - adjs + splits;
+            if credits > fee_new {
+                let msg = format!(
+                    "The fee will be changed from {} to {}, and the procedure has credits attached in the amount of {}.  This will result in an overallocated procedure.\r\nContinue?",
+                    currency(fee_old),
+                    currency(fee_new),
+                    currency(credits)
+                );
+                // No (asked first here): the old code back, its estimates made again.
+                v.proc = proc_old;
+                for c in v.claim_procs.iter().filter(|c| c.claim_payment_num == 0) {
+                    self.db.execute("DELETE FROM claimproc WHERE ClaimProcNum = ?", (c.claim_proc_num,))?;
+                }
+                let mut cps = vec![];
+                let proc = v.proc.clone();
+                self.compute_estimates(&proc, &mut cps, false, &data, None, true)?;
+                v.claim_procs = self.db.select::<ClaimProc>("WHERE ProcNum = ?", (v.proc.proc_num,))?;
+                self.proc_edit_rows(v)?;
+                return Ok(Some(msg));
+            }
+        }
         v.code = new_code;
         f.fee = format!("{:.2}", v.proc.proc_fee);
         if matches!(v.code.treat_area, TreatmentArea::Quad | TreatmentArea::Sextant | TreatmentArea::Arch) {
             f.area = v.proc.surf.clone();
         }
-        self.proc_edit_rows(v)
+        self.proc_edit_rows(v)?;
+        Ok(None)
     }
 }

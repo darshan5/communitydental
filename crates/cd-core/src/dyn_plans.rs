@@ -1213,7 +1213,7 @@ impl Session {
     }
 
     /// PayPlanProductionEntry.GetDynamicPayPlanCompletedAmount.
-    fn dyn_completed(&self, plan: &PayPlan, prod: &[ProdEntry]) -> f64 {
+    pub(crate) fn dyn_completed(&self, plan: &PayPlan, prod: &[ProdEntry]) -> f64 {
         prod.iter()
             .map(|e| match &e.proc {
                 Some(p) if e.link_type == PayPlanLinkType::Procedure => {

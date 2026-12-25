@@ -22,6 +22,8 @@ pub(super) struct ProcEditWindow {
     pub reload_adjustments: bool,
     /// The code picker (Change): the search, its rows, the row picked.
     pub picker: Option<(String, Vec<cd_core::proc_edit::CodeRow>, Option<usize>)>,
+    /// Change's Overpaid Procedure Warning: the code picked and the question (Yes changes the code after all).
+    pub overpaid: Option<(i64, String)>,
 }
 
 pub(super) enum ProcEditDone {
@@ -36,14 +38,14 @@ impl ProcEditWindow {
         s.db.ensure_connected()?;
         let view = s.proc_edit_open(proc_num, false)?;
         let fields = s.proc_edit_fields(&view);
-        Ok(ProcEditWindow { view, fields, question: None, answered: vec![], from_set_complete: false, confirm_delete: false, message: None, error: None, new_from: None, reload_adjustments: false, picker: None })
+        Ok(ProcEditWindow { view, fields, question: None, answered: vec![], from_set_complete: false, confirm_delete: false, message: None, error: None, new_from: None, reload_adjustments: false, picker: None, overpaid: None })
     }
 
     /// A procedure just charted from the Enter Treatment panel, opened as a new one.
     pub fn open_new(s: &mut Session, proc_num: i64, tx: cd_core::chart_entry::EnterTx) -> cd_core::Result<ProcEditWindow> {
         let view = s.proc_edit_open_as(proc_num, true, Some(tx.status))?;
         let fields = s.proc_edit_fields(&view);
-        Ok(ProcEditWindow { view, fields, question: None, answered: vec![], from_set_complete: false, confirm_delete: false, message: None, error: None, new_from: Some(tx), reload_adjustments: false, picker: None })
+        Ok(ProcEditWindow { view, fields, question: None, answered: vec![], from_set_complete: false, confirm_delete: false, message: None, error: None, new_from: Some(tx), reload_adjustments: false, picker: None, overpaid: None })
     }
 
     fn save(&mut self, s: &mut Session) -> Result<bool, String> {
@@ -65,15 +67,70 @@ impl ProcEditWindow {
         // Messages and questions first, over the window.
         if let Some(m) = self.message.clone() {
             let mut ok = false;
+            let mut cancel = false;
+            // The deleted appointment's question is OK/Cancel; OK sets the procedure complete after all.
+            let asks = m == cd_core::proc_edit::APT_DELETED;
             egui::Modal::new(egui::Id::unique("proc_edit_msg")).show(ctx, |ui| {
                 ui.set_max_width(420.0);
                 ui.label(&m);
-                ok = ui.button("OK").clicked();
+                ui.horizontal(|ui| {
+                    ok = ui.button("OK").clicked();
+                    if asks {
+                        cancel = ui.button("Cancel").clicked();
+                    }
+                });
             });
-            if ok {
+            if cancel {
                 self.message = None;
             }
+            if ok {
+                self.message = None;
+                if asks {
+                    self.view.apt_deleted_ok = true;
+                    s.db.ensure_connected().map_err(|e| e.to_string())?;
+                    match s.proc_edit_set_complete(&mut self.view, &mut self.fields) {
+                        Ok(Some(m)) => self.message = Some(m),
+                        Ok(None) => {
+                            self.from_set_complete = true;
+                            self.answered.clear();
+                            if self.save(s)? {
+                                return Ok(ProcEditDone::Closed { changed: true });
+                            }
+                        }
+                        Err(e) => self.error = Some(e.0),
+                    }
+                }
+            }
             return Ok(ProcEditDone::Open);
+        }
+        if let Some((code_num, q)) = self.overpaid.clone() {
+            let mut answer = None;
+            egui::Modal::new(egui::Id::unique("proc_edit_overpaid")).show(ctx, |ui| {
+                ui.set_max_width(460.0);
+                ui.label(RichText::new("Overpaid Procedure Warning").strong());
+                ui.label(&q);
+                ui.horizontal(|ui| {
+                    if ui.button("Yes").clicked() {
+                        answer = Some(true);
+                    }
+                    if ui.button("No").clicked() {
+                        answer = Some(false);
+                    }
+                });
+            });
+            match answer {
+                None => return Ok(ProcEditDone::Open),
+                Some(yes) => {
+                    self.overpaid = None;
+                    if yes {
+                        s.db.ensure_connected().map_err(|e| e.to_string())?;
+                        if let Err(e) = s.proc_edit_change_code_with(&mut self.view, &mut self.fields, code_num, true) {
+                            self.message = Some(e.0);
+                        }
+                    }
+                    return Ok(ProcEditDone::Open);
+                }
+            }
         }
         if let Some(q) = self.question {
             let mut answer = None;
@@ -162,8 +219,10 @@ impl ProcEditWindow {
                 if let Some(code_num) = sel.and_then(|i| rows.get(i)).map(|r| r.code_num) {
                     self.picker = None;
                     s.db.ensure_connected().map_err(|e| e.to_string())?;
-                    if let Err(e) = s.proc_edit_change_code(&mut self.view, &mut self.fields, code_num) {
-                        self.message = Some(e.0);
+                    match s.proc_edit_change_code_with(&mut self.view, &mut self.fields, code_num, false) {
+                        Ok(Some(q)) => self.overpaid = Some((code_num, q)),
+                        Ok(None) => {}
+                        Err(e) => self.message = Some(e.0),
                     }
                 }
             }
@@ -203,7 +262,12 @@ impl ProcEditWindow {
         let mut add_adjust = false;
         let mut change = false;
         let mut new_status = None;
+        let mut edit_anyway = false;
         let v = &self.view;
+        // SetControlsAttachedToClaim: attached to a claim, the procedure's own fields stay locked until Edit Anyway;
+        // tooth, surfaces and area stay read-only even then.
+        let locked = v.started_attached && !v.edit_anyway;
+        let area_ro = v.started_attached;
         let f = &mut self.fields;
         let can_note = v.can_edit_note && !v.signed;
         egui::Modal::new(egui::Id::unique("proc_edit")).show(ctx, |ui| {
@@ -220,34 +284,35 @@ impl ProcEditWindow {
                     ui.set_max_width(420.0);
                     egui::Grid::new("pe_top").num_columns(2).spacing([8.0, 5.0]).show(ui, |ui| {
                         ui.label("Date TP");
-                        ui.add(TextEdit::singleline(&mut f.date_tp).desired_width(90.0));
+                        ui.add_enabled(!locked, TextEdit::singleline(&mut f.date_tp).desired_width(90.0));
                         ui.end_row();
                         ui.label("Date");
-                        ui.add(TextEdit::singleline(&mut f.date).desired_width(90.0));
+                        ui.add_enabled(!locked, TextEdit::singleline(&mut f.date).desired_width(90.0));
                         ui.end_row();
                         ui.label("Procedure");
                         ui.horizontal(|ui| {
                             ui.label(RichText::new(format!("{}  {}", v.code.proc_code, v.code.descript)).strong());
-                            change = ui.add_enabled(v.claim_procs.iter().all(|c| c.claim_num == 0), Button::new("Change")).clicked();
+                            change = ui.add_enabled(!v.started_attached && v.claim_procs.iter().all(|c| c.claim_num == 0), Button::new("Change")).clicked();
                         });
                         ui.end_row();
                         match v.code.treat_area {
                             TreatmentArea::Surf => {
                                 ui.label("Tooth");
-                                ui.add(TextEdit::singleline(&mut f.tooth).desired_width(50.0));
+                                ui.add_enabled(!area_ro, TextEdit::singleline(&mut f.tooth).desired_width(50.0));
                                 ui.end_row();
                                 ui.label("Surfaces");
-                                ui.add(TextEdit::singleline(&mut f.surf).desired_width(80.0));
+                                ui.add_enabled(!area_ro, TextEdit::singleline(&mut f.surf).desired_width(80.0));
                                 ui.end_row();
                             }
                             TreatmentArea::Tooth => {
                                 ui.label("Tooth");
-                                ui.add(TextEdit::singleline(&mut f.tooth).desired_width(50.0));
+                                ui.add_enabled(!area_ro, TextEdit::singleline(&mut f.tooth).desired_width(50.0));
                                 ui.end_row();
                             }
                             TreatmentArea::Quad => {
                                 ui.label("Quadrant");
                                 ui.horizontal(|ui| {
+                                    if area_ro { ui.disable(); }
                                     for q in ["UR", "UL", "LR", "LL"] {
                                         ui.radio_value(&mut f.area, q.to_string(), q);
                                     }
@@ -257,6 +322,7 @@ impl ProcEditWindow {
                             TreatmentArea::Sextant => {
                                 ui.label("Sextant");
                                 ui.horizontal(|ui| {
+                                    if area_ro { ui.disable(); }
                                     for q in ["1", "2", "3", "4", "5", "6"] {
                                         ui.radio_value(&mut f.area, q.to_string(), q);
                                     }
@@ -266,6 +332,7 @@ impl ProcEditWindow {
                             TreatmentArea::Arch => {
                                 ui.label("Arch");
                                 ui.horizontal(|ui| {
+                                    if area_ro { ui.disable(); }
                                     ui.radio_value(&mut f.area, "U".to_string(), "Maxillary");
                                     ui.radio_value(&mut f.area, "L".to_string(), "Mandibular");
                                 });
@@ -276,13 +343,16 @@ impl ProcEditWindow {
                         if v.code.treat_area == TreatmentArea::ToothRange || v.code.area_also_tooth_range {
                             ui.label("Tooth range");
                             ui.vertical(|ui| {
+                                if locked { ui.disable(); }
                                 ui.spacing_mut().item_spacing = vec2(1.0, 2.0);
                                 for row in [(1..=16).collect::<Vec<i32>>(), (17..=32).rev().collect::<Vec<i32>>()] {
                                     ui.horizontal(|ui| {
                                         for t in row {
                                             let id = t.to_string();
                                             let on = f.range.contains(&id);
-                                            if ui.add(Button::new(RichText::new(&id).size(10.0)).min_size(vec2(18.0, 20.0)).selected(on)).clicked() {
+                                            // Teeth flagged primary show their letter (blank when there is none).
+                                            let label = if v.pri_teeth.contains(&id) { cd_core::tooth_chart::perm_to_pri(&id) } else { id.clone() };
+                                            if ui.add(Button::new(RichText::new(&label).size(10.0)).min_size(vec2(18.0, 20.0)).selected(on)).clicked() {
                                                 if on {
                                                     f.range.retain(|x| *x != id);
                                                 } else {
@@ -296,7 +366,7 @@ impl ProcEditWindow {
                             ui.end_row();
                         }
                         ui.label("Amount");
-                        ui.add(TextEdit::singleline(&mut f.fee).desired_width(90.0));
+                        ui.add_enabled(!locked, TextEdit::singleline(&mut f.fee).desired_width(90.0));
                         ui.end_row();
                         ui.label("Discount");
                         ui.add(TextEdit::singleline(&mut f.discount).desired_width(90.0));
@@ -304,7 +374,7 @@ impl ProcEditWindow {
                         ui.label("Status");
                         ui.horizontal(|ui| {
                             let text = v.statuses.iter().find(|(s, _)| *s == f.status).map_or("", |(_, t)| *t);
-                            ui.add_enabled_ui(f.status != ProcStat::TPi, |ui| {
+                            ui.add_enabled_ui(f.status != ProcStat::TPi && !locked, |ui| {
                                 ComboBox::from_id_salt("pe_status").width(170.0).selected_text(text).show_ui(ui, |ui| {
                                     for (st, t) in &v.statuses {
                                         if ui.selectable_label(f.status == *st, *t).clicked() && f.status != *st {
@@ -313,7 +383,7 @@ impl ProcEditWindow {
                                     }
                                 });
                             });
-                            set_complete = ui.add_enabled(f.status != ProcStat::TPi, Button::new("Set Complete")).clicked();
+                            set_complete = ui.add_enabled(f.status != ProcStat::TPi && !locked, Button::new("Set Complete")).clicked();
                         });
                         ui.end_row();
                         ui.label("Provider");
@@ -410,11 +480,17 @@ impl ProcEditWindow {
                 });
             });
             });
+            if v.attached_claim {
+                ui.colored_label(Color32::DARK_RED, "This procedure is attached to a claim, so certain fields should not be edited.  You should reprint the claim if any significant changes are made.");
+            }
             if let Some(e) = &self.error {
                 ui.colored_label(Color32::DARK_RED, e);
             }
             ui.horizontal(|ui| {
-                delete = ui.add(Button::new("Delete").min_size(vec2(75.0, 24.0))).clicked();
+                delete = ui.add_enabled(!(v.attached_claim && !v.edit_anyway), Button::new("Delete").min_size(vec2(75.0, 24.0))).clicked();
+                if v.started_attached && !v.edit_anyway {
+                    edit_anyway = ui.add(Button::new("Edit Anyway").min_size(vec2(90.0, 24.0))).clicked();
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     cancel = ui.add(Button::new("Cancel").min_size(vec2(75.0, 24.0))).clicked();
                     save = ui.add(Button::new(RichText::new("Save").strong()).fill(widgets::ACCENT.gamma_multiply(0.25)).min_size(vec2(75.0, 24.0))).clicked();
@@ -425,6 +501,9 @@ impl ProcEditWindow {
             return Ok(ProcEditDone::Closed { changed: false });
         }
         s.db.ensure_connected().map_err(|e| e.to_string())?;
+        if edit_anyway {
+            self.error = s.proc_edit_anyway(&mut self.view).err().map(|e| e.0);
+        }
         if let Some(st) = new_status {
             self.error = None;
             match s.proc_edit_status(&mut self.view, &mut self.fields, st) {
