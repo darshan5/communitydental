@@ -1,11 +1,14 @@
 //! Manage > ERAs: the ERA list (FormEtrans835s: dates, carrier, check/trace number, amounts, statuses, Refresh,
 //! importing the report files in a clearinghouse's report folder), the ERA window (FormEtrans835Edit: payer, payee
 //! and payment, the claims paid with their Recd status, provider adjustments, totals, note, Claim Details, Detach,
-//! Find Claim Match, Raw Message, Delete, Save) and a claim's explanation of benefits (FormEtrans835ClaimEdit).
+//! Find Claim Match, Raw Message, Delete, Save), a claim's explanation of benefits (FormEtrans835ClaimEdit), entering a
+//! claim's payment from the ERA (EtransL.ImportEraClaimData, FormEtrans835ClaimPay), Auto Process, Batch
+//! (EtransL.FinalizeBatchPayment) and the EOB picker for an 835 holding several (FormEtrans835PickEob).
 use super::shell::Main;
 use super::widgets;
 use super::Outcome;
 use cd_core::grid::{cells, Grid};
+use cd_core::era_pay::{EraBatch, EraClaimOpen, EraPay, EraPayAnswers, EraPaySave};
 use cd_core::x835::{ClaimEob, EraFilter, EraRow, EraView};
 use cd_model::X835Status;
 use eframe::egui::{self, vec2, Button, ComboBox, RichText, TextEdit};
@@ -22,6 +25,48 @@ pub(super) struct EraViewState {
     pub(super) selected: Vec<usize>,
     eob: Option<ClaimEob>,
     raw: bool,
+    /// Double-clicking a claim: the supplemental question and the insurance payment plan pick before the payment window.
+    pub(super) claim_ask: Option<ClaimAsk>,
+    /// FormEtrans835ClaimPay while it shows.
+    pub(super) pay: Option<PayWin>,
+    /// After the payment was saved: the unsent secondary claims prompt.
+    pub(super) secondaries: Vec<i64>,
+    /// "There are preauths that have not been attached to an internal claim..." (Yes/No) for Batch.
+    pub(super) preauth_ask: bool,
+}
+
+/// What is asked between double-clicking a claim and the payment window.
+#[derive(Clone)]
+pub(super) enum ClaimAsk {
+    /// "You are about to post supplemental payments to this claim.\r\nContinue?" (Yes/No).
+    Supplemental { row: usize, claim_num: i64, pay_plans: Vec<cd_core::claims::InsPayPlanRow>, single: i64 },
+    /// FormPayPlanSelect: the plans and the row selected.
+    PayPlan { row: usize, claim_num: i64, pay_plans: Vec<cd_core::claims::InsPayPlanRow>, selected: Option<usize> },
+}
+
+/// FormEtrans835ClaimPay: the payment, its rows, the row selected (a shown row), the answers given to Save's
+/// questions, the question showing and the error.
+pub(super) struct PayWin {
+    pub(super) p: EraPay,
+    rows: Vec<Vec<String>>,
+    pub(super) selected: Option<usize>,
+    ans: EraPayAnswers,
+    pub(super) ask: Option<PayAsk>,
+    pub(super) error: Option<String>,
+}
+
+#[derive(Clone, PartialEq)]
+pub(super) enum PayAsk {
+    /// Save's remaining-amount-negative question (OK/Cancel).
+    Credits(String),
+    /// Deductible's remaining-amount-negative question (OK/Cancel).
+    DeductCredits(String),
+    /// "Some of the EOB totals do not match the totals entered.  Continue?" (Yes/No).
+    Totals,
+    /// The allowed fee schedule question (Yes/No).
+    Allowed(String),
+    /// "Write off unpaid amount on each procedure?" (OK/Cancel).
+    WriteOff,
 }
 
 pub(super) struct ErasState {
@@ -38,6 +83,8 @@ pub(super) struct ErasState {
     import_from: i64,
     ask: Option<Ask>,
     pub(super) notice: Option<String>,
+    /// FormEtrans835PickEob: the 835's etrans, its EOBs (transaction set ids) and the one selected.
+    pub(super) pick_eob: Option<(i64, Vec<String>, Option<usize>)>,
 }
 
 const STATUSES: [X835Status; 4] = [X835Status::Unprocessed, X835Status::Partial, X835Status::NotFinalized, X835Status::Finalized];
@@ -45,11 +92,213 @@ const STATUSES: [X835Status; 4] = [X835Status::Unprocessed, X835Status::Partial,
 impl EraViewState {
     #[cfg(test)]
     pub(super) fn for_test(v: EraView, selected: Vec<usize>) -> Self {
-        EraViewState { v, selected, eob: None, raw: false }
+        EraViewState::new(v, selected)
+    }
+
+    /// The payment window for the claim of row `row` (TryImportEraClaimData, then FormEtrans835ClaimPay).
+    pub(super) fn start_pay(&mut self, s: &mut cd_core::Session, row: usize, claim_num: i64, pay_plan: i64) -> Result<(), String> {
+        let p = s.era_pay_start(&self.v, row, claim_num, pay_plan).map_err(|e| e.0)?;
+        let rows = s.era_pay_rows(&p).map_err(|e| e.0)?;
+        self.pay = Some(PayWin { p, rows, selected: None, ans: EraPayAnswers::default(), ask: None, error: None });
+        Ok(())
+    }
+
+    fn pay_refresh(&mut self, s: &mut cd_core::Session) {
+        let _ = s.era_refresh(&self.v.era).map(|(a, c)| {
+            self.v.attaches = a;
+            self.v.cps = c;
+        });
+    }
+
+    /// FormEtrans835ClaimPay.
+    fn show_pay(&mut self, ctx: &egui::Context, s: &mut cd_core::Session) {
+        let Some(w) = self.pay.as_mut() else { return };
+        if let Some(a) = w.ask.clone() {
+            let mut answer = None;
+            egui::Modal::new(egui::Id::unique("era_pay_ask")).show(ctx, |ui| {
+                ui.set_max_width(460.0);
+                let (text, yes, no) = match &a {
+                    PayAsk::Credits(m) | PayAsk::DeductCredits(m) => (m.clone(), "OK", "Cancel"),
+                    PayAsk::Totals => ("Some of the EOB totals do not match the totals entered.  Continue?".to_string(), "Yes", "No"),
+                    PayAsk::Allowed(m) => (m.clone(), "Yes", "No"),
+                    PayAsk::WriteOff => ("Write off unpaid amount on each procedure?".to_string(), "OK", "Cancel"),
+                };
+                ui.label(text);
+                ui.horizontal(|ui| {
+                    if ui.button(yes).clicked() {
+                        answer = Some(true);
+                    }
+                    if ui.button(no).clicked() {
+                        answer = Some(false);
+                    }
+                });
+            });
+            let Some(yes) = answer else { return };
+            w.ask = None;
+            match a {
+                PayAsk::WriteOff => {
+                    if yes {
+                        if let Err(e) = s.era_pay_write_off(&mut w.p) {
+                            w.error = Some(e.0);
+                        }
+                    }
+                }
+                PayAsk::DeductCredits(_) => {
+                    if yes {
+                        let sel = w.selected;
+                        match s.era_pay_deductible(&mut w.p, sel, true) {
+                            Ok(_) => {}
+                            Err(e) => w.error = Some(e.0),
+                        }
+                    }
+                }
+                PayAsk::Credits(_) | PayAsk::Totals | PayAsk::Allowed(_) => {
+                    if !yes && !matches!(a, PayAsk::Allowed(_)) {
+                        w.ans = EraPayAnswers::default();
+                        return;
+                    }
+                    match a {
+                        PayAsk::Credits(_) => w.ans.credits_ok = true,
+                        PayAsk::Totals => w.ans.totals_ok = true,
+                        _ => w.ans.allowed = Some(yes),
+                    }
+                    self.pay_save(s);
+                }
+            }
+            return;
+        }
+        let (mut save, mut cancel, mut deduct, mut write_off) = (false, false, false, false);
+        let mut include = w.p.include_wo;
+        let shown = w.p.shown();
+        let totals = w.p.totals();
+        let title = format!("Enter Payment - {}", w.p.patient.l_name.clone() + ", " + &w.p.patient.f_name);
+        let mut open = true;
+        egui::Window::new(title).id(egui::Id::unique("era_pay")).default_size([1050.0, 520.0]).open(&mut open).show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                deduct = ui.button("Deductible").on_hover_text("Move the deductible to the selected line").clicked();
+                write_off = ui.button("Write Off").on_hover_text("Write off the unpaid amount of each procedure").clicked();
+                if w.p.show_include_wo {
+                    ui.checkbox(&mut include, "Include WO Percentage/CoPay");
+                }
+            });
+            egui::Grid::new("era_pay_lines").num_columns(13).striped(true).spacing([6.0, 4.0]).show(ui, |ui| {
+                for h in ["", "Date", "Prov", "Code", "Tth", "Description", "Fee Billed", "Deduct", "Allowed", if w.p.is_preauth { "Ins Est" } else { "Ins Pay" }, "Write-off", "Status", "Pmt"] {
+                    ui.strong(h);
+                }
+                ui.strong("Remarks");
+                ui.end_row();
+                for (k, &i) in shown.iter().enumerate() {
+                    let r = &w.rows[k];
+                    if ui.radio(w.selected == Some(i), "").clicked() {
+                        w.selected = Some(i);
+                    }
+                    let bold = w.p.bold(i);
+                    for c in &r[..6] {
+                        if bold {
+                            ui.strong(c);
+                        } else {
+                            ui.label(c);
+                        }
+                    }
+                    let cells = &mut w.p.cells[i];
+                    for c in cells.iter_mut().take(4) {
+                        ui.add(TextEdit::singleline(c).desired_width(62.0));
+                    }
+                    ui.label(&r[6]);
+                    ui.label(&r[7]);
+                    ui.add(TextEdit::singleline(&mut cells[4]).desired_width(200.0));
+                    ui.end_row();
+                }
+            });
+            ui.add_space(6.0);
+            egui::Grid::new("era_pay_totals").num_columns(6).spacing([10.0, 4.0]).show(ui, |ui| {
+                for h in ["", "Claim Fee", "Deduct", "Allowed", "Ins Pay", "Write-off"] {
+                    ui.strong(h);
+                }
+                ui.end_row();
+                ui.label("Totals");
+                for t in &totals {
+                    ui.label(t);
+                }
+                ui.end_row();
+                ui.label("EOB");
+                ui.label(&w.p.eob_claim_fee);
+                ui.label(&w.p.eob_ded);
+                ui.label(&w.p.eob_allowed);
+                ui.label(&w.p.eob_ins_pay);
+                ui.end_row();
+            });
+            if let Some(e) = &w.error {
+                ui.colored_label(egui::Color32::DARK_RED, e);
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                cancel = ui.add(Button::new("Cancel").min_size(vec2(75.0, 24.0))).clicked();
+                save = ui.add(Button::new(RichText::new("Save").strong()).min_size(vec2(75.0, 24.0))).clicked();
+            });
+        });
+        if include != w.p.include_wo {
+            s.era_pay_include_wo(&mut w.p, include);
+        }
+        if deduct {
+            w.error = None;
+            let sel = w.selected;
+            match s.era_pay_deductible(&mut w.p, sel, false) {
+                Ok(Some(m)) => w.ask = Some(PayAsk::DeductCredits(m)),
+                Ok(None) => {}
+                Err(e) => w.error = Some(e.0),
+            }
+        }
+        if write_off {
+            w.error = None;
+            w.ask = Some(PayAsk::WriteOff);
+        }
+        if cancel || !open {
+            let p = self.pay.take().unwrap();
+            if let Err(e) = s.era_pay_cancel(&p.p) {
+                self.pay = Some(PayWin { error: Some(e.0), ..p });
+                return;
+            }
+            self.pay_refresh(s);
+            return;
+        }
+        if save {
+            w.ans = EraPayAnswers::default();
+            self.pay_save(s);
+        }
+    }
+
+    fn pay_save(&mut self, s: &mut cd_core::Session) {
+        let Some(w) = self.pay.as_mut() else { return };
+        w.error = None;
+        match s.era_pay_save(&self.v, &mut w.p, w.ans) {
+            Err(e) => w.error = Some(e.0),
+            Ok(EraPaySave::AskCredits(m)) => w.ask = Some(PayAsk::Credits(m)),
+            Ok(EraPaySave::AskTotals) => w.ask = Some(PayAsk::Totals),
+            Ok(EraPaySave::AskAllowed(m)) => w.ask = Some(PayAsk::Allowed(m)),
+            Ok(EraPaySave::Done { secondaries }) => {
+                self.pay = None;
+                self.secondaries = secondaries;
+                self.pay_refresh(s);
+            }
+        }
+    }
+
+    pub(super) fn new(v: EraView, selected: Vec<usize>) -> Self {
+        EraViewState { v, selected, eob: None, raw: false, claim_ask: None, pay: None, secondaries: vec![], preauth_ask: false }
     }
 }
 
 impl ErasState {
+    fn open_view(&mut self, s: &mut cd_core::Session, etrans_num: i64, tran_set_id: Option<&str>) {
+        match s.era_view_open_eob(etrans_num, tran_set_id) {
+            Ok(v) => self.view = Some(EraViewState::new(v, vec![])),
+            Err(e) => {
+                self.notice = Some(e.0);
+                let _ = self.fill(s);
+            }
+        }
+    }
+
     fn fill(&mut self, s: &mut cd_core::Session) -> Result<(), String> {
         let mut f = self.filter.clone();
         f.statuses = if self.show_statuses {
@@ -93,6 +342,7 @@ impl Main {
             import_from,
             ask: None,
             notice: None,
+            pick_eob: None,
         };
         if s.era_list_open().map_err(|e| e.0)? {
             st.fill(s)?;
@@ -104,12 +354,18 @@ impl Main {
     /// EtransL.ViewFormForEra from another window (ERAs Automatically Processed): the ERA's window. It is shown from
     /// the ERAs window here, which opens behind it when it was not open.
     pub(super) fn era_view_from(&mut self, etrans_num: i64) -> Outcome<()> {
-        let v = self.session.era_view_open(etrans_num).map_err(|e| e.0)?;
+        // An 835 holding several EOBs with none saved asks which to open first (FormEtrans835PickEob).
+        let choices = self.session.era_eob_choices(etrans_num).map_err(|e| e.0)?;
+        let v = if choices.is_some() { None } else { Some(self.session.era_view_open(etrans_num).map_err(|e| e.0)?) };
         if self.eras.is_none() {
             self.open_eras()?;
         }
         if let Some(st) = self.eras.as_mut() {
-            st.view = Some(EraViewState { v, selected: vec![], eob: None, raw: false });
+            match (v, choices) {
+                (Some(v), _) => st.view = Some(EraViewState::new(v, vec![])),
+                (None, Some(ids)) => st.pick_eob = Some((etrans_num, ids, None)),
+                _ => {}
+            }
         }
         Ok(())
     }
@@ -171,8 +427,167 @@ impl Main {
             }
             return Ok(());
         }
+        if let Some((n, ids, sel)) = st.pick_eob.clone() {
+            // FormEtrans835PickEob: double-click an EOB to open it.
+            let mut pick = sel;
+            let (mut open_it, mut close) = (false, false);
+            egui::Modal::new(egui::Id::unique("era_pick_eob")).show(ctx, |ui| {
+                ui.set_min_width(300.0);
+                ui.label(RichText::new("Pick EOB").strong());
+                let mut g = Grid::new("", &[("Transaction Set Id", 260.0)]);
+                for id in &ids {
+                    g.add(cells(vec![id.clone()]));
+                }
+                let (rect, _) = ui.allocate_exact_size(vec2(300.0, 220.0), egui::Sense::hover());
+                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::top_down(egui::Align::Min)));
+                let r = widgets::grid(&mut child, "era_eobs", &g, pick);
+                if let Some(i) = r.clicked {
+                    pick = Some(i);
+                }
+                if let Some(i) = r.double_clicked {
+                    pick = Some(i);
+                    open_it = true;
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    close = ui.button("Close").clicked();
+                });
+            });
+            st.pick_eob = Some((n, ids.clone(), pick));
+            if close {
+                st.pick_eob = None;
+            } else if open_it {
+                if let Some(id) = pick.and_then(|i| ids.get(i)) {
+                    st.pick_eob = None;
+                    st.open_view(s, n, Some(id.as_str()));
+                }
+            }
+            return Ok(());
+        }
         // The ERA window.
+        let mut batch_result: Option<cd_core::Result<EraBatch>> = None;
+        let mut batch_check: Option<cd_core::claims::CheckView> = None;
+        let mut open_claim: Option<i64> = None;
         if let Some(vs) = &mut st.view {
+            if !vs.secondaries.is_empty() {
+                // ClaimL.PromptForPrimaryOrSecondaryClaim after the ERA payment was saved.
+                let mut choice: Option<bool> = None;
+                let force = s.db.pref("ClaimPrimaryRecievedForceSecondaryStatus").ok().flatten().as_deref() == Some("1");
+                egui::Modal::new(egui::Id::unique("era_sec_prompt")).show(ctx, |ui| {
+                    ui.label(RichText::new("Outstanding secondary claims").strong());
+                    ui.label("There is at least one unsent secondary claim for the received procedures.\r\nWould you like to:");
+                    if ui.button("Change the claim status to 'Waiting to send'").clicked() {
+                        choice = Some(true);
+                    }
+                    ui.add_enabled(false, Button::new("Send secondary claim(s) now")).on_disabled_hover_text("Sending claims from here is not built yet in this program.");
+                    ui.add_enabled(false, Button::new("Print secondary claim(s) now")).on_disabled_hover_text("Printing claims from here is not built yet in this program.");
+                    if !force && ui.button("Do nothing").clicked() {
+                        choice = Some(false);
+                    }
+                });
+                if let Some(c) = choice {
+                    let list = std::mem::take(&mut vs.secondaries);
+                    if c {
+                        if let Err(e) = s.era_secondaries_set_waiting(&list) {
+                            st.notice = Some(e.0);
+                        }
+                    }
+                }
+                return Ok(());
+            }
+            if let Some(a) = vs.claim_ask.clone() {
+                match a {
+                    ClaimAsk::Supplemental { row, claim_num, pay_plans, single } => {
+                        let mut answer = None;
+                        egui::Modal::new(egui::Id::unique("era_supp_q")).show(ctx, |ui| {
+                            ui.label("You are about to post supplemental payments to this claim.\r\nContinue?");
+                            ui.horizontal(|ui| {
+                                if ui.button("Yes").clicked() {
+                                    answer = Some(true);
+                                }
+                                if ui.button("No").clicked() {
+                                    answer = Some(false);
+                                }
+                            });
+                        });
+                        match answer {
+                            None => {}
+                            Some(false) => vs.claim_ask = None,
+                            Some(true) => {
+                                vs.claim_ask = None;
+                                if pay_plans.len() > 1 {
+                                    vs.claim_ask = Some(ClaimAsk::PayPlan { row, claim_num, pay_plans, selected: None });
+                                } else if let Err(e) = vs.start_pay(s, row, claim_num, single) {
+                                    st.notice = Some(e);
+                                }
+                            }
+                        }
+                    }
+                    ClaimAsk::PayPlan { row, claim_num, pay_plans, selected } => {
+                        // FormPayPlanSelect: OK (or double-click) uses the selected plan; Cancel attaches none.
+                        let mut answer: Option<i64> = None;
+                        let mut pick = selected.unwrap_or(0);
+                        egui::Modal::new(egui::Id::unique("era_payplan_pick")).show(ctx, |ui| {
+                            ui.set_min_width(600.0);
+                            ui.label(RichText::new("Select Payment Plan").strong().size(15.0));
+                            let mut g = Grid::new("Payment Plans", &[("Date", 70.0), ("Patient", 100.0), ("Category", 80.0), ("Total Cost", 80.0), ("Balance", 80.0), ("Due Now", 80.0), ("Active", 80.0)]);
+                            for r in &pay_plans {
+                                g.add(cells(r.cells.clone()));
+                            }
+                            let current = pick;
+                            let (rect, _) = ui.allocate_exact_size(vec2(600.0, 140.0), egui::Sense::hover());
+                            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::top_down(egui::Align::Min)));
+                            let r = widgets::grid_with(&mut child, "era_payplans", &g, |i| i == current);
+                            if let Some(i) = r.clicked {
+                                pick = i;
+                            }
+                            if let Some(i) = r.double_clicked {
+                                answer = pay_plans.get(i).map(|x| x.pay_plan_num);
+                            }
+                            ui.horizontal(|ui| {
+                                if ui.button("OK").clicked() {
+                                    answer = pay_plans.get(pick).map(|x| x.pay_plan_num);
+                                }
+                                if ui.button("Cancel").clicked() {
+                                    answer = Some(0);
+                                }
+                            });
+                        });
+                        if let Some(ClaimAsk::PayPlan { selected, .. }) = &mut vs.claim_ask {
+                            *selected = Some(pick);
+                        }
+                        if let Some(plan) = answer {
+                            vs.claim_ask = None;
+                            if let Err(e) = vs.start_pay(s, row, claim_num, plan) {
+                                st.notice = Some(e);
+                            }
+                        }
+                    }
+                }
+                return Ok(());
+            }
+            if vs.pay.is_some() {
+                vs.show_pay(ctx, s);
+                return Ok(());
+            }
+            if vs.preauth_ask {
+                let mut answer = None;
+                egui::Modal::new(egui::Id::unique("era_preauth_q")).show(ctx, |ui| {
+                    ui.set_max_width(460.0);
+                    ui.label(cd_core::era_pay::PREAUTH_QUESTION);
+                    ui.horizontal(|ui| {
+                        if ui.button("Yes").clicked() {
+                            answer = Some(true);
+                        }
+                        if ui.button("No").clicked() {
+                            answer = Some(false);
+                        }
+                    });
+                });
+                if let Some(a) = answer {
+                    vs.preauth_ask = false;
+                    batch_result = Some(s.era_batch(&mut vs.v, Some(a)));
+                }
+            }
             if let Some(eob) = vs.eob.clone() {
                 let mut open = true;
                 egui::Window::new(&eob.title).id(egui::Id::unique("era_eob")).default_size([900.0, 620.0]).open(&mut open).show(ctx, |ui| {
@@ -258,6 +673,7 @@ impl Main {
             }
             let mut open = true;
             let (mut save, mut details, mut detach, mut find, mut delete, mut raw, mut goto_acct) = (false, false, false, false, false, false, false);
+            let (mut auto, mut batch) = (false, false);
             let mut dbl: Option<usize> = None;
             let mut clicked: Option<(usize, bool)> = None;
             let rows = vs.v.claim_rows();
@@ -344,8 +760,8 @@ impl Main {
                     raw = ui.button("Raw Message").clicked();
                     ui.add_enabled(false, Button::new("Print")).on_disabled_hover_text("ERA sheets are not built yet.");
                     ui.add_enabled(false, Button::new("Preview")).on_disabled_hover_text("ERA sheets are not built yet.");
-                    ui.add_enabled(false, Button::new("Auto Process")).on_disabled_hover_text("Processing ERA payments is not built yet.");
-                    ui.add_enabled(false, Button::new("Batch")).on_disabled_hover_text("Finalizing ERA payments is not built yet.");
+                    auto = ui.button("Auto Process").on_hover_text("Process every claim of the ERA and finalize the payment").clicked();
+                    batch = ui.button("Batch").on_hover_text("Finalize the payment for the claims received").clicked();
                     delete = ui.button("Delete").clicked();
                     ui.separator();
                     save = ui.add(Button::new(RichText::new("Save").strong()).min_size(vec2(90.0, 26.0))).clicked();
@@ -363,10 +779,55 @@ impl Main {
                 }
             }
             if let Some(i) = dbl {
-                // Entering payments from the ERA is not built: the claim's EOB is shown read-only.
-                match s.era_claim_eob(&vs.v, i) {
-                    Ok(eob) => vs.eob = Some(eob),
+                match s.era_claim_open(&mut vs.v, i) {
                     Err(e) => st.notice = Some(e.0),
+                    Ok((o, notice)) => {
+                        st.notice = notice;
+                        match o {
+                            EraClaimOpen::NoClaim => st.notice = Some("No matching claim was found.  Choosing the claim by hand (FormEtrans835ClaimSelect) is not built yet in this program.".into()),
+                            EraClaimOpen::Claim(n) => open_claim = Some(n),
+                            EraClaimOpen::Eob => match s.era_claim_eob(&vs.v, i) {
+                                Ok(eob) => vs.eob = Some(eob),
+                                Err(e) => st.notice = Some(e.0),
+                            },
+                            EraClaimOpen::Pay { claim_num, supplemental, pay_plans, single_pay_plan } => {
+                                if supplemental {
+                                    vs.claim_ask = Some(ClaimAsk::Supplemental { row: i, claim_num, pay_plans, single: single_pay_plan });
+                                } else if pay_plans.len() > 1 {
+                                    vs.claim_ask = Some(ClaimAsk::PayPlan { row: i, claim_num, pay_plans, selected: None });
+                                } else if let Err(e) = vs.start_pay(s, i, claim_num, single_pay_plan) {
+                                    st.notice = Some(e);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let mut close_view = false;
+            if auto {
+                match s.era_auto_process_button(&mut vs.v) {
+                    Err(e) => st.notice = Some(e.0),
+                    Ok((msg, status)) => {
+                        st.notice = Some(msg.trim_end().to_string());
+                        close_view = status == X835Status::Finalized;
+                    }
+                }
+            }
+            if batch && !vs.v.era.claims.is_empty() {
+                batch_result = Some(s.era_batch(&mut vs.v, None));
+            }
+            match batch_result.take() {
+                None => {}
+                Some(Err(e)) => st.notice = Some(e.0),
+                Some(Ok(EraBatch::AskPreauths)) => vs.preauth_ask = true,
+                Some(Ok(EraBatch::Message(m))) => {
+                    if !m.is_empty() {
+                        st.notice = Some(m);
+                    }
+                }
+                Some(Ok(EraBatch::Check(c))) => {
+                    batch_check = Some(c);
+                    close_view = true;
                 }
             }
             if details {
@@ -416,8 +877,8 @@ impl Main {
                     Err(e) => st.notice = Some(e.0),
                 }
             }
-            if save || !open {
-                let r = if save { s.era_view_close(&mut vs.v) } else { s.era_view_closing(&mut vs.v) };
+            if save || !open || close_view {
+                let r = if save || close_view { s.era_view_close(&mut vs.v) } else { s.era_view_closing(&mut vs.v) };
                 match r {
                     Ok(()) => {
                         st.view = None;
@@ -431,6 +892,24 @@ impl Main {
             if let Some(p) = goto {
                 self.select_patient_num(p)?;
                 self.switch_module(super::shell::Module::Account)?;
+            }
+            if let Some(n) = open_claim {
+                // The claim already processed: the claim window (when the user may view claims).
+                if self.session.has_permission(cd_model::EnumPermType::ClaimView).unwrap_or(false) {
+                    self.open_claim_window(n, false)?;
+                }
+            }
+            if let Some(c) = batch_check {
+                // FormClaimEdit.FormFinalizePaymentHelper: the check window, then batch insurance; the claim window
+                // behind it is not shown.
+                if let Some(&(n, ..)) = c.attached.first() {
+                    self.open_claim_window(n, false)?;
+                    let f = self.session.check_fields(&c);
+                    if let Some(w) = self.claim.as_mut() {
+                        w.check = Some((c, f, false));
+                        w.close_after_check = true;
+                    }
+                }
             }
             return Ok(());
         }
@@ -524,8 +1003,10 @@ impl Main {
         }
         if let Some(i) = dbl {
             if let Some(r) = st.rows.get(i) {
-                match s.era_view_open(r.etrans.etrans_num) {
-                    Ok(v) => st.view = Some(EraViewState { v, selected: vec![], eob: None, raw: false }),
+                let n = r.etrans.etrans_num;
+                match s.era_eob_choices(n) {
+                    Ok(Some(ids)) => st.pick_eob = Some((n, ids, None)),
+                    Ok(None) => st.open_view(s, n, None),
                     Err(e) => {
                         st.notice = Some(e.0);
                         let _ = st.fill(s);

@@ -47,6 +47,9 @@ pub(super) struct ClaimWindow {
     pub plan_pick: Option<(Vec<cd_core::claims::InsPayPlanRow>, usize, PlanPickFor)>,
     /// PayAsTotal's edit window (FormClaimProc) for the total payment line just inserted.
     pub total_line: Option<(cd_model::ClaimProc, cd_core::claims::TotalLineEdit)>,
+    /// Opened for an ERA's Batch (FormFinalizePaymentHelper): only the check and batch windows show, and the claim
+    /// window closes with them.
+    pub close_after_check: bool,
 }
 
 /// What FormPayPlanSelect was asked for.
@@ -151,7 +154,7 @@ impl Main {
         let view = self.session.claim_open(made[0], true).map_err(|e| e.0)?;
         self.session.claim_shown_automation(&view).map_err(|e| e.0)?;
         let fields = self.session.claim_fields(&view);
-        self.claim = Some(Box::new(ClaimWindow { provider_transfer: false, view, fields, question: None, answered: vec![], confirm: None, error: None, chosen, pay: None, pay_question: None, allowed_question: None, allowed_answer: None, mark_all_question: false, payment_entered: false, secondary_prompt: false, check: None, check_question: None, batch_cancel_question: false, stamp: Default::default(), total_input: None, pay_total: false, pay_supp: false, picked: vec![], preview: None, plan_pick: None, total_line: None }));
+        self.claim = Some(Box::new(ClaimWindow { provider_transfer: false, view, fields, question: None, answered: vec![], confirm: None, error: None, chosen, pay: None, pay_question: None, allowed_question: None, allowed_answer: None, mark_all_question: false, payment_entered: false, secondary_prompt: false, check: None, check_question: None, batch_cancel_question: false, stamp: Default::default(), total_input: None, pay_total: false, pay_supp: false, picked: vec![], preview: None, plan_pick: None, total_line: None, close_after_check: false }));
         Ok(())
     }
 
@@ -165,7 +168,7 @@ impl Main {
         let view = self.session.claim_open(claim_num, is_new).map_err(|e| e.0)?;
         self.session.claim_shown_automation(&view).map_err(|e| e.0)?;
         let fields = self.session.claim_fields(&view);
-        self.claim = Some(Box::new(ClaimWindow { provider_transfer: false, view, fields, question: None, answered: vec![], confirm: None, error: None, chosen: vec![], pay: None, pay_question: None, allowed_question: None, allowed_answer: None, mark_all_question: false, payment_entered: false, secondary_prompt: false, check: None, check_question: None, batch_cancel_question: false, stamp: Default::default(), total_input: None, pay_total: false, pay_supp: false, picked: vec![], preview: None, plan_pick: None, total_line: None }));
+        self.claim = Some(Box::new(ClaimWindow { provider_transfer: false, view, fields, question: None, answered: vec![], confirm: None, error: None, chosen: vec![], pay: None, pay_question: None, allowed_question: None, allowed_answer: None, mark_all_question: false, payment_entered: false, secondary_prompt: false, check: None, check_question: None, batch_cancel_question: false, stamp: Default::default(), total_input: None, pay_total: false, pay_supp: false, picked: vec![], preview: None, plan_pick: None, total_line: None, close_after_check: false }));
         Ok(())
     }
 
@@ -319,6 +322,10 @@ impl Main {
                     }
                 }
             }
+            return Ok(());
+        }
+        if w.close_after_check && w.check.is_none() {
+            self.claim = None;
             return Ok(());
         }
         if w.check.is_some() {

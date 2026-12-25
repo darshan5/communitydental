@@ -2097,16 +2097,23 @@ impl Session {
 
     /// EtransL.ViewFormForEra and FormEtrans835Edit_Load.
     pub fn era_view_open(&mut self, etrans_num: i64) -> Result<EraView> {
+        self.era_view_open_eob(etrans_num, None)
+    }
+
+    /// The ERA window for one EOB: `tran_set_id` is the one picked in FormEtrans835PickEob when the 835 holds several
+    /// and none was saved (the window shows the EOB picked; nothing is saved about the choice).
+    pub fn era_view_open_eob(&mut self, etrans_num: i64, tran_set_id: Option<&str>) -> Result<EraView> {
         let Some(etrans) = self.db.select_one::<Etrans>(etrans_num)? else {
             return crate::fail("ERA could not be found, it was most likely deleted.");
         };
         let text = self.etrans_message(etrans.etrans_message_text_num)?;
         let x = X12::parse(&text).map_err(crate::Error)?;
-        if x.tran_set_ids().len() >= 2 && etrans.tran_set_id835.is_empty() {
-            return crate::fail("This 835 holds more than one EOB without a choice saved; picking one (FormEtrans835PickEob) is not built yet in this program.");
+        if tran_set_id.is_none() && x.tran_set_ids().len() >= 2 && etrans.tran_set_id835.is_empty() {
+            return crate::fail("This 835 holds more than one EOB; pick one first.");
         }
+        let id = tran_set_id.map(|t| t.to_string()).unwrap_or_else(|| etrans.tran_set_id835.clone());
         let attaches: Vec<Etrans835Attach> = self.era_attaches_for_etrans(true, &[etrans.etrans_num])?.into_iter().map(|a| a.a).collect();
-        let era = self.era_load(&x, &etrans.tran_set_id835, &etrans, Some(&attaches))?;
+        let era = self.era_load(&x, &id, &etrans, Some(&attaches))?;
         let (attaches, cps) = self.era_refresh(&era)?;
         Ok(EraView { note: etrans.note.clone(), etrans, message_text: text, era, attaches, cps })
     }
@@ -2165,7 +2172,7 @@ impl Session {
     }
 
     /// Etrans835Attaches.DeleteMany for one claim of the ERA, then a new attach (CreateForClaim when forced).
-    fn era_attach(&mut self, v: &mut EraView, i: usize, claim_num: i64, force: bool) -> Result<()> {
+    pub(crate) fn era_attach(&mut self, v: &mut EraView, i: usize, claim_num: i64, force: bool) -> Result<()> {
         let seg = v.era.claims[i].clp_segment_index as i32;
         if !force && v.attaches.iter().any(|a| a.a.claim_num == claim_num && a.a.etrans_num == v.era.etrans_num && a.a.clp_segment_index == seg) {
             return Ok(());
@@ -2422,26 +2429,6 @@ impl Session {
                         et.patient_name_raw = if names.len() == 1 { names[0].clone() } else { format!("({} patients)", names.len()) };
                         list.push((et, era));
                     }
-                    // Fully automatic processing on import is not built: refuse those before writing anything.
-                    for (_, era) in &list {
-                        let nums: Vec<i64> = era.claims.iter().map(|c| c.claim_num).filter(|n| *n != 0).collect();
-                        let carriers: Vec<i64> = if nums.is_empty() {
-                            vec![]
-                        } else {
-                            let l = nums.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(",");
-                            let mut v: Vec<i64> = self
-                                .db
-                                .rows(&format!("SELECT DISTINCT insplan.CarrierNum FROM claim INNER JOIN insplan ON insplan.PlanNum=claim.PlanNum WHERE claim.ClaimNum IN ({l})"), ())?
-                                .into_iter()
-                                .map(|r| r[0].as_i64())
-                                .collect();
-                            v.sort();
-                            v
-                        };
-                        if self.era_automatable(&carriers, &era.payer_name, true)? {
-                            return crate::fail("Fully automatic ERA processing on import is not built yet in this program. Set ERA automation to Review All or Semi-automatic (Setup, Family/Insurance) to import this ERA.");
-                        }
-                    }
                     Kind::Era(list)
                 } else {
                     Kind::Text
@@ -2489,6 +2476,7 @@ impl Session {
                 }
             }
             Kind::Era(list) => {
+                let mut to_process: Vec<i64> = vec![];
                 for (mut et, mut era) in list {
                     et.etrans_message_text_num = mt.etrans_message_text_num;
                     self.db.insert(&mut et)?;
@@ -2518,6 +2506,23 @@ impl Session {
                             (),
                         )?;
                     }
+                    // IsEtransAutomatable(fully automatic) for the carriers of the claims matched.
+                    let carriers: Vec<i64> = if nums.is_empty() {
+                        vec![]
+                    } else {
+                        let l = nums.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(",");
+                        self.db
+                            .rows(&format!("SELECT DISTINCT insplan.CarrierNum FROM claim INNER JOIN insplan ON insplan.PlanNum=claim.PlanNum WHERE claim.ClaimNum IN ({l})"), ())?
+                            .into_iter()
+                            .map(|r| r[0].as_i64())
+                            .collect()
+                    };
+                    if self.era_automatable(&carriers, &era.payer_name, true)? {
+                        to_process.push(et.etrans_num);
+                    }
+                }
+                if !to_process.is_empty() {
+                    self.era_auto_process_imported(&to_process)?;
                 }
             }
         }

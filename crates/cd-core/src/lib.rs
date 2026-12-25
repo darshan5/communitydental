@@ -120,6 +120,7 @@ pub mod security_log;
 pub mod wave;
 pub mod x837;
 pub mod x835;
+pub mod era_pay;
 
 use cd_db::{Db, DbError, Settings};
 use cd_model::Userod;

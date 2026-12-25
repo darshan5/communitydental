@@ -1809,7 +1809,12 @@ impl Session {
 
     /// The plans FormPayPlanSelect lists for this claim (several valid insurance payment plans), else empty.
     pub fn claim_ins_pay_plans(&mut self, v: &ClaimView) -> Result<Vec<InsPayPlanRow>> {
-        let nums = self.valid_ins_pay_plans(v.claim.pat_num, v.claim.plan_num, v.claim.ins_sub_num, v.claim.claim_num)?;
+        self.ins_pay_plan_rows(v.claim.pat_num, v.claim.plan_num, v.claim.ins_sub_num, v.claim.claim_num)
+    }
+
+    /// FormPayPlanSelect's rows for a claim's plan and subscriber (several valid insurance payment plans), else empty.
+    pub(crate) fn ins_pay_plan_rows(&mut self, pat_num: i64, plan_num: i64, ins_sub_num: i64, claim_num: i64) -> Result<Vec<InsPayPlanRow>> {
+        let nums = self.valid_ins_pay_plans(pat_num, plan_num, ins_sub_num, claim_num)?;
         if nums.len() < 2 {
             return Ok(vec![]);
         }
@@ -1842,7 +1847,7 @@ impl Session {
         Ok(out)
     }
 
-    fn valid_ins_pay_plans(&mut self, pat_num: i64, plan_num: i64, ins_sub_num: i64, claim_num: i64) -> Result<Vec<i64>> {
+    pub(crate) fn valid_ins_pay_plans(&mut self, pat_num: i64, plan_num: i64, ins_sub_num: i64, claim_num: i64) -> Result<Vec<i64>> {
         let mut sql = String::from(
             "SELECT payplan.PayPlanNum,payplan.CompletedAmt,MAX(claimproc.ClaimNum) ClaimNum FROM payplan LEFT JOIN claimproc ON claimproc.PayPlanNum=payplan.PayPlanNum \
              WHERE payplan.PatNum = ? AND payplan.PlanNum = ? AND payplan.InsSubNum = ?",
@@ -1891,7 +1896,7 @@ impl Session {
 
     /// The rest of FeeL.SaveAllowedFeesFromClaimPayment after Yes: each allowed amount entered saved as the procedure
     /// code's fee in the plan's allowed schedule (the fee Fees.GetFee finds, else a new one), with both entries.
-    fn save_allowed_fees(&mut self, plan: &InsPlan, lines: &[PayLine]) -> Result<()> {
+    pub(crate) fn save_allowed_fees(&mut self, plan: &InsPlan, lines: &[PayLine]) -> Result<()> {
         let sched_num = plan.allowed_fee_sched;
         let Some(sched) = self.db.select_one::<FeeSched>(sched_num)? else { return Ok(()) };
         if sched.is_hidden {
@@ -2092,7 +2097,7 @@ impl Session {
     }
 
     /// PrefC.MakeIncomeTransferOnClaimReceived.
-    fn income_transfer_on_receive(&mut self) -> Result<bool> {
+    pub(crate) fn income_transfer_on_receive(&mut self) -> Result<bool> {
         let v: i64 = self.db.pref("IncomeTransfersMadeUponClaimReceived")?.and_then(|x| x.parse().ok()).unwrap_or(0);
         if v == 0 {
             return Ok(self.db.pref("RigorousAccounting")?.and_then(|x| x.parse::<i64>().ok()).unwrap_or(0) == 0);
@@ -2101,7 +2106,7 @@ impl Session {
     }
 
     /// ClaimL.AreCreditsGreaterThanProcFee: Some(answer) when 24.3 stops or asks.
-    fn credits_check(&mut self, hypo: &[ClaimProc], credits_ok: bool) -> Result<Option<PaySave>> {
+    pub(crate) fn credits_check(&mut self, hypo: &[ClaimProc], credits_ok: bool) -> Result<Option<PaySave>> {
         let mut initial = vec![];
         let mut wos = vec![];
         let mut all = vec![];
@@ -2152,7 +2157,13 @@ impl Session {
     }
 
     /// ClaimProcs.CreateAuditTrailEntryForClaimProcPayment.
-    fn audit_ins_pay(&mut self, n: &ClaimProc, o: &ClaimProc, is_create: bool) -> Result<()> {
+    pub(crate) fn audit_ins_pay(&mut self, n: &ClaimProc, o: &ClaimProc, is_create: bool) -> Result<()> {
+        self.audit_ins_pay_era(n, o, is_create, false)
+    }
+
+    /// CreateAuditTrailEntryForClaimProcPayment with isPaymentFromERA (" (Payment from ERA)" after the texts).
+    pub(crate) fn audit_ins_pay_era(&mut self, n: &ClaimProc, o: &ClaimProc, is_create: bool, era: bool) -> Result<()> {
+        let era_text = if era { " (Payment from ERA)" } else { "" };
         let user = self.user.clone();
         let code = match self.db.select_one::<Procedure>(n.proc_num)? {
             Some(p) => self.db.select_one::<ProcedureCode>(p.code_num)?.map(|c| c.proc_code).unwrap_or_default(),
@@ -2161,17 +2172,17 @@ impl Session {
         let mut proc_log = if code.is_empty() { String::new() } else { format!("amount for procedure {code}, ") };
         let perm = if is_create { EnumPermType::InsPayCreate } else { EnumPermType::InsPayEdit };
         if n.write_off != o.write_off {
-            let text = format!("Write-off {proc_log}changed from {} to {}", crate::format::currency(o.write_off), crate::format::currency(n.write_off));
+            let text = format!("Write-off {proc_log}changed from {} to {}{era_text}", crate::format::currency(o.write_off), crate::format::currency(n.write_off));
             security_log::write(&mut self.db, &user, EnumPermType::InsWriteOffEdit, n.pat_num, &text, 0)?;
         }
         if n.ins_pay_amt == o.ins_pay_amt && is_create {
             if !proc_log.is_empty() {
-                proc_log = format!("Insurance payment {proc_log}");
+                proc_log = format!("Insurance payment {proc_log}{era_text}");
             }
-            let text = format!("{proc_log}Insurance payment amount {}", crate::format::currency(n.ins_pay_amt));
+            let text = format!("{proc_log}Insurance payment amount {}{era_text}", crate::format::currency(n.ins_pay_amt));
             security_log::write(&mut self.db, &user, perm, n.pat_num, &text, 0)?;
         } else if n.ins_pay_amt != o.ins_pay_amt {
-            let text = format!("Insurance payment {proc_log}changed from {} to {}", crate::format::currency(o.ins_pay_amt), crate::format::currency(n.ins_pay_amt));
+            let text = format!("Insurance payment {proc_log}changed from {} to {}{era_text}", crate::format::currency(o.ins_pay_amt), crate::format::currency(n.ins_pay_amt));
             security_log::write(&mut self.db, &user, perm, n.pat_num, &text, 0)?;
         }
         Ok(())
@@ -2377,7 +2388,7 @@ impl Session {
         Ok(c)
     }
 
-    fn check_view(&mut self, cp: ClaimPayment) -> Result<CheckView> {
+    pub(crate) fn check_view(&mut self, cp: ClaimPayment) -> Result<CheckView> {
         let pay_types = self.db.select::<Def>("WHERE Category = ? AND IsHidden = 0 ORDER BY ItemOrder", (DefCat::InsurancePaymentType.0,))?;
         let pay_groups = self.db.select::<Def>("WHERE Category = ? AND IsHidden = 0 ORDER BY ItemOrder", (DefCat::ClaimPaymentGroups.0,))?;
         let cps = self.db.select::<ClaimProc>("WHERE ClaimPaymentNum = ?", (cp.claim_payment_num,))?;
@@ -3017,7 +3028,7 @@ impl Session {
     /// UpdateClaim alone (as Finalize Payment runs it before attaching), with its entry for sent or received claims.
     /// ClaimSnapshots.CreateClaimSnapshot (not the Service trigger): a snapshot per claim line (preauths, adjustments and
     /// estimates skipped) with its procedure's fee; one already made today for the same line and claim type is updated.
-    fn claim_snapshots_write(&mut self, cps: &[ClaimProc], trigger: ClaimSnapshotTrigger, claim_type: &str) -> Result<()> {
+    pub(crate) fn claim_snapshots_write(&mut self, cps: &[ClaimProc], trigger: ClaimSnapshotTrigger, claim_type: &str) -> Result<()> {
         let today = self.today();
         for c in cps {
             if matches!(c.status, ClaimProcStatus::Preauth | ClaimProcStatus::Adjustment | ClaimProcStatus::Estimate | ClaimProcStatus::CapEstimate) {
