@@ -33,6 +33,8 @@ pub(super) struct PayPlanWindow {
     pub ask_amount: bool,
     /// A payment opened from a payment row: its splits are read again when it closes.
     pub awaiting_payment: bool,
+    /// The plan's signature, shown read only (signing is Sign & Print's payment plan sheet).
+    pub sig: Option<super::sig_box::SigBox>,
 }
 
 pub(super) struct ChargeEdit {
@@ -70,7 +72,10 @@ impl Main {
     fn open_pay_plan(&mut self, view: PayPlanView, mut fields: PayPlanFields) -> Outcome<()> {
         let totals = self.session.pay_plan_fill(&view, &mut fields).map_err(|e| e.0)?;
         let guar_name = self.session.pay_plan_guar_name(&view).unwrap_or_default();
-        self.pay_plan = Some(Box::new(PayPlanWindow { view, fields, totals, error: None, question: None, confirm: None, picker: None, charge: None, selected: None, close_pat: None, pick_requested: false, guar_name, credits: None, recalc: None, adj: None, ask_amount: false, awaiting_payment: false }));
+        self.pay_plan = Some(Box::new(PayPlanWindow { view, fields, totals, error: None, question: None, confirm: None, picker: None, charge: None, selected: None, close_pat: None, pick_requested: false, guar_name, credits: None, recalc: None, adj: None, ask_amount: false, awaiting_payment: false , sig: None }));
+        if let Some(w) = &mut self.pay_plan {
+            w.sig = self.session.pay_plan_sig_shown(&w.view.plan).map_err(|e| e.0)?.map(|x| super::sig_box::SigBox::shown(&x));
+        }
         Ok(())
     }
 
@@ -477,6 +482,10 @@ impl Main {
                     });
                     ui.label("Note");
                     super::spell::note(ui, &mut f.note, |t| t.desired_width(250.0).desired_rows(5));
+                    if let Some(b) = &mut w.sig {
+                        ui.label("Signature");
+                        super::sig_box::show(ui, b, false, vec2(362.0, 79.0));
+                    }
                 });
             });
             ui.add_space(4.0);

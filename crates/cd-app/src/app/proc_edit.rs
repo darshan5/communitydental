@@ -31,6 +31,9 @@ pub(super) struct ProcEditWindow {
     /// Add Estimate: the family's plans to pick from, then the estimate window (FormClaimProc).
     pub est_pick: Option<(Vec<cd_core::add_estimate::PlanChoice>, Option<usize>)>,
     pub est: Option<cd_core::add_estimate::EstEdit>,
+    /// The note's signature box, and the append window's own box.
+    pub sig: super::sig_box::SigBox,
+    pub append_sig: super::sig_box::SigBox,
 }
 
 pub(super) enum ProcEditDone {
@@ -46,7 +49,8 @@ impl ProcEditWindow {
         let view = s.proc_edit_open(proc_num, false)?;
         let fields = s.proc_edit_fields(&view);
         let locking_allowed = s.db.pref("ProcLockingIsAllowed")?.as_deref() == Some("1");
-        Ok(ProcEditWindow { view, fields, question: None, answered: vec![], from_set_complete: false, confirm_delete: false, message: None, error: None, new_from: None, reload_adjustments: false, picker: None, overpaid: None, append: None, locking_allowed, est_pick: None, est: None })
+        let sig = super::sig_box::SigBox::shown(&view.sig_shown);
+        Ok(ProcEditWindow { view, fields, question: None, answered: vec![], from_set_complete: false, confirm_delete: false, message: None, error: None, new_from: None, reload_adjustments: false, picker: None, overpaid: None, append: None, locking_allowed, est_pick: None, est: None, sig, append_sig: Default::default() })
     }
 
     /// A procedure just charted from the Enter Treatment panel, opened as a new one.
@@ -54,7 +58,8 @@ impl ProcEditWindow {
         let view = s.proc_edit_open_as(proc_num, true, Some(tx.status))?;
         let fields = s.proc_edit_fields(&view);
         let locking_allowed = s.db.pref("ProcLockingIsAllowed")?.as_deref() == Some("1");
-        Ok(ProcEditWindow { view, fields, question: None, answered: vec![], from_set_complete: false, confirm_delete: false, message: None, error: None, new_from: Some(tx), reload_adjustments: false, picker: None, overpaid: None, append: None, locking_allowed, est_pick: None, est: None })
+        let sig = super::sig_box::SigBox::shown(&view.sig_shown);
+        Ok(ProcEditWindow { view, fields, question: None, answered: vec![], from_set_complete: false, confirm_delete: false, message: None, error: None, new_from: Some(tx), reload_adjustments: false, picker: None, overpaid: None, append: None, locking_allowed, est_pick: None, est: None, sig, append_sig: Default::default() })
     }
 
     /// FormInsPlanSelectFam and FormClaimProc for Add Estimate, over the window; true while one shows.
@@ -184,6 +189,8 @@ impl ProcEditWindow {
     }
 
     fn save(&mut self, s: &mut Session) -> Result<bool, String> {
+        // SaveSignature: the box's points once it was cleared or drawn.
+        self.fields.sig = if self.sig.changed { Some(self.sig.points()) } else { None };
         match s.proc_edit_save(&mut self.view, &mut self.fields, &self.answered, self.from_set_complete) {
             Ok(ProcSave::Done) => Ok(true),
             Ok(ProcSave::Ask(q)) => {
@@ -276,11 +283,12 @@ impl ProcEditWindow {
             egui::Modal::new(egui::Id::unique("proc_edit_q")).show(ctx, |ui| {
                 ui.set_max_width(420.0);
                 ui.label(&text);
+                let (yes, no) = if q == ProcQuestion::NotResigned { ("OK", "Cancel") } else { ("Yes", "No") };
                 ui.horizontal(|ui| {
-                    if ui.button("Yes").clicked() {
+                    if ui.button(yes).clicked() {
                         answer = Some(true);
                     }
-                    if ui.button("No").clicked() {
+                    if ui.button(no).clicked() {
                         answer = Some(false);
                     }
                 });
@@ -370,6 +378,8 @@ impl ProcEditWindow {
         if let Some(text) = &mut self.append {
             let (mut ok, mut no) = (false, false);
             let note = self.view.note.clone();
+            let can_sign = self.view.can_sign;
+            let append_sig = &mut self.append_sig;
             egui::Modal::new(egui::Id::unique("proc_note_append")).show(ctx, |ui| {
                 ui.set_width(520.0);
                 ui.label(RichText::new("Append to Procedure Note").strong().size(15.0));
@@ -378,7 +388,11 @@ impl ProcEditWindow {
                 ui.add_enabled(false, TextEdit::multiline(&mut shown).desired_width(500.0).desired_rows(5));
                 ui.label("Append");
                 ui.add(TextEdit::multiline(text).desired_width(500.0).desired_rows(4));
-                ui.weak("Signing an appended note is not built yet; it is saved unsigned.");
+                ui.label("Signature");
+                super::sig_box::show(ui, append_sig, can_sign, vec2(362.0, 79.0));
+                if !can_sign {
+                    ui.weak("Notes can only be signed by providers.");
+                }
                 ui.horizontal(|ui| {
                     ok = ui.button("Save").clicked();
                     no = ui.button("Cancel").clicked();
@@ -389,7 +403,8 @@ impl ProcEditWindow {
             } else if ok {
                 let t = text.clone();
                 s.db.ensure_connected().map_err(|e| e.to_string())?;
-                match s.proc_edit_append(&self.view, &t) {
+                let points = self.append_sig.points();
+                match s.proc_edit_append_signed(&self.view, &t, &points) {
                     Ok(()) => return Ok(ProcEditDone::Closed { changed: true }),
                     Err(e) => {
                         self.error = Some(e.0);
@@ -443,7 +458,9 @@ impl ProcEditWindow {
         let locked = v.started_attached && !v.edit_anyway;
         let area_ro = v.started_attached;
         let f = &mut self.fields;
-        let can_note = v.can_edit_note && !v.signed;
+        let sig = &mut self.sig;
+        let me = s.user.user_name.clone();
+        let can_note = v.can_edit_note;
         egui::Modal::new(egui::Id::unique("proc_edit")).show(ctx, |ui| {
             ui.set_min_width(900.0);
             ui.set_max_width(900.0);
@@ -599,7 +616,19 @@ impl ProcEditWindow {
                         });
                         ui.end_row();
                     });
-                    ui.checkbox(&mut f.hide_graphics, "Hide Graphics");
+                    // The note's user and signature (beside the note in 24.3; here under the procedure's fields, where there is
+                    // room).
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut f.hide_graphics, "Hide Graphics");
+                        ui.add_space(40.0);
+                        ui.label("Note User");
+                        let name = if sig.changed { me.clone() } else { v.note_user_name.clone() };
+                        ui.label(RichText::new(if name.is_empty() { " ".to_string() } else { name }).strong());
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Signature");
+                        super::sig_box::show(ui, sig, can_note && v.can_sign, vec2(362.0, 79.0));
+                    });
                     if v.code.is_prosth {
                         ui.group(|ui| {
                             ui.label("Crown, Bridge, or Denture");
@@ -620,10 +649,16 @@ impl ProcEditWindow {
                     ui.set_min_width(450.0);
                     ui.set_max_width(450.0);
                     ui.label(RichText::new("Notes").strong());
+                    let before = f.note.clone();
                     super::spell::note_enabled(ui, can_note, &mut f.note, |t| t.desired_width(440.0).desired_rows(7));
-                    if v.signed {
-                        ui.weak("Signed note: changing a signed note is not built yet in this program.");
-                    } else if !v.can_edit_note {
+                    // textNotes_TextChanged: a change clears the original signature.
+                    if f.note != before && !sig.changed {
+                        sig.clear();
+                    }
+                    if !v.can_sign {
+                        ui.weak("Notes can only be signed by providers.");
+                    }
+                    if !v.can_edit_note {
                         ui.colored_label(Color32::DARK_RED, "Notes can only be edited by users with permission.");
                     }
                     ui.horizontal(|ui| {
@@ -634,6 +669,60 @@ impl ProcEditWindow {
                         ui.label("Billing Note");
                         ui.add(TextEdit::singleline(&mut f.billing_note).desired_width(360.0));
                     });
+                    // The Medical tab (ShowFeatureMedicalInsurance).
+                    if let Some(m) = &mut f.med {
+                        egui::CollapsingHeader::new("Medical").id_salt("pe_med").default_open(true).show(ui, |ui| {
+                            egui::Grid::new("pe_med_grid").num_columns(4).spacing([8.0, 3.0]).show(ui, |ui| {
+                                ui.label("Medical Code");
+                                ui.add(TextEdit::singleline(&mut m.medical_code).desired_width(80.0));
+                                ui.label("ICD-10");
+                                ui.checkbox(&mut m.icd10, "");
+                                ui.end_row();
+                                let ver = if m.icd10 { 10 } else { 9 };
+                                for i in 0..4 {
+                                    ui.label(format!("ICD-{ver} Diagnosis Code {}", i + 1));
+                                    ui.add(TextEdit::singleline(&mut m.diag[i]).desired_width(80.0).id_salt(("pe_dx", i)));
+                                    if i % 2 == 1 {
+                                        ui.end_row();
+                                    }
+                                }
+                                ui.label("Principal Diagnosis");
+                                ui.checkbox(&mut m.princ_diag, "");
+                                ui.label("Revenue Code");
+                                ui.add(TextEdit::singleline(&mut m.rev_code).desired_width(80.0));
+                                ui.end_row();
+                                ui.label("Modifiers");
+                                ui.horizontal(|ui| {
+                                    for (i, c) in m.code_mod.iter_mut().enumerate() {
+                                        ui.add(TextEdit::singleline(c).desired_width(28.0).id_salt(("pe_mod", i)));
+                                    }
+                                });
+                                ui.label("Unit Qty");
+                                ui.add(TextEdit::singleline(&mut m.unit_qty).desired_width(50.0));
+                                ui.end_row();
+                                ui.label("Unit Type");
+                                let types = ["MultProcs", "MinutesAnesth", "ServiceUnits", "Days"];
+                                ComboBox::from_id_salt("pe_unit_type").width(110.0).selected_text(types.get(m.unit_type as usize).copied().unwrap_or("")).show_ui(ui, |ui| {
+                                    for (i, t) in types.iter().enumerate() {
+                                        ui.selectable_value(&mut m.unit_type, i as i64, *t);
+                                    }
+                                });
+                                ui.label("Drug Unit");
+                                let units = ["None", "InternationalUnit", "Gram", "Milligram", "Milliliter", "Unit"];
+                                ComboBox::from_id_salt("pe_drug_unit").width(110.0).selected_text(units.get(m.drug_unit as usize).copied().unwrap_or("")).show_ui(ui, |ui| {
+                                    for (i, t) in units.iter().enumerate() {
+                                        ui.selectable_value(&mut m.drug_unit, i as i64, *t);
+                                    }
+                                });
+                                ui.end_row();
+                                ui.label("Drug NDC");
+                                ui.label(&v.code.drug_ndc);
+                                ui.label("Drug Qty");
+                                ui.add(TextEdit::singleline(&mut m.drug_qty).desired_width(60.0));
+                                ui.end_row();
+                            });
+                        });
+                    }
                     ui.add_space(6.0);
                     let mini = |ui: &mut egui::Ui, id: &str, title: &str, cols: &[(&str, f32)], rows: Vec<Vec<String>>| {
                         let mut g = cd_core::grid::Grid::new(title, cols);
@@ -668,7 +757,7 @@ impl ProcEditWindow {
                             add_est = true;
                         }
                     });
-                    ui.weak("Signatures, medical and ordering fields are not built yet.");
+                    ui.weak("Topaz signature pads and ordering fields are not built yet.");
                 });
             });
             });

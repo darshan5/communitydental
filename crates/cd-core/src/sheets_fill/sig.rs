@@ -240,12 +240,65 @@ pub fn decrypt(key_data: &str, sig: &str) -> Option<String> {
     ok.then_some(text)
 }
 
-/// Single.ToString("0.#"): one decimal at most, rounded half away from zero.
+/// TreatPlans/PayPlans/OrthoCharts.GetHashStringForSignature: Encoding.ASCII.GetString of the MD5 of the text's
+/// UTF-8 bytes, so every byte above 127 reads as '?'. The result is 16 ASCII characters.
+pub fn hash_string(text: &str) -> String {
+    let h: [u8; 16] = Md5::digest(text.as_bytes()).into();
+    h.iter().map(|&b| if b < 0x80 { b as char } else { '?' }).collect()
+}
+
+/// Whether decrypted text reads as points, as SetSigString's Convert.ToSingle requires.
+fn reads_as_points(text: &str) -> bool {
+    text.split(';').all(|p| {
+        let mut it = p.split(',');
+        matches!((it.next().map(|x| x.parse::<f32>()), it.next().map(|y| y.parse::<f32>()), it.next()), (Some(Ok(_)), Some(Ok(_)), None))
+    })
+}
+
+/// SignatureBox in key-string mode (SetKeyString, as the treatment plan, document and ortho chart boxes use it):
+/// the key is the key text's UTF-8 bytes themselves, which must be 16 (24.3 throws otherwise; here it gives "").
+/// Blank points give "".
+pub fn encrypt_key_string(key_text: &str, points: &str) -> String {
+    let Ok(k) = <[u8; 16]>::try_from(key_text.as_bytes()) else { return String::new() };
+    if points.trim().is_empty() {
+        return String::new();
+    }
+    aes_cbc_encrypt(&k, points.as_bytes())
+}
+
+/// SetSigString in key-string mode: the points, or None when the signature doesn't decrypt with this key.
+pub fn decrypt_key_string(key_text: &str, sig: &str) -> Option<String> {
+    let k = <[u8; 16]>::try_from(key_text.as_bytes()).ok()?;
+    let text = aes_cbc_decrypt(&k, sig)?;
+    reads_as_points(&text).then_some(text)
+}
+
+/// Single.ToString("0.#") as .NET Framework writes it: the float's 7 significant digits first (so 3.05f, stored as
+/// 3.0499999523, reads as 3.05), then one decimal at most, rounded half away from zero (3.1).
 pub fn num(v: f32) -> String {
-    let r = (v as f64 * 10.0).abs().round() / 10.0 * if v < 0.0 { -1.0 } else { 1.0 };
-    let s = format!("{r:.1}");
-    let s = s.strip_suffix(".0").unwrap_or(&s).to_string();
-    if s == "-0" { "0".into() } else { s }
+    if v == 0.0 || !v.is_finite() {
+        return "0".into();
+    }
+    // 7 significant digits as d.dddddde±x.
+    let e = format!("{:.6e}", v.abs() as f64);
+    let (mant, exp) = e.split_once('e').unwrap();
+    let exp: i32 = exp.parse().unwrap();
+    let digits: Vec<u8> = mant.bytes().filter(|b| b.is_ascii_digit()).map(|b| b - b'0').collect();
+    // The value as an integer count of tenths, rounding the digit after the tenths half away from zero.
+    let keep = exp + 2; // digits down to the tenths place
+    let mut tenths: i64 = 0;
+    for k in 0..keep.max(0) {
+        tenths = tenths * 10 + *digits.get(k as usize).unwrap_or(&0) as i64;
+    }
+    let next = if keep < 0 { 0 } else { *digits.get(keep as usize).unwrap_or(&0) };
+    if next >= 5 {
+        tenths += 1;
+    }
+    if tenths == 0 {
+        return "0".into();
+    }
+    let sign = if v < 0.0 { "-" } else { "" };
+    if tenths % 10 == 0 { format!("{sign}{}", tenths / 10) } else { format!("{sign}{}.{}", tenths / 10, tenths % 10) }
 }
 
 /// The points as SignatureBox.GetSigString writes them; strokes are separated by a 0,0 pen lift after each.

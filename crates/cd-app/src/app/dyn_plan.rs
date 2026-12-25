@@ -21,6 +21,8 @@ pub(super) struct DynPlanWindow {
     pub confirm: Option<&'static str>,
     /// The guarantor's "..." passed its checks: Select Patient opens next frame.
     pub pick_requested: bool,
+    /// The plan's signature, shown read only (signing is Sign & Print's payment plan sheet).
+    pub sig: Option<super::sig_box::SigBox>,
 }
 
 const FREQUENCIES: [&str; 5] = ["Weekly", "Every Other Week", "Specific Day of Month", "Monthly", "Quarterly"];
@@ -57,7 +59,10 @@ impl Main {
     fn open_dyn_plan(&mut self, mut view: DynView, fields: DynFields, tab: usize) -> Outcome<()> {
         let totals = self.session.dyn_fill(&mut view, &fields).unwrap_or_default();
         let prod_rows = self.session.dyn_prod_rows(&view).map_err(|e| e.0)?;
-        self.dyn_plan = Some(Box::new(DynPlanWindow { view, fields, totals, prod_rows, error: None, tab, picker: None, prod_selected: vec![], override_edit: None, confirm: None, pick_requested: false }));
+        self.dyn_plan = Some(Box::new(DynPlanWindow { view, fields, totals, prod_rows, error: None, tab, picker: None, prod_selected: vec![], override_edit: None, confirm: None, pick_requested: false , sig: None }));
+        if let Some(w) = &mut self.dyn_plan {
+            w.sig = self.session.pay_plan_sig_shown(&w.view.plan).map_err(|e| e.0)?.map(|x| super::sig_box::SigBox::shown(&x));
+        }
         Ok(())
     }
 
@@ -305,6 +310,10 @@ impl Main {
                     });
                     ui.label("Note");
                     super::spell::note(ui, &mut f.note, |t| t.desired_width(290.0).desired_rows(5));
+                    if let Some(b) = &mut w.sig {
+                        ui.label("Signature");
+                        super::sig_box::show(ui, b, false, vec2(362.0, 79.0));
+                    }
                 });
             });
             ui.add_space(4.0);

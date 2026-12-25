@@ -37,6 +37,8 @@ pub(super) struct TreatPlanView {
     /// FillSummary: the family and individual insurance benefits (rows of name, primary, secondary), or None when the
     /// patient has a discount plan (24.3 shows the discount plan box instead).
     pub benefits: Option<(Vec<[String; 3]>, Vec<[String; 3]>)>,
+    /// Sign TP's window, when open.
+    pub sign: Option<Box<super::tp_sign::TpSignWindow>>,
 }
 
 pub(super) struct PreauthPick {
@@ -97,6 +99,7 @@ impl TreatPlanView {
             preauths: vec![],
             preauth_pick: None,
             benefits: None,
+            sign: None,
         };
         v.preauths = s.preauth_list(pat_num)?;
         let discount = !s.db.select::<cd_model::DiscountPlanSub>("WHERE PatNum = ?", (pat_num,))?.is_empty();
@@ -109,6 +112,31 @@ impl TreatPlanView {
 
     fn plan(&self) -> Option<&TreatPlan> {
         self.module.plans.get(self.selected_plan)
+    }
+
+    /// The selected plan as the module prints it, and the print choices.
+    fn print_parts(&self, s: &mut Session) -> Result<(cd_core::treat_plan_print::TpSheetPlan, cd_core::treat_plan_print::TpPrintOpts), String> {
+        use cd_core::treat_plan_print::{TpPrintOpts, TpSheetPlan};
+        let Some(plan) = self.plan().cloned() else { return Err("Select a Treatment Plan to print.".into()) };
+        let lines = s.tp_print_lines(&self.module, &plan, &self.rows).map_err(|e| e.0)?;
+        let show_completed = s.db.pref("TreatPlanShowCompleted").map_err(|e| e.to_string())?.as_deref() != Some("0");
+        let opts = TpPrintOpts {
+            show_discount: self.show.discount,
+            show_max_ded: self.show.max_deductions,
+            show_subtotals: self.show.subtotals,
+            show_totals: self.show.totals,
+            show_completed,
+            show_fees: self.show_fees,
+            show_ins: self.show_ins,
+        };
+        Ok((TpSheetPlan { plan, lines }, opts))
+    }
+
+    /// ToolBarMainSign_Click: the signing window for the selected saved plan.
+    fn start_sign(&mut self, s: &mut Session) -> Result<(), String> {
+        let (tp, opts) = self.print_parts(s)?;
+        self.sign = Some(Box::new(super::tp_sign::TpSignWindow::open(s, &tp, opts).map_err(|e| e.0)?));
+        Ok(())
     }
 
     /// FillMain: the selected plan's rows and note.
@@ -184,23 +212,16 @@ impl TreatPlanView {
     /// instead and keeps nothing.
     fn print(&mut self, s: &mut Session, preview: bool) -> Result<(), String> {
         use cd_core::sheets_print::{self, Mode};
-        use cd_core::treat_plan_print::{TpPrintOpts, TpSheetPlan};
         let Some(plan) = self.plan().cloned() else { return Err("Select a Treatment Plan to print.".into()) };
+        // A signed plan kept as a PDF opens that PDF (Documents.OpenDoc).
         if !preview && plan.tp_status == TreatPlanStatus::Saved && !plan.signature.is_empty() && s.db.pref("TreatPlanSaveSignedToPdf").map_err(|e| e.to_string())?.as_deref() == Some("1") && plan.doc_num != 0 {
-            return Err(format!("Opening the signed plan's saved PDF is {}", NOT_BUILT.to_lowercase()));
+            if let Some((name, bytes)) = s.tp_signed_pdf(&plan).map_err(|e| e.0)? {
+                let path = std::env::temp_dir().join(format!("{}_{}", chrono::Local::now().format("%Y%m%d%H%M%S%3f"), name));
+                std::fs::write(&path, &bytes).map_err(|e| e.to_string())?;
+                return super::printing::open_file(&path.to_string_lossy());
+            }
         }
-        let lines = s.tp_print_lines(&self.module, &plan, &self.rows).map_err(|e| e.0)?;
-        let tp = TpSheetPlan { plan, lines };
-        let show_completed = s.db.pref("TreatPlanShowCompleted").map_err(|e| e.to_string())?.as_deref() != Some("0");
-        let opts = TpPrintOpts {
-            show_discount: self.show.discount,
-            show_max_ded: self.show.max_deductions,
-            show_subtotals: self.show.subtotals,
-            show_totals: self.show.totals,
-            show_completed,
-            show_fees: self.show_fees,
-            show_ins: self.show_ins,
-        };
+        let (tp, opts) = self.print_parts(s)?;
         let f = s.tp_sheet(&tp).map_err(|e| e.0)?;
         let pdf = s.tp_pdf(&self.module, &tp, &f, opts).map_err(|e| e.0)?;
         if preview {
@@ -380,6 +401,7 @@ impl Main {
         let mut preauth_clicked = false;
         let mut print_clicked = false;
         let mut preview_clicked = false;
+        let mut sign_clicked = false;
         let mut open_claim: Option<(i64, bool)> = None;
         let mut new_clicked = false;
         let mut edit_plan: Option<TreatPlan> = None;
@@ -400,6 +422,10 @@ impl Main {
                 } else if name == "PreAuth" {
                     if r.on_hover_text("Make a preauthorization for the selected procedures").clicked() {
                         preauth_clicked = true;
+                    }
+                } else if name == "Sign TP" {
+                    if r.on_hover_text("Sign the selected saved plan").clicked() {
+                        sign_clicked = true;
                     }
                 } else if name == "Save TP" {
                     if r.on_hover_text("Save the selected procedures, or all of them, as a dated plan").clicked() {
@@ -686,6 +712,28 @@ impl Main {
                     match session.preauth_create(v.pat_num, status, &procs, Some((sub, relat))) {
                         Ok(Some(n)) => open_claim = Some((n, true)),
                         Ok(None) => {}
+                        Err(e) => info = Some(e.0),
+                    }
+                }
+            }
+        }
+        if sign_clicked {
+            if let Err(e) = v.start_sign(session) {
+                info = Some(e);
+            }
+        }
+        if let Some(w) = v.sign.as_mut() {
+            if let super::tp_sign::TpSignDone::Closed { saved } = w.show(ui.ctx(), session) {
+                let num = w.view.plan.treat_plan_num;
+                v.sign = None;
+                if saved {
+                    // ModuleSelected, with the signed plan still selected.
+                    match session.tp_module(v.pat_num) {
+                        Ok(m) => {
+                            v.module = m;
+                            v.selected_plan = v.module.plans.iter().position(|p| p.treat_plan_num == num).unwrap_or(0);
+                            refill = true;
+                        }
                         Err(e) => info = Some(e.0),
                     }
                 }

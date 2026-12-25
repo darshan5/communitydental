@@ -29,6 +29,12 @@ pub struct ProcEdit {
     pub note: String,
     pub note_user: i64,
     pub signed: bool,
+    /// The newest note's stored signature, how the box shows it (checked against the note and its user, as
+    /// FillSignature does), the note user's name (textUser) and whether this user may sign (CanUserSignNote).
+    pub signature: String,
+    pub sig_shown: crate::signatures::SigShown,
+    pub note_user_name: String,
+    pub can_sign: bool,
     pub statuses: Vec<(ProcStat, &'static str)>,
     pub providers: Vec<Provider>,
     pub diagnoses: Vec<Def>,
@@ -59,6 +65,26 @@ pub struct ProcEdit {
     pub apt_deleted_ok: bool,
     /// Tooth range codes: the permanent tooth numbers shown (and stored) as primary teeth (_listPriTeeths).
     pub pri_teeth: Vec<String>,
+    /// ShowFeatureMedicalInsurance: the Medical tab shows (and Save writes its boxes).
+    pub medical: bool,
+}
+
+/// The Medical tab's boxes (shown when ShowFeatureMedicalInsurance is on).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ProcMedFields {
+    pub medical_code: String,
+    /// checkIcdVersion: ICD-10 when checked (loaded checked unless the procedure is ICD-9).
+    pub icd10: bool,
+    pub diag: [String; 4],
+    pub princ_diag: bool,
+    pub code_mod: [String; 4],
+    pub unit_qty: String,
+    /// ProcUnitQtyType.
+    pub unit_type: i64,
+    pub rev_code: String,
+    /// EnumProcDrugUnit.
+    pub drug_unit: i64,
+    pub drug_qty: String,
 }
 
 /// Set Complete's OK/Cancel question when the appointment is gone (the window asks it, then calls Set Complete again).
@@ -100,6 +126,9 @@ pub struct ProcFields {
     pub billing_type_one: i64,
     pub billing_type_two: i64,
     pub note: String,
+    /// The signature box: None while the stored signature still shows; Some(points) once it was cleared or drawn
+    /// ("" when blank).
+    pub sig: Option<String>,
     pub claim_note: String,
     pub billing_note: String,
     pub hide_graphics: bool,
@@ -107,6 +136,8 @@ pub struct ProcFields {
     pub prosth: usize,
     pub date_original_prosth: String,
     pub is_date_prosth_est: bool,
+    /// The Medical tab's boxes, when it shows.
+    pub med: Option<ProcMedFields>,
 }
 
 /// The questions Save may ask (yes or no).
@@ -127,6 +158,10 @@ pub enum ProcQuestion {
     FeeAmount,
     /// No to either: the fee stays.
     FeeNo,
+    /// EntriesAreValid's Yes/No when the code has a drug NDC and the unit or quantity is blank.
+    DrugQty,
+    /// Another user changed a signed note and left the box blank: OK removes the previous signature.
+    NotResigned,
 }
 
 impl ProcQuestion {
@@ -137,6 +172,8 @@ impl ProcQuestion {
             ProcQuestion::SplitProv => "The provider for the associated payment splits will be changed to match the provider on the procedure. Continue?",
             ProcQuestion::AdjProv => "The provider for the associated adjustments will be changed to match the provider on the procedure. Continue?",
             ProcQuestion::AutoCode | ProcQuestion::AutoCodeNo => "Change procedure code and fee?",
+            ProcQuestion::DrugQty => "Drug quantity and unit are not entered.  Continue anyway?",
+            ProcQuestion::NotResigned => "The signature box has not been re-signed.  Continuing will remove the previous signature from this procedure.  Exit anyway?",
             ProcQuestion::FeePatPortion | ProcQuestion::FeeNo => "The procedure's newly selected provider will change the fee.  Would you like to update the procedure's fee to the newly selected provider's fee?",
             ProcQuestion::FeeAmount => "Would you like to update procedure fee amounts to the newly selected provider's fees?",
         }
@@ -206,9 +243,7 @@ impl Session {
             return not_built("Lab fee procedures");
         }
         let ortho_linked = !self.db.select::<OrthoProcLink>("WHERE ProcNum = ?", (proc_num,))?.is_empty();
-        if self.pref_is("ShowFeatureMedicalInsurance", "1")? {
-            return not_built("The medical insurance fields of this window");
-        }
+        let medical = self.pref_is("ShowFeatureMedicalInsurance", "1")?;
         if code.is_canadian_lab {
             return not_built("Canadian lab fees");
         }
@@ -220,6 +255,10 @@ impl Session {
         }
         let note_row = self.db.select::<ProcNote>("WHERE ProcNum = ? ORDER BY EntryDateTime DESC, ProcNoteNum DESC LIMIT 1", (proc_num,))?.pop().unwrap_or_default();
         let signed = !note_row.signature.is_empty();
+        let sig_shown = crate::signatures::fill_default(&crate::signatures::proc_note_key(&note_row.note, note_row.user_num), &note_row.signature);
+        let note_user_name = if note_row.user_num == 0 { String::new() } else { self.db.select_one::<Userod>(note_row.user_num)?.map(|u| u.user_name).unwrap_or_default() };
+        // Userods.CanUserSignNote: with NotesProviderSignatureOnly, only providers sign.
+        let can_sign = !(self.pref_is("NotesProviderSignatureOnly", "1")? && self.user.prov_num == 0);
         let mut statuses = vec![(ProcStat::TP, "Treatment Planned"), (ProcStat::C, "Complete")];
         if !self.pref_is("EasyHideClinical", "1")? {
             statuses.extend([(ProcStat::EC, "Existing-Current Prov"), (ProcStat::EO, "Existing-Other Prov"), (ProcStat::R, "Referred Out"), (ProcStat::Cn, "Condition")]);
@@ -251,6 +290,10 @@ impl Session {
             note: note_row.note,
             note_user: note_row.user_num,
             signed,
+            signature: note_row.signature.clone(),
+            sig_shown,
+            note_user_name,
+            can_sign,
             statuses,
             providers,
             diagnoses,
@@ -271,6 +314,7 @@ impl Session {
             ortho_linked,
             apt_deleted_ok: false,
             pri_teeth: vec![],
+            medical,
         };
         if area_range(&v.code) {
             // ToothInitials.GetPriTeeth, then the range's own teeth: primary ones count as primary, permanent ones not.
@@ -379,6 +423,7 @@ impl Session {
             billing_type_one: p.billing_type_one,
             billing_type_two: p.billing_type_two,
             note: v.note.clone(),
+            sig: None,
             claim_note: p.claim_note.clone(),
             billing_note: p.billing_note.clone(),
             hide_graphics: p.hide_graphics,
@@ -389,6 +434,18 @@ impl Session {
             },
             date_original_prosth: d(p.date_original_prosth),
             is_date_prosth_est: p.is_date_prosth_est,
+            med: v.medical.then(|| ProcMedFields {
+                medical_code: p.medical_code.clone(),
+                icd10: p.icd_version != 9,
+                diag: [p.diagnostic_code.clone(), p.diagnostic_code2.clone(), p.diagnostic_code3.clone(), p.diagnostic_code4.clone()],
+                princ_diag: p.is_princ_diag,
+                code_mod: [p.code_mod1.clone(), p.code_mod2.clone(), p.code_mod3.clone(), p.code_mod4.clone()],
+                unit_qty: p.unit_qty.to_string(),
+                unit_type: p.unit_qty_type.0,
+                rev_code: p.rev_code.clone(),
+                drug_unit: p.drug_unit.0,
+                drug_qty: if p.drug_qty != 0.0 { crate::x837::net_g_f32(p.drug_qty) } else { String::new() },
+            }),
         }
     }
 
@@ -550,12 +607,28 @@ impl Session {
             return fail("Please fix data entry errors first.");
         }
         let fee = fee.unwrap();
+        // ProcNoteSigsBlockedAutoNoteIncomplete: a changed, signed note can't keep auto note prompts.
+        if f.sig.as_ref().is_some_and(|x| !x.trim().is_empty()) && crate::signatures::has_auto_note_prompt(&f.note) && self.pref_is("ProcNoteSigsBlockedAutoNoteIncomplete", "1")? {
+            return fail("Remaining auto note prompts must be completed to sign this note. Use Edit Auto Note to resume.");
+        }
         if v.proc.proc_status != ProcStat::EO && f.date.trim().is_empty() {
             return fail("Please enter a date first.");
         }
         let mut date = parse_short_date(&f.date).unwrap_or(cd_model::table::MIN_DATE);
         if f.note.contains(&"\r\n".repeat(50)) || f.note.contains(&"\n".repeat(50)) {
             return fail("The notes contain 50 or more consecutive blank lines. Probably unintentional and must be fixed.");
+        }
+        // The Medical tab's boxes hold the procedure's values when the tab is not shown (24.3 checks them all the same).
+        let shown = f.med.clone().unwrap_or_else(|| ProcMedFields {
+            medical_code: v.proc.medical_code.clone(),
+            unit_qty: v.proc.unit_qty.to_string(),
+            drug_unit: v.proc.drug_unit.0,
+            drug_qty: if v.proc.drug_qty != 0.0 { crate::x837::net_g_f32(v.proc.drug_qty) } else { String::new() },
+            ..Default::default()
+        });
+        // IsQuantityValid (PIn.Int: unreadable is 0).
+        if shown.unit_qty.trim().parse::<i32>().unwrap_or(0) < 1 {
+            return fail("Qty not valid.  Typical value is 1.");
         }
         if f.prov_num == 0 {
             return fail("You must select a provider first.");
@@ -579,6 +652,18 @@ impl Session {
         }
         if area == TreatmentArea::Tooth && !is_valid_tooth(f.tooth.trim()) {
             return fail("Please fix tooth number first.");
+        }
+        {
+            let m = &shown;
+            if !m.medical_code.is_empty() && self.db.select::<ProcedureCode>("WHERE ProcCode = ?", (m.medical_code.clone(),))?.is_empty() {
+                return fail("Invalid medical code.  It must refer to an existing procedure code.");
+            }
+            if !v.code.drug_ndc.is_empty() && (m.drug_unit == 0 || m.drug_qty.is_empty()) && !yes(ProcQuestion::DrugQty) {
+                return Ok(ProcSave::Ask(ProcQuestion::DrugQty));
+            }
+            if !m.drug_qty.is_empty() && m.drug_qty.trim().parse::<f32>().is_err() {
+                return fail("Please fix drug qty first.");
+            }
         }
         let status = v.proc.proc_status;
         if status == ProcStat::C && date > now && !self.pref_is("FutureTransDatesAllowed", "1")? {
@@ -618,6 +703,18 @@ impl Session {
         f.date = short_date(date);
         // What this program does not do yet, before anything is written.
         self.refuse_proc_save(v, f)?;
+        // butSave_Click: another user changed the signed note (_hasUserChanged): asked to re-sign when the box is blank,
+        // and the note's author gets the SignatureCleared alert when subscribed.
+        let sig_changed = f.sig.is_some() || f.note != v.note;
+        let user_changed = sig_changed && v.note_user != 0 && !v.note_user_name.is_empty() && v.note_user_name != self.user.user_name;
+        if user_changed && !v.signature.is_empty() {
+            let blank = f.sig.as_ref().is_none_or(|x| x.trim().is_empty());
+            if blank && !yes(ProcQuestion::NotResigned) {
+                return Ok(ProcSave::Ask(ProcQuestion::NotResigned));
+            }
+            let text = format!("Procedure Note Changed for PatNum: {} Date: {} Procedure Code: {}", v.old.pat_num, crate::format::short_date_raw(v.old.proc_date), v.code.proc_code);
+            self.signature_cleared_alert(v.note_user, v.old.clinic_num, text)?;
+        }
         // butSave_Click: the default note when completing (or a TP with no note).
         if !from_set_complete && (status == ProcStat::C || (status == ProcStat::TP && f.note.is_empty())) {
             f.note = self.complete_note_helper(v, f.prov_num, &f.note)?;
@@ -628,6 +725,26 @@ impl Session {
         p.discount = discount.unwrap();
         p.prov_num = f.prov_num;
         p.clinic_num = f.clinic_num;
+        // Procedures.UpdateProcedureFields: the Medical tab's boxes.
+        if let Some(m) = &f.med {
+            p.medical_code = m.medical_code.clone();
+            p.icd_version = if m.icd10 { 10 } else { 9 };
+            let codes: Vec<String> = m.diag.iter().filter(|x| !x.is_empty()).cloned().collect();
+            p.diagnostic_code = codes.first().cloned().unwrap_or_default();
+            p.diagnostic_code2 = codes.get(1).cloned().unwrap_or_default();
+            p.diagnostic_code3 = codes.get(2).cloned().unwrap_or_default();
+            p.diagnostic_code4 = codes.get(3).cloned().unwrap_or_default();
+            p.is_princ_diag = m.princ_diag;
+            p.code_mod1 = m.code_mod[0].clone();
+            p.code_mod2 = m.code_mod[1].clone();
+            p.code_mod3 = m.code_mod[2].clone();
+            p.code_mod4 = m.code_mod[3].clone();
+            p.unit_qty = m.unit_qty.trim().parse().unwrap_or(0);
+            p.unit_qty_type = ProcUnitQtyType(m.unit_type);
+            p.rev_code = m.rev_code.clone();
+            p.drug_unit = EnumProcDrugUnit(m.drug_unit);
+            p.drug_qty = m.drug_qty.trim().parse().unwrap_or(0.0);
+        }
         // ClaimProcs.TrySetProvFromProc: estimates follow the procedure's provider unless set apart.
         let all = self.pref_is("ProcProvChangesClaimProcWithClaim", "1")?;
         let mut prov_synced: Vec<i64> = vec![];
@@ -810,8 +927,15 @@ impl Session {
             }
         }
         // SetNote, and the signature box cleared when the note changed (the user becomes the note's author).
+        // SaveSignature: a cleared or drawn box (or a changed note, which clears it) signs the final note as this user.
         let note_changed = f.note != v.note;
-        let (new_note_user, sig_cleared) = if note_changed { (self.user.user_num, true) } else { (v.note_user, false) };
+        let (new_note_user, new_sig) = if f.sig.is_some() || note_changed {
+            let me = self.user.user_num;
+            let points = f.sig.clone().unwrap_or_default();
+            (me, crate::signatures::sign_default(&crate::signatures::proc_note_key(&f.note, me), &points))
+        } else {
+            (v.note_user, v.signature.clone())
+        };
         // Procedures.SetNote with ProcNoteConcurrencyMerge: when someone saved another note for this procedure while the
         // window was open, both notes are kept, the newest from the database below this one.
         if v.proc.proc_num > 0 && self.pref_is("ProcNoteConcurrencyMerge", "1")? {
@@ -872,7 +996,7 @@ impl Session {
         let old = v.old.clone();
         let linked = self.ortho_create_or_update_link(&old, &mut p)?.is_some();
         // FormProcEditUpdate.
-        self.proc_update_linked(&mut p, &old, (&f.note, new_note_user, sig_cleared, &v.note, v.note_user, v.signed), linked)?;
+        self.proc_update_linked(&mut p, &old, (&f.note, new_note_user, &new_sig, &v.note, v.note_user, &v.signature), linked)?;
         self.after_proc_edit_update(&p, &old, &v.code, v.is_new)?;
         for c in v.claim_procs.iter_mut() {
             c.clinic_num = f.clinic_num;
@@ -940,12 +1064,9 @@ impl Session {
     }
 
     /// What Save would need that is not ported.
-    fn refuse_proc_save(&mut self, v: &ProcEdit, f: &ProcFields) -> Result<()> {
+    fn refuse_proc_save(&mut self, v: &ProcEdit, _f: &ProcFields) -> Result<()> {
 
         let status = v.proc.proc_status;
-        if f.note != v.note && v.signed {
-            return not_built("Changing a signed procedure note (the signature box)");
-        }
         if status == ProcStat::C {
             self.refuse_sales_tax_transworld()?;
         }
@@ -953,10 +1074,11 @@ impl Session {
     }
 
     /// Procedures.Update for this window, with the note row it adds when the note changed.
-    /// `note`: (new note, its user, signature cleared, old note, old user, was signed).
+    /// `note`: (new note, its user, its signature, old note, old user, old signature): a note row is added when any of
+    /// them changed (Procedures.Update).
     /// `ortho_linked` (isProcLinkedToOrthoCase) skips the discount adjustments of a procedure being
     /// completed.
-    fn proc_update_linked(&mut self, p: &mut Procedure, old: &Procedure, note: (&str, i64, bool, &str, i64, bool), ortho_linked: bool) -> Result<()> {
+    fn proc_update_linked(&mut self, p: &mut Procedure, old: &Procedure, note: (&str, i64, &str, &str, i64, &str), ortho_linked: bool) -> Result<()> {
         let today = self.today();
         if p.proc_status == ProcStat::TP && p.proc_status != old.proc_status && p.apt_num != 0 {
             if let Some(a) = self.db.select_one::<Appointment>(p.apt_num)? {
@@ -1004,9 +1126,9 @@ impl Session {
         let changed = self.db.update(&*p, old)?;
         // Procedures.Update after the row: payment plan charges, prepayments and the multi-visit group follow the status.
         self.proc_status_followups(p, old, changed)?;
-        let (text, user, cleared, old_text, old_user, was_signed) = note;
-        if text != old_text || user != old_user || (cleared && was_signed) {
-            let mut n = ProcNote { pat_num: p.pat_num, proc_num: p.proc_num, user_num: user, note: text.to_string(), ..Default::default() };
+        let (text, user, signature, old_text, old_user, old_signature) = note;
+        if text != old_text || user != old_user || signature != old_signature {
+            let mut n = ProcNote { pat_num: p.pat_num, proc_num: p.proc_num, user_num: user, note: text.to_string(), signature: signature.to_string(), ..Default::default() };
             self.db.insert(&mut n)?;
         }
         Ok(())
@@ -1222,12 +1344,35 @@ impl Session {
     /// under the user's name, unsigned. 24.3's SignatureCleared alert goes to the note's last author when they
     /// subscribe to it and a signed note changes hands.
     pub fn proc_edit_append(&mut self, v: &ProcEdit, appended: &str) -> Result<()> {
+        self.proc_edit_append_signed(v, appended, "")
+    }
+
+    /// Append with the signature box's points ("" when blank, which saves the note unsigned).
+    pub fn proc_edit_append_signed(&mut self, v: &ProcEdit, appended: &str, points: &str) -> Result<()> {
         let code = v.code.proc_code.clone();
-        self.proc_note_append(&v.proc, &code, &v.note, v.note_user, v.signed, appended)
+        self.proc_note_append(&v.proc, &code, &v.note, v.note_user, v.signed, appended, points)
+    }
+
+    /// The SignatureCleared alert, for a user who subscribes to it (AlertSubs.GetAllAlertTypesForUser).
+    pub(crate) fn signature_cleared_alert(&mut self, user_num: i64, clinic_num: i64, description: String) -> Result<()> {
+        let subscribed = self.db.rows("SELECT COUNT(*) FROM alertsub WHERE UserNum = ? AND Type = ?", (user_num, AlertType::SignatureCleared.0))?;
+        if subscribed.first().is_some_and(|r| r[0].as_i64() > 0) {
+            let mut a = AlertItem {
+                actions: ActionType(ActionType::MarkAsRead.0 | ActionType::Delete.0),
+                description,
+                severity: SeverityType::Low,
+                type_: AlertType::SignatureCleared,
+                user_num,
+                clinic_num,
+                ..Default::default()
+            };
+            self.db.insert(&mut a)?;
+        }
+        Ok(())
     }
 
     /// FormProcNoteAppend's Save, shared by procedures and group notes.
-    pub(crate) fn proc_note_append(&mut self, proc: &Procedure, proc_code: &str, old_note: &str, note_user: i64, signed: bool, appended: &str) -> Result<()> {
+    pub(crate) fn proc_note_append(&mut self, proc: &Procedure, proc_code: &str, old_note: &str, note_user: i64, signed: bool, appended: &str, points: &str) -> Result<()> {
         let now = chrono::Local::now().naive_local();
         let user = self.user.clone();
         let note = format!(
@@ -1263,7 +1408,15 @@ impl Session {
                 self.db.insert(&mut a)?;
             }
         }
-        let mut n = ProcNote { pat_num: proc.pat_num, proc_num: proc.proc_num, user_num: user.user_num, note, ..Default::default() };
+        // SaveSignature: the appended note signed as this user, keyed as a group note for ~GRP~, else as a procedure note.
+        let key = if proc_code == "~GRP~" {
+            let items: Vec<i64> = self.db.select::<ProcGroupItem>("WHERE GroupNum = ? ORDER BY ProcNum", (proc.proc_num,))?.iter().map(|i| i.proc_group_item_num).collect();
+            crate::signatures::group_note_key(proc.proc_date, proc.date_entry_c, user.user_num, &note, &items)
+        } else {
+            crate::signatures::proc_note_key(&note, user.user_num)
+        };
+        let signature = crate::signatures::sign_default(&key, points);
+        let mut n = ProcNote { pat_num: proc.pat_num, proc_num: proc.proc_num, user_num: user.user_num, note, signature, ..Default::default() };
         self.db.insert(&mut n)?;
         Ok(())
     }
@@ -1596,13 +1749,6 @@ impl Session {
             }
             olds.push(old);
         }
-        // What this program does not do yet, before anything is written.
-        for old in &olds {
-            let note = self.db.select::<ProcNote>("WHERE ProcNum = ? ORDER BY EntryDateTime DESC, ProcNoteNum DESC LIMIT 1", (old.proc_num,))?.pop().unwrap_or_default();
-            if status == ProcStat::C && !note.signature.is_empty() {
-                return not_built("Completing a procedure with a signed note");
-            }
-        }
         if status == ProcStat::C {
             if self.pref_is("SalesTaxDoAutomate", "1")? {
                 return not_built("Completed procedures with automatic sales tax");
@@ -1684,7 +1830,8 @@ impl Session {
             }
             // LinkProcedureToActiveOrthoCaseIfNeeded: a completed ortho code takes the case's fee and skips the discounts.
             let linked = self.ortho_link_if_needed(&mut ortho, &mut new, false)?.is_some();
-            self.proc_update_linked(&mut new, &old, (&note, note_row.user_num, false, &note_row.note, note_row.user_num, !note_row.signature.is_empty()), linked)?;
+            // The note row keeps its signature (24.3 carries it with the changed note, which leaves it invalid).
+            self.proc_update_linked(&mut new, &old, (&note, note_row.user_num, &note_row.signature, &note_row.note, note_row.user_num, &note_row.signature), linked)?;
             self.after_proc_edit_update_as(&new, &old, &code, false, time_differs)?;
             // The estimates, with the claim history of the treatment-planned procedures before this one.
             let tp_cps = self.db.select::<ClaimProc>("WHERE PatNum = ? AND Status IN (?, ?)", (pat_num, ClaimProcStatus::Estimate.0, ClaimProcStatus::CapEstimate.0))?;

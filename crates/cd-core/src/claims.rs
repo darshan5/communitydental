@@ -33,6 +33,8 @@ pub enum ClaimKind {
     Primary,
     Secondary,
     Tertiary,
+    /// The patient's first medical plan (ClaimL.CreateClaim's "Med").
+    Medical,
 }
 
 /// PatPlans.GetOrdinal: the ordinal of the patient's first, second or third dental plan (0 when none).
@@ -51,12 +53,36 @@ pub fn dental_ordinal(kind: ClaimKind, data: &InsData) -> i64 {
             ClaimKind::Primary => 1,
             ClaimKind::Secondary => 2,
             ClaimKind::Tertiary => 3,
+            ClaimKind::Medical => return medical_ordinal(data),
         };
         if n == want {
             return pp.ordinal as i64;
         }
     }
     0
+}
+
+/// PatPlans.GetOrdinal(PriSecMed.Medical): the ordinal of the patient's first medical plan (0 when none).
+pub fn medical_ordinal(data: &InsData) -> i64 {
+    let mut pps: Vec<&PatPlan> = data.pat_plans.iter().collect();
+    pps.sort_by_key(|p| p.ordinal);
+    for pp in pps {
+        let sub = data.sub(pp.ins_sub_num);
+        if data.plan(sub.plan_num).is_some_and(|p| p.is_medical) {
+            return pp.ordinal as i64;
+        }
+    }
+    0
+}
+
+/// The plan and description ClaimL.CreateClaim picks for a claim kind.
+fn kind_ordinal(kind: ClaimKind, data: &InsData) -> (i64, &'static str) {
+    match kind {
+        ClaimKind::Primary => (dental_ordinal(ClaimKind::Primary, data), "primary"),
+        ClaimKind::Secondary => (dental_ordinal(ClaimKind::Secondary, data), "secondary"),
+        ClaimKind::Tertiary => (dental_ordinal(ClaimKind::Tertiary, data), "tertiary"),
+        ClaimKind::Medical => (medical_ordinal(data), "medical"),
+    }
 }
 
 fn sub_for_ordinal(data: &InsData, ordinal: i64) -> i64 {
@@ -90,17 +116,17 @@ impl Session {
     /// first), and 24.3's notices (procedures left off as NoBillIns) to show.
     pub fn claims_create_answered(&mut self, pat_num: i64, selected: &[i64], verbose: bool, answers: &[bool]) -> Result<ClaimsCreated> {
         self.require(EnumPermType::ClaimView)?;
-        if self.db.pref("ClearinghouseDefaultDent")?.and_then(|v| v.parse::<i64>().ok()).unwrap_or(0) == 0 {
-            return fail("No default dental clearinghouse defined.");
-        }
+        self.clearinghouse_defaults_check()?;
         let data = self.ins_data(pat_num)?;
         if data.pat_plans.is_empty() {
             return fail("Patient does not have insurance.");
         }
-        // What this program does not do yet.
-        if data.pat_plans.iter().any(|pp| data.plan(data.sub(pp.ins_sub_num).plan_num).is_some_and(|p| p.is_medical)) {
-            return not_built("Claims for patients with medical insurance");
-        }
+        // Medical insurance and no dental: the claim is a medical one (avoids several medical plans and no dental).
+        let lead = if medical_ordinal(&data) > 0 && dental_ordinal(ClaimKind::Primary, &data) == 0 && dental_ordinal(ClaimKind::Secondary, &data) == 0 {
+            ClaimKind::Medical
+        } else {
+            ClaimKind::Primary
+        };
         let mut claim_procs = self.db.select::<ClaimProc>("WHERE PatNum = ?", (pat_num,))?;
         let procs = self.db.select::<Procedure>("WHERE PatNum = ? AND ProcStatus != 6 ORDER BY ProcDate", (pat_num,))?;
         // The procedures picked, or (none picked) those of the ledger with a charge that still need sending.
@@ -137,7 +163,7 @@ impl Session {
             }
         }
         // The questions 24.3 asks for each claim, asked before anything is written.
-        let mut kinds = vec![ClaimKind::Primary];
+        let mut kinds = vec![lead];
         if !verbose {
             for k in [ClaimKind::Secondary, ClaimKind::Tertiary] {
                 if dental_ordinal(k, &data) > 0 {
@@ -149,13 +175,13 @@ impl Session {
         if let Some(question) = pre.ask {
             return Ok(ClaimsCreated::Ask { question, notices: pre.notices });
         }
-        if !pre.allowed.contains(&ClaimKind::Primary) {
+        if !pre.allowed.contains(&lead) {
             return Ok(ClaimsCreated::Made { made: vec![], chosen, notices: pre.notices });
         }
         let pat = data.patient.clone();
         // The primary claim.
         let claim = Claim { claim_status: "W".into(), date_sent: self.today(), date_sent_orig: cd_model::table::MIN_DATE, ..Default::default() };
-        let n = match self.create_claim(claim, ClaimKind::Primary, &data, &mut claim_procs, &procs, &chosen) {
+        let n = match self.create_claim(claim, lead, &data, &mut claim_procs, &procs, &chosen) {
             Ok(n) => n,
             Err(e) => return Ok(ClaimsCreated::Failed { error: e.0, notices: pre.notices }),
         };
@@ -168,12 +194,76 @@ impl Session {
         let stamp = self.db.select_one::<Claim>(n)?.map(|c| c.sec_date_t_edit).unwrap_or_default();
         security_log::write_full(&mut self.db, &user, EnumPermType::ClaimEdit, pat.pat_num, &text, n, stamp)?;
         let mut made = vec![n];
-        let more: Vec<ClaimKind> = pre.allowed.iter().copied().filter(|k| *k != ClaimKind::Primary).collect();
+        let more: Vec<ClaimKind> = pre.allowed.iter().copied().filter(|k| *k != lead).collect();
         match self.create_more_claims(pat_num, &chosen, &more) {
             Ok(m) => made.extend(m),
             Err(e) => return Ok(ClaimsCreated::Failed { error: e.0, notices: pre.notices }),
         }
         Ok(ClaimsCreated::Made { made, chosen, notices: pre.notices })
+    }
+
+    /// The Account's Insurance > Medical (menuInsMedical_Click): a medical claim for the chosen procedures, or (none
+    /// chosen) the completed ones with a fee and a medical code that still need sending to the first medical plan. The
+    /// claim's window opens as new, as for a verbose primary claim. `answers` as claims_create_answered.
+    pub fn claims_create_medical(&mut self, pat_num: i64, selected: &[i64], answers: &[bool]) -> Result<ClaimsCreated> {
+        self.require(EnumPermType::ClaimView)?;
+        self.clearinghouse_defaults_check()?;
+        let data = self.ins_data(pat_num)?;
+        let med_sub = data.pat_plans.iter().map(|pp| data.sub(pp.ins_sub_num)).find(|s| data.plan(s.plan_num).is_some_and(|p| p.is_medical)).map_or(0, |s| s.ins_sub_num);
+        if med_sub == 0 {
+            return fail("Patient does not have medical insurance.");
+        }
+        let mut claim_procs = self.db.select::<ClaimProc>("WHERE PatNum = ?", (pat_num,))?;
+        let procs = self.db.select::<Procedure>("WHERE PatNum = ? AND ProcStatus != 6 ORDER BY ProcDate", (pat_num,))?;
+        let mut chosen: Vec<i64> = selected.to_vec();
+        if chosen.is_empty() {
+            for p in procs.iter().filter(|p| p.proc_status == ProcStat::C) {
+                if p.proc_fee == 0.0 || p.medical_code.is_empty() {
+                    continue;
+                }
+                if claim_procs.iter().any(|c| c.proc_num == p.proc_num && !c.no_bill_ins && c.ins_sub_num == med_sub && c.status == ClaimProcStatus::Estimate) {
+                    chosen.push(p.proc_num);
+                }
+            }
+            if chosen.is_empty() {
+                return fail("Please select procedures first.");
+            }
+        }
+        for n in &chosen {
+            if !procs.iter().any(|p| p.proc_num == *n) {
+                return fail("You can only select procedures.");
+            }
+            let mut by_sub: HashMap<i64, usize> = HashMap::new();
+            for c in claim_procs.iter().filter(|c| c.proc_num == *n && c.status != ClaimProcStatus::Preauth && c.status != ClaimProcStatus::Supplemental && !c.is_overpay) {
+                *by_sub.entry(c.ins_sub_num).or_default() += 1;
+            }
+            if by_sub.values().any(|v| *v > 1) {
+                return fail("The selected procedures have more than one estimate for the same insurance. Delete the duplicates before creating a claim.");
+            }
+        }
+        let pre = self.claims_precheck(&data, &[ClaimKind::Medical], &claim_procs, &procs, &chosen, answers)?;
+        if let Some(question) = pre.ask {
+            return Ok(ClaimsCreated::Ask { question, notices: pre.notices });
+        }
+        if !pre.allowed.contains(&ClaimKind::Medical) {
+            return Ok(ClaimsCreated::Made { made: vec![], chosen, notices: pre.notices });
+        }
+        let claim = Claim { claim_status: "W".into(), date_sent: self.today(), date_sent_orig: cd_model::table::MIN_DATE, ..Default::default() };
+        match self.create_claim(claim, ClaimKind::Medical, &data, &mut claim_procs, &procs, &chosen) {
+            Ok(n) => Ok(ClaimsCreated::Made { made: vec![n], chosen, notices: pre.notices }),
+            Err(e) => Ok(ClaimsCreated::Failed { error: e.0, notices: pre.notices }),
+        }
+    }
+
+    /// Clearinghouses.CheckClearinghouseDefaults.
+    fn clearinghouse_defaults_check(&mut self) -> Result<()> {
+        if self.db.pref("ClearinghouseDefaultDent")?.and_then(|v| v.parse::<i64>().ok()).unwrap_or(0) == 0 {
+            return fail("No default dental clearinghouse defined.");
+        }
+        if self.db.pref("ShowFeatureMedicalInsurance")?.as_deref() == Some("1") && self.db.pref("ClearinghouseDefaultMed")?.and_then(|v| v.parse::<i64>().ok()).unwrap_or(0) == 0 {
+            return fail("No default medical clearinghouse defined.");
+        }
+        Ok(())
     }
 
     /// The notices and the next unanswered question for the claims to make, and which of them will be made (up to one
@@ -263,11 +353,7 @@ impl Session {
     /// for the plan left off, with 24.3's notice listing them), and the $0 procedure question when ClaimZeroDollarProcBehavior
     /// is Warn. Refuses as 24.3 does when every procedure is NoBillIns or a $0 procedure is blocked.
     fn claim_bill_check(&mut self, kind: ClaimKind, data: &InsData, claim_procs: &[ClaimProc], procs: &[Procedure], chosen: &[i64]) -> Result<(Vec<Procedure>, Option<String>, Option<String>)> {
-        let (ord, desc) = match kind {
-            ClaimKind::Primary => (dental_ordinal(ClaimKind::Primary, data), "primary"),
-            ClaimKind::Secondary => (dental_ordinal(ClaimKind::Secondary, data), "secondary"),
-            ClaimKind::Tertiary => (dental_ordinal(ClaimKind::Tertiary, data), "tertiary"),
-        };
+        let (ord, desc) = kind_ordinal(kind, data);
         let sub = data.sub(sub_for_ordinal(data, ord));
         let plan = data.plan(sub.plan_num).cloned().unwrap_or_default();
         let selected: Vec<Procedure> = procs.iter().filter(|p| chosen.contains(&p.proc_num)).cloned().collect();
@@ -300,11 +386,7 @@ impl Session {
 
     /// ClaimL.CreateClaim and AccountModules.CreateClaim for one plan.
     fn create_claim(&mut self, mut claim: Claim, kind: ClaimKind, data: &InsData, claim_procs: &mut Vec<ClaimProc>, procs: &[Procedure], chosen: &[i64]) -> Result<i64> {
-        let (ord, desc) = match kind {
-            ClaimKind::Primary => (dental_ordinal(ClaimKind::Primary, data), "primary"),
-            ClaimKind::Secondary => (dental_ordinal(ClaimKind::Secondary, data), "secondary"),
-            ClaimKind::Tertiary => (dental_ordinal(ClaimKind::Tertiary, data), "tertiary"),
-        };
+        let (ord, desc) = kind_ordinal(kind, data);
         let sub = data.sub(sub_for_ordinal(data, ord));
         let plan = data.plan(sub.plan_num).cloned().unwrap_or_default();
         let _ = desc;
@@ -336,8 +418,11 @@ impl Session {
             }
             v.len()
         };
-        if diag(&list) > 4 {
+        if kind != ClaimKind::Medical && diag(&list) > 4 {
             return fail("Claim has more than 4 unique diagnosis codes.  Create multiple claims instead.");
+        }
+        if diag(&list) > 12 {
+            return fail("Claim has more than 12 unique diagnosis codes.  Create multiple claims instead.");
         }
         for p in &list {
             if claim_procs.iter().any(|c| c.proc_num == p.proc_num && c.ins_sub_num == sub.ins_sub_num && c.claim_num > 0 && c.status != ClaimProcStatus::Preauth) {
@@ -463,6 +548,11 @@ impl Session {
                 claim.plan_num2 = data.sub(claim.ins_sub_num2).plan_num;
                 claim.pat_relat2 = relat_for_ordinal(data, ord_sec);
             }
+            ClaimKind::Medical => {
+                claim.pat_relat = data.pat_plans.iter().find(|p| p.ins_sub_num == sub.ins_sub_num).map_or(Relat::Self_, |p| p.relationship);
+                claim.claim_type = "Other".into();
+                claim.med_type = if self.db.pref("ClaimMedTypeIsInstWhenInsPlanIsMedical")?.as_deref() == Some("1") { EnumClaimMedType::Institutional } else { EnumClaimMedType::Medical };
+            }
         }
         if cap {
             claim.claim_type = "Cap".into();
@@ -540,6 +630,7 @@ impl Session {
                 ClaimKind::Primary => "P",
                 ClaimKind::Secondary => "S",
                 ClaimKind::Tertiary => "Other",
+                ClaimKind::Medical => "Med",
             };
             let cps = self.db.select::<ClaimProc>("WHERE PatNum = ? AND ClaimNum = ?", (pat.pat_num, claim.claim_num))?;
             let today = self.today();
@@ -702,6 +793,29 @@ pub struct ClaimView {
     /// FormPayPlanSelect's answer when the patient has several insurance payment plans: Some(plan), Some(0) for
     /// Cancel (no plan); None when not asked (By Procedure and By Total then stop with INS_PAY_PLAN_PICK).
     pub ins_pay_plan_pick: Option<i64>,
+    /// The claim's condition codes (ClaimCondCodeLogs.GetByClaimNum) and value codes (ClaimValCodeLogs.GetForClaim).
+    pub cond_codes: Option<ClaimCondCodeLog>,
+    pub val_codes: Vec<ClaimValCodeLog>,
+}
+
+/// The claim window's medical and institutional boxes (the UB04 tab and the Misc tab's MedType and dates).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ClaimMedFields {
+    /// EnumClaimMedType: 0 Dental, 1 Medical, 2 Institutional.
+    pub med_type: i64,
+    pub uniform_bill_type: String,
+    pub admission_type: String,
+    pub admission_source: String,
+    pub patient_status: String,
+    /// Condition codes 18-28 (Code0-Code10).
+    pub cond: [String; 11],
+    /// Value codes 39a-41d, in 24.3's box order (39a, 40a, 41a, 39b, ...): code and amount text.
+    pub vals: [(String, String); 12],
+    pub date_illness: String,
+    pub date_illness_qualifier: i64,
+    pub date_other: String,
+    pub date_other_qualifier: i64,
+    pub is_outside_lab: bool,
 }
 
 /// FormClaimProc's boxes for a total payment line.
@@ -752,6 +866,7 @@ pub struct ClaimFields {
     pub claim_identifier: String,
     pub prior_auth: String,
     pub ref_num: String,
+    pub med: ClaimMedFields,
 }
 
 /// Questions Save may ask.
@@ -798,9 +913,6 @@ impl Session {
     pub fn claim_open(&mut self, claim_num: i64, is_new: bool) -> Result<ClaimView> {
         self.require(EnumPermType::ClaimView)?;
         let Some(claim) = self.db.select_one::<Claim>(claim_num)? else { return fail("This claim has been deleted.") };
-        if claim.med_type.0 != 0 {
-            return not_built("Medical and institutional claims");
-        }
         let patient = self.db.select_one::<Patient>(claim.pat_num)?.unwrap_or_default();
         let claim_procs = self.db.select::<ClaimProc>("WHERE ClaimNum = ? ORDER BY LineNumber", (claim_num,))?;
         let procs = self.db.select::<Procedure>("WHERE PatNum = ? ORDER BY ProcDate", (claim.pat_num,))?;
@@ -814,7 +926,9 @@ impl Session {
         } else {
             None
         };
-        let mut v = ClaimView { old: claim.clone(), claim, is_new, patient, claim_procs, procs, rows: vec![], carrier, providers, pay_tracking, ins_pay_plan_pick: None };
+        let cond_codes = self.db.select::<ClaimCondCodeLog>("WHERE ClaimNum = ?", (claim_num,))?.into_iter().next();
+        let val_codes = self.db.select::<ClaimValCodeLog>("WHERE ClaimNum = ?", (claim_num,))?;
+        let mut v = ClaimView { old: claim.clone(), claim, is_new, patient, claim_procs, procs, rows: vec![], carrier, providers, pay_tracking, ins_pay_plan_pick: None, cond_codes, val_codes };
         v.rows = claim_rows(&v, &codes, &all_provs);
         Ok(v)
     }
@@ -834,6 +948,29 @@ impl Session {
             claim_identifier: c.claim_identifier.clone(),
             prior_auth: c.prior_authorization_number.clone(),
             ref_num: c.ref_num_string.clone(),
+            med: {
+                let mut m = ClaimMedFields {
+                    med_type: c.med_type.0,
+                    uniform_bill_type: c.uniform_bill_type.clone(),
+                    admission_type: c.admission_type_code.clone(),
+                    admission_source: c.admission_source_code.clone(),
+                    patient_status: c.patient_status_code.clone(),
+                    date_illness: sd(c.date_illness_injury_preg),
+                    date_illness_qualifier: c.date_illness_injury_preg_qualifier.0,
+                    date_other: sd(c.date_other),
+                    date_other_qualifier: c.date_other_qualifier as i64,
+                    is_outside_lab: c.is_outside_lab,
+                    ..Default::default()
+                };
+                if let Some(cc) = &v.cond_codes {
+                    m.cond = [cc.code0.clone(), cc.code1.clone(), cc.code2.clone(), cc.code3.clone(), cc.code4.clone(), cc.code5.clone(), cc.code6.clone(), cc.code7.clone(), cc.code8.clone(), cc.code9.clone(), cc.code10.clone()];
+                }
+                // FillValCode: the value codes in the order they were read.
+                for (i, vc) in v.val_codes.iter().take(12).enumerate() {
+                    m.vals[i] = (vc.val_code.clone(), crate::x837::net_g(vc.val_amount));
+                }
+                m
+            },
         }
     }
 
@@ -953,7 +1090,51 @@ impl Session {
         } else {
             f.claim_identifier.clone()
         };
+        // The medical and institutional boxes (UpdateClaim's MedType, UB04 codes and the Misc dates).
+        let m = &f.med;
+        c.med_type = EnumClaimMedType(m.med_type);
+        c.uniform_bill_type = m.uniform_bill_type.clone();
+        c.admission_type_code = m.admission_type.clone();
+        c.admission_source_code = m.admission_source.clone();
+        c.patient_status_code = m.patient_status.clone();
+        c.date_illness_injury_preg = crate::format::parse_short_date(&m.date_illness).unwrap_or(cd_model::table::MIN_DATE);
+        c.date_illness_injury_preg_qualifier = DateIllnessInjuryPregQualifier(m.date_illness_qualifier);
+        c.date_other = crate::format::parse_short_date(&m.date_other).unwrap_or(cd_model::table::MIN_DATE);
+        c.date_other_qualifier = m.date_other_qualifier as i32;
+        c.is_outside_lab = m.is_outside_lab;
         self.db.update(&c, &before)?;
+        // ClaimEdit.UpdateClaim: ClaimValCodeLogs.UpdateList (GetValCodes per box: an existing log is updated, a box with
+        // a code or a positive amount past the end of the list is added), then the condition codes.
+        let pin = |t: &str| t.trim().parse::<f64>().unwrap_or(0.0);
+        let mut vals = v.val_codes.clone();
+        for (i, (code, amt)) in m.vals.iter().enumerate() {
+            if i < vals.len() {
+                vals[i].val_code = code.clone();
+                vals[i].val_amount = pin(amt);
+            } else if pin(amt) > 0.0 || !code.is_empty() {
+                vals.push(ClaimValCodeLog { claim_num: c.claim_num, val_code: code.clone(), val_amount: pin(amt), ..Default::default() });
+            }
+        }
+        for vc in vals.iter_mut() {
+            if vc.claim_val_code_log_num == 0 {
+                self.db.insert(vc)?;
+            } else if let Some(old) = self.db.select_one::<ClaimValCodeLog>(vc.claim_val_code_log_num)? {
+                self.db.update(vc, &old)?;
+            }
+        }
+        v.val_codes = vals;
+        if v.cond_codes.is_some() || m.cond.iter().any(|x| !x.is_empty()) {
+            let mut cc = v.cond_codes.clone().unwrap_or(ClaimCondCodeLog { claim_num: c.claim_num, ..Default::default() });
+            let k = &m.cond;
+            cc.code0 = k[0].clone(); cc.code1 = k[1].clone(); cc.code2 = k[2].clone(); cc.code3 = k[3].clone(); cc.code4 = k[4].clone(); cc.code5 = k[5].clone();
+            cc.code6 = k[6].clone(); cc.code7 = k[7].clone(); cc.code8 = k[8].clone(); cc.code9 = k[9].clone(); cc.code10 = k[10].clone();
+            if cc.claim_cond_code_log_num == 0 {
+                self.db.insert(&mut cc)?;
+            } else if let Some(old) = self.db.select_one::<ClaimCondCodeLog>(cc.claim_cond_code_log_num)? {
+                self.db.update(&cc, &old)?;
+            }
+            v.cond_codes = Some(cc);
+        }
         self.db.execute("DELETE FROM claimattach WHERE ClaimNum = ?", (c.claim_num,))?;
         // ClaimEdit.UpdateClaim: the procedures take the claim's place of service (Procedures.Update, changed columns).
         for cp in &v.claim_procs {
@@ -2871,15 +3052,15 @@ impl Session {
         };
         let Some(sub) = self.db.select_one::<InsSub>(sub_num)? else { return fail("Please select a plan first.") };
         let Some(plan) = self.db.select_one::<InsPlan>(sub.plan_num)? else { return fail("Please select a plan first.") };
-        if plan.is_medical {
-            return not_built("Preauthorizations for medical insurance");
-        }
         let pat = self.db.select_one::<Patient>(pat_num)?.unwrap_or_default();
         let all_cps = self.db.select::<ClaimProc>("WHERE PatNum = ?", (pat_num,))?;
         let codes: HashMap<i64, ProcedureCode> = self.db.select::<ProcedureCode>("", ())?.into_iter().map(|c| (c.code_num, c)).collect();
         let provs: HashMap<i64, Provider> = self.db.select::<Provider>("", ())?.into_iter().map(|p| (p.prov_num, p)).collect();
         let is_sec = |n: i64| provs.get(&n).is_some_and(|p| p.is_secondary);
         let mut claim = Claim { pat_num, claim_status: "W".into(), date_sent: self.today(), plan_num: plan.plan_num, ins_sub_num: sub.ins_sub_num, claim_form: plan.claim_form_num, ..Default::default() };
+        if plan.is_medical {
+            claim.med_type = if self.db.pref("ClaimMedTypeIsInstWhenInsPlanIsMedical")?.as_deref() == Some("1") { EnumClaimMedType::Institutional } else { EnumClaimMedType::Medical };
+        }
         let mut list: Vec<Procedure> = vec![];
         for n in procs_selected {
             let Some(p) = self.db.select_one::<Procedure>(*n)? else { continue };
@@ -2998,6 +3179,8 @@ impl Session {
             };
             c.code_sent = if plan.use_alt_code && !code.alternate_code1.is_empty() {
                 code.alternate_code1.clone()
+            } else if plan.is_medical && !p.medical_code.is_empty() {
+                p.medical_code.clone()
             } else {
                 let mut s = code.proc_code.clone();
                 if s.len() > 5 && s.starts_with('D') {

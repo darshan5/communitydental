@@ -178,6 +178,7 @@ impl Main {
         let mut edit_pay: Option<i64> = None;
         let mut edit_adj: Option<i64> = None;
         let mut new_claim = false;
+        let mut new_med_claim = false;
         let mut statement = false;
         let mut stmt_item: Option<StmtItem> = None;
         let mut edit_stmt: Option<i64> = None;
@@ -210,6 +211,13 @@ impl Main {
                 }
             });
             new_claim = ui.add(Button::new("New Claim").small()).on_hover_text("Create New Claim").clicked();
+            // The Insurance button's drop-down: Medical (menuInsMedical).
+            ui.menu_button(RichText::new("v").small(), |ui| {
+                if ui.button("Medical").clicked() {
+                    new_med_claim = true;
+                    ui.close();
+                }
+            });
             ui.menu_button(RichText::new("Payment Plan").small(), |ui| {
                 if ui.button("Dynamic Payment Plan").clicked() {
                     new_dyn_plan = true;
@@ -557,6 +565,10 @@ impl Main {
         if new_claim {
             let procs: Vec<i64> = v.selected.iter().map(|&i| v.data.rows[i].proc_num).collect();
             return self.new_claim(patient.pat_num, procs);
+        }
+        if new_med_claim {
+            let procs: Vec<i64> = v.selected.iter().map(|&i| v.data.rows[i].proc_num).collect();
+            return self.new_medical_claim(patient.pat_num, procs);
         }
         if statement {
             // toolBarButStatement_Click: the date boxes when they hold valid dates, then ModuleSelected.

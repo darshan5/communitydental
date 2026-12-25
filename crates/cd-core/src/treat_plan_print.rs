@@ -493,7 +493,16 @@ impl Session {
         let main_x = draw.iter().find(|(n, _)| n == "TreatPlanMain").map(|(_, g)| (width_page - g.width()) / 2);
         let legend = self.tp_legend_colors()?;
         let sheet_width = f.sheet.width;
-        let fields: Vec<PField> = Session::sheet_print_fields(f);
+        // GetSigTPHelper: the plan's own signatures in its boxes.
+        let fields: Vec<PField> = Session::sheet_print_fields(f)
+            .into_iter()
+            .map(|mut x| {
+                if matches!(x.f.field_type, SheetFieldType::SigBox | SheetFieldType::SigBoxPractice) {
+                    x.strokes = crate::tp_sign::tp_sheet_strokes(&tp.plan, &tp.lines, &x.f);
+                }
+                x
+            })
+            .collect();
         let image = self.sheet_image_loader();
         let hfind = |x: &SheetField| heights.iter().find(|(n, _)| *n == x.field_name).map(|(_, g)| g.clone());
         let dfind = |x: &SheetField| draw.iter().find(|(n, _)| *n == x.field_name).map(|(_, g)| g.clone());
@@ -598,13 +607,18 @@ impl Session {
     pub fn tp_save_document(&mut self, pat_num: i64, pdf: &[u8]) -> Result<Vec<Document>> {
         let cats = self.db.select::<Def>("WHERE Category = ? AND IsHidden = 0 ORDER BY ItemOrder", (DefCat::ImageCats.0,))?;
         let cats: Vec<i64> = cats.iter().filter(|d| d.item_value.contains('R')).map(|d| d.def_num).collect();
+        self.tp_save_document_in(pat_num, pdf, &cats)
+    }
+
+    /// The PDF kept once in each of these image categories, as TPArchive{DocNum}.pdf.
+    pub(crate) fn tp_save_document_in(&mut self, pat_num: i64, pdf: &[u8], cats: &[i64]) -> Result<Vec<Document>> {
         if cats.is_empty() {
             return Ok(vec![]);
         }
         let Some(pat) = self.db.select_one::<Patient>(pat_num)? else { return fail("The patient no longer exists.") };
         let storage = self.image_storage()?;
         let mut out = vec![];
-        for cat in cats {
+        for &cat in cats {
             let mut d = Document::default();
             self.db.insert(&mut d)?;
             let old = self.db.select_one::<Document>(d.doc_num)?.unwrap_or_default();

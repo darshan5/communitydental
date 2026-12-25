@@ -19,6 +19,10 @@ mod payment;
 mod pay_plan_pick;
 mod proc_edit;
 mod group_note;
+mod sig_box;
+mod tp_sign;
+#[cfg(test)]
+mod signatures_test;
 mod claim;
 mod pay_plan;
 mod pay_plan_more;
@@ -412,3 +416,5 @@ mod controls_test;
 mod print_more_test;
 #[cfg(test)]
 mod era_print_email_test;
+#[cfg(test)]
+mod medical_claims_test;

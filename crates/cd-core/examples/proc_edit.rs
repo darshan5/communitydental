@@ -98,6 +98,26 @@ fn main() {
                     from_complete = true;
                 }
                 "range" => f.range = val.split('/').map(String::from).collect(),
+                // The Medical tab (shown with ShowFeatureMedicalInsurance).
+                "medcode" | "icd10" | "dx1" | "dx2" | "dx3" | "dx4" | "princ" | "mod1" | "mod2" | "qty" | "qtytype" | "rev" | "drugunit" | "drugqty" => {
+                    let m = f.med.as_mut().expect("the Medical tab is not shown");
+                    match k {
+                        "medcode" => m.medical_code = val,
+                        "icd10" => m.icd10 = val == "1",
+                        "dx1" => m.diag[0] = val,
+                        "dx2" => m.diag[1] = val,
+                        "dx3" => m.diag[2] = val,
+                        "dx4" => m.diag[3] = val,
+                        "princ" => m.princ_diag = val == "1",
+                        "mod1" => m.code_mod[0] = val,
+                        "mod2" => m.code_mod[1] = val,
+                        "qty" => m.unit_qty = val,
+                        "qtytype" => m.unit_type = val.parse().unwrap(),
+                        "rev" => m.rev_code = val,
+                        "drugunit" => m.drug_unit = val.parse().unwrap(),
+                        _ => m.drug_qty = val,
+                    }
+                }
                 "lock" => lock = true,
                 "nobill" => {
                     if let Err(e) = s.proc_edit_no_bill_ins(&mut v, val == "1") {

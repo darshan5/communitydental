@@ -73,13 +73,21 @@ pub struct CreatePending {
     pub notices: Vec<String>,
     /// How many notices were shown already (with an earlier question).
     pub shown: usize,
+    /// Insurance > Medical rather than New Claim.
+    pub medical: bool,
 }
 
 impl Main {
     /// New Claim: the primary claim for the selected procedures (or those needing to be sent), then its window.
     pub(super) fn new_claim(&mut self, pat_num: i64, selected_procs: Vec<i64>) -> Outcome<()> {
         self.session.db.ensure_connected().map_err(|e| e.to_string())?;
-        self.claim_create_step(CreatePending { pat_num, selected: selected_procs, rest: false, answers: vec![], question: String::new(), notices: vec![], shown: 0 })
+        self.claim_create_step(CreatePending { pat_num, selected: selected_procs, rest: false, answers: vec![], question: String::new(), notices: vec![], shown: 0, medical: false })
+    }
+
+    /// Insurance > Medical (menuInsMedical_Click): a medical claim for the selected procedures, then its window.
+    pub(super) fn new_medical_claim(&mut self, pat_num: i64, selected_procs: Vec<i64>) -> Outcome<()> {
+        self.session.db.ensure_connected().map_err(|e| e.to_string())?;
+        self.claim_create_step(CreatePending { pat_num, selected: selected_procs, rest: false, answers: vec![], question: String::new(), notices: vec![], shown: 0, medical: true })
     }
 
     /// Making claims with the answers so far: the next question, or the claims made (the primary's window opens; after
@@ -87,6 +95,8 @@ impl Main {
     fn claim_create_step(&mut self, mut p: CreatePending) -> Outcome<()> {
         let r = if p.rest {
             self.session.claims_create_rest_answered(p.pat_num, &p.selected, &p.answers)
+        } else if p.medical {
+            self.session.claims_create_medical(p.pat_num, &p.selected, &p.answers)
         } else {
             self.session.claims_create_answered(p.pat_num, &p.selected, true, &p.answers)
         };
@@ -755,6 +765,62 @@ impl Main {
                         }
                     });
                 });
+                // The Misc tab's MedType and dates, and the UB04 tab (medical and institutional claims).
+                egui::CollapsingHeader::new("Medical / UB04").id_salt("claim_med").default_open(false).show(ui, |ui| {
+                    let m = &mut f.med;
+                    egui::Grid::new("claim_med_grid").num_columns(4).spacing([10.0, 4.0]).show(ui, |ui| {
+                        ui.label("MedType");
+                        let names = ["Dental", "Medical", "Institutional"];
+                        ComboBox::from_id_salt("claim_medtype").width(120.0).selected_text(names.get(m.med_type as usize).copied().unwrap_or("")).show_ui(ui, |ui| {
+                            for (i, n) in names.iter().enumerate() {
+                                ui.selectable_value(&mut m.med_type, i as i64, *n);
+                            }
+                        });
+                        ui.label("Bill Type");
+                        ui.add(TextEdit::singleline(&mut m.uniform_bill_type).desired_width(60.0));
+                        ui.end_row();
+                        ui.label("Admission Type");
+                        ui.add(TextEdit::singleline(&mut m.admission_type).desired_width(60.0));
+                        ui.label("Admission Source");
+                        ui.add(TextEdit::singleline(&mut m.admission_source).desired_width(60.0));
+                        ui.end_row();
+                        ui.label("Patient Status");
+                        ui.add(TextEdit::singleline(&mut m.patient_status).desired_width(60.0));
+                        ui.label("Outside Lab");
+                        ui.checkbox(&mut m.is_outside_lab, "");
+                        ui.end_row();
+                        ui.label("Date Illness");
+                        ui.add(TextEdit::singleline(&mut m.date_illness).desired_width(90.0));
+                        ui.label("Qualifier");
+                        ComboBox::from_id_salt("claim_dq").width(150.0).selected_text(match m.date_illness_qualifier { 431 => "OnsetCurSymptoms", 484 => "LastMenstrualPeriod", _ => "None" }).show_ui(ui, |ui| {
+                            for (v, n) in [(0, "None"), (431, "OnsetCurSymptoms"), (484, "LastMenstrualPeriod")] {
+                                ui.selectable_value(&mut m.date_illness_qualifier, v, n);
+                            }
+                        });
+                        ui.end_row();
+                        ui.label("Date Other");
+                        ui.add(TextEdit::singleline(&mut m.date_other).desired_width(90.0));
+                        ui.label("Qualifier");
+                        ui.add(egui::DragValue::new(&mut m.date_other_qualifier));
+                        ui.end_row();
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Condition Codes (18-28)");
+                        for (i, c) in m.cond.iter_mut().enumerate() {
+                            ui.add(TextEdit::singleline(c).desired_width(28.0).id_salt(("claim_cc", i)));
+                        }
+                    });
+                    ui.label("Value Codes (39a-41d: code, amount)");
+                    egui::Grid::new("claim_vc").num_columns(6).show(ui, |ui| {
+                        for (i, (code, amt)) in m.vals.iter_mut().enumerate() {
+                            ui.add(TextEdit::singleline(code).desired_width(30.0).id_salt(("claim_vcc", i)));
+                            ui.add(TextEdit::singleline(amt).desired_width(60.0).id_salt(("claim_vca", i)));
+                            if i % 3 == 2 {
+                                ui.end_row();
+                            }
+                        }
+                    });
+                });
                 ui.add_space(4.0);
                 let mut g = cd_core::grid::Grid::new(
                     "Procedures",
@@ -981,9 +1047,10 @@ impl Main {
         if closed {
             let w = self.claim.take().unwrap();
             let after = (w.provider_transfer, w.view.claim.claim_type.clone(), w.view.claim.pat_num);
-            if saved_new && w.view.claim.claim_type != "PreAuth" {
+            // A medical claim (made from Insurance > Medical or as the lead claim with no dental plan) makes no others.
+            if saved_new && w.view.claim.claim_type != "PreAuth" && w.view.old.med_type.0 == 0 {
                 // The secondary and tertiary claims follow the primary's Save.
-                let p = CreatePending { pat_num: w.view.claim.pat_num, selected: w.chosen.clone(), rest: true, answers: vec![], question: String::new(), notices: vec![], shown: 0 };
+                let p = CreatePending { pat_num: w.view.claim.pat_num, selected: w.chosen.clone(), rest: true, answers: vec![], question: String::new(), notices: vec![], shown: 0, medical: false };
                 if let Err(e) = self.claim_create_step(p) {
                     self.info = Some(e);
                 }

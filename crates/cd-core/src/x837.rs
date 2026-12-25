@@ -106,7 +106,7 @@ pub(crate) fn net_g(x: f64) -> String {
 }
 
 /// float.ToString() ("G", 7 significant digits).
-fn net_g_f32(x: f32) -> String {
+pub(crate) fn net_g_f32(x: f32) -> String {
     if x == 0.0 {
         return "0".into();
     }

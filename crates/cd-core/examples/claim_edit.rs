@@ -27,6 +27,29 @@ fn main() {
                 "note" => fl.note = val.into(),
                 "provtreat" => fl.prov_treat = val.parse().unwrap(),
                 "place" => fl.place_service = val.parse().unwrap(),
+                "medtype" => fl.med.med_type = val.parse().unwrap(),
+                "billtype" => fl.med.uniform_bill_type = val.into(),
+                "admtype" => fl.med.admission_type = val.into(),
+                "admsrc" => fl.med.admission_source = val.into(),
+                "patstat" => fl.med.patient_status = val.into(),
+                "dateill" => fl.med.date_illness = val.into(),
+                "dateillq" => fl.med.date_illness_qualifier = val.parse().unwrap(),
+                "dateoth" => fl.med.date_other = val.into(),
+                "dateothq" => fl.med.date_other_qualifier = val.parse().unwrap(),
+                "outlab" => fl.med.is_outside_lab = val == "1",
+                "cond" => {
+                    let cc: Vec<&str> = val.split(',').collect();
+                    for (k, c) in fl.med.cond.iter_mut().enumerate() {
+                        *c = cc.get(k).unwrap_or(&"").to_string();
+                    }
+                }
+                "vals" => {
+                    let vv: Vec<&str> = val.split(',').collect();
+                    for (k, v) in fl.med.vals.iter_mut().enumerate() {
+                        let (a, b) = vv.get(k).map_or(("", ""), |x| x.split_once(':').unwrap_or((x, "")));
+                        *v = (a.to_string(), b.to_string());
+                    }
+                }
                 _ => panic!("{k}"),
             }
         }

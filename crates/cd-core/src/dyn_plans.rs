@@ -1313,9 +1313,7 @@ impl Session {
             }
             v.created_schedule = true;
         }
-        if self.db.pref("PayPlansUseSheets")?.as_deref() == Some("1") && !v.plan.signature.is_empty() {
-            return not_built("Signed payment plans");
-        }
+        // A signed plan keeps its signature (PayPlans.Update); changed terms change its key, so it then shows invalid.
         // ApplyPayPlanTermsToDynamicPaymentPlan.
         let today = self.today();
         let p = &mut v.plan;
