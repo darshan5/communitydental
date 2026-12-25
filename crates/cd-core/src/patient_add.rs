@@ -732,7 +732,7 @@ impl Session {
 
     /// Crud.PatientCrud.SelectMany("SELECT * FROM patient "+where): the rows in the order MySQL gives a plain-text query,
     /// which decides the order of the family's change entries.
-    fn pats_text_order(&mut self, wher: &str) -> Result<Vec<Patient>> {
+    pub(crate) fn pats_text_order(&mut self, wher: &str) -> Result<Vec<Patient>> {
         let order: Vec<i64> = self.db.rows_text(&format!("SELECT * FROM patient {wher}"))?.iter().map(|r| r[0].as_i64()).collect();
         let mut rows: Vec<Patient> = self.db.select(wher, ())?;
         rows.sort_by_key(|p| order.iter().position(|n| *n == p.pat_num).unwrap_or(usize::MAX));
@@ -740,7 +740,7 @@ impl Session {
     }
 
     /// The change entries a family update makes, comparing the rows before with the rows after.
-    fn family_change_logs(&mut self, olds: &[Patient], wher: &str, bill: bool) -> Result<()> {
+    pub(crate) fn family_change_logs(&mut self, olds: &[Patient], wher: &str, bill: bool) -> Result<()> {
         let news: Vec<Patient> = self.db.select(wher, ())?;
         for o in olds {
             let Some(n) = news.iter().find(|x| x.pat_num == o.pat_num) else { continue };

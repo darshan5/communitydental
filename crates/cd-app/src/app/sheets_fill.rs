@@ -18,8 +18,17 @@ mod letters_test;
 #[path = "sheets_fill/sheets_fill_test.rs"]
 mod sheets_fill_test;
 
+#[path = "sheets_fill/import.rs"]
+pub mod import;
+
+#[cfg(test)]
+#[path = "sheets_fill/import_test.rs"]
+mod import_test;
+
 #[derive(Default)]
 pub struct State {
+    /// The sheet import window.
+    pub import: Option<import::ImportWin>,
     pub forms: Option<FormsWin>,
     pub picker: Option<PickerWin>,
     pub fill: Option<FillWin>,
@@ -161,6 +170,10 @@ impl Main {
             }
             return Ok(());
         }
+        if st.import.is_some() {
+            import::show(ctx, st, s);
+            return Ok(());
+        }
         if st.fill.is_some() {
             show_fill(ctx, st, s);
             return Ok(());
@@ -181,6 +194,11 @@ impl Main {
         }
         Ok(())
     }
+}
+
+/// After an import: the Forms list again.
+pub(super) fn refresh_after_import(st: &mut State, s: &mut Session) {
+    refresh_forms(st, s);
 }
 
 fn show_forms(ctx: &egui::Context, st: &mut State, s: &mut Session) {
@@ -272,8 +290,9 @@ fn show_forms(ctx: &egui::Context, st: &mut State, s: &mut Session) {
                 st.notice = Some("Please select one completed form from the list above first.".into());
                 return;
             };
-            if let Err(e) = s.sheet_import_check(&r) {
-                st.notice = Some(e.0);
+            match s.sheet_import_check(&r) {
+                Ok(()) => import::open(st, s, r.sheet_num),
+                Err(e) => st.notice = Some(e.0),
             }
         }
         _ => {}

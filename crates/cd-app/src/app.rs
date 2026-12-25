@@ -38,6 +38,7 @@ mod setup_prefs;
 mod setup_display;
 mod setup_sheets;
 mod setup_misc;
+mod referrals;
 mod sheets_fill;
 mod patient_add;
 mod reports_daily;

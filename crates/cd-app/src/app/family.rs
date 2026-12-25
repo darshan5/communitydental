@@ -27,6 +27,8 @@ impl Main {
         let Some(f) = &self.family else { return Ok(()) };
         let mut pick = None;
         let mut edit: Option<(i64, bool)> = None;
+        // gridPat's Referral rows: the patient's referrals window.
+        let mut referrals = false;
         // As in the original: family members and recall across the top, patient information down the left, insurance beside it.
         let top = (ui.available_height() * 0.24).clamp(140.0, 240.0);
         egui::Panel::top("family_top").exact_size(top).show(ui, |ui| {
@@ -53,6 +55,8 @@ impl Main {
             if let Some(i) = r.double_clicked {
                 if matches!(f.patient_grid.rows[i].tag.as_str(), "" | "SS#" | "DOB") {
                     edit = Some((f.patient.pat_num, true));
+                } else if f.patient_grid.rows[i].tag == "Referral" {
+                    referrals = true;
                 }
             }
         });
@@ -62,6 +66,9 @@ impl Main {
         match pick {
             Some(num) if num != patient.pat_num => self.select_patient_num(num)?,
             _ => {}
+        }
+        if referrals {
+            self.referrals_open(patient.pat_num);
         }
         match edit {
             Some((num, terminal)) => self.patient_edit_existing(num, terminal),

@@ -283,6 +283,11 @@ impl Session {
         Ok(i)
     }
 
+    /// Procedures.GetToothAndSurfForCodeNum with the tooth (as Procedures.GetDescription shows it).
+    pub(crate) fn tooth_and_surf_pub(&mut self, code: &ProcedureCode, surf: &str, tooth: &str) -> Result<String> {
+        self.tooth_and_surf(code, surf, tooth, true)
+    }
+
     /// Procedures.GetToothAndSurfForCodeNum.
     fn tooth_and_surf(&mut self, code: &ProcedureCode, surf: &str, tooth: &str, with_tooth: bool) -> Result<String> {
         let nomen: i64 = self.db.pref("UseInternationalToothNumbers")?.and_then(|v| v.parse().ok()).unwrap_or(0);

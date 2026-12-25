@@ -6,6 +6,7 @@ pub mod measure;
 pub mod letters;
 pub mod sig;
 pub mod static_text;
+pub mod import;
 
 use crate::format::{date_time, name_first, name_fl, short_date_raw, short_time};
 use crate::setup_sheets::{self, internal_sheet};
@@ -85,6 +86,8 @@ pub struct Filled {
     pub can_delete: bool,
     /// The sheet's date and time when it was loaded, to notice another workstation's edits.
     pub loaded_edited: NaiveDateTime,
+    /// For a referral slip: the referral attachment's provider (FillFields' refAttachProvNum), 0 for none.
+    pub slip_prov: i64,
 }
 
 /// EnumStaticTextField's names (a [name] that isn't one of these is left as typed).
@@ -114,7 +117,7 @@ fn static_tags(fields: &[SheetField]) -> Vec<String> {
 /// What this port can't fill yet for a definition, as a message (None when it can).
 pub fn unsupported(def: &setup_sheets::Sheet, in_db_images: bool) -> Option<String> {
     let t = def.def.sheet_type;
-    if ![SheetTypeEnum::PatientForm, SheetTypeEnum::MedicalHistory, SheetTypeEnum::Consent, SheetTypeEnum::ExamSheet, SheetTypeEnum::PatientLetter].contains(&t) {
+    if ![SheetTypeEnum::PatientForm, SheetTypeEnum::MedicalHistory, SheetTypeEnum::Consent, SheetTypeEnum::ExamSheet, SheetTypeEnum::PatientLetter, SheetTypeEnum::ReferralSlip].contains(&t) {
         return Some(format!("Filling {} sheets is not built yet in this program.", setup_sheets::type_description(t)));
     }
     let fields: Vec<SheetField> = def.fields.iter().map(field_from_def).collect();
@@ -456,6 +459,24 @@ impl Session {
 
     /// sheet_create with the AptNum parameter set (for patient letters showing an appointment).
     pub(crate) fn sheet_create_with(&mut self, pick: &PickDef, pat_num: i64, apt_num: Option<i64>) -> Result<Filled> {
+        let params = apt_num.map(|a| vec![("AptNum".to_string(), a.to_string())]).unwrap_or_default();
+        self.sheet_create_params(pick, pat_num, params, 0)
+    }
+
+    /// The referral window's Slip: the referral's slip (or the internal one) for the patient, with the ReferralNum
+    /// parameter, filled with the attachment's provider when it has one.
+    pub fn sheet_create_referral_slip(&mut self, pat_num: i64, referral: &Referral, ref_attach_prov: i64) -> Result<Filled> {
+        let hq = self.sheets_hq()?;
+        let sheet = if referral.slip == 0 {
+            setup_sheets::internal_sheet("ReferralSlip", hq)
+        } else {
+            self.sheet_load(referral.slip)?
+        };
+        let Some(sheet) = sheet else { return fail("The referral slip's sheet no longer exists.") };
+        self.sheet_create_params(&PickDef { sheet }, pat_num, vec![("ReferralNum".into(), referral.referral_num.to_string())], ref_attach_prov)
+    }
+
+    fn sheet_create_params(&mut self, pick: &PickDef, pat_num: i64, params: Vec<(String, String)>, slip_prov: i64) -> Result<Filled> {
         let in_db = self.sheet_images_in_db()?;
         if let Some(m) = unsupported(&pick.sheet, in_db) {
             return fail(m);
@@ -489,10 +510,7 @@ impl Session {
             rev_id: d.rev_id,
             ..Default::default()
         };
-        let mut f = Filled { sheet, fields, is_new: true, ..Default::default() };
-        if let Some(a) = apt_num {
-            f.params.push(("AptNum".into(), a.to_string()));
-        }
+        let mut f = Filled { sheet, fields, is_new: true, params, slip_prov, ..Default::default() };
         self.fill_fields(&mut f, &pat)?;
         let exists = self.image_exists_fn()?;
         let sheet = f.sheet.clone();
@@ -627,6 +645,7 @@ impl Session {
                     }
                 }
             }
+            SheetTypeEnum::ReferralSlip => self.fill_referral_slip(f, pat)?,
             SheetTypeEnum::ExamSheet => {
                 let prov = self.formal_name(pat.pri_prov)?;
                 let race = if f.fields.iter().any(|x| x.field_name == "Race") { self.race_old(pat.pat_num)?.name() } else { "" };
@@ -682,6 +701,47 @@ impl Session {
         } else {
             PatientRaceOld::Unknown
         })
+    }
+
+    /// SheetFiller.FillFieldsForReferralSlip.
+    fn fill_referral_slip(&mut self, f: &mut Filled, pat: &Patient) -> Result<()> {
+        let today = chrono::Local::now().date_naive();
+        let ref_num: i64 = f.params.iter().find(|(n, _)| n == "ReferralNum").and_then(|(_, v)| v.parse().ok()).unwrap_or(0);
+        let refer = self.db.select_one::<Referral>(ref_num)?;
+        let default_prov = if pat.pri_prov != 0 { pat.pri_prov } else { self.db.pref("PracticeDefaultProv")?.and_then(|v| v.parse().ok()).unwrap_or(0) };
+        let prov = self.formal_name_mi(if f.slip_prov > 0 { f.slip_prov } else { default_prov })?;
+        for x in f.fields.iter_mut() {
+            let n = x.field_name.as_str();
+            if n.starts_with("referral.") {
+                let Some(r) = &refer else { continue };
+                match n {
+                    "referral.nameFL" => x.field_value = crate::referrals::referral_name_fl(r),
+                    "referral.address" => x.field_value = if r.address2.is_empty() { r.address.clone() } else { format!("{}\r\n{}", r.address, r.address2) },
+                    "referral.cityStateZip" => x.field_value = format!("{}, {} {}", r.city, r.st, r.zip),
+                    "referral.phone" => x.field_value = if r.telephone.chars().count() == 10 { crate::setup_provs::phone_reformat(&r.telephone) } else { String::new() },
+                    "referral.phone2" => x.field_value = r.phone2.clone(),
+                    _ => {}
+                }
+                continue;
+            }
+            if n.starts_with("patient.") {
+                match n {
+                    "patient.nameFL" => x.field_value = name_fl(&pat.l_name, &pat.f_name, &pat.preferred, &pat.middle_i),
+                    "patient.WkPhone" => x.field_value = pat.wk_phone.clone(),
+                    "patient.HmPhone" => x.field_value = pat.hm_phone.clone(),
+                    "patient.WirelessPhone" => x.field_value = pat.wireless_phone.clone(),
+                    "patient.address" => x.field_value = if pat.address2.is_empty() { pat.address.clone() } else { format!("{}\r\n{}", pat.address, pat.address2) },
+                    "patient.cityStateZip" => x.field_value = format!("{}, {} {}", pat.city, pat.state, pat.zip),
+                    "patient.provider" => x.field_value = prov.clone(),
+                    _ => {}
+                }
+                continue;
+            }
+            if n == "dateTime.Today" {
+                x.field_value = short_date_raw(today);
+            }
+        }
+        Ok(())
     }
 
     /// Providers.GetFormalName(provNum): First Last, Suffix.
@@ -1151,7 +1211,7 @@ impl Session {
                 return fail("For now, only sheets of type 'PatientForm' and 'MedicalHistory' can be imported.");
             }
         }
-        fail("Importing a form into the patient's record is not built yet in this program.")
+        Ok(())
     }
 }
 
