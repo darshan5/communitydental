@@ -3293,10 +3293,18 @@ fn setup_carriers_and_plans() {
     assert!(main(&mut h).setup_ins.carriers.is_none());
     main(&mut h).open_plans();
     h.run_steps(2);
-    click(&mut h, "Get All");
-    h.run_steps(2);
-    let n = main(&mut h).setup_ins.plans.as_ref().expect("the plans window").rows.len() as i64;
-    assert_eq!(n, q(&mut h, "SELECT COUNT(*) FROM insplan WHERE IsHidden=0"), "every visible plan");
+    // Other tests add and remove their own plans meanwhile, so list and count again until both agree.
+    let (mut n, mut count) = (-1, -2);
+    for _ in 0..5 {
+        click(&mut h, "Get All");
+        h.run_steps(2);
+        n = main(&mut h).setup_ins.plans.as_ref().expect("the plans window").rows.len() as i64;
+        count = q(&mut h, "SELECT COUNT(*) FROM insplan WHERE IsHidden=0");
+        if n == count {
+            break;
+        }
+    }
+    assert_eq!(n, count, "every visible plan");
     click(&mut h, "Close");
     h.run_steps(2);
     assert!(main(&mut h).setup_ins.plans.is_none());

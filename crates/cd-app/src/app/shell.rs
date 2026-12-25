@@ -620,6 +620,9 @@ impl Main {
                 }
                 let Some(chart) = &mut self.chart else { return Ok(()) };
                 let r = chart.show(ui, &mut self.session, folder);
+                if let Err(e) = self.chart_pt_info_after() {
+                    self.info = Some(e);
+                }
                 if let Some(m) = self.chart.as_mut().and_then(|c| c.not_built_note.take()) {
                     self.info = Some(m);
                 }

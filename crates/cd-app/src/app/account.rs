@@ -29,6 +29,10 @@ pub(super) struct AccountView {
     pub fin: String,
     pub fin_saved: String,
     pub error: Option<String>,
+    /// The patient information grid (gridPatInfo): None when its display fields are empty, as 24.3 hides it then.
+    /// Whether the patient edit window it opened is still open (the module is filled again when it closes).
+    pub pat_info: Option<Grid>,
+    pub pat_info_waiting: bool,
 }
 
 impl AccountView {
@@ -49,6 +53,8 @@ impl AccountView {
             fin: String::new(),
             fin_saved: String::new(),
             error: None,
+            pat_info: None,
+            pat_info_waiting: false,
         };
         v.fill(s)?;
         // Opening the module is logged as 24.3 does when the patient changes.
@@ -71,6 +77,7 @@ impl AccountView {
         self.urgent_saved = self.urgent.clone();
         self.fin = fin.replace("\r\n", "\n");
         self.fin_saved = self.fin.clone();
+        self.pat_info = s.account_pt_info(self.pat_num)?;
         self.selected.clear();
         Ok(())
     }
@@ -113,9 +120,18 @@ impl Main {
                 }
             }
         }
+        // The patient edit window opened from the patient information grid has closed: ModuleSelected.
+        if self.account.as_ref().is_some_and(|a| a.pat_info_waiting) && self.patient_add.edit.is_none() {
+            if let Some(v) = self.account.as_mut() {
+                v.pat_info_waiting = false;
+                self.session.db.ensure_connected().map_err(|e| e.to_string())?;
+                v.fill(&mut self.session).map_err(|e| e.to_string())?;
+            }
+        }
         let session = &mut self.session;
         let Some(v) = self.account.as_mut() else { return Ok(()) };
         let mut refill = false;
+        let mut edit_patient = false;
         let mut choose: Option<(i64, bool)> = None;
         let mut adjustment = false;
         let mut payment = false;
@@ -184,9 +200,11 @@ impl Main {
         ui.add_space(4.0);
         let avail = ui.available_size();
         let side = 196.0;
+        // 24.3's patient information grid is a column of its own at the right, 182 wide, when it has fields.
+        let info_w = if v.pat_info.is_some() { 182.0 + 10.0 } else { 0.0 };
         ui.horizontal_top(|ui| {
             // The ledger.
-            ui.allocate_ui(vec2(avail.x - side - 10.0, avail.y), |ui| {
+            ui.allocate_ui(vec2(avail.x - side - 10.0 - info_w, avail.y), |ui| {
                 ui.horizontal(|ui| {
                     ui.label("Date range");
                     let r1 = ui.add(TextEdit::singleline(&mut v.date_start).desired_width(80.0).hint_text("start"));
@@ -256,9 +274,28 @@ impl Main {
                     }
                 }
             });
+            // The patient information grid (gridPatInfo).
+            if let Some(g) = &v.pat_info {
+                ui.allocate_ui(vec2(182.0, avail.y), |ui| {
+                    let r = widgets::grid(ui, "acct_pat_info", g, None);
+                    if let Some(i) = r.double_clicked {
+                        match g.rows[i].tag.as_str() {
+                            cd_core::pt_info::tag::PAT_FIELD_DEF | cd_core::pt_info::tag::PAT_FIELD => {
+                                v.error = Some("Editing patient fields is not built yet in this program.".to_string());
+                            }
+                            _ => edit_patient = true,
+                        }
+                    }
+                });
+            }
         });
         if let Some(e) = v.error.take() {
             return Err(e);
+        }
+        if edit_patient {
+            // gridPatInfo_CellDoubleClick: the patient edit window (with the reception terminal check).
+            v.pat_info_waiting = true;
+            return self.patient_edit_existing(patient.pat_num, true);
         }
         if adjustment {
             let procs: Vec<i64> = v.selected.iter().map(|&i| v.data.rows[i].proc_num).collect();

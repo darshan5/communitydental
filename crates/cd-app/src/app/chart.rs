@@ -53,6 +53,11 @@ pub(super) struct Chart {
     pub buttons: cd_core::proc_buttons::ButtonPanel,
     pub button_cat: i64,
     pub button_run: Option<cd_core::proc_buttons::ButtonRun>,
+    /// The patient information grid (gridPtInfo), a row double-clicked in it (its tag and key), and whether a window
+    /// it opened is still open (the grid is filled again when it closes, as 24.3's ModuleSelected does).
+    pub pt_info: cd_core::grid::Grid,
+    pub pt_info_click: Option<(String, i64)>,
+    pub pt_info_waiting: bool,
 }
 
 /// The Enter Treatment panel.
@@ -138,7 +143,11 @@ impl Chart {
             buttons: session.proc_button_panel()?,
             button_cat: 0,
             button_run: None,
+            pt_info: Default::default(),
+            pt_info_click: None,
+            pt_info_waiting: false,
         };
+        c.pt_info = session.chart_pt_info(c.patient.pat_num, &c.rows)?;
         let shown: Vec<cd_core::prog_notes::ProgRow> = c.rows.iter().filter(|r| c.show.keeps(r, c.patient.pat_num)).cloned().collect();
         c.tooth_state = Some(session.tooth_chart_state(c.patient.pat_num, &shown)?);
         Ok(c)
@@ -154,6 +163,7 @@ impl Chart {
         let shown: Vec<cd_core::prog_notes::ProgRow> = self.rows.iter().filter(|r| self.show.keeps(r, self.patient.pat_num)).cloned().collect();
         self.tooth_state = Some(session.tooth_chart_state(self.patient.pat_num, &shown)?);
         self.tooth_rev += 1;
+        self.pt_info = session.chart_pt_info(self.patient.pat_num, &self.rows)?;
         Ok(())
     }
 
@@ -281,11 +291,22 @@ impl Chart {
         let top = egui::Panel::top("tooth_top").resizable(false).exact_size(318.0).show(ui, |ui| {
             ui.horizontal_top(|ui| {
                 self.show_tooth_chart(ui);
+                let entry = ui
+                    .vertical(|ui| {
+                        ui.set_width(300.0);
+                        self.show_entry(ui, session)
+                    })
+                    .inner;
+                // The patient information grid beside them (gridPtInfo).
                 ui.vertical(|ui| {
-                    ui.set_width(300.0);
-                    self.show_entry(ui, session)
-                })
-                .inner
+                    let r = super::widgets::grid(ui, "chart_pt_info", &self.pt_info, None);
+                    if let Some(i) = r.double_clicked {
+                        if let Some(row) = self.pt_info.rows.get(i) {
+                            self.pt_info_click = Some((row.tag.clone(), row.key));
+                        }
+                    }
+                });
+                entry
             })
             .inner
         });
@@ -766,6 +787,49 @@ impl Chart {
                 }
                 Err(x) => e.error = Some(x.0),
             }
+        }
+        Ok(())
+    }
+}
+
+impl super::shell::Main {
+    /// After the Chart module is shown: a double-click in the patient information grid (gridPtInfo_CellDoubleClick),
+    /// and the grid filled again when the window it opened has closed.
+    pub(super) fn chart_pt_info_after(&mut self) -> Outcome<()> {
+        use cd_core::pt_info::tag;
+        let Some(chart) = self.chart.as_mut() else { return Ok(()) };
+        let pat = chart.patient.pat_num;
+        if chart.pt_info_waiting && self.patient_add.edit.is_none() && self.referrals.list.is_none() {
+            chart.pt_info_waiting = false;
+            self.session.db.ensure_connected().map_err(|e| e.to_string())?;
+            if let Some(p) = self.session.db.select_one::<Patient>(pat).map_err(|e| e.to_string())? {
+                chart.patient = p.clone();
+                if self.patient.as_ref().is_some_and(|x| x.pat_num == pat) {
+                    self.patient = Some(p);
+                }
+            }
+            let chart = self.chart.as_mut().expect("chart");
+            chart.refresh(&mut self.session).map_err(|e| e.to_string())?;
+            return Ok(());
+        }
+        let Some((t, _key)) = chart.pt_info_click.take() else { return Ok(()) };
+        match t.as_str() {
+            tag::NONE | tag::DOB => {
+                chart.pt_info_waiting = true;
+                // The edit window checks the reception terminal and the PatientEdit permission.
+                return self.patient_edit_existing(pat, true);
+            }
+            tag::REFERRAL => {
+                chart.pt_info_waiting = true;
+                self.referrals_open(pat);
+            }
+            // Just for display; it can't be edited.
+            tag::BROKEN => {}
+            t if cd_core::pt_info::is_medical(t) => self.info = Some("The medical window (problems, medications, allergies) is not built yet in this program.".into()),
+            tag::PAT_FIELD_DEF | tag::PAT_FIELD => self.info = Some("Editing patient fields is not built yet in this program.".into()),
+            tag::PORTAL => self.info = Some("The patient portal window is not built yet in this program.".into()),
+            tag::PAYOR_TYPES => self.info = Some("The payor types window is not built yet in this program.".into()),
+            _ => self.info = Some("This window is not built yet in this program.".into()),
         }
         Ok(())
     }

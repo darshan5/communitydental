@@ -866,7 +866,7 @@ fn guardian_abbr(r: GuardianRelationship) -> &'static str {
 }
 
 /// Referrals.GetNameLF.
-fn referral_lf(r: &Referral) -> String {
+pub(crate) fn referral_lf(r: &Referral) -> String {
     let mut s = r.l_name.clone();
     if !r.f_name.is_empty() {
         s += &format!(", {}", r.f_name);

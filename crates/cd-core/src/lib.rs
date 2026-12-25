@@ -42,6 +42,7 @@ pub mod setup_clinical;
 pub mod setup_prefs;
 pub mod setup_display;
 pub mod patient_select;
+pub mod pt_info;
 pub mod patient_add;
 pub mod setup_misc;
 pub mod setup_sheets;

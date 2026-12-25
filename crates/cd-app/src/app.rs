@@ -294,6 +294,8 @@ mod display_grids_test;
 #[cfg(test)]
 mod patsel_display_test;
 #[cfg(test)]
+mod pt_info_test;
+#[cfg(test)]
 mod add_patient_test;
 #[cfg(test)]
 mod patient_edit_test;
