@@ -103,6 +103,8 @@ pub(crate) struct Opts {
     pub pay_notes: bool,
     /// The statement being made, left out of the ledger's statement rows.
     pub exclude_statement: i64,
+    /// doShowHiddenPaySplits (receipts): splits of hidden unearned types are shown too.
+    pub show_hidden_splits: bool,
 }
 
 pub(crate) struct Ctx<'a> {
@@ -226,7 +228,7 @@ impl Session {
         if self.db.pref("UseInternationalToothNumbers")?.and_then(|v| v.parse::<i64>().ok()).unwrap_or(0) != 0 {
             return fail("The Account module with international tooth numbers is not built yet in this program.");
         }
-        let opts = Opts { statement: false, proc_breakdown: show_detail, adj_pat_paid: show_detail, adj_notes: true, pay_notes: true, exclude_statement: 0 };
+        let opts = Opts { statement: false, proc_breakdown: show_detail, adj_pat_paid: show_detail, adj_notes: true, pay_notes: true, exclude_statement: 0, show_hidden_splits: false };
         let notes_pat = if intermingled { family[0].pat_num } else { p0.pat_num };
         let (family, mut rows, labs) = self.account_rows(&p0, family, opts, true, notes_pat)?;
         crate::dotnet_sort::sort_by(&mut rows, compare_rows);
@@ -605,7 +607,7 @@ impl Session {
         }
         fam_where += ")";
         wheres.push(fam_where);
-        if !hidden.is_empty() {
+        if !hidden.is_empty() && !ctx.opts.show_hidden_splits {
             let list: Vec<String> = hidden.iter().map(|x| x.to_string()).collect();
             wheres.push(format!("paysplit.UnearnedType NOT IN ({}) ", list.join(",")));
         }

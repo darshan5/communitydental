@@ -65,7 +65,7 @@ impl Session {
     /// AccountModules.GetAccount(patNum, statement): ordinary statements (not invoices, receipts, limited or super
     /// family statements). Runs aging first when asked, as 24.3 does.
     pub fn statement_data(&mut self, st: &Statement, compute_aging: bool) -> Result<StmtData> {
-        if st.is_invoice || st.is_receipt || st.super_family != 0 || st.statement_type == "LimitedStatement" || st.limited_custom_family.0 != 0 {
+        if st.is_invoice || st.super_family != 0 || st.statement_type == "LimitedStatement" || st.limited_custom_family.0 != 0 {
             return fail("Invoices, receipts, limited statements and super family statements are not built yet in this program.");
         }
         let pat_num = if !st.single_patient && st.intermingled { self.db.select_one::<Patient>(st.pat_num)?.map_or(st.pat_num, |p| p.guarantor) } else { st.pat_num };
@@ -84,6 +84,7 @@ impl Session {
             adj_notes: pref(self, "StatementShowAdjNotes")?,
             pay_notes: pref(self, "StatementShowNotes")?,
             exclude_statement: st.statement_num,
+            show_hidden_splits: st.is_receipt,
         };
         let (family, mut rows, labs) = self.account_rows(&pat, family, opts, compute_aging, pat.pat_num)?;
         let (pay_plans, pay_plan_due, dyn_pay_plans, dyn_due) = self.statement_pay_plans(st, &pat, &family)?;

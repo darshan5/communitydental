@@ -548,7 +548,7 @@ impl Session {
 
     /// ImageStore.DeleteDocuments: refused while a sheet shows the image; the file removed (with the "Document Deleted"
     /// entry) and the row and its captures, drawings and AI requests deleted.
-    fn delete_documents(&mut self, v: &ImagesView, docs: &[Document]) -> Result<()> {
+    pub(crate) fn delete_documents(&mut self, v: &ImagesView, docs: &[Document]) -> Result<()> {
         for d in docs {
             let sheets = self.db.rows(
                 &format!(

@@ -17,12 +17,13 @@ fn db() -> cd_db::Db {
     cd_db::Db::connect(&Settings { server: "127.0.0.1".into(), database: "cdtest".into(), user: "root".into(), password: String::new() }).unwrap()
 }
 
-struct Guard(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+struct Guard(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>, i64);
 
 impl Guard {
     fn new() -> Guard {
         let turn = printing::TEST_TURN.lock().unwrap_or_else(|e| e.into_inner());
         let mut d = db();
+        let max_signal = d.rows("SELECT IFNULL(MAX(SignalNum),0) FROM signalod", ()).unwrap()[0][0].as_i64();
         Guard::clean(&mut d);
         for (num, first, guar) in [(GUAR, "Stmtguar", GUAR), (KID, "Stmtkid", GUAR)] {
             d.execute("DROP TEMPORARY TABLE IF EXISTS t9990", ()).unwrap();
@@ -46,7 +47,7 @@ impl Guard {
         .unwrap();
         d.execute(&format!("INSERT INTO adjustment (AdjNum,AdjDate,AdjAmt,PatNum,AdjType,ProvNum,ProcDate,AdjNote,DateEntry) VALUES (99860,'{}',-20,{GUAR},8,1,'{}','','{}')", day(3), day(3), day(3)), ()).unwrap();
         *printing::HOOK.lock().unwrap() = Some(vec![]);
-        Guard(turn)
+        Guard(turn, max_signal)
     }
 
     fn clean(d: &mut cd_db::Db) {
@@ -65,7 +66,10 @@ impl Guard {
 impl Drop for Guard {
     fn drop(&mut self) {
         *printing::HOOK.lock().unwrap() = None;
-        Guard::clean(&mut db());
+        let mut d = db();
+        // The statement window's BillingList signals.
+        d.execute("DELETE FROM signalod WHERE SignalNum > ? AND IType = 111", (self.1,)).unwrap();
+        Guard::clean(&mut d);
     }
 }
 
@@ -122,4 +126,65 @@ fn account_statement_button() {
     press(&mut h, "Account");
     let rows = main(&mut h).account.as_ref().unwrap().data.rows.clone();
     assert!(rows.iter().any(|r| r.statement_num.to_string() == st && r.description == "Statement-InPerson"), "{rows:?}");
+}
+
+/// The Statement drop-down: Walkout and Receipt print at once; More Options opens the statement window, whose Save
+/// keeps an unsent statement with its PDF; a sent statement's Print opens its archived PDF; Delete removes a statement
+/// with its document.
+#[test]
+fn statement_drop_down_and_window() {
+    let _g = Guard::new();
+    let mut h = started();
+    printing::OPENED.lock().unwrap().clear();
+    main(&mut h).select_patient_num(GUAR).unwrap();
+    press(&mut h, "Account");
+    let err = |h: &mut Ui| main(h).account.as_ref().and_then(|a| a.error.clone());
+    // Walkout: today only, payments hidden, the patient alone unless the office intermingles.
+    press(&mut h, "More");
+    press(&mut h, "Walkout");
+    let walk = one(&mut h, &format!("SELECT StatementNum FROM statement WHERE PatNum={GUAR} ORDER BY StatementNum DESC LIMIT 1"));
+    assert!(!walk.is_empty(), "{:?}", err(&mut h));
+    let single = if one(&mut h, "SELECT ValueString FROM preference WHERE PrefName='IntermingleFamilyDefault'") == "1" { "0" } else { "1" };
+    let today = chrono::Local::now().date_naive().format("%Y-%m-%d").to_string();
+    assert_eq!(one(&mut h, &format!("SELECT CONCAT(IsSent,'|',HidePayment,'|',SinglePatient,'|',IsReceipt,'|',DateRangeFrom,'|',DateRangeTo) FROM statement WHERE StatementNum={walk}")), format!("1|1|{single}|0|{today}|{today}"));
+    // Receipt: the same, marked a receipt, its document described so.
+    press(&mut h, "More");
+    press(&mut h, "Receipt");
+    let rec = one(&mut h, &format!("SELECT StatementNum FROM statement WHERE PatNum={GUAR} ORDER BY StatementNum DESC LIMIT 1"));
+    assert_ne!(rec, walk, "{:?}", err(&mut h));
+    assert_eq!(one(&mut h, &format!("SELECT CONCAT(s.IsReceipt,'|',d.Description) FROM statement s JOIN document d ON d.DocNum=s.DocNum WHERE s.StatementNum={rec}")), "1|Receipt");
+    assert_eq!(printing::HOOK.lock().unwrap().as_ref().unwrap().len(), 2, "both printed");
+    // More Options: the window, then Save keeps it unsent, with its note and its PDF.
+    press(&mut h, "More");
+    press(&mut h, "More Options");
+    assert!(main(&mut h).account.as_ref().unwrap().stmt.is_some(), "the statement window");
+    main(&mut h).account.as_mut().unwrap().stmt.as_mut().unwrap().o.note = "Zztest note".into();
+    press(&mut h, "Save");
+    assert!(main(&mut h).account.as_ref().unwrap().stmt.is_none(), "{:?}", err(&mut h));
+    let saved = one(&mut h, &format!("SELECT StatementNum FROM statement WHERE PatNum={GUAR} ORDER BY StatementNum DESC LIMIT 1"));
+    assert_eq!(one(&mut h, &format!("SELECT CONCAT(IsSent,'|',Note,'|',DocNum>0,'|',DateRangeTo) FROM statement WHERE StatementNum={saved}")), format!("0|Zztest note|1|{today}"));
+    assert_eq!(printing::HOOK.lock().unwrap().as_ref().unwrap().len(), 2, "Save doesn't print");
+    // The ledger lists the statements; double-clicking one opens the window (the grid's double-click target).
+    let rows = main(&mut h).account.as_ref().unwrap().data.rows.clone();
+    assert!(rows.iter().any(|r| r.statement_num.to_string() == saved && r.description == "Statement-InPerson (unsent)"), "{rows:?}");
+    let o = main(&mut h).session.statement_options_for(walk.parse().unwrap()).unwrap();
+    main(&mut h).account.as_mut().unwrap().stmt = Some(super::statement_options::StmtWindow::new(o));
+    h.run_steps(3);
+    // Print on a sent statement with its archive opens the archived PDF; nothing is printed.
+    press(&mut h, "Print");
+    assert_eq!(printing::OPENED.lock().unwrap().len(), 1, "{:?}", err(&mut h));
+    assert_eq!(printing::HOOK.lock().unwrap().as_ref().unwrap().len(), 2);
+    // Delete after "Delete?": the statement and its document go.
+    let doc = one(&mut h, &format!("SELECT DocNum FROM statement WHERE StatementNum={saved}"));
+    let o = main(&mut h).session.statement_options_for(saved.parse().unwrap()).unwrap();
+    main(&mut h).account.as_mut().unwrap().stmt = Some(super::statement_options::StmtWindow::new(o));
+    h.run_steps(3);
+    press(&mut h, "Delete");
+    press(&mut h, "OK");
+    assert!(main(&mut h).account.as_ref().unwrap().stmt.is_none(), "{:?}", err(&mut h));
+    assert_eq!(one(&mut h, &format!("SELECT COUNT(*) FROM statement WHERE StatementNum={saved}")), "0");
+    assert_eq!(one(&mut h, &format!("SELECT COUNT(*) FROM document WHERE DocNum={doc}")), "0");
+    for p in printing::OPENED.lock().unwrap().drain(..) {
+        let _ = std::fs::remove_file(p);
+    }
 }

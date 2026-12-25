@@ -1,5 +1,6 @@
 //! The program's screens: connect, log on, and the main window.
 mod account;
+mod statement_options;
 mod adjust;
 mod appt_break;
 mod appt_edit;

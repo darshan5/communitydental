@@ -4,6 +4,9 @@
 //!   grid <statementNum> <fieldName>   the grid's rows: height|y|flags|cells, then the print height
 //!   pdf <statementNum> <out.pdf>      the statement's PDF
 //!   print <patNum> [from|- to|- [copy.pdf]]   the Account module's Statement button up to printing (writes rows)
+//!   walkout <patNum> / receipt <patNum>        the Statement drop-down's Walkout / Receipt (writes rows)
+//!   opts "pat|from|to|mode|hide|single|inter|receipt|note|bold|P/S"   More Options, then Print or Save (writes rows)
+//!   del <statementNum>             the statement window's Delete
 use cd_core::sheets_print::{self, PField};
 use cd_core::Session;
 use cd_db::{Db, Settings};
@@ -13,6 +16,8 @@ fn main() {
     let db = Db::connect(&Settings { server: "127.0.0.1".into(), database: "cdtest".into(), user: "root".into(), password: String::new() }).unwrap();
     let mut s = Session { db, user: Userod::default(), groups: vec![], today_override: None };
     s.user = s.db.select::<Userod>("WHERE UserName = 'Admin'", ()).unwrap().remove(0);
+    // Security.CurUser's groups, for the permission checks (the reference sets Admin as the user).
+    s.groups = s.db.rows("SELECT UserGroupNum FROM usergroupattach WHERE UserNum = ?", (s.user.user_num,)).unwrap().iter().map(|r| r[0].as_i64()).collect();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let esc = |v: &str| v.replace('\r', "\\r").replace('\n', "\\n");
     let date = |v: Option<&String>| v.filter(|x| x.as_str() != "-").and_then(|x| chrono::NaiveDate::parse_from_str(x, "%Y-%m-%d").ok());
@@ -64,6 +69,34 @@ fn main() {
             if let Some(p) = args.get(4) {
                 std::fs::write(p, pdf).unwrap();
             }
+        }
+        "walkout" | "receipt" => {
+            let pat = args[1].parse().unwrap();
+            let st = if args[0] == "walkout" { s.statement_walkout_new(pat) } else { s.statement_receipt_new(pat) }.unwrap();
+            let p = s.statement_print_now(st).unwrap();
+            println!("statement {} doc {}", p.st.statement_num, p.st.doc_num);
+        }
+        "opts" => {
+            let a: Vec<&str> = args[1].split('|').collect();
+            let d = |x: &str| if x.is_empty() { None } else { chrono::NaiveDate::parse_from_str(x, "%Y-%m-%d").ok().or_else(|| cd_core::format::parse_short_date(x)) };
+            let mut o = s.statement_more_new(a[0].parse().unwrap(), d(a[1]), d(a[2])).unwrap();
+            o.mode = StatementMode(a[3].parse().unwrap());
+            o.hide_payment = a[4] == "Y";
+            o.single_patient = a[5] == "Y";
+            o.intermingled = a[6] == "Y";
+            o.is_receipt = a[7] == "Y";
+            o.note = a[8].replace("\\n", "\r\n");
+            o.note_bold = a[9].into();
+            if a[10] == "P" {
+                s.statement_options_print(&mut o).unwrap();
+            } else {
+                s.statement_options_save(&mut o).unwrap();
+            }
+            println!("statement {} doc {}", o.st.statement_num, o.st.doc_num);
+        }
+        "del" => {
+            let o = s.statement_options_for(args[1].parse().unwrap()).unwrap();
+            s.statement_options_delete(&o).unwrap();
         }
         _ => eprintln!("unknown mode"),
     }

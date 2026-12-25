@@ -33,6 +33,8 @@ pub(super) struct AccountView {
     /// Whether the patient edit window it opened is still open (the module is filled again when it closes).
     pub pat_info: Option<Grid>,
     pub pat_info_waiting: bool,
+    /// The statement window (More Options, or a statement double-clicked).
+    pub stmt: Option<super::statement_options::StmtWindow>,
 }
 
 impl AccountView {
@@ -55,6 +57,7 @@ impl AccountView {
             error: None,
             pat_info: None,
             pat_info_waiting: false,
+            stmt: None,
         };
         v.fill(s)?;
         // Opening the module is logged as 24.3 does when the patient changes.
@@ -95,6 +98,14 @@ impl AccountView {
         }
         Ok(())
     }
+}
+
+/// The Statement drop-down's items that are built.
+#[derive(Clone, Copy)]
+enum StmtItem {
+    Walkout,
+    Receipt,
+    More,
 }
 
 fn money(x: f64) -> String {
@@ -139,6 +150,8 @@ impl Main {
         let mut edit_adj: Option<i64> = None;
         let mut new_claim = false;
         let mut statement = false;
+        let mut stmt_item: Option<StmtItem> = None;
+        let mut edit_stmt: Option<i64> = None;
         let mut edit_claim: Option<i64> = None;
         let mut new_ins_plan = false;
         let mut new_dyn_plan = false;
@@ -161,8 +174,28 @@ impl Main {
             for name in ["Installment Plan", "Repeating Charge"] {
                 ui.add(Button::new(name).small()).on_hover_text(NOT_BUILT);
             }
-            // The Statement button prints a statement for the family; its drop-down's other kinds are not built.
+            // The Statement button prints a statement for the family; its drop-down holds the other kinds.
             statement = ui.add(Button::new("Statement").small()).on_hover_text("Print a statement for this family").clicked();
+            ui.menu_button(RichText::new("More").small(), |ui| {
+                if ui.button("Walkout").clicked() {
+                    stmt_item = Some(StmtItem::Walkout);
+                    ui.close();
+                }
+                ui.add_enabled(false, Button::new("Email")).on_disabled_hover_text("Emailing statements is not built yet in this program.");
+                if ui.button("Receipt").clicked() {
+                    stmt_item = Some(StmtItem::Receipt);
+                    ui.close();
+                }
+                for name in ["Invoice", "Limited", "Limited (Custom)"] {
+                    ui.add_enabled(false, Button::new(name)).on_disabled_hover_text(NOT_BUILT);
+                }
+                if ui.button("More Options").clicked() {
+                    stmt_item = Some(StmtItem::More);
+                    ui.close();
+                }
+            })
+            .response
+            .on_hover_text("Other statements");
             ui.add(Button::new("Quick Procs").small()).on_hover_text(NOT_BUILT);
         });
         ui.add_space(2.0);
@@ -243,6 +276,8 @@ impl Main {
                         edit_pay = Some(row.pay_num);
                     } else if row.proc_num == 0 && row.claim_num != 0 {
                         edit_claim = Some(row.claim_num);
+                    } else if row.statement_num != 0 {
+                        edit_stmt = Some(row.statement_num);
                     } else if row.pay_plan_num != 0 && row.pay_plan_charge_num == 0 {
                         edit_plan = Some(row.pay_plan_num);
                     } else {
@@ -293,8 +328,45 @@ impl Main {
                 });
             }
         });
+        // The statement window, while open.
+        if let Some(w) = v.stmt.as_mut() {
+            if let super::statement_options::Closed::Done(msg) = w.show(ui.ctx(), session) {
+                v.stmt = None;
+                v.fill(session).map_err(|e| e.to_string())?;
+                if let Some(m) = msg {
+                    v.error = Some(m);
+                }
+            }
+        }
         if let Some(e) = v.error.take() {
             return Err(e);
+        }
+        if let Some(n) = edit_stmt {
+            // gridAccount_CellDoubleClick on a statement.
+            match session.statement_options_for(n) {
+                Ok(o) => v.stmt = Some(super::statement_options::StmtWindow::new(o)),
+                Err(_) => {
+                    v.fill(session).map_err(|e| e.to_string())?;
+                    return Err("The statement has been deleted".into());
+                }
+            }
+            return Ok(());
+        }
+        if let Some(item) = stmt_item {
+            let date = |t: &str| if t.trim().is_empty() { None } else { parse_short_date(t) };
+            let r = match item {
+                StmtItem::More => session.statement_more_new(patient.pat_num, date(&v.date_start), date(&v.date_end)).map(|o| {
+                    v.stmt = Some(super::statement_options::StmtWindow::new(o));
+                }).map_err(|e| e.0),
+                StmtItem::Walkout | StmtItem::Receipt => {
+                    // menuItemStatementWalkout_Click / menuItemReceipt_Click: PrintStatement, then ModuleSelected.
+                    let st = if matches!(item, StmtItem::Walkout) { session.statement_walkout_new(patient.pat_num) } else { session.statement_receipt_new(patient.pat_num) };
+                    let r = st.and_then(|st| session.statement_print_now(st)).map_err(|e| e.0).and_then(|p| print_statement(session, &p.st, &p.sheet, &p.data));
+                    v.fill(session).map_err(|e| e.to_string())?;
+                    r
+                }
+            };
+            return r;
         }
         if edit_patient {
             // gridPatInfo_CellDoubleClick: the patient edit window (with the reception terminal check).
@@ -371,8 +443,14 @@ impl Main {
 /// ControlAccount.PrintStatement after GenerateStatement: the statement saved with its PDF in the patient's images,
 /// then printed on the statement printer ("Statement sheet from ... printed" in the audit trail).
 pub(super) fn print_statement_from_account(s: &mut Session, pat_num: i64, start: Option<chrono::NaiveDate>, end: Option<chrono::NaiveDate>) -> Result<(), String> {
-    use cd_core::sheets_print::{self, Mode};
     let (st, f, data, _pdf) = s.statement_from_account(pat_num, start, end).map_err(|e| e.0)?;
+    print_statement(s, &st, &f, &data)
+}
+
+/// A saved statement on the statement printer (SheetPrinting.Print with its data set).
+pub(super) fn print_statement(s: &mut Session, st: &cd_model::Statement, f: &cd_core::sheets_fill::Filled, data: &cd_core::statements::StmtData) -> Result<(), String> {
+    use cd_core::sheets_print::{self, Mode};
+    let (st, f, data) = (st.clone(), f.clone(), data.clone());
     super::printing::check()?;
     let doc = s.statement_layout(&st, &f, &data, Mode::Print).map_err(|e| e.0)?;
     let target = s.print_target(sheets_print::print_situation(f.sheet.sheet_type, false), &super::printing::installed()).map_err(|e| e.0)?;

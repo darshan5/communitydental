@@ -6,6 +6,7 @@
 //! payment plan grids, SheetDataTableUtil), the PDF made and saved to the patient's images as a document
 //! attached to the statement, and the statement production rows synced (StatementProds.SyncForStatement).
 pub mod data;
+pub mod options;
 
 use crate::account::AccountRow;
 use crate::format::{currency, short_date};
@@ -424,6 +425,13 @@ impl Session {
     pub fn statement_from_account(&mut self, pat_num: i64, date_start: Option<chrono::NaiveDate>, date_end: Option<chrono::NaiveDate>) -> Result<(Statement, Filled, StmtData, Vec<u8>)> {
         let mut st = self.statement_generate(pat_num, date_start, date_end, StatementMode::InPerson)?;
         self.db.insert(&mut st)?;
+        self.statement_save_document(st)
+    }
+
+    /// The statement (already in the database) made into a PDF, imported into the guarantor's images (the first
+    /// image category marked for statements, else the first), described and attached, the statement production
+    /// rows synced (PrintStatement after the insert; Documents.CreateAndSaveStatementPDF).
+    pub fn statement_save_document(&mut self, mut st: Statement) -> Result<(Statement, Filled, StmtData, Vec<u8>)> {
         let (f, data) = self.statement_filled(&st)?;
         let doc = self.statement_layout(&st, &f, &data, Mode::Pdf)?;
         let pdf = sheets_print::pdf::write(&doc, &f.sheet.description);
