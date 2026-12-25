@@ -354,7 +354,8 @@ impl Session {
         let has = |n: &str| wanted.iter().any(|w| w == n);
         let mut procs_text = String::new();
         if has("appt.procedures") {
-            let mut procs = self.db.select::<Procedure>("WHERE AptNum = ? AND ProcStatus <> 6 ORDER BY ProcNum", (apt.apt_num,))?;
+            // Procedures.GetProcsForSingle: every procedure on the appointment (deleted ones too), in the order the database returns them.
+            let mut procs = self.db.select::<Procedure>("WHERE AptNum = ?", (apt.apt_num,))?;
             let only_tp = procs.iter().all(|p| p.proc_status == ProcStat::TP);
             if only_tp {
                 procs = self.sp_sort_tp(procs.into_iter().filter(|p| p.proc_status == ProcStat::TP || p.proc_status == ProcStat::TPi).collect())?;
