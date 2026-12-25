@@ -12,6 +12,7 @@ mod appts_other;
 mod chart;
 mod family;
 mod payment;
+mod pay_plan_pick;
 mod proc_edit;
 mod group_note;
 mod claim;
@@ -46,6 +47,7 @@ mod setup_display;
 mod setup_automation;
 mod setup_sheets;
 mod setup_misc;
+mod bluebook;
 mod referrals;
 mod discount_plans;
 mod medical;
@@ -347,5 +349,7 @@ mod appt_rules_test;
 mod reports_raw_test;
 #[cfg(test)]
 mod acct_more_test;
+#[cfg(test)]
+mod pay_more_test;
 #[cfg(test)]
 mod dyn_plan_more_test;

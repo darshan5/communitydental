@@ -875,9 +875,6 @@ impl Session {
         if v.old.claim_status == "I" && f.status != "I" {
             return fail("A Claim Status of 'Hold for In Process' cannot be changed here.");
         }
-        if self.db.pref("AllowedFeeSchedsAutomate")?.as_deref() == Some("2") {
-            return not_built("Saving claims with the blue book turned on");
-        }
         let mut drec = drec;
         if f.status == "R" {
             if f.status == "R" && self.db.pref("ProviderIncomeTransferShows")?.as_deref() == Some("1") {
@@ -918,6 +915,7 @@ impl Session {
         let user = self.user.clone();
         let pat = v.patient.clone();
         // SaveCleanup.
+        self.blue_book_sync(&[c.claim_num])?;
         let text = if v.is_new { format!("New claim created for {},{}", pat.l_name, pat.f_name) } else { format!("Claim saved for {},{}", pat.l_name, pat.f_name) };
         // PermissionClaimEdit: the claim's status when the window opened.
         let perm = if v.old.claim_status == "S" || v.old.claim_status == "R" { EnumPermType::ClaimSentEdit } else { EnumPermType::ClaimEdit };
@@ -1037,6 +1035,7 @@ impl Session {
         let pat = v.patient.clone();
         let text = if v.is_new { format!("New claim created for {},{}", pat.l_name, pat.f_name) } else { format!("Claim saved for {},{}", pat.l_name, pat.f_name) };
         let c = self.db.select_one::<Claim>(v.claim.claim_num)?.unwrap_or_else(|| v.claim.clone());
+        self.blue_book_sync(&[c.claim_num])?;
         let perm = if v.old.claim_status == "S" || v.old.claim_status == "R" { EnumPermType::ClaimSentEdit } else { EnumPermType::ClaimEdit };
         security_log::write_full(&mut self.db, &user, perm, pat.pat_num, &text, c.claim_num, stamp)?;
         if v.old.claim_status != "S" && c.claim_status == "S" {
@@ -1082,13 +1081,16 @@ impl Session {
             crate::format::short_date_raw(v.claim.date_service)
         );
         let user = self.user.clone();
-        security_log::write_full(&mut self.db, &user, EnumPermType::ClaimDelete, v.claim.pat_num, &text, v.claim.claim_num, stamp)
+        security_log::write_full(&mut self.db, &user, EnumPermType::ClaimDelete, v.claim.pat_num, &text, v.claim.claim_num, stamp)?;
+        // SaveCleanup while deleting.
+        self.blue_book_delete_claims(&[v.claim.claim_num])
     }
 
     /// Cancel on a new claim (FormClosing): it is deleted again, with 24.3's entry and its snapshots.
     pub fn claim_cancel_new(&mut self, v: &ClaimView) -> Result<()> {
         if !v.is_new {
-            return Ok(());
+            // FormClosing for a claim that isn't new: its blue book rows are brought up to date.
+            return self.blue_book_sync(&[v.claim.claim_num]);
         }
         if v.claim.ins_pay_amt > 0.0 {
             return fail("Not allowed to cancel because an insurance payment was entered.  Either click OK, or zero out the insurance payments.");
@@ -1100,6 +1102,7 @@ impl Session {
         security_log::write_full(&mut self.db, &user, EnumPermType::ClaimEdit, pat.pat_num, &text, v.claim.claim_num, stamp)?;
         let cps: Vec<i64> = self.db.select::<ClaimProc>("WHERE ClaimNum = ?", (v.claim.claim_num,))?.iter().map(|c| c.claim_proc_num).collect();
         self.delete_claim_helper(v.claim.claim_num)?;
+        self.blue_book_delete_claims(&[v.claim.claim_num])?;
         if self.db.pref("ClaimSnapshotEnabled")?.as_deref() == Some("1") && self.db.pref("ClaimSnapshotTriggerType")?.as_deref() != Some("Service") {
             for n in cps {
                 self.db.execute("DELETE FROM claimsnapshot WHERE ClaimProcNum = ?", (n,))?;
@@ -2757,6 +2760,7 @@ impl Session {
         o.write_off -= n.write_off;
         self.db.update(&o, &orig)?;
         self.db.execute("DELETE FROM claimproc WHERE ClaimNum = ? AND IsTransfer != 0", (o.claim_num,))?;
+        self.blue_book_sync(&[o.claim_num, n.claim_num])?;
         v.claim = self.db.select_one::<Claim>(o.claim_num)?.unwrap_or(o);
         v.claim_procs = self.db.select::<ClaimProc>("WHERE ClaimNum = ? ORDER BY LineNumber", (v.claim.claim_num,))?;
         self.refresh_claim_rows(v)?;
@@ -2776,6 +2780,8 @@ impl Session {
             }
         }
         if changed {
+            // 24.3 keeps no blue book rows for preauthorizations.
+            self.blue_book_delete_claims(&[v.claim.claim_num])?;
             v.claim_procs = self.db.select::<ClaimProc>("WHERE ClaimNum = ? ORDER BY LineNumber", (v.claim.claim_num,))?;
             self.refresh_claim_rows(v)?;
             return fail("Status of procedures was changed back to preauth to match status of claim.");
@@ -3047,6 +3053,7 @@ impl Session {
         let pat = v.patient.clone();
         let user = self.user.clone();
         let text = if v.is_new { format!("New claim created for {},{}", pat.l_name, pat.f_name) } else { format!("Claim saved for {},{}", pat.l_name, pat.f_name) };
+        self.blue_book_sync(&[v.claim.claim_num])?;
         let perm = if v.old.claim_status == "S" || v.old.claim_status == "R" { EnumPermType::ClaimSentEdit } else { EnumPermType::ClaimEdit };
         security_log::write_full(&mut self.db, &user, perm, pat.pat_num, &text, v.claim.claim_num, stamp)?;
         if v.old.claim_status != "S" && v.claim.claim_status == "S" {

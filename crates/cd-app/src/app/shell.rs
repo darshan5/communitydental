@@ -104,6 +104,7 @@ pub(super) struct Main {
     pub setup_automation: super::setup_automation::State,
     pub setup_sheets: super::setup_sheets::State,
     pub setup_misc: super::setup_misc::State,
+    pub bluebook: super::bluebook::State,
     pub mounts: super::mounts::State,
     pub sheets_fill: super::sheets_fill::State,
     pub referrals: super::referrals::State,
@@ -284,6 +285,7 @@ impl Main {
             setup_automation: Default::default(),
             setup_sheets: Default::default(),
             setup_misc: Default::default(),
+            bluebook: Default::default(),
             mounts: Default::default(),
             sheets_fill: Default::default(),
             referrals: Default::default(),
@@ -433,6 +435,7 @@ impl Main {
         result = result.and(self.setup_automation_show(ui.ctx()));
         result = result.and(self.setup_sheets_show(ui.ctx()));
         result = result.and(self.setup_misc_show(ui.ctx()));
+        result = result.and(self.bluebook_show(ui.ctx()));
         result = result.and(self.mounts_show(ui.ctx()));
         result = result.and(self.referrals_show(ui.ctx()));
         result = result.and(self.discount_plans_show(ui.ctx()));
@@ -1576,12 +1579,15 @@ fn find_params(f: &Find, setup: &cd_core::patient_select::PatSelSetup, columns: 
 pub enum PickFor {
     /// The dynamic payment plan's new guarantor.
     DynGuarantor,
+    /// The Pay Split window's patient from another family.
+    SplitOtherFam,
 }
 
 impl Main {
     fn patient_picked(&mut self, pick: PickFor, pat_num: i64) -> Outcome<()> {
         match pick {
             PickFor::DynGuarantor => self.dyn_guarantor_picked(pat_num),
+            PickFor::SplitOtherFam => self.split_other_fam_picked(pat_num),
         }
     }
 }

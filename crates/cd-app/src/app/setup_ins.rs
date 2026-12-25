@@ -96,6 +96,10 @@ impl Main {
                 self.open_filing_codes();
                 ui.close();
             }
+            if ui.button("Insurance Blue Book").clicked() {
+                self.bluebook_open();
+                ui.close();
+            }
         });
     }
 

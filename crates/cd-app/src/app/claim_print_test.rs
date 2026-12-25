@@ -127,7 +127,9 @@ fn claim_print_edit_preview_and_send_claims() {
     assert_eq!(jobs().len(), 2);
     assert_eq!(one(&format!("SELECT COUNT(*) FROM securitylog WHERE PatNum={PAT} AND LogText='Claim printed from Claim Preview window.'")), "1");
     assert_eq!(one(&format!("SELECT COUNT(*) FROM etrans WHERE ClaimNum={claim} AND Etype=1")), "2");
+    // Cancel asks first, as 24.3's FormClosing does for every claim.
     press(&mut h, "Cancel");
+    press(&mut h, "OK");
     assert!(main(&mut h).claim.is_none());
 
     // Send Claims: back to waiting. Print with nothing chosen asks to print the paper claims (answered Cancel here,

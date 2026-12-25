@@ -171,6 +171,38 @@ impl Db {
         Ok(rows.iter().map(|r| (0..r.len()).map(|i| from_sql(r.as_ref(i))).collect()).collect())
     }
 
+    /// Any query whose columns are those of T, sent as plain text (no parameters) as 24.3 sends it, so rows that tie
+    /// (or a query without ORDER BY) come back in the order 24.3 sees them.
+    pub fn query_text<T: Table>(&mut self, sql: &str) -> Result<Vec<T>> {
+        let rows: Vec<Row> = self.conn.query(sql)?;
+        let Some(first) = rows.first() else { return Ok(vec![]) };
+        let map: Vec<Option<usize>> = first.columns_ref().iter().map(|c| T::COLS.iter().position(|m| m.name.eq_ignore_ascii_case(&c.name_str()))).collect();
+        // Plain-text results carry every value as text: dates are read back by their column's type.
+        use mysql::consts::ColumnType as Ct;
+        let dates: Vec<bool> = first.columns_ref().iter().map(|c| matches!(c.column_type(), Ct::MYSQL_TYPE_DATE | Ct::MYSQL_TYPE_DATETIME | Ct::MYSQL_TYPE_TIMESTAMP | Ct::MYSQL_TYPE_NEWDATE)).collect();
+        Ok(rows
+            .iter()
+            .map(|row| {
+                let mut item = T::default();
+                for (i, target) in map.iter().enumerate() {
+                    if let Some(t) = target {
+                        let v = from_sql(row.as_ref(i));
+                        let v = match (&v, dates[i]) {
+                            (Val::Str(text), true) => Val::DateTime(
+                                NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M:%S%.f")
+                                    .or_else(|_| NaiveDate::parse_from_str(text, "%Y-%m-%d").map(|d| d.and_hms_opt(0, 0, 0).unwrap()))
+                                    .unwrap_or(MIN_DATETIME),
+                            ),
+                            _ => v,
+                        };
+                        item.set(*t, &v);
+                    }
+                }
+                item
+            })
+            .collect())
+    }
+
     /// Rows of a query sent as plain text (no parameters), as 24.3 sends its report queries: MySQL may return rows
     /// that tie in ORDER BY in another order over the binary (prepared) protocol.
     pub fn rows_text(&mut self, sql: &str) -> Result<Vec<Vec<Val>>> {

@@ -26,6 +26,20 @@ pub struct SplitEdit {
     pub proc_prev_paid: f64,
     pub proc_prev_count: usize,
     pub adj_prev_paid: f64,
+    /// "Is from another family": the split's patient isn't in the payment's family (shown by name).
+    pub other_fam: bool,
+    pub other_fam_name: String,
+}
+
+/// What checking "Attached to Payment Plan" did.
+#[derive(Clone, Debug)]
+pub enum AttachPlan {
+    /// The one plan, attached.
+    Attached,
+    /// Not allowed while "Is from another family" is checked: the box goes back off, without a message.
+    Unchecked,
+    /// Several plans: FormPayPlanSelect asks which (then split_attach_plan_pick, or nothing on Cancel).
+    Choose(Vec<crate::pay_plan_select::PlanSelectRow>),
 }
 
 /// The procedure breakdown (FillProcedure) and the adjustment one (FillAdjustment).
@@ -105,9 +119,9 @@ impl Session {
             // A new split: the current patient when in the family, else the first (usually the guarantor).
             split.pat_num = if f.family.contains(&f.patient.pat_num) { f.patient.pat_num } else { f.family.first().copied().unwrap_or(0) };
         }
-        if !f.family.contains(&split.pat_num) {
-            return fail("A split for a patient in another family is not built yet in this program. Use the original program for this split.");
-        }
+        // FillPatient: a patient outside the family shows by name with "Is from another family" checked.
+        let other_fam = !f.family.contains(&split.pat_num);
+        let other_fam_name = if other_fam { self.db.select_one::<Patient>(split.pat_num)?.map(|p| patient_lf(&p)).unwrap_or_default() } else { String::new() };
         let unearned_types = self.db.select::<Def>("WHERE Category = ? AND IsHidden = 0 ORDER BY ItemOrder", (DefCat::PaySplitUnearnedType.0,))?;
         let providers = self.db.select::<Provider>("WHERE IsHidden = 0 ORDER BY ItemOrder", ())?;
         let proc = if split.proc_num == 0 { None } else { self.db.select_one::<Procedure>(split.proc_num)? };
@@ -130,6 +144,8 @@ impl Session {
             proc_prev_paid: 0.0,
             proc_prev_count: 0,
             adj_prev_paid: 0.0,
+            other_fam,
+            other_fam_name,
         };
         self.split_refresh(&mut e, &f.splits)?;
         Ok(e)
@@ -237,29 +253,69 @@ impl Session {
         self.split_refresh(e, window_splits)
     }
 
-    /// The "Attached to Payment Plan" box when checked: the patient's one plan and its oldest charge due.
-    pub fn split_attach_plan(&mut self, e: &mut SplitEdit) -> Result<()> {
+    /// checkPatOtherFam_Click: Some(patient) picked in Select Patient checks the box; None unchecks it (the split goes
+    /// back to the current patient, or the family's first). Unless Edit Anyway, the procedure and plan come off.
+    pub fn split_other_family(&mut self, e: &mut SplitEdit, f: &PaymentForm, picked: Option<i64>) -> Result<()> {
+        match picked {
+            Some(pat) => {
+                e.split.pat_num = pat;
+            }
+            None => {
+                e.split.pat_num = if f.family.contains(&f.patient.pat_num) { f.patient.pat_num } else { f.family.first().copied().unwrap_or(0) };
+            }
+        }
+        if !e.edit_anyway {
+            e.proc = None;
+            e.split.pay_plan_num = 0;
+            e.split.pay_plan_charge_num = 0;
+        }
+        e.other_fam = !f.family.contains(&e.split.pat_num);
+        e.other_fam_name = if e.other_fam { self.db.select_one::<Patient>(e.split.pat_num)?.map(|p| patient_lf(&p)).unwrap_or_default() } else { String::new() };
+        self.split_refresh(e, &f.splits)
+    }
+
+    /// The "Attached to Payment Plan" box when checked (checkPayPlan_Click): the patient's one plan is attached, or
+    /// FormPayPlanSelect asks which of several.
+    pub fn split_attach_plan(&mut self, e: &mut SplitEdit) -> Result<AttachPlan> {
+        if e.other_fam {
+            return Ok(AttachPlan::Unchecked);
+        }
         if e.unearned_type_selected() && e.proc.as_ref().is_some_and(|p| p.proc_status == ProcStat::TP) {
             return fail("Treatment planned unearned cannot be applied to payment plans.");
         }
-        let plans: Vec<PayPlan> = self.db.select::<PayPlan>("WHERE PatNum = ? OR Guarantor = ?", (e.split.pat_num, e.split.pat_num))?.into_iter().filter(|p| p.plan_num == 0).collect();
+        let plans = self.split_plan_choices(e.split.pat_num)?;
         match plans.len() {
             0 => fail("The selected patient is not the guarantor for any payment plans."),
             1 => {
-                let plan = &plans[0];
-                e.split.pay_plan_num = plan.pay_plan_num;
-                let due = self.db.query::<PayPlanCharge>(
-                    "SELECT payplancharge.* FROM payplan INNER JOIN payplancharge ON payplancharge.PayPlanNum = payplan.PayPlanNum AND payplancharge.ChargeDate <= CURDATE() \
-                     WHERE payplan.Guarantor=? AND payplan.PayPlanNum IN(?) AND payplan.PlanNum = 0 ",
-                    (plan.guarantor, plan.pay_plan_num),
-                )?;
-                let mut due = due;
-                due.sort_by_key(|c| c.charge_date);
-                e.split.pay_plan_charge_num = due.first().map_or(0, |c| c.pay_plan_charge_num);
-                Ok(())
+                self.attach_pay_plan(e, &plans[0])?;
+                Ok(AttachPlan::Attached)
             }
-            _ => fail("Choosing among several payment plans is not built yet in this program."),
+            _ => Ok(AttachPlan::Choose(self.pay_plan_select_rows(&plans)?)),
         }
+    }
+
+    /// PayPlans.GetForPatNum without insurance payment plans: the plans checkPayPlan_Click offers.
+    pub fn split_plan_choices(&mut self, pat_num: i64) -> Result<Vec<PayPlan>> {
+        Ok(self.db.query::<PayPlan>("SELECT * FROM payplan WHERE PatNum = ? OR Guarantor = ?", (pat_num, pat_num))?.into_iter().filter(|p| p.plan_num == 0).collect())
+    }
+
+    /// FormPayPlanSelect's OK for the split: that plan is attached.
+    pub fn split_attach_plan_pick(&mut self, e: &mut SplitEdit, pay_plan_num: i64) -> Result<()> {
+        let Some(plan) = self.db.select_one::<PayPlan>(pay_plan_num)? else { return Ok(()) };
+        self.attach_pay_plan(e, &plan)
+    }
+
+    /// AttachPayPlan: the plan, and its oldest charge due (PayPlanCharges.GetDueForPayPlan), else none.
+    fn attach_pay_plan(&mut self, e: &mut SplitEdit, plan: &PayPlan) -> Result<()> {
+        e.split.pay_plan_num = plan.pay_plan_num;
+        let mut due = self.db.query::<PayPlanCharge>(
+            "SELECT payplancharge.* FROM payplan INNER JOIN payplancharge ON payplancharge.PayPlanNum = payplan.PayPlanNum AND payplancharge.ChargeDate <= CURDATE() \
+             WHERE payplan.Guarantor=? AND payplan.PayPlanNum IN(?) AND payplan.PlanNum = 0 ",
+            (plan.guarantor, plan.pay_plan_num),
+        )?;
+        due.sort_by_key(|c| c.charge_date);
+        e.split.pay_plan_charge_num = due.first().map_or(0, |c| c.pay_plan_charge_num);
+        Ok(())
     }
 
     /// Save (IsValid and butSave_Click).

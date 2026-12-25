@@ -609,7 +609,12 @@ impl Session {
     fn allowed_for_proc(&mut self, data: &InsData, p: &Procedure, c: &ClaimProc) -> Result<f64> {
         let Some(plan) = data.plan(c.plan_num) else { return Ok(-1.0) };
         let subst_none = !data.has_subst_code_for_plan(plan, p.code_num);
-        let carrier = self.allowed(data, &data.code(p.code_num).proc_code, plan.fee_sched, plan.allowed_fee_sched, subst_none, &plan.plan_type, &p.tooth_num, p.prov_num, p.clinic_num, plan.plan_num)?;
+        // The Blue Book's allowed amount for the primary plan when the feature is on (BlueBookEstimateData.GetAllowed).
+        let bb = if data.prefs.blue_book { self.blue_book_data(data, std::slice::from_ref(p))? } else { None };
+        let carrier = match bb.as_ref().filter(|bb| bb.valid_for(c)) {
+            Some(bb) => self.blue_book_allowed(bb, data, p, subst_none)?,
+            None => self.allowed(data, &data.code(p.code_num).proc_code, plan.fee_sched, plan.allowed_fee_sched, subst_none, &plan.plan_type, &p.tooth_num, p.prov_num, p.clinic_num, plan.plan_num)?,
+        };
         Ok(if carrier == -1.0 {
             -1.0
         } else if carrier > p.proc_fee {

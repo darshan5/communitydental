@@ -881,22 +881,39 @@ impl Session {
         Ok(self.db.select::<Provider>("WHERE IsHidden = 0 ORDER BY ItemOrder", ())?.first().map_or(0, |x| x.prov_num))
     }
 
-    /// AddOneSplit(true) with Don't Enforce: the whole amount to the patient's provider. Choosing among the
-    /// patient's open payment plans (FormPayPlanSelect) is not built.
-    fn add_one_split_dont_enforce(&mut self, f: &mut PaymentForm, amt: f64) -> Result<()> {
+    /// PaymentEdit.GetLoadData's ListValidPayPlans: the patient's open plans as guarantor (by date), else the open
+    /// plans of the family (or where the patient is the guarantor), insurance payment plans left out.
+    fn valid_pay_plans(&mut self, f: &PaymentForm) -> Result<Vec<PayPlan>> {
         let pat = f.patient.pat_num;
-        let mut plans = self.db.select::<PayPlan>("WHERE Guarantor = ? AND PlanNum = 0 AND IsClosed = 0", (pat,))?;
+        let mut plans = self.db.query::<PayPlan>("SELECT * FROM payplan WHERE Guarantor = ? AND PlanNum = 0 AND IsClosed = 0 ORDER BY payplandate", (pat,))?;
         if plans.is_empty() {
             let list = f.family.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(",");
             plans = self.db.query::<PayPlan>(&format!("SELECT * FROM payplan WHERE Guarantor={pat} OR PatNum IN({list})"), ())?.into_iter().filter(|p| !p.is_closed && p.plan_num == 0).collect();
         }
-        if !plans.is_empty() {
-            return not_built("Choosing a payment plan for a payment saved without splits");
+        Ok(plans)
+    }
+
+    /// The rows FormPayPlanSelect shows when Save asks ChoosePlan.
+    pub fn payment_plan_choices(&mut self, f: &PaymentForm) -> Result<Vec<crate::pay_plan_select::PlanSelectRow>> {
+        let plans = self.valid_pay_plans(f)?;
+        self.pay_plan_select_rows(&plans)
+    }
+
+    /// AddOneSplit(true) with Don't Enforce: the whole amount to the patient's provider, attached to the payment plan
+    /// FormPayPlanSelect picked when the patient has open ones (asked first; None attaches none). Ok(false): ask.
+    fn add_one_split_dont_enforce(&mut self, f: &mut PaymentForm, amt: f64, answered: &[PayQuestion]) -> Result<bool> {
+        let pat = f.patient.pat_num;
+        let mut pay_plan_num = 0;
+        if !self.valid_pay_plans(f)?.is_empty() {
+            match answered.iter().find_map(|q| if let PayQuestion::PlanPicked(n) = q { Some(*n) } else { None }) {
+                Some(n) => pay_plan_num = n,
+                None => return Ok(false),
+            }
         }
         let prov = self.pat_prov_num_full(pat)?;
-        f.splits.push(PaySplit { pat_num: pat, pay_num: f.payment.pay_num, date_pay: f.payment.pay_date, prov_num: prov, clinic_num: f.payment.clinic_num, split_amt: amt, ..Default::default() });
+        f.splits.push(PaySplit { pat_num: pat, pay_num: f.payment.pay_num, date_pay: f.payment.pay_date, prov_num: prov, clinic_num: f.payment.clinic_num, split_amt: amt, pay_plan_num, ..Default::default() });
         f.payment.pay_amt = amt;
-        Ok(())
+        Ok(true)
     }
 
     /// TryCreateIncomeTransfer for the procedure entries of a received claim (its splits, empty when 24.3 makes none).
@@ -1970,6 +1987,12 @@ pub enum PayQuestion {
     AllocateFamily,
     /// The answer No to AllocateFamily: one split for the patient.
     AllocateFamilyDeclined,
+    /// FormPayPlanSelect ("Attach to payment plan?", with None) for a payment saved without splits when the patient
+    /// has open payment plans (RigorousAccounting Don't Enforce). The rows come from payment_plan_choices; Cancel
+    /// stops the save.
+    ChoosePlan,
+    /// FormPayPlanSelect's answer: the plan, or 0 for None.
+    PlanPicked(i64),
 }
 
 impl PayQuestion {
@@ -1978,6 +2001,7 @@ impl PayQuestion {
             PayQuestion::NegativeUnearned => "You are attempting to create a negative unearned amount. Continue?",
             PayQuestion::TransferFromProc => "You are attempting to transfer value away from a procedure with a remaining amount. Continue?",
             PayQuestion::AllocateFamily | PayQuestion::AllocateFamilyDeclined => "Apply part of payment to other family members?",
+            PayQuestion::ChoosePlan | PayQuestion::PlanPicked(_) => "Attach to payment plan?",
         }
     }
 }
@@ -2364,13 +2388,15 @@ impl Session {
                         return Ok(PaySave::Ask(PayQuestion::AllocateFamily));
                     }
                 }
-                if f.splits.is_empty() {
-                    self.add_one_split_dont_enforce(f, amt)?;
+                if f.splits.is_empty() && !self.add_one_split_dont_enforce(f, amt, answered)? {
+                    return Ok(PaySave::Ask(PayQuestion::ChoosePlan));
                 }
             }
             if f.splits.is_empty() {
                 if rigorous == 2 {
-                    self.add_one_split_dont_enforce(f, amt)?;
+                    if !self.add_one_split_dont_enforce(f, amt, answered)? {
+                        return Ok(PaySave::Ask(PayQuestion::ChoosePlan));
+                    }
                 } else {
                     let unearned = self.db.pref("PrepaymentUnearnedType")?.and_then(|v| v.parse().ok()).unwrap_or(0);
                     f.splits.push(PaySplit { pat_num: f.patient.pat_num, pay_num: f.payment.pay_num, date_pay: f.payment.pay_date, unearned_type: unearned, clinic_num: f.payment.clinic_num, split_amt: amt, ..Default::default() });

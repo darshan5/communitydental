@@ -917,11 +917,8 @@ impl Main {
                 });
             }
             if cancel {
-                if w.view.is_new {
-                    w.confirm = Some("Changes will be lost.  Continue anyway?");
-                } else {
-                    closed = true;
-                }
+                // FormClosing asks for every claim; one that isn't new then has its blue book rows brought up to date.
+                w.confirm = Some("Changes will be lost.  Continue anyway?");
             }
             if save {
                 w.error = None;

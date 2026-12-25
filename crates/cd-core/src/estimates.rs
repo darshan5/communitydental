@@ -7,7 +7,7 @@
 use crate::family::BenefitOrder;
 use crate::format::{compare_codes, round_money};
 use crate::ins_hist::{age, History, LimitMet};
-use crate::{fail, Result, Session};
+use crate::{Result, Session};
 use cd_model::*;
 use chrono::NaiveDate;
 use std::cmp::Ordering;
@@ -33,6 +33,8 @@ pub struct InsData {
     pub(crate) fee_scheds: Vec<FeeSched>,
     pub(crate) providers: Vec<Provider>,
     pub(crate) prefs: EstimatePrefs,
+    /// The Blue Book's data while ComputeEstimates runs for a procedure (BlueBookEstimateData), else None.
+    pub(crate) blue_book: std::cell::RefCell<Option<crate::bluebook::BlueBook>>,
 }
 
 /// The settings estimates read.
@@ -52,7 +54,7 @@ pub(crate) struct EstimatePrefs {
     enterprise_hyg_proc_use_pri_prov_fee: bool,
     sales_tax_percentage: f64,
     practice_default_prov: i64,
-    blue_book: bool,
+    pub(crate) blue_book: bool,
     pub(crate) ins_checks_frequency: bool,
     /// The InsHist code preferences, by the fixed code group whose frequency limit reads them.
     pub(crate) ins_hist_codes: Vec<(EnumCodeGroupFixed, String)>,
@@ -77,6 +79,11 @@ impl InsData {
 
     pub(crate) fn code_num(&self, proc_code: &str) -> i64 {
         self.codes.values().find(|c| c.proc_code == proc_code).map_or(0, |c| c.code_num)
+    }
+
+    /// The provider's fee schedule (Providers.GetProv(...).FeeSched).
+    pub(crate) fn prov_fee_sched(&self, prov_num: i64) -> i64 {
+        self.prov(prov_num).fee_sched
     }
 
     fn prov(&self, prov_num: i64) -> Provider {
@@ -436,6 +443,7 @@ impl Session {
             fee_scheds: self.db.select::<FeeSched>("ORDER BY ItemOrder", ())?,
             providers: self.db.select::<Provider>("ORDER BY ItemOrder", ())?,
             prefs,
+            blue_book: std::cell::RefCell::new(None),
         })
     }
 
@@ -517,9 +525,16 @@ impl Session {
     /// With `save` false nothing is written (24.3's saveToDb false): new estimates are added to the list unsaved, and
     /// those of dropped plans are taken out of it.
     pub fn compute_estimates(&mut self, proc_in: &Procedure, claim_procs: &mut Vec<ClaimProc>, is_initial_entry: bool, data: &InsData, hist: Option<History>, save: bool) -> Result<Option<f64>> {
-        if data.prefs.blue_book {
-            return fail("Estimates with blue book allowed fees (Setup, Insurance, Allowed fee schedules automated by blue book) are not built yet in this program.");
-        }
+        // ComputeEstimates makes the Blue Book's data for this procedure when the caller passed none (24.3 passes it in
+        // from a few callers for several procedures; it only reads the rows for these codes, so the result is the same).
+        let bb = if data.prefs.blue_book { self.blue_book_data(data, std::slice::from_ref(proc_in))? } else { None };
+        let was = data.blue_book.replace(bb);
+        let r = self.compute_estimates_inner(proc_in, claim_procs, is_initial_entry, data, hist, save);
+        data.blue_book.replace(was);
+        r
+    }
+
+    fn compute_estimates_inner(&mut self, proc_in: &Procedure, claim_procs: &mut Vec<ClaimProc>, is_initial_entry: bool, data: &InsData, hist: Option<History>, save: bool) -> Result<Option<f64>> {
         let mut proc = proc_in.clone();
         if data.prefs.enterprise_hyg_proc_use_pri_prov_fee && data.code(proc.code_num).is_hygiene {
             for apt in [proc.apt_num, proc.planned_apt_num] {
@@ -801,6 +816,10 @@ impl Session {
             }
             cp.ins_pay_est = if eq(cp.ins_est_total_override, -1.0) { cp.ins_est_total } else { cp.ins_est_total_override };
             if save {
+                // A log row when the Blue Book made this estimate and it changed (CreateInsBlueBookLog).
+                if let Some(bb) = data.blue_book.borrow().as_ref() {
+                    self.blue_book_log(bb, cp)?;
+                }
                 self.db.update(&*cp, &old)?;
             }
         }
@@ -863,7 +882,12 @@ impl Session {
             cp.base_est = proc_fee;
             cp.ins_est_total = proc_fee;
         } else {
-            let mut carrier = self.allowed(data, &proc_code, plan.fee_sched, plan.allowed_fee_sched, subst_none, &plan.plan_type, tooth, proc.prov_num, proc.clinic_num, plan.plan_num)?;
+            let bb_ref = data.blue_book.borrow();
+            let mut carrier = match bb_ref.as_ref().filter(|bb| bb.valid_for(cp)) {
+                Some(bb) => self.blue_book_allowed(bb, data, proc, subst_none)?,
+                None => self.allowed(data, &proc_code, plan.fee_sched, plan.allowed_fee_sched, subst_none, &plan.plan_type, tooth, proc.prov_num, proc.clinic_num, plan.plan_num)?,
+            };
+            drop(bb_ref);
             if carrier == -1.0 {
                 if data.prefs.ins_out_of_network_blank_like_zero && plan.allowed_fee_sched != 0 {
                     allowed = 0.0;

@@ -39,6 +39,8 @@ pub(super) struct PaymentWindow {
     pub error: Option<String>,
     /// The Pay Split window, and which split it edits (None for Add Manual).
     pub split: Option<(SplitWindow, Option<usize>)>,
+    /// FormPayPlanSelect with None, asked by Save (PayQuestion::ChoosePlan).
+    pub plan_pick: Option<super::pay_plan_pick::PlanPick>,
 }
 
 /// FormPaySplitEdit.
@@ -51,6 +53,10 @@ pub(super) struct SplitWindow {
     pub confirm_delete: bool,
     pub picker: Option<(cd_core::adjust::ProcPicker, Option<usize>)>,
     pub error: Option<String>,
+    /// FormPayPlanSelect for "Attached to Payment Plan" with several plans.
+    pub plan_pick: Option<super::pay_plan_pick::PlanPick>,
+    /// "Is from another family" was checked: Select Patient picks the patient (the payment window waits).
+    pub pick_requested: bool,
 }
 
 impl PaymentWindow {
@@ -78,6 +84,7 @@ impl PaymentWindow {
             partial_over: None,
             error: None,
             split: None,
+            plan_pick: None,
         };
         w.fill(s)?;
         Ok(w)
@@ -104,6 +111,22 @@ impl PaymentWindow {
     pub fn show(&mut self, ctx: &egui::Context, s: &mut Session) -> Result<bool, String> {
         if self.split.is_some() {
             return self.show_split(ctx, s).map(|_| false);
+        }
+        if let Some(pick) = &mut self.plan_pick {
+            // FormPayPlanSelect with None: the plan (or none) for the one split; Cancel stops the save.
+            match pick.show(ctx) {
+                None => return Ok(false),
+                Some(super::pay_plan_pick::PlanPickAnswer::Cancel) => {
+                    self.plan_pick = None;
+                    self.answered.clear();
+                    return Ok(false);
+                }
+                Some(super::pay_plan_pick::PlanPickAnswer::Picked(n)) => {
+                    self.plan_pick = None;
+                    self.answered.push(PayQuestion::PlanPicked(n));
+                    return self.save(s);
+                }
+            }
         }
         if let Some(q) = self.question {
             let mut answer = None;
@@ -398,6 +421,8 @@ impl PaymentWindow {
                             answered: vec![],
                             confirm_delete: false,
                             picker: None,
+                            plan_pick: None,
+                            pick_requested: false,
                             error: None,
                         },
                         which,
@@ -448,6 +473,16 @@ impl PaymentWindow {
     fn save(&mut self, s: &mut Session) -> Result<bool, String> {
         match s.payment_save(&mut self.form, &self.input, &self.answered) {
             Ok(PaySave::Saved) => Ok(true),
+            Ok(PaySave::Ask(PayQuestion::ChoosePlan)) => match s.payment_plan_choices(&self.form) {
+                Ok(rows) => {
+                    self.plan_pick = Some(super::pay_plan_pick::PlanPick::new(rows, true));
+                    Ok(false)
+                }
+                Err(e) => {
+                    self.error = Some(e.0);
+                    Ok(false)
+                }
+            },
             Ok(PaySave::Ask(q)) => {
                 self.question = Some(q);
                 Ok(false)
@@ -536,6 +571,18 @@ impl Main {
             self.payment = Some(Box::new(w));
             return Ok(());
         }
+        // Hidden while Select Patient picks the split's patient from another family.
+        if self.pick_for == Some(super::shell::PickFor::SplitOtherFam) && self.find.is_some() {
+            return Ok(());
+        }
+        if let Some((sw, _)) = self.payment.as_mut().and_then(|w| w.split.as_mut()) {
+            if sw.pick_requested {
+                sw.pick_requested = false;
+                self.find = Some(super::shell::Find { is_new: true, ..Default::default() });
+                self.pick_for = Some(super::shell::PickFor::SplitOtherFam);
+                return Ok(());
+            }
+        }
         let Some(w) = &mut self.payment else { return Ok(()) };
         let closed = w.show(ctx, &mut self.session);
         if matches!(closed, Ok(true)) || closed.is_err() {
@@ -545,6 +592,15 @@ impl Main {
             self.account = None;
         }
         closed.map(|_| ())
+    }
+}
+
+impl Main {
+    /// Select Patient's pick for "Is from another family" (checkPatOtherFam_Click).
+    pub(super) fn split_other_fam_picked(&mut self, pat_num: i64) -> Outcome<()> {
+        let Some(w) = &mut self.payment else { return Ok(()) };
+        let Some((sw, _)) = &mut w.split else { return Ok(()) };
+        self.session.split_other_family(&mut sw.edit, &w.form, Some(pat_num)).map_err(|e| e.to_string())
     }
 }
 
@@ -590,6 +646,18 @@ impl PaymentWindow {
                         w.picker = None;
                         s.split_attach_proc(&mut w.edit, proc, &self.form.splits).map_err(|e| e.to_string())?;
                     }
+                }
+            }
+            return Ok(());
+        }
+        if let Some(pick) = &mut w.plan_pick {
+            // FormPayPlanSelect: OK attaches that plan; Cancel leaves the box off.
+            match pick.show(ctx) {
+                None => {}
+                Some(super::pay_plan_pick::PlanPickAnswer::Cancel) => w.plan_pick = None,
+                Some(super::pay_plan_pick::PlanPickAnswer::Picked(n)) => {
+                    w.plan_pick = None;
+                    s.split_attach_plan_pick(&mut w.edit, n).map_err(|e| e.to_string())?;
                 }
             }
             return Ok(());
@@ -659,6 +727,7 @@ impl PaymentWindow {
             let mut attach = false;
             let mut detach = false;
             let mut plan_click = None;
+            let mut other_fam_click: Option<bool> = None;
             let locked = w.edit.locked();
             let e = &mut w.edit;
             egui::Modal::new(egui::Id::unique("split_edit")).show(ctx, |ui| {
@@ -718,14 +787,21 @@ impl PaymentWindow {
                             ui.end_row();
                         });
                         ui.label(RichText::new("Patient").strong());
-                        ui.add_enabled_ui(!locked && e.proc.is_none() && e.adj.is_none(), |ui| {
-                            for (n, name) in &e.family {
-                                if ui.selectable_label(e.split.pat_num == *n, name).clicked() {
-                                    e.split.pat_num = *n;
+                        if e.other_fam {
+                            ui.add_enabled(!locked && e.proc.is_none() && e.adj.is_none(), egui::Label::new(&e.other_fam_name));
+                        } else {
+                            ui.add_enabled_ui(!locked && e.proc.is_none() && e.adj.is_none(), |ui| {
+                                for (n, name) in &e.family {
+                                    if ui.selectable_label(e.split.pat_num == *n, name).clicked() {
+                                        e.split.pat_num = *n;
+                                    }
                                 }
-                            }
-                        });
-                        ui.add_enabled(false, egui::Checkbox::new(&mut false, "Is from another family")).on_disabled_hover_text(NOT_BUILT);
+                            });
+                        }
+                        let mut other = e.other_fam;
+                        if ui.add_enabled(e.proc.is_none() && e.adj.is_none(), egui::Checkbox::new(&mut other, "Is from another family")).changed() {
+                            other_fam_click = Some(other);
+                        }
                         let mut on_plan = e.split.pay_plan_num != 0;
                         if ui.checkbox(&mut on_plan, "Attached to Payment Plan").changed() {
                             plan_click = Some(on_plan);
@@ -796,10 +872,18 @@ impl PaymentWindow {
                 w.edit.split.pay_plan_charge_num = 0;
                 s.split_refresh(&mut w.edit, &self.form.splits).map_err(|e| e.to_string())?;
             }
+            match other_fam_click {
+                // Checked: Select Patient picks the patient; unchecked: back to the family.
+                Some(true) => w.pick_requested = true,
+                Some(false) => s.split_other_family(&mut w.edit, &self.form, None).map_err(|e| e.to_string())?,
+                None => {}
+            }
             if let Some(on) = plan_click {
                 if on {
-                    if let Err(e) = s.split_attach_plan(&mut w.edit) {
-                        w.error = Some(e.0);
+                    match s.split_attach_plan(&mut w.edit) {
+                        Ok(cd_core::paysplit_edit::AttachPlan::Choose(rows)) => w.plan_pick = Some(super::pay_plan_pick::PlanPick::new(rows, false)),
+                        Ok(_) => {}
+                        Err(e) => w.error = Some(e.0),
                     }
                 } else {
                     w.edit.split.pay_plan_num = 0;

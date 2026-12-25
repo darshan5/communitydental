@@ -723,6 +723,15 @@ impl Session {
         Ok((terms.principal_amount, interest))
     }
 
+    /// The expected part of PayPlans.GetTotalCost for a dynamic plan: GetListExpectedCharges with the plan's terms and
+    /// the charges given (no splits), summed with interest.
+    pub(crate) fn dyn_expected_total(&mut self, plan: &PayPlan, charges: &[PayPlanCharge]) -> Result<f64> {
+        let links = self.db.select::<PayPlanLink>("WHERE PayPlanNum = ?", (plan.pay_plan_num,))?;
+        let mut terms = self.dyn_terms_of(plan, &links)?;
+        let expected = self.dyn_expected(charges, &mut terms, &links, &[], plan, false, false, None)?;
+        Ok(expected.iter().map(|c| c.principal + c.interest).sum())
+    }
+
     /// PayPlanEdit.IssueChargesDueForDynamicPaymentPlans for one plan: the charges whose dates have come are added.
     pub fn dyn_issue_charges_due(&mut self, plan: &PayPlan) -> Result<()> {
         if !plan.is_dynamic {

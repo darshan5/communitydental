@@ -9,6 +9,16 @@ fn main() {
     let mut s = auth::log_on(open(&settings).unwrap(), "admin", "").map_err(|e| e.1).unwrap();
     let mut args = std::env::args().skip(1);
     let mode = args.next().expect("mode");
+    if mode == "planselect" {
+        // Read-only: FormPaySplitEdit's FormPayPlanSelect grid for a patient (PayPlans.GetForPatNum, no insurance plans).
+        for a in args {
+            let plans = s.split_plan_choices(a.parse().unwrap()).unwrap();
+            for r in s.pay_plan_select_rows(&plans).unwrap() {
+                println!("P|{}|{}", r.pay_plan_num, r.cells.join("\t"));
+            }
+        }
+        return;
+    }
     if mode != "payinit" {
         for a in args {
             let f: Vec<&str> = a.split(':').collect();
@@ -59,6 +69,20 @@ fn write_mode(s: &mut cd_core::Session, mode: &str, f: &[&str]) -> cd_core::Resu
             match s.payment_save(form, inp, &answered)? {
                 PaySave::Saved => return Ok(()),
                 PaySave::Ask(cd_core::payment::PayQuestion::AllocateFamily) if std::env::var("ALLOC").as_deref() == Ok("N") => answered.push(cd_core::payment::PayQuestion::AllocateFamilyDeclined),
+                PaySave::Ask(cd_core::payment::PayQuestion::ChoosePlan) => {
+                    // FormPayPlanSelect with None: the grid, then PLANPICK (a plan number, 0 for None, or cancel).
+                    println!("Q|Attach to payment plan?");
+                    for r in s.payment_plan_choices(form)? {
+                        println!("P|{}|{}", r.pay_plan_num, r.cells.join("\t"));
+                    }
+                    match std::env::var("PLANPICK").unwrap_or_default().as_str() {
+                        "cancel" | "" => {
+                            println!("R|cancel");
+                            return Ok(());
+                        }
+                        n => answered.push(cd_core::payment::PayQuestion::PlanPicked(n.parse().unwrap())),
+                    }
+                }
                 PaySave::Ask(q) => answered.push(q),
             }
         }
