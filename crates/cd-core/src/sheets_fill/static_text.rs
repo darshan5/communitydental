@@ -43,6 +43,11 @@ fn general(data: &InsData, b: &Benefit) -> bool {
 
 /// Benefits.GetAnnualMaxDisplay (individual).
 fn annual_max(data: &InsData, plan_num: i64, pat_plan_num: i64) -> f64 {
+    annual_max_at(data, plan_num, pat_plan_num, BenefitCoverageLevel::Individual)
+}
+
+/// Benefits.GetAnnualMaxDisplay for individual or family (isFam).
+pub(crate) fn annual_max_at(data: &InsData, plan_num: i64, pat_plan_num: i64, level: BenefitCoverageLevel) -> f64 {
     let mut m: Vec<&Benefit> = data
         .benefits
         .iter()
@@ -51,7 +56,7 @@ fn annual_max(data: &InsData, plan_num: i64, pat_plan_num: i64) -> f64 {
                 && b.benefit_type == InsBenefitType::Limitations
                 && b.quantity_qualifier == BenefitQuantity::None
                 && matches!(b.time_period, BenefitTimePeriod::CalendarYear | BenefitTimePeriod::ServiceYear)
-                && b.coverage_level == BenefitCoverageLevel::Individual
+                && b.coverage_level == level
                 && b.code_num == 0
                 && general(data, b)
         })
@@ -66,6 +71,11 @@ fn annual_max(data: &InsData, plan_num: i64, pat_plan_num: i64) -> f64 {
 
 /// Benefits.GetDeductGeneralDisplay (individual).
 fn deductible(data: &InsData, plan_num: i64, pat_plan_num: i64) -> f64 {
+    deductible_at(data, plan_num, pat_plan_num, BenefitCoverageLevel::Individual)
+}
+
+/// Benefits.GetDeductGeneralDisplay for a coverage level.
+pub(crate) fn deductible_at(data: &InsData, plan_num: i64, pat_plan_num: i64, level: BenefitCoverageLevel) -> f64 {
     data.benefits
         .iter()
         .filter(|b| {
@@ -73,7 +83,7 @@ fn deductible(data: &InsData, plan_num: i64, pat_plan_num: i64) -> f64 {
                 && b.benefit_type == InsBenefitType::Deductible
                 && b.quantity_qualifier == BenefitQuantity::None
                 && matches!(b.time_period, BenefitTimePeriod::CalendarYear | BenefitTimePeriod::ServiceYear)
-                && b.coverage_level == BenefitCoverageLevel::Individual
+                && b.coverage_level == level
                 && b.code_num == 0
                 && b.code_group_num == 0
                 && general(data, b)
@@ -128,8 +138,28 @@ fn ded_used(hist: &[ClaimProcHist], plan: &InsPlan, pat_num: i64, today: NaiveDa
     hist.iter().filter(|h| h.plan_num == plan.plan_num && h.claim_num != -1 && h.proc_date < y.stop && h.proc_date >= y.renew && h.pat_num == pat_num).map(|h| h.deduct).sum()
 }
 
+/// InsPlans.GetDedRemainDisplay: the individual deductible less what the patient's history used of it this benefit
+/// year, no more than the family's remainder when the plan has a family deductible; never negative.
+pub(crate) fn ded_remain(hist: &[ClaimProcHist], plan: &InsPlan, pat_num: i64, ded: f64, ded_fam: f64, today: NaiveDate) -> f64 {
+    let y = year(plan, today);
+    let (mut ind, mut fam) = (ded, ded_fam);
+    for h in hist {
+        if h.plan_num != plan.plan_num || h.claim_num == -1 || h.proc_date >= y.stop || h.proc_date < y.renew {
+            continue;
+        }
+        fam -= h.deduct;
+        if h.pat_num == pat_num {
+            ind -= h.deduct;
+        }
+    }
+    if ded_fam >= 0.0 {
+        return 0f64.max(ind.min(fam));
+    }
+    0f64.max(ind)
+}
+
 /// InsPlans.GetPendingDisplay.
-fn pending(data: &InsData, hist: &[ClaimProcHist], plan: &InsPlan, pat_plan_num: i64, pat_num: i64, sub_num: i64, today: NaiveDate) -> f64 {
+pub(crate) fn pending(data: &InsData, hist: &[ClaimProcHist], plan: &InsPlan, pat_plan_num: i64, pat_num: i64, sub_num: i64, today: NaiveDate) -> f64 {
     let y = year(plan, today);
     let mut v = 0.0;
     for h in hist {
@@ -144,7 +174,7 @@ fn pending(data: &InsData, hist: &[ClaimProcHist], plan: &InsPlan, pat_plan_num:
 }
 
 /// InsPlans.GetInsUsedDisplay.
-fn ins_used(data: &InsData, hist: &[ClaimProcHist], plan: &InsPlan, pat_plan_num: i64, pat_num: i64, sub_num: i64, today: NaiveDate) -> f64 {
+pub(crate) fn ins_used(data: &InsData, hist: &[ClaimProcHist], plan: &InsPlan, pat_plan_num: i64, pat_num: i64, sub_num: i64, today: NaiveDate) -> f64 {
     let y = year(plan, today);
     let mut v = 0.0;
     for h in hist {

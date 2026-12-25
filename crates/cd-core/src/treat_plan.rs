@@ -127,12 +127,12 @@ impl TpModule {
         })
     }
 
-    fn def_name(defs: &[Def], num: i64) -> String {
+    pub(crate) fn def_name(defs: &[Def], num: i64) -> String {
         defs.iter().find(|d| d.def_num == num).map(|d| d.item_name.clone()).unwrap_or_default()
     }
 
     /// Defs.GetColor for a priority, white shown as black.
-    fn priority_color(&self, num: i64) -> u32 {
+    pub(crate) fn priority_color(&self, num: i64) -> u32 {
         let c = self.priorities.iter().find(|d| d.def_num == num).map_or(0, |d| d.item_color as u32 & 0xFF_FFFF);
         if c == 0xFF_FFFF { 0 } else { c }
     }

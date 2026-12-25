@@ -313,4 +313,6 @@ mod patient_edit_test;
 #[cfg(test)]
 mod statement_test;
 #[cfg(test)]
+mod tp_print_test;
+#[cfg(test)]
 mod patsel_search_test;

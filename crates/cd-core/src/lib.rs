@@ -61,6 +61,7 @@ pub mod config;
 pub mod estimates;
 pub mod ins_hist;
 pub mod treat_plan;
+pub mod treat_plan_print;
 pub mod family;
 pub mod format;
 pub mod grid;

@@ -66,6 +66,8 @@ impl Guard {
         let _ = d.execute("DELETE FROM displayfield WHERE Category = 10 AND ColumnWidth = 9 AND Description LIKE 'Zzpikit%'", ());
         let _ = d.execute("DELETE FROM patfield WHERE PatNum = ?", (PAT,));
         let _ = d.execute("DELETE l, h FROM securitylog l LEFT JOIN securityloghash h ON h.SecurityLogNum = l.SecurityLogNum WHERE l.PatNum = ?", (PAT,));
+        // Opening the patient makes a patient note row; it goes with the patient.
+        let _ = d.execute("DELETE FROM patientnote WHERE PatNum = ?", (PAT,));
         let _ = d.execute("DELETE FROM patient WHERE PatNum = ?", (PAT,));
     }
 }

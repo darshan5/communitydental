@@ -239,9 +239,8 @@ pub fn height(text: &str, font_name: &str, size: f32, bold: bool, width: i32) ->
     if text.is_empty() {
         return 0;
     }
-    let em = size * 96.0 / 72.0;
     let lines = line_lengths(text, font_name, size, bold, width as f32).len().max(1);
-    (lines as f32 * line_height(font_name, size, bold) + em / 8.0) as i32
+    lines_height(lines, font_name, size, bold) as i32
 }
 
 /// The lines MeasureString with StringFormat.GenericTypographic breaks `text` into at `width` pixels (96 dpi), as
@@ -262,8 +261,24 @@ pub fn height_f(text: &str, font_name: &str, size: f32, bold: bool, width: i32) 
     if text.is_empty() {
         return 0.0;
     }
-    let em = size * 96.0 / 72.0;
     let lines = line_lengths(text, font_name, size, bold, width as f32).len().max(1);
+    lines_height(lines, font_name, size, bold)
+}
+
+/// MeasureString's height for `lines` lines: GDI+ gives one line the font's cell ascent plus cell descent (no line
+/// gap), more lines the line spacing each; then an eighth of an em. GDI+'s cell ascent and descent are the OS/2
+/// table's Windows ascent and descent (for Arial these equal the hhea values; for Calibri they don't).
+fn lines_height(lines: usize, font_name: &str, size: f32, bold: bool) -> f32 {
+    let em = size * 96.0 / 72.0;
+    if lines == 1 {
+        if let Some(face) = face_data(font_name, bold).and_then(|(d, i)| ttf_parser::Face::parse(d, i).ok()) {
+            let (asc, desc) = match face.tables().os2 {
+                Some(o) => (o.windows_ascender() as f32, (o.windows_descender() as f32).abs()),
+                None => (face.tables().hhea.ascender as f32, -(face.tables().hhea.descender as f32)),
+            };
+            return (asc + desc) / face.units_per_em() as f32 * em + em / 8.0;
+        }
+    }
     lines as f32 * line_height(font_name, size, bold) + em / 8.0
 }
 

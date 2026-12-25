@@ -75,11 +75,11 @@ pub struct PField {
 }
 
 /// GraphicsHelper.PixelsToPoints: the sheet's 100 dpi pixels in points.
-fn p(px: f32) -> f32 {
+pub(crate) fn p(px: f32) -> f32 {
     (px as f64 * 0.72) as f32
 }
 
-fn color(argb: i32) -> Rgb {
+pub(crate) fn color(argb: i32) -> Rgb {
     if argb == 0 {
         return [0, 0, 0];
     }
@@ -108,7 +108,7 @@ fn height_page(s: &Sheet) -> i32 {
     if s.is_landscape { s.width } else { s.height }
 }
 
-fn width_page(s: &Sheet) -> i32 {
+pub(crate) fn width_page(s: &Sheet) -> i32 {
     if s.is_landscape { s.height } else { s.width }
 }
 
@@ -420,7 +420,7 @@ fn font_of(name: &str) -> String {
 
 /// GraphicsHelper.DrawStringX (PDF) or DrawString (printer): `rect` in the sheet's pixels.
 #[allow(clippy::too_many_arguments)]
-fn draw_text(ops: &mut Vec<Op>, mode: Mode, text: &str, font: &str, size: f32, bold: bool, c: Rgb, rect: (f32, f32, f32, f32), align: Align) {
+pub(crate) fn draw_text(ops: &mut Vec<Op>, mode: Mode, text: &str, font: &str, size: f32, bold: bool, c: Rgb, rect: (f32, f32, f32, f32), align: Align) {
     if text.trim().is_empty() {
         return;
     }
@@ -489,9 +489,25 @@ pub fn layout(sheet: &Sheet, fields: Vec<PField>, mode: Mode, image: &dyn Fn(&Sh
 
 /// layout with the sheet's grids (statements).
 pub fn layout_with(sheet: &Sheet, fields: Vec<PField>, mode: Mode, image: &dyn Fn(&SheetField) -> Option<Arc<image::RgbaImage>>, grids: GridsFn) -> Doc {
+    layout_ex(sheet, fields, mode, image, &Extras { heights: grids, draw: grids, grid_x: &|_| None, special: &|_, _, _| {} })
+}
+
+/// What a sheet type adds to the layout: the grids measured for the heights (SheetUtil.GetGridHeights) and the ones
+/// drawn (DrawFieldGrid, whose columns may be fewer), a grid's x moved when drawn (FilterColumnsHelper), and the
+/// special fields (DrawFieldSpecial: the field, the page's ops, the page's first sheet pixel).
+pub struct Extras<'a> {
+    pub heights: GridsFn<'a>,
+    pub draw: GridsFn<'a>,
+    pub grid_x: &'a dyn Fn(&SheetField) -> Option<i32>,
+    pub special: &'a dyn Fn(&SheetField, &mut Vec<Op>, i32),
+}
+
+/// layout with a sheet type's extras.
+pub fn layout_ex(sheet: &Sheet, fields: Vec<PField>, mode: Mode, image: &dyn Fn(&SheetField) -> Option<Arc<image::RgbaImage>>, ex: &Extras) -> Doc {
+    let grids = ex.draw;
     let mut fields = fields;
     let exists = |f: &SheetField| image(f).is_some();
-    calculate_heights_with(sheet, &mut fields, mode == Mode::Print, &exists, grids);
+    calculate_heights_with(sheet, &mut fields, mode == Mode::Print, &exists, ex.heights);
     let plain: Vec<SheetField> = fields.iter().map(|x| x.f.clone()).collect();
     let count = page_count(sheet, &plain);
     let (top, bottom) = margins(sheet.sheet_type);
@@ -545,14 +561,24 @@ pub fn layout_with(sheet: &Sheet, fields: Vec<PField>, mode: Mode, image: &dyn F
                 }
                 SheetFieldType::Grid => {
                     if let Some(g) = grids(f) {
-                        g.draw_page(&mut ops, (f.x_pos, f.y_pos, f.width), sheet.width, hp, top, bottom, y_pos);
+                        let gx = (ex.grid_x)(f).unwrap_or(f.x_pos);
+                        g.draw_page(&mut ops, (gx, f.y_pos, f.width), sheet.width, hp, top, bottom, y_pos);
                     }
                 }
+                SheetFieldType::Special => (ex.special)(f, &mut ops, y_pos),
                 SheetFieldType::Rectangle => ops.push(Op::Rect { x: p(x), y: p(y), w: p(w), h: p(h), width: unit(1.0), color: color(f.item_color) }),
                 SheetFieldType::Line => ops.push(Op::Line { x1: p(x), y1: p(y), x2: p(x + w), y2: p(y + h), width: unit(1.0), color: color(f.item_color) }),
                 SheetFieldType::InputField | SheetFieldType::OutputText | SheetFieldType::StaticText => {
                     let align = Align::of(f.text_align);
                     draw_text(&mut ops, mode, &f.field_value, &f.font_name, f.font_size, f.font_is_bold, color(f.item_color), (x, y, w, h), align);
+                    // A treatment plan's note gets a dark gray box: DrawStringX returns the field's rectangle (the
+                    // printer's DrawString the rectangle 4% larger), widened and heightened by 4 for the border.
+                    if f.field_type == SheetFieldType::OutputText && sheet.sheet_type == SheetTypeEnum::TreatmentPlan && f.field_name == "Note" {
+                        let (bw, bh) = if mode == Mode::Print { (w * 1.04, h * 1.04) } else { (w, h) };
+                        let rw = (w as i32).max((bw + 4.0).ceil() as i32) as f32;
+                        let rh = (bh + 4.0).ceil();
+                        ops.push(Op::Rect { x: p(x.trunc()), y: p(y.trunc()), w: p(rw), h: p(rh), width: unit(1.0), color: [169, 169, 169] });
+                    }
                 }
                 SheetFieldType::CheckBox => {
                     if f.field_value == "X" {

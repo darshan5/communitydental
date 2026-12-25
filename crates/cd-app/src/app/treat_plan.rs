@@ -171,6 +171,48 @@ impl TreatPlanView {
         self.fill(s)
     }
 
+    /// The module's Print (ToolBarMainPrint_Click with "Treatment Plans use sheets"): the plan's sheet printed on the
+    /// treatment plan printer, then kept as a PDF in the patient's images (SaveTPAsDocument). Preview opens the PDF
+    /// instead and keeps nothing.
+    fn print(&mut self, s: &mut Session, preview: bool) -> Result<(), String> {
+        use cd_core::sheets_print::{self, Mode};
+        use cd_core::treat_plan_print::{TpPrintOpts, TpSheetPlan};
+        let Some(plan) = self.plan().cloned() else { return Err("Select a Treatment Plan to print.".into()) };
+        if !preview && plan.tp_status == TreatPlanStatus::Saved && !plan.signature.is_empty() && s.db.pref("TreatPlanSaveSignedToPdf").map_err(|e| e.to_string())?.as_deref() == Some("1") && plan.doc_num != 0 {
+            return Err(format!("Opening the signed plan's saved PDF is {}", NOT_BUILT.to_lowercase()));
+        }
+        let lines = s.tp_print_lines(&self.module, &plan, &self.rows).map_err(|e| e.0)?;
+        let tp = TpSheetPlan { plan, lines };
+        let show_completed = s.db.pref("TreatPlanShowCompleted").map_err(|e| e.to_string())?.as_deref() != Some("0");
+        let opts = TpPrintOpts {
+            show_discount: self.show.discount,
+            show_max_ded: self.show.max_deductions,
+            show_subtotals: self.show.subtotals,
+            show_totals: self.show.totals,
+            show_completed,
+            show_fees: self.show_fees,
+            show_ins: self.show_ins,
+        };
+        let f = s.tp_sheet(&tp).map_err(|e| e.0)?;
+        let pdf = s.tp_pdf(&self.module, &tp, &f, opts).map_err(|e| e.0)?;
+        if preview {
+            let path = std::env::temp_dir().join(format!("tp_{}_{}.pdf", tp.plan.pat_num, chrono::Local::now().format("%Y%m%d%H%M%S%3f")));
+            std::fs::write(&path, &pdf).map_err(|e| e.to_string())?;
+            return super::printing::open_file(&path.to_string_lossy());
+        }
+        super::printing::check()?;
+        let doc = s.tp_layout(&self.module, &tp, &f, opts, Mode::Print).map_err(|e| e.0)?;
+        let target = s.print_target(sheets_print::print_situation(f.sheet.sheet_type, false), &super::printing::installed()).map_err(|e| e.0)?;
+        let paper = super::printing::Paper { size: sheets_print::paper_size(&f.sheet), landscape: f.sheet.is_landscape };
+        let title = Session::sheet_print_text(&f.sheet);
+        let text = title.clone();
+        let pat = f.sheet.pat_num;
+        let mut log = || s.print_log(pat, &text).map_err(|e| e.0);
+        super::printing::print(&doc, &title, 1, &target, paper, &mut log)?;
+        s.tp_save_document(tp.plan.pat_num, &pdf).map_err(|e| e.0)?;
+        Ok(())
+    }
+
     fn open_edit(&mut self, s: &mut Session, plan: TreatPlan) -> cd_core::Result<()> {
         let data = s.tp_edit(plan)?;
         self.edit = Some(Box::new(EditWindow { heading: data.plan.heading.clone(), note: data.plan.note.clone(), tp_type: data.plan.tp_type, data, on_selected: BTreeSet::new(), avail_selected: BTreeSet::new() }));
@@ -328,6 +370,8 @@ impl Main {
         let mut open_proc: Option<i64> = None;
         let mut save_clicked = false;
         let mut preauth_clicked = false;
+        let mut print_clicked = false;
+        let mut preview_clicked = false;
         let mut open_claim: Option<(i64, bool)> = None;
         let mut new_clicked = false;
         let mut edit_plan: Option<TreatPlan> = None;
@@ -335,9 +379,17 @@ impl Main {
         let checks_frequency = session.db.pref("InsChecksFrequency").ok().flatten().as_deref() == Some("1");
         // Toolbar, as in 24.3; the buttons that aren't built say so.
         ui.horizontal(|ui| {
-            for name in ["PreAuth", "Discount", "Update Fees", "Save TP", "Print TP", "Email TP", "Sign TP"] {
+            for name in ["PreAuth", "Discount", "Update Fees", "Save TP", "Print TP", "Preview", "Email TP", "Sign TP"] {
                 let r = ui.add_enabled(has_plans, egui::Button::new(name).small());
-                if name == "PreAuth" {
+                if name == "Print TP" {
+                    if r.on_hover_text("Print the selected plan, and keep a copy in the patient's images").clicked() {
+                        print_clicked = true;
+                    }
+                } else if name == "Preview" {
+                    if r.on_hover_text("Open the selected plan as a PDF").clicked() {
+                        preview_clicked = true;
+                    }
+                } else if name == "PreAuth" {
                     if r.on_hover_text("Make a preauthorization for the selected procedures").clicked() {
                         preauth_clicked = true;
                     }
@@ -612,6 +664,11 @@ impl Main {
                         Err(e) => info = Some(e.0),
                     }
                 }
+            }
+        }
+        if print_clicked || preview_clicked {
+            if let Err(e) = v.print(session, preview_clicked) {
+                info = Some(e);
             }
         }
         if save_clicked {
