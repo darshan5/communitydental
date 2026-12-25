@@ -5,8 +5,48 @@ use crate::recall_list::{RecallListRow, RecallListView};
 use crate::sheets_print::{draw_text, p, Align, Doc, Mode, Op, Page};
 use crate::{fail, Result, Session};
 use cd_model::*;
-use chrono::NaiveDate;
+use chrono::{NaiveDate, Timelike};
 use std::cmp::Ordering;
+
+/// MapPanel.FitTextOld's font size: TextRenderer.MeasureText's width of the text (its widest line, with GDI's
+/// padding of a sixth of the font's height each side); at or past the box's width the size shrinks by the ratio, to
+/// no less than 2 points.
+pub fn fit_text_old_size(text: &str, size: f32, box_width: f32) -> f32 {
+    let width = text.split(['\r', '\n']).map(|l| gdi_line_width(l, "Microsoft Sans Serif", size)).max().unwrap_or(0) + 8;
+    let width = width as f32;
+    if width >= box_width {
+        (size * (box_width / width)).max(2.0)
+    } else {
+        size
+    }
+}
+
+/// A line's width as GDI lays it out: the font at a whole pixel size (the em rounded), each glyph's hinted width
+/// from the font's hdmx table at that size, else its advance rounded to a pixel.
+fn gdi_line_width(line: &str, font: &str, size: f32) -> i32 {
+    let Some((data, index)) = crate::sheets_fill::measure::face_data(font, false) else { return (line.chars().count() as f32 * size * 0.6) as i32 };
+    let Ok(face) = ttf_parser::Face::parse(data, index) else { return 0 };
+    let ppem = (size * 96.0 / 72.0).round() as u8;
+    let upem = face.units_per_em() as f32;
+    // hdmx: version, number of records, record size; each record: pixel size, max width, then a width per glyph.
+    let hdmx = face.raw_face().table(ttf_parser::Tag::from_bytes(b"hdmx")).and_then(|t| {
+        if t.len() < 8 {
+            return None;
+        }
+        let n = u16::from_be_bytes([t[2], t[3]]) as usize;
+        let rec = u32::from_be_bytes([t[4], t[5], t[6], t[7]]) as usize;
+        (0..n).map(|k| 8 + k * rec).find(|&o| t.get(o) == Some(&ppem)).map(|o| &t[o + 2..(o + rec).min(t.len())])
+    });
+    line.chars()
+        .map(|c| {
+            let Some(g) = face.glyph_index(c) else { return 0 };
+            if let Some(w) = hdmx.and_then(|h| h.get(g.0 as usize)) {
+                return *w as i32;
+            }
+            (face.glyph_hor_advance(g).unwrap_or(0) as f32 * ppem as f32 / upem).round() as i32
+        })
+        .sum()
+}
 
 /// A row of Recalls.GetAddrTable.
 #[derive(Clone, Debug, Default)]
@@ -445,7 +485,9 @@ impl Session {
                 let r = &rows[i];
                 let mut t = if group && !r.fam_list.is_empty() { format!("{} Household\r\n", r.guar_l_name) } else { format!("{}\r\n", r.pat_name_fl) };
                 t += &format!("{}\r\n{}, {} {}\r\n", r.address, r.city, r.state, r.zip);
-                draw_text(&mut ops, Mode::Pdf, &t, "Microsoft Sans Serif", 11.0, false, [0, 0, 0], (p(x as f32), p(y as f32), p(275.0), p(100.0)), Align::Left);
+                // MapPanel.FitTextOld: the font shrunk when the text is as wide as the label or wider.
+                let size = fit_text_old_size(&t, 11.0, 275.0);
+                draw_text(&mut ops, Mode::Pdf, &t, "Microsoft Sans Serif", size, false, [0, 0, 0], (p(x as f32), p(y as f32), p(275.0), p(100.0)), Align::Left);
                 x += 275;
                 if x > 850 {
                     x = 50;
@@ -456,6 +498,59 @@ impl Session {
             doc.pages.push(Page { width: p(850.0), height: p(1100.0), ops });
         }
         doc
+    }
+
+    /// The Single Labels text for each address row (butLabelOne_Click), printed one Label Text sheet each.
+    pub fn recall_single_label_texts(rows: &[AddrRow], group: bool) -> Vec<String> {
+        rows.iter()
+            .map(|r| {
+                let mut t = if group && !r.fam_list.is_empty() { format!("{} Household\r\n", r.guar_l_name) } else { format!("{}\r\n", r.pat_name_fl) };
+                t += &format!("{}\r\n{}, {} {}\r\n", r.address, r.city, r.state, r.zip);
+                t
+            })
+            .collect()
+    }
+
+    /// LabelSingle.PrintText: the internal Label Text sheet with its "text" parameter (SheetFiller's "text" field
+    /// takes the parameter), no patient.
+    pub fn label_text_sheet(&mut self, text: &str) -> Result<crate::sheets_fill::Filled> {
+        let hq = self.sheets_hq()?;
+        let Some(def) = crate::setup_sheets::internal_sheet("LabelText", hq) else { return fail("The internal LabelText sheet is missing.") };
+        let mut fields: Vec<SheetField> = def.fields.iter().filter(|f| f.language.trim().is_empty()).map(crate::sheets_fill::field_from_def).collect();
+        for f in fields.iter_mut() {
+            if f.field_name == "text" {
+                f.field_value = text.to_string();
+            }
+        }
+        let d = &def.def;
+        let now = chrono::Local::now().naive_local();
+        let sheet = Sheet {
+            date_time_sheet: chrono::NaiveDateTime::new(now.date(), chrono::NaiveTime::from_hms_opt(now.time().hour(), now.time().minute(), now.time().second()).unwrap_or_default()),
+            font_name: d.font_name.clone(),
+            font_size: d.font_size,
+            height: d.height,
+            sheet_type: d.sheet_type,
+            width: d.width,
+            is_landscape: d.is_landscape,
+            description: d.description.clone(),
+            ..Default::default()
+        };
+        Ok(crate::sheets_fill::Filled { sheet, fields, params: vec![("text".into(), text.to_string())], is_new: true, ..Default::default() })
+    }
+
+    /// The recall grid printed (butPrint_Click / pd_PrintPage, landscape): "Recall List" and the date range over the
+    /// grid as shown.
+    pub fn recall_list_print_doc(v: &RecallListView) -> Doc {
+        let range = |t: &str| crate::format::parse_short_date(t).map(crate::format::short_date_raw).unwrap_or_else(|| t.to_string());
+        crate::grid_print::GridPrint {
+            headings: vec![("Recall List".into(), 13.0, true), (format!("{} to {}", range(&v.filter.date_from), range(&v.filter.date_to)), 10.0, true)],
+            gap: 20 - crate::sheets_fill::measure::font_height("Arial", 10.0, true),
+            columns: v.fields.iter().map(|(_, h, w)| (h.clone(), *w, crate::grid_print::ColAlign::Left)).collect(),
+            rows: v.rows.iter().map(|r| r.cells.clone()).collect(),
+            landscape: true,
+            ..Default::default()
+        }
+        .doc()
     }
 
     /// ProcessComms for mail (recall grid): Commlogs.InsertForRecallOrReactivation (unless today's mail recall commlog
@@ -528,5 +623,65 @@ impl Session {
         }
         self.db.execute("UPDATE recall SET RecallStatus = ? WHERE RecallNum = ?", (new, recall_num))?;
         Ok(())
+    }
+}
+
+/// FormRpRecall's first field list (all chosen when it opens).
+pub const RP_RECALL_FIELDS1: &[&str] =
+    &["LName", "FName", "MiddleI", "Preferred", "Salutation", "Address", "Address2", "City", "State", "Zip", "HmPhone", "WkPhone", "WirelessPhone", "Birthdate", "RecallStatus", "DateDue"];
+/// FormRpRecall's second field list (none chosen).
+pub const RP_RECALL_FIELDS2: &[&str] = &[
+    "BillingType", "CreditType", "SSN", "ChartNumber", "FeeSched", "Position", "Gender", "PatStatus", "PatNum", "Email", "EstBalance", "AddrNote",
+    "FamFinUrgNote", "MedUrgNote", "ApptModNote", "RecallInterval", "StudentStatus", "SchoolName", "PriProv", "SecProv", "Guarantor", "ImageFolder",
+];
+
+/// FormRpRecall.CreateSQL: the chosen fields (first list, then second, in list order) from patient and recall for the
+/// recalls given; None with nothing chosen (OK disabled).
+pub fn rp_recall_sql(sel1: &[bool], sel2: &[bool], recall_nums: &[i64]) -> Option<String> {
+    let fields: Vec<&str> = RP_RECALL_FIELDS1
+        .iter()
+        .zip(sel1)
+        .filter(|(_, on)| **on)
+        .map(|(f, _)| *f)
+        .chain(RP_RECALL_FIELDS2.iter().zip(sel2).filter(|(_, on)| **on).map(|(f, _)| *f))
+        .collect();
+    if fields.is_empty() {
+        return None;
+    }
+    let mut sql = "SELECT ".to_string();
+    for (i, f) in fields.iter().enumerate() {
+        if i > 0 {
+            sql += ",";
+        }
+        sql += &match *f {
+            "RecallInterval" => "ROUND(recall.RecallInterval/65536) AS MonthInterval".to_string(),
+            "DateDue" | "RecallStatus" => format!("recall.{f}"),
+            _ => format!("patient.{f}"),
+        };
+    }
+    sql += " FROM patient,recall ";
+    sql += "WHERE patient.PatNum=recall.PatNum ";
+    if !recall_nums.is_empty() {
+        sql += &format!("AND recall.RecallNum IN({})", recall_nums.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(","));
+    }
+    Some(sql)
+}
+
+#[cfg(test)]
+mod rp_tests {
+    use super::*;
+    #[test]
+    fn report_sql_and_label_fit() {
+        let s1 = vec![true; RP_RECALL_FIELDS1.len()];
+        let s2 = vec![false; RP_RECALL_FIELDS2.len()];
+        let sql = rp_recall_sql(&s1, &s2, &[3, 5]).unwrap();
+        assert!(sql.starts_with("SELECT patient.LName,patient.FName,"));
+        assert!(sql.contains(",recall.RecallStatus,recall.DateDue FROM patient,recall WHERE patient.PatNum=recall.PatNum AND recall.RecallNum IN(3,5)"));
+        let mut s2b = s2.clone();
+        s2b[15] = true;
+        assert!(rp_recall_sql(&[false; 16], &s2b, &[]).unwrap().contains("ROUND(recall.RecallInterval/65536) AS MonthInterval"));
+        assert!(rp_recall_sql(&[false; 16], &s2, &[]).is_none());
+        assert_eq!(fit_text_old_size("Bob\r\n", 11.0, 275.0), 11.0);
+        assert!(fit_text_old_size("A very long patient name that does not fit on one label at all\r\n", 11.0, 275.0) < 11.0);
     }
 }

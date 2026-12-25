@@ -508,6 +508,12 @@ impl Session {
 
     /// InsPlans.GetCopay.
     #[allow(clippy::too_many_arguments)]
+    /// InsPlans.GetCopay, for other modules.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn copay_pub(&mut self, data: &InsData, code_num: i64, fee_sched: i64, fee_sched_copay: i64, subst_none: bool, tooth: &str, clinic_num: i64, prov_num: i64, plan_num: i64) -> Result<f64> {
+        self.copay(data, code_num, fee_sched, fee_sched_copay, subst_none, tooth, clinic_num, prov_num, plan_num)
+    }
+
     fn copay(&mut self, data: &InsData, code_num: i64, fee_sched: i64, fee_sched_copay: i64, subst_none: bool, tooth: &str, clinic_num: i64, prov_num: i64, plan_num: i64) -> Result<f64> {
         if fee_sched_copay == 0 {
             return Ok(-1.0);
@@ -852,6 +858,12 @@ impl Session {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn compute_base_est_pub(&mut self, cp: &mut ClaimProc, proc: &Procedure, plan: &InsPlan, pat_plan_num: i64, data: &InsData, paid_other_tot: f64, paid_other_base: f64, write_off_other: f64) -> Result<()> {
         self.compute_base_est(cp, proc, plan, pat_plan_num, data, None, paid_other_tot, paid_other_base, write_off_other)
+    }
+
+    /// ComputeBaseEst with the patient's claim history (the Chart's ListClaimProcHists) and no loop list.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn compute_base_est_hist(&mut self, cp: &mut ClaimProc, proc: &Procedure, plan: &InsPlan, pat_plan_num: i64, data: &InsData, hist: &[crate::ins_hist::ClaimProcHist], paid_other_tot: f64, paid_other_base: f64, write_off_other: f64) -> Result<()> {
+        self.compute_base_est(cp, proc, plan, pat_plan_num, data, Some(History { hist, looped: &[] }), paid_other_tot, paid_other_base, write_off_other)
     }
 
     fn compute_base_est(&mut self, cp: &mut ClaimProc, proc: &Procedure, plan: &InsPlan, pat_plan_num: i64, data: &InsData, hist: Option<History>, paid_other_tot: f64, paid_other_base: f64, write_off_other: f64) -> Result<()> {

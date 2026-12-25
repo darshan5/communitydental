@@ -148,6 +148,7 @@ impl Main {
             return Ok(());
         }
         let (mut close, mut refresh, mut clear, mut copy_day, mut copy_week, mut paste, mut repeat) = (false, false, false, false, false, false, false);
+        let mut print = false;
         let today = s.today();
         egui::Modal::new(egui::Id::unique("schedule_win")).show(ctx, |ui| {
             ui.set_min_width(1180.0);
@@ -268,12 +269,28 @@ impl Main {
                 ui.colored_label(Color32::DARK_RED, e);
             }
             ui.horizontal(|ui| {
-                ui.add_enabled(false, Button::new("Print")).on_disabled_hover_text("Printing is not built yet in this program.");
+                if ui.button("Print").clicked() {
+                    print = true;
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     close = ui.add(Button::new("Close").min_size(vec2(75.0, 24.0))).clicked();
                 });
             });
         });
+        if print {
+            // FormSchedule.butPrint_Click: "Schedule" over the calendar ("Staff schedule printed").
+            let cols: Vec<(&str, i32, usize)> = match st.days {
+                0 => vec![("Monday", 180, 1), ("Tuesday", 180, 2), ("Wednesday", 180, 3), ("Thursday", 180, 4), ("Friday", 180, 5)],
+                1 => vec![("Sunday", 128, 0), ("Monday", 128, 1), ("Tuesday", 128, 2), ("Wednesday", 128, 3), ("Thursday", 128, 4), ("Friday", 128, 5), ("Saturday", 128, 6)],
+                _ => vec![("Sunday", 450, 0), ("Saturday", 450, 6)],
+            };
+            let heads: Vec<(&str, i32)> = cols.iter().map(|c| (c.0, c.1)).collect();
+            let rows: Vec<Vec<String>> = st.rows.iter().map(|r| cols.iter().map(|c| r[c.2].clone()).collect()).collect();
+            let doc = cd_core::print_more::schedule_doc(&heads, rows);
+            if let Err(e) = super::printing::print_logged(s, &doc, "Staff schedule printed", false, 0) {
+                st.error = Some(e);
+            }
+        }
         if refresh {
             st.error = None;
             st.refill(s);

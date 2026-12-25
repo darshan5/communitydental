@@ -123,6 +123,7 @@ impl Main {
         }
         // FormSupplyInventory.
         let (mut close, mut add, mut open_supplies, mut open_orders, mut open_equipment, mut open_suppliers) = (false, false, false, false, false, false);
+        let mut print_needed = false;
         let mut open_cats = false;
         let mut edit: Option<usize> = None;
         egui::Modal::new(egui::Id::unique("supply_inventory")).show(ctx, |ui| {
@@ -155,13 +156,20 @@ impl Main {
             }
             ui.horizontal(|ui| {
                 add = ui.button("Add").clicked();
-                ui.add_enabled(false, Button::new("Print")).on_disabled_hover_text("Printing is not built yet in this program.");
+                print_needed = ui.button("Print").clicked();
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     close = ui.add(Button::new("Close").min_size(vec2(75.0, 24.0))).clicked();
                 });
             });
         });
         st.error = None;
+        if print_needed {
+            let rows: Vec<Vec<String>> = st.needed.iter().map(|n| vec![cd_core::format::short_date_raw(n.date_added), n.description.clone()]).collect();
+            let doc = cd_core::print_more::supplies_needed_doc(&[("Date Added", 80), ("Description", 380)], rows);
+            if let Err(e) = super::printing::print_logged(s, &doc, "Supplies needed list printed", false, 0) {
+                st.error = Some(e);
+            }
+        }
         let today = s.today();
         if add {
             st.stack.push(SupplyWin::Needed { item: SupplyNeeded { date_added: today, ..Default::default() }, date: cd_core::format::short_date_raw(today), desc: String::new() });
@@ -568,6 +576,7 @@ fn show_top(s: &mut cd_core::Session, st: &mut SupplyState, ctx: &egui::Context)
         SupplyWin::Orders { supplier, show_received, orders, selected, items } => {
             let suppliers = s.suppliers().unwrap_or_default();
             let (mut refill, mut new_order, mut add_supply, mut close) = (false, false, false, false);
+            let mut print_order = false;
             let (mut open_order, mut open_item, mut pick): (Option<usize>, Option<usize>, Option<usize>) = (None, None, None);
             egui::Modal::new(egui::Id::unique("sup_orders")).show(ctx, |ui| {
                 ui.set_min_width(860.0);
@@ -603,12 +612,32 @@ fn show_top(s: &mut cd_core::Session, st: &mut SupplyState, ctx: &egui::Context)
                 open_item = r.double_clicked;
                 show_err(ui);
                 ui.horizontal(|ui| {
-                    ui.add_enabled(false, Button::new("Print")).on_disabled_hover_text("Printing is not built yet in this program.");
+                    print_order = ui.button("Print").clicked();
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         close = ui.add(Button::new("Close").min_size(vec2(75.0, 24.0))).clicked();
                     });
                 });
             });
+            if print_order {
+                // butPrint_Click: the selected order's items, under its heading.
+                match selected.and_then(|i| orders.get(i)) {
+                    Some((o, _)) if !items.is_empty() => {
+                        let sup = suppliers.iter().find(|x| x.supplier_num == o.supplier_num).cloned().unwrap_or_default();
+                        let rows: Vec<Vec<String>> = items.iter().map(|(_, c)| c.clone()).collect();
+                        let doc = cd_core::print_more::supply_order_doc(
+                            o.supply_order_num,
+                            o.date_placed,
+                            (&sup.name, &sup.phone, &sup.note),
+                            &[("Catalog #", 80), ("Description", 320), ("Qty", 60), ("Price/Unit", 70), ("Subtotal", 70), ("Date Received", 90)],
+                            rows,
+                        );
+                        if let Err(e) = super::printing::print_logged(s, &doc, &cd_core::print_more::supply_order_title(o.date_placed), false, 0) {
+                            new_err = Some(e);
+                        }
+                    }
+                    _ => new_err = Some("Supply list is Empty.".into()),
+                }
+            }
             if let Some(i) = pick.or(open_order) {
                 *selected = Some(i);
                 *items = s.supply_order_items(orders[i].0.supply_order_num).unwrap_or_default();
@@ -815,6 +844,7 @@ fn show_top(s: &mut cd_core::Session, st: &mut SupplyState, ctx: &egui::Context)
         }
         SupplyWin::Equipment { mode, from, to, find, list, rows, selected } => {
             let (mut refill, mut add, mut close) = (false, false, false);
+            let mut print_eq = false;
             let mut open: Option<usize> = None;
             egui::Modal::new(egui::Id::unique("sup_equipment")).show(ctx, |ui| {
                 ui.set_min_width(860.0);
@@ -852,12 +882,27 @@ fn show_top(s: &mut cd_core::Session, st: &mut SupplyState, ctx: &egui::Context)
                 show_err(ui);
                 ui.horizontal(|ui| {
                     add = ui.button("Add").clicked();
-                    ui.add_enabled(false, Button::new("Print")).on_disabled_hover_text("Printing is not built yet in this program.");
+                    print_eq = ui.button("Print").clicked();
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         close = ui.add(Button::new("Close").min_size(vec2(75.0, 24.0))).clicked();
                     });
                 });
             });
+            if print_eq {
+                let mut c: Vec<(&str, i32)> = vec![("Description", 150), ("SerialNumber", 90), ("Yr", 40), ("DatePurchased", 90)];
+                if *mode != 0 {
+                    c.push(("DateSold", 90));
+                }
+                c.extend([("Cost", 80), ("Est Value", 80)]);
+                if *mode != 0 {
+                    c.push(("Location", 80));
+                }
+                c.push(("Status", 160));
+                let doc = cd_core::print_more::equipment_doc(*mode as i32, from, to, &c, rows.clone());
+                if let Err(e) = super::printing::print_logged(s, &doc, "Equipment list printed", true, 0) {
+                    new_err = Some(e);
+                }
+            }
             if refill {
                 match s.equipment_list(*mode, from, to, find) {
                     Ok((l, r)) => {

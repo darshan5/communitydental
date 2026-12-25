@@ -10,6 +10,7 @@ mod income_transfer_test;
 mod appt_break;
 mod appt_edit;
 mod appt_toolbar;
+mod appt_print;
 mod appts;
 mod appts_other;
 mod chart;
@@ -343,6 +344,8 @@ mod statement_test;
 #[cfg(test)]
 mod tp_print_test;
 #[cfg(test)]
+mod book_print_test;
+#[cfg(test)]
 mod chart_more_test;
 #[cfg(test)]
 mod patsel_search_test;
@@ -376,3 +379,5 @@ mod plan_more_test;
 mod dyn_plan_more_test;
 #[cfg(test)]
 mod controls_test;
+#[cfg(test)]
+mod print_more_test;

@@ -25,11 +25,13 @@ pub(super) struct Schedule {
     pub blockout_clip: Option<cd_core::blockouts::Blockout>,
     /// The Blockout menu's items for the last right-clicked slot.
     pub block_menu: Option<((i64, chrono::NaiveDateTime), cd_core::blockouts::BlockoutMenu)>,
+    /// The Print Setup window (toolbar Print).
+    pub print: Option<super::appt_print::PrintWin>,
 }
 
 impl Schedule {
     pub fn new() -> Schedule {
-        Schedule { date: Local::now().date_naive(), day: None, view: None, drawn: vec![], selected_apt: 0, scrolled: None, pinboard: vec![], pin_selected: None, blockout: None, blockout_clip: None, block_menu: None }
+        Schedule { date: Local::now().date_naive(), day: None, view: None, drawn: vec![], selected_apt: 0, scrolled: None, pinboard: vec![], pin_selected: None, blockout: None, blockout_clip: None, block_menu: None, print: None }
     }
 }
 
@@ -152,6 +154,7 @@ impl Main {
         }
         let ortho_item = self.appt_ortho_item();
         self.show_blockout(ui.ctx())?;
+        self.show_appt_print(ui.ctx())?;
         // The Blockout menu's items for the slot last right-clicked (worked out here, where the database is at hand).
         let slot: Option<(i64, chrono::NaiveDateTime)> = ui.data(|d| d.get_temp(egui::Id::unique("book_menu_slot"))).flatten();
         if let Some(k) = slot {

@@ -333,7 +333,7 @@ impl Session {
         Ok(())
     }
 
-    fn proc_edit_rows(&mut self, v: &mut ProcEdit) -> Result<()> {
+    pub(crate) fn proc_edit_rows(&mut self, v: &mut ProcEdit) -> Result<()> {
         v.ins_rows.clear();
         for c in &v.claim_procs {
             let carrier = match self.db.select_one::<InsPlan>(c.plan_num)? {

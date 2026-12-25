@@ -28,6 +28,9 @@ pub(super) struct ProcEditWindow {
     pub append: Option<String>,
     /// ProcLockingIsAllowed, for the Lock button.
     pub locking_allowed: bool,
+    /// Add Estimate: the family's plans to pick from, then the estimate window (FormClaimProc).
+    pub est_pick: Option<(Vec<cd_core::add_estimate::PlanChoice>, Option<usize>)>,
+    pub est: Option<cd_core::add_estimate::EstEdit>,
 }
 
 pub(super) enum ProcEditDone {
@@ -43,7 +46,7 @@ impl ProcEditWindow {
         let view = s.proc_edit_open(proc_num, false)?;
         let fields = s.proc_edit_fields(&view);
         let locking_allowed = s.db.pref("ProcLockingIsAllowed")?.as_deref() == Some("1");
-        Ok(ProcEditWindow { view, fields, question: None, answered: vec![], from_set_complete: false, confirm_delete: false, message: None, error: None, new_from: None, reload_adjustments: false, picker: None, overpaid: None, append: None, locking_allowed })
+        Ok(ProcEditWindow { view, fields, question: None, answered: vec![], from_set_complete: false, confirm_delete: false, message: None, error: None, new_from: None, reload_adjustments: false, picker: None, overpaid: None, append: None, locking_allowed, est_pick: None, est: None })
     }
 
     /// A procedure just charted from the Enter Treatment panel, opened as a new one.
@@ -51,7 +54,133 @@ impl ProcEditWindow {
         let view = s.proc_edit_open_as(proc_num, true, Some(tx.status))?;
         let fields = s.proc_edit_fields(&view);
         let locking_allowed = s.db.pref("ProcLockingIsAllowed")?.as_deref() == Some("1");
-        Ok(ProcEditWindow { view, fields, question: None, answered: vec![], from_set_complete: false, confirm_delete: false, message: None, error: None, new_from: Some(tx), reload_adjustments: false, picker: None, overpaid: None, append: None, locking_allowed })
+        Ok(ProcEditWindow { view, fields, question: None, answered: vec![], from_set_complete: false, confirm_delete: false, message: None, error: None, new_from: Some(tx), reload_adjustments: false, picker: None, overpaid: None, append: None, locking_allowed, est_pick: None, est: None })
+    }
+
+    /// FormInsPlanSelectFam and FormClaimProc for Add Estimate, over the window; true while one shows.
+    fn show_estimate(&mut self, ctx: &egui::Context, s: &mut Session) -> Result<bool, String> {
+        if let Some((choices, sel)) = &mut self.est_pick {
+            let (mut ok, mut cancel) = (false, false);
+            egui::Window::new("Select Insurance Plan").id(egui::Id::unique("pe_est_pick")).collapsible(false).resizable(false).show(ctx, |ui| {
+                egui::Grid::new("pe_est_plans").striped(true).show(ui, |ui| {
+                    ui.strong("Subscriber");
+                    ui.strong("Carrier");
+                    ui.end_row();
+                    for (i, c) in choices.iter().enumerate() {
+                        let r = ui.selectable_label(*sel == Some(i), &c.subscriber);
+                        if r.clicked() {
+                            *sel = Some(i);
+                        }
+                        if r.double_clicked() {
+                            *sel = Some(i);
+                            ok = true;
+                        }
+                        ui.label(&c.carrier);
+                        ui.end_row();
+                    }
+                });
+                ui.horizontal(|ui| {
+                    if ui.button("OK").clicked() {
+                        ok = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+            if cancel {
+                self.est_pick = None;
+            } else if ok {
+                match *sel {
+                    None => self.message = Some("Please select a plan first.".into()),
+                    Some(i) => {
+                        let c = choices[i].clone();
+                        self.est_pick = None;
+                        match s.add_estimate_start(self.view.proc.proc_num, &c) {
+                            Ok(e) => self.est = Some(e),
+                            Err(e) => self.message = Some(e.0),
+                        }
+                    }
+                }
+            }
+            return Ok(true);
+        }
+        let Some(e) = &mut self.est else { return Ok(false) };
+        let (mut save, mut cancel, mut changed) = (false, false, false);
+        let mut err = None;
+        egui::Window::new("Edit Claim Procedure").id(egui::Id::unique("pe_est_edit")).collapsible(false).resizable(false).show(ctx, |ui| {
+            let show = |v: f64| if v == -1.0 { String::new() } else { format!("{v:.2}") };
+            egui::Grid::new("pe_est_grid").num_columns(3).spacing([10.0, 4.0]).show(ui, |ui| {
+                ui.strong("");
+                ui.strong("Calculated");
+                ui.strong("Override");
+                ui.end_row();
+                let mut row = |ui: &mut egui::Ui, label: &str, calc: String, text: &mut String| {
+                    ui.label(label);
+                    ui.label(calc);
+                    if ui.add(egui::TextEdit::singleline(text).desired_width(70.0)).changed() {
+                        changed = true;
+                    }
+                    ui.end_row();
+                };
+                row(ui, "Allowed", String::new(), &mut e.allowed);
+                row(ui, "Copay", show(e.cp.copay_amt), &mut e.copay);
+                row(ui, "Deductible", show(e.cp.ded_est), &mut e.ded);
+                row(ui, "Percentage", if e.cp.percentage == -1 { String::new() } else { e.cp.percentage.to_string() }, &mut e.percent);
+                row(ui, "Paid Other Ins", show(e.cp.paid_other_ins), &mut e.paid_other);
+                ui.label("Base Est");
+                ui.label(format!("{:.2}", e.cp.base_est));
+                ui.label("");
+                ui.end_row();
+                row(ui, "Ins Estimate", format!("{:.2}", e.cp.ins_est_total), &mut e.ins_est_total);
+                row(ui, "Write-off Est", show(e.cp.write_off_est), &mut e.write_off_est);
+            });
+            if ui.checkbox(&mut e.no_bill, "Do Not Bill to This Ins").changed() {
+                changed = true;
+            }
+            if !e.cp.estimate_note.is_empty() {
+                ui.label(&e.cp.estimate_note);
+            }
+            ui.horizontal(|ui| {
+                ui.label("Remarks");
+                ui.add(egui::TextEdit::singleline(&mut e.remarks).desired_width(300.0));
+            });
+            if let Some(m) = &self.error {
+                ui.colored_label(Color32::DARK_RED, m);
+            }
+            ui.horizontal(|ui| {
+                if ui.button("Save").clicked() {
+                    save = true;
+                }
+                if ui.button("Cancel").clicked() {
+                    cancel = true;
+                }
+            });
+        });
+        if changed {
+            if let Err(x) = s.add_estimate_compute(e) {
+                err = Some(x.0);
+            }
+        }
+        if save {
+            match s.add_estimate_save(e) {
+                Ok(()) => {
+                    self.est = None;
+                    self.error = None;
+                    s.proc_edit_fill_ins(&mut self.view).map_err(|x| x.0)?;
+                }
+                Err(x) => err = Some(x.0),
+            }
+        } else if cancel {
+            s.add_estimate_cancel(e).map_err(|x| x.0)?;
+            self.est = None;
+            self.error = None;
+            s.proc_edit_fill_ins(&mut self.view).map_err(|x| x.0)?;
+        }
+        if err.is_some() {
+            self.error = err;
+        }
+        Ok(true)
     }
 
     fn save(&mut self, s: &mut Session) -> Result<bool, String> {
@@ -70,6 +199,9 @@ impl ProcEditWindow {
     }
 
     pub fn show(&mut self, ctx: &egui::Context, s: &mut Session) -> Result<ProcEditDone, String> {
+        if self.show_estimate(ctx, s)? {
+            return Ok(ProcEditDone::Open);
+        }
         // Messages and questions first, over the window.
         if let Some(m) = self.message.clone() {
             let mut ok = false;
@@ -299,6 +431,7 @@ impl ProcEditWindow {
         let mut delete = false;
         let mut set_complete = false;
         let mut add_adjust = false;
+        let mut add_est = false;
         let mut change = false;
         let mut new_status = None;
         let mut edit_anyway = false;
@@ -526,10 +659,16 @@ impl ProcEditWindow {
                     }
                     mini(ui, "pe_pay", "Patient Payments", &[("Date", 90.0), ("Amount", 80.0)], v.pay_rows.iter().map(|r| r[..2].to_vec()).collect());
                     mini(ui, "pe_adj", "Adjustments", &[("Date", 90.0), ("Amount", 80.0), ("Type", 180.0)], v.adj_rows.iter().map(|r| r.to_vec()).collect());
-                    if ui.add_enabled(!v.ortho_linked, Button::new("Add Adjustment")).clicked() {
-                        add_adjust = true;
-                    }
-                    ui.weak("Add Estimate, signatures, medical and ordering fields are not built yet.");
+                    ui.horizontal(|ui| {
+                        if ui.add_enabled(!v.ortho_linked, Button::new("Add Adjustment")).clicked() {
+                            add_adjust = true;
+                        }
+                        // butAddEstimate (disabled for a procedure linked to an ortho case, as its estimates come from the case).
+                        if ui.add_enabled(!v.ortho_linked && !v.proc.is_locked, Button::new("Add Estimate")).clicked() {
+                            add_est = true;
+                        }
+                    });
+                    ui.weak("Signatures, medical and ordering fields are not built yet.");
                 });
             });
             });
@@ -604,6 +743,17 @@ impl ProcEditWindow {
         if change {
             let rows = s.code_picker("").map_err(|e| e.0)?;
             self.picker = Some((String::new(), rows, None));
+        }
+        if add_est {
+            self.error = None;
+            match s.add_estimate_plans(self.view.proc.pat_num) {
+                Ok((choices, Some(i))) => match s.add_estimate_start(self.view.proc.proc_num, &choices[i]) {
+                    Ok(e) => self.est = Some(e),
+                    Err(e) => self.message = Some(e.0),
+                },
+                Ok((choices, None)) => self.est_pick = Some((choices, None)),
+                Err(e) => self.message = Some(e.0),
+            }
         }
         if add_adjust {
             match s.proc_edit_new_adjustment(&self.view, self.fields.prov_num) {

@@ -377,6 +377,7 @@ fn show_top(s: &mut cd_core::Session, st: &mut AcctState, ctx: &egui::Context) {
         }
         AcctWin::Register { account, from, to, amt_from, amt_to, find, rows, selected } => {
             let (mut close, mut add, mut refresh, mut reconcile) = (false, false, false, false);
+            let mut print = false;
             let mut open: Option<usize> = None;
             let pos = !matches!(account.acct_type, AccountType::Liability | AccountType::Equity | AccountType::Income);
             egui::Modal::new(egui::Id::unique("acct_register")).show(ctx, |ui| {
@@ -388,9 +389,8 @@ fn show_top(s: &mut cd_core::Session, st: &mut AcctState, ctx: &egui::Context) {
                     if account.acct_type == AccountType::Asset && ui.button("Reconcile").clicked() {
                         reconcile = true;
                     }
-                    for b in ["Print", "Export"] {
-                        ui.add_enabled(false, Button::new(b)).on_disabled_hover_text("Not built yet in this program.");
-                    }
+                    print = ui.button("Print").clicked();
+                    ui.add_enabled(false, Button::new("Export")).on_disabled_hover_text("Not built yet in this program.");
                 });
                 ui.horizontal(|ui| {
                     ui.label("From");
@@ -431,6 +431,18 @@ fn show_top(s: &mut cd_core::Session, st: &mut AcctState, ctx: &egui::Context) {
                 match s.register_rows(account, from, to, amt_from, amt_to, find) {
                     Ok(r) => *rows = r,
                     Err(e) => new_err = Some(e.0),
+                }
+            }
+            if print {
+                // FormJournal.butPrint_Click: the register under the account's name and type and today's date.
+                let (d, c) = if pos { ("Debit(+)", "Credit(-)") } else { ("Debit(-)", "Credit(+)") };
+                let cols = [("Chk #", 60), ("Date", 70), ("Memo", 220), ("Splits", 220), (d, 80), (c, 80), ("Balance", 83), ("Created By", 95), ("Last Edited By", 95), ("Clear", 40)];
+                let printed: Vec<Vec<String>> = rows.iter().map(|r| r.cells.to_vec()).collect();
+                let ty = TYPES[account.acct_type.0.clamp(0, 4) as usize];
+                let doc = cd_core::print_more::register_doc(&account.description, ty, s.today(), &cols, printed);
+                let landscape = doc.pages.first().is_some_and(|p| p.width > p.height);
+                if let Err(e) = super::printing::print_logged(s, &doc, &cd_core::print_more::register_title(&account.description), landscape, 0) {
+                    new_err = Some(e);
                 }
             }
             if reconcile {
@@ -729,6 +741,7 @@ fn show_top(s: &mut cd_core::Session, st: &mut AcctState, ctx: &egui::Context) {
                 }
             } else {
                 let (mut save, mut cancel, mut del, mut lock) = (false, false, false, false);
+                let mut print_rec = false;
                 let mut toggle: Option<usize> = None;
                 let (rows, sum, target) = cd_core::Session::reconcile_rows(view);
                 egui::Modal::new(egui::Id::unique("rec_edit")).show(ctx, |ui| {
@@ -772,11 +785,25 @@ fn show_top(s: &mut cd_core::Session, st: &mut AcctState, ctx: &egui::Context) {
                     if let Some(e) = &err {
                         ui.colored_label(Color32::DARK_RED, e);
                     }
+                    print_rec = ui.button("Print").clicked();
                     let b = buttons(ui, true);
                     save = b.0;
                     cancel = b.1;
                     del = b.2;
                 });
+                if print_rec {
+                    // FormReconcileEdit.butPrint_Click ("Reconcile list printed").
+                    let account = s.db.select_one::<cd_model::Account>(view.reconcile.account_num).ok().flatten().map(|a| a.description).unwrap_or_default();
+                    let practice = s.db.pref("PracticeTitle").ok().flatten().unwrap_or_default();
+                    let phone = s.db.pref("PracticePhone").ok().flatten().unwrap_or_default();
+                    let date = cd_core::format::parse_short_date(&view.date).unwrap_or_default();
+                    let num = |t: &str| t.trim().replace(',', "").parse::<f64>().unwrap_or(0.0);
+                    let printed: Vec<Vec<String>> = rows.iter().map(|(c, _)| c.to_vec()).collect();
+                    let doc = cd_core::print_more::reconcile_doc(&account, &practice, &phone, s.today(), date, num(&view.start), num(&view.end), &[("Chk #", 60), ("Date", 80), ("Deposits", 90), ("Withdrawals", 90), ("X", 30)], printed);
+                    if let Err(e) = super::printing::print_logged(s, &doc, "Reconcile list printed", false, 0) {
+                        new_err = Some(e);
+                    }
+                }
                 if let Some(i) = toggle {
                     cd_core::Session::reconcile_toggle(view, i);
                 }

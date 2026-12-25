@@ -286,7 +286,7 @@ impl ReportDialog for PatientsDialog {
 }
 
 /// FormQuery over the builder: the result with Human-readable / Raw.
-struct OldWindow {
+pub(super) struct OldWindow {
     query: String,
     result: QueryResult,
     lookups: Lookups,
@@ -297,7 +297,7 @@ struct OldWindow {
 
 impl OldWindow {
     /// SubmitQuery then FillForm (logged with the text box still blank, as the reports set it afterwards).
-    fn submit(s: &mut Session, query: &str) -> Result<OldWindow, String> {
+    pub(super) fn submit(s: &mut Session, query: &str) -> Result<OldWindow, String> {
         let result = s.old_query_run(query).map_err(|e| e.0)?;
         let mut lookups = s.user_query_lookups().map_err(|e| e.0)?;
         let grid = s.old_query_fill(&result, &mut lookups, true, query, "").map_err(|e| e.0)?;
@@ -312,7 +312,7 @@ impl OldWindow {
     }
 
     /// The window over the builder (FormQuery is modal there). Returns true when it is closed.
-    fn show(&mut self, ctx: &egui::Context, s: &mut Session, notice: &mut Option<String>) -> bool {
+    pub(super) fn show(&mut self, ctx: &egui::Context, s: &mut Session, notice: &mut Option<String>) -> bool {
         let mut closed = false;
         let mut open = true;
         egui::Window::new("User Query")

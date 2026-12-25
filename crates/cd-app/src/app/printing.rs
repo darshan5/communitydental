@@ -446,3 +446,14 @@ unsafe fn pen(width: f32, color: u32) -> windows_sys::Win32::Graphics::Gdi::HPEN
 fn print_windows(_doc: &Doc, _title: &str, _copies: u32, _target: &PrintTarget, _paper: Paper, _log: &mut dyn FnMut() -> Result<(), String>) -> Result<Outcome, String> {
     Err("Printing is only built for Windows.".into())
 }
+
+/// PrinterL.TryPrintOrDebugRpPreview for a window's grid printout: the printer for the situation, the job titled and
+/// logged with 24.3's text (no patient).
+pub fn print_logged(s: &mut cd_core::Session, doc: &Doc, title: &str, landscape: bool, situation: i32) -> Result<(), String> {
+    check()?;
+    let target = s.print_target(situation, &installed()).map_err(|e| e.0)?;
+    let t = title.to_string();
+    let mut log = || s.print_log(0, &t).map_err(|e| e.0);
+    print(doc, title, 1, &target, Paper { size: None, landscape }, &mut log)?;
+    Ok(())
+}

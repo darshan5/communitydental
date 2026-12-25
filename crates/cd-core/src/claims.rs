@@ -1161,7 +1161,7 @@ impl Session {
     }
 
     /// ClaimProcs.GetPaidOtherInsTotal.
-    fn paid_other_ins_total(&mut self, cp: &ClaimProc, data: &InsData) -> Result<f64> {
+    pub(crate) fn paid_other_ins_total(&mut self, cp: &ClaimProc, data: &InsData) -> Result<f64> {
         if cp.proc_num == 0 {
             return Ok(0.0);
         }
@@ -1186,7 +1186,7 @@ impl Session {
     }
 
     /// ClaimProcs.GetWriteOffOtherIns.
-    fn write_off_other_ins(&mut self, cp: &ClaimProc, data: &InsData) -> Result<f64> {
+    pub(crate) fn write_off_other_ins(&mut self, cp: &ClaimProc, data: &InsData) -> Result<f64> {
         if cp.proc_num == 0 {
             return Ok(0.0);
         }

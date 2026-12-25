@@ -65,7 +65,9 @@ impl Main {
         let on = self.selected_on_book();
         let mut clicked = None;
         ui.horizontal(|ui| {
-            ui.add(Button::new("Print").small()).on_hover_text(NOT_BUILT);
+            if ui.add(Button::new("Print").small()).on_hover_text("Print Appointments").clicked() {
+                clicked = Some("Print");
+            }
             ui.add(Button::new("Lists").small()).on_hover_text(format!("Appointment Lists. {NOT_BUILT}"));
             ui.separator();
             if ui.add_enabled(self.patient.is_some(), Button::new("Pat Appts").small()).on_hover_text("Patient Appointments").clicked() {
@@ -88,6 +90,7 @@ impl Main {
         self.session.db.ensure_connected().map_err(|e| e.to_string())?;
         let apt = self.schedule.selected_apt;
         match name {
+            "Print" => self.appt_print_open(),
             "PatAppts" => {
                 let Some(p) = &self.patient else { return Ok(()) };
                 let form = super::appts_other::OthersForm::open(&mut self.session, p.pat_num, None).map_err(|e| e.to_string())?;
