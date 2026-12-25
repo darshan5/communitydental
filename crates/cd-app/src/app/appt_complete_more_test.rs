@@ -65,9 +65,9 @@ impl Guard {
              (99966,9966,1,'//XX//',0,1,1,0,'2026-12-20 10:00:00',8966,0,'','2026-12-01 09:00:00','2026-12-01 09:00:00',0), \
              (99967,9966,1,'//XX//',0,1,1,0,'2026-12-21 10:00:00',8966,0,'','2026-12-01 09:00:00','2026-12-01 09:00:00',0)",
             "INSERT INTO procedurelog (ProcNum,PatNum,AptNum,CodeNum,ProcFee,ProcStatus,ProvNum,ProcDate,DateTP,DateEntryC,UnitQty,ClinicNum) VALUES \
-             (997980,9966,99966,28,70,2,3,'2026-12-10','2026-12-01','2026-12-10',1,0), \
-             (997981,9966,99966,25,60,1,1,'2026-12-01','2026-12-01','0001-01-01',1,0), \
-             (997982,9966,99967,9792,200,1,1,'2026-12-01','2026-12-01','0001-01-01',1,0)",
+             (997660,9966,99966,28,70,2,3,'2026-12-10','2026-12-01','2026-12-10',1,0), \
+             (997661,9966,99966,25,60,1,1,'2026-12-01','2026-12-01','0001-01-01',1,0), \
+             (997662,9966,99967,9792,200,1,1,'2026-12-01','2026-12-01','0001-01-01',1,0)",
         ] {
             d.execute(sql, ()).unwrap();
         }
@@ -128,9 +128,9 @@ fn window_provider_question_then_menu_complete_with_sales_tax_and_per_visit_code
     press(&mut h, "Yes");
     assert!(main(&mut h).appt_edit.is_none(), "saved and closed: {:?}", h.state().message);
     assert_eq!(q(&mut h, "SELECT AptStatus FROM appointment WHERE AptNum=99966"), "2");
-    assert_eq!(q(&mut h, "SELECT ProvNum,ProcStatus FROM procedurelog WHERE ProcNum=997980"), "1|2");
-    assert_eq!(q(&mut h, "SELECT ProcStatus FROM procedurelog WHERE ProcNum=997981"), "2");
-    assert_eq!(q(&mut h, "SELECT COUNT(*) FROM securitylog WHERE PatNum=9966 AND FKey=997980 AND LogText LIKE 'Completed procedure T1698 edited by setting appointment complete. Provider was changed from DOC2 to %'"), "1");
+    assert_eq!(q(&mut h, "SELECT ProvNum,ProcStatus FROM procedurelog WHERE ProcNum=997660"), "1|2");
+    assert_eq!(q(&mut h, "SELECT ProcStatus FROM procedurelog WHERE ProcNum=997661"), "2");
+    assert_eq!(q(&mut h, "SELECT COUNT(*) FROM securitylog WHERE PatNum=9966 AND FKey=997660 AND LogText LIKE 'Completed procedure T1698 edited by setting appointment complete. Provider was changed from DOC2 to %'"), "1");
 
     // The menu's Complete with sales tax automated and a per-visit patient code: the code is added and completed, and
     // the taxed procedure gets its sales tax adjustment.
@@ -145,6 +145,6 @@ fn window_provider_question_then_menu_complete_with_sales_tax_and_per_visit_code
     h.run_steps(4);
     assert_eq!(q(&mut h, "SELECT AptStatus FROM appointment WHERE AptNum=99967"), "2");
     assert_eq!(q(&mut h, "SELECT p.ProcStatus,p.ProcFee FROM procedurelog p JOIN procedurecode c USING(CodeNum) WHERE p.AptNum=99967 AND c.ProcCode='T4528'"), "2|15");
-    assert_eq!(q(&mut h, "SELECT COUNT(*),SUM(AdjAmt) FROM adjustment WHERE ProcNum=997982"), "1|10");
+    assert_eq!(q(&mut h, "SELECT COUNT(*),SUM(AdjAmt) FROM adjustment WHERE ProcNum=997662"), "1|10");
     assert!(q(&mut h, "SELECT ProcDescript FROM appointment WHERE AptNum=99967").contains("Zzkt"));
 }
