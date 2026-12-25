@@ -77,9 +77,7 @@ pub fn n2(x: f64) -> String {
 
 pub fn num_fmt(x: f64, decimals: usize) -> String {
     let r = round_15(x);
-    let p = 10f64.powi(decimals as i32);
-    let v = (r.abs() * p + 0.5 - 1e-9).floor() / p;
-    let text = format!("{:.*}", decimals, v);
+    let text = round_half_away_15(r.abs(), decimals);
     let (whole, frac) = text.split_once('.').map_or((text.as_str(), ""), |(w, f)| (w, f));
     let mut g = String::new();
     for (i, c) in whole.chars().enumerate() {
@@ -94,6 +92,73 @@ pub fn num_fmt(x: f64, decimals: usize) -> String {
     } else {
         body
     }
+}
+
+/// .NET Framework's number formatting: the value's 15 significant decimal digits, then rounded half away from zero
+/// to `decimals` places (so 166.665, stored as 166.66499999999999, shows as 166.67).
+fn round_half_away_15(x: f64, decimals: usize) -> String {
+    if x == 0.0 || !x.is_finite() {
+        return format!("{:.*}", decimals, 0.0);
+    }
+    // 15 significant digits as text: d.dddddddddddddde±x
+    let e = format!("{:.14e}", x);
+    let (mant, exp) = e.split_once('e').unwrap();
+    let exp: i32 = exp.parse().unwrap();
+    let digits: Vec<u8> = mant.bytes().filter(|b| b.is_ascii_digit()).map(|b| b - b'0').collect();
+    // Place value: digits[0] is 10^exp. Keep digits down to 10^-decimals.
+    let keep = exp + 1 + decimals as i32; // number of digits kept
+    let mut kept: Vec<u8> = if keep <= 0 { vec![] } else { digits.iter().take(keep as usize).cloned().collect() };
+    while (kept.len() as i32) < keep {
+        kept.push(0);
+    }
+    let next = if keep < 0 { 0 } else { digits.get(keep as usize).cloned().unwrap_or(0) };
+    let mut carry = next >= 5;
+    let mut i = kept.len();
+    while carry && i > 0 {
+        i -= 1;
+        if kept[i] == 9 {
+            kept[i] = 0;
+        } else {
+            kept[i] += 1;
+            carry = false;
+        }
+    }
+    let mut lead_exp = exp; // exponent of kept[0]
+    if carry {
+        kept.insert(0, 1);
+        lead_exp += 1;
+    }
+    if keep <= 0 && !carry {
+        return format!("{:.*}", decimals, 0.0);
+    }
+    if keep <= 0 && carry {
+        lead_exp = -(decimals as i32);
+        kept = vec![1];
+    }
+    // Build the text: integer part from digits with place >= 0, fraction from the rest.
+    let mut int_part = String::new();
+    let mut frac = String::new();
+    for (k, d) in kept.iter().enumerate() {
+        let place = lead_exp - k as i32;
+        if place >= 0 {
+            int_part.push((b'0' + d) as char);
+        } else {
+            frac.push((b'0' + d) as char);
+        }
+    }
+    if lead_exp < 0 {
+        // leading zeros after the point
+        let zeros = (-lead_exp - 1) as usize;
+        frac = "0".repeat(zeros) + &frac;
+    }
+    if int_part.is_empty() {
+        int_part.push('0');
+    }
+    while frac.len() < decimals {
+        frac.push('0');
+    }
+    frac.truncate(decimals);
+    if decimals == 0 { int_part } else { format!("{int_part}.{frac}") }
 }
 
 /// ToString("c") on the 15-digit value.
@@ -915,5 +980,26 @@ impl Session {
         let layout = Layout { title: "Daily Payments".into(), subtitles: vec![self.daily_practice_title()?, sub], queries };
         self.daily_log("Daily Payments report run.")?;
         Ok(layout.render())
+    }
+}
+
+#[cfg(test)]
+mod num_fmt_tests {
+    #[test]
+    fn num_fmt_rounds_like_dotnet() {
+        assert_eq!(super::num_fmt(166.665, 2), "166.67");
+        assert_eq!(super::num_fmt(-166.665, 2), "-166.67");
+        assert_eq!(super::num_fmt(1234567.125, 2), "1,234,567.13");
+        assert_eq!(super::num_fmt(0.005, 2), "0.01");
+        assert_eq!(super::num_fmt(0.004, 2), "0.00");
+        assert_eq!(super::num_fmt(-0.004, 2), "0.00");
+        assert_eq!(super::num_fmt(999.995, 2), "1,000.00");
+        assert_eq!(super::num_fmt(10.72, 2), "10.72");
+        assert_eq!(super::num_fmt(5.0, 0), "5");
+        assert_eq!(super::num_fmt(0.0, 2), "0.00");
+        // Checked against .NET Framework 4.8 ToString("N2").
+        for (x, want) in [(2.675, "2.68"), (1.005, "1.01"), (0.125, "0.13"), (0.135, "0.14"), (12345.675, "12,345.68")] {
+            assert_eq!(super::num_fmt(x, 2), want, "{x}");
+        }
     }
 }
