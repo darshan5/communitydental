@@ -202,18 +202,12 @@ impl Session {
         let code = self.db.select_one::<ProcedureCode>(proc.code_num)?.unwrap_or_default();
         let patient = self.db.select_one::<Patient>(proc.pat_num)?.unwrap_or_default();
         // What this window does not do yet.
-        if proc.is_locked {
-            return not_built("Locked procedures (Append, Invalidate)");
-        }
         if proc.proc_num_lab != 0 {
             return not_built("Lab fee procedures");
         }
         let ortho_linked = !self.db.select::<OrthoProcLink>("WHERE ProcNum = ?", (proc_num,))?.is_empty();
         if self.pref_is("ShowFeatureMedicalInsurance", "1")? {
             return not_built("The medical insurance fields of this window");
-        }
-        if self.pref_is("ProcNoteConcurrencyMerge", "1")? {
-            return not_built("Merging procedure notes edited at the same time (ProcNoteConcurrencyMerge)");
         }
         if code.is_canadian_lab {
             return not_built("Canadian lab fees");
@@ -818,6 +812,26 @@ impl Session {
         // SetNote, and the signature box cleared when the note changed (the user becomes the note's author).
         let note_changed = f.note != v.note;
         let (new_note_user, sig_cleared) = if note_changed { (self.user.user_num, true) } else { (v.note_user, false) };
+        // Procedures.SetNote with ProcNoteConcurrencyMerge: when someone saved another note for this procedure while the
+        // window was open, both notes are kept, the newest from the database below this one.
+        if v.proc.proc_num > 0 && self.pref_is("ProcNoteConcurrencyMerge", "1")? {
+            let mut notes = self.db.select::<ProcNote>("WHERE ProcNum = ?", (v.proc.proc_num,))?;
+            notes.sort_by(|a, b| b.entry_date_time.cmp(&a.entry_date_time).then(a.proc_note_num.cmp(&b.proc_note_num)));
+            if let Some(latest) = notes.first() {
+                if latest.note != v.note {
+                    let name = |s: &mut Session, n: i64| -> Result<String> { Ok(s.db.select_one::<Userod>(n)?.map(|u| u.user_name).unwrap_or_default()) };
+                    let now = crate::format::date_time(chrono::Local::now().naive_local());
+                    let me = name(self, new_note_user)?;
+                    let them = name(self, latest.user_num)?;
+                    f.note = format!(
+                        "{now}  {me}\r\n{}\r\n------------------------------------------------------\r\n{}  {them}\r\n{}",
+                        f.note,
+                        crate::format::date_time(latest.entry_date_time),
+                        latest.note
+                    );
+                }
+            }
+        }
         p.hide_graphics = f.hide_graphics;
         p.dx = f.dx;
         p.prognosis = f.prognosis;
@@ -1136,8 +1150,125 @@ impl Session {
         security_log::write(&mut self.db, &user, perm, old.pat_num, &text, 0)
     }
 
+    /// Do Not Bill To Ins as the window shows it (FillIns): checked when every insurance row is marked, indeterminate
+    /// (None) when only some are, unchecked otherwise.
+    pub fn proc_edit_no_bill_state(v: &ProcEdit) -> Option<bool> {
+        if v.claim_procs.is_empty() {
+            return Some(false);
+        }
+        let marked = v.claim_procs.iter().filter(|c| c.no_bill_ins).count();
+        if marked == v.claim_procs.len() {
+            Some(true)
+        } else if marked > 0 {
+            None
+        } else {
+            Some(false)
+        }
+    }
+
+    /// Do Not Bill To Ins clicked (checkNoBillIns_Click): written at once to the estimate rows, then the estimates are
+    /// computed again (which clears or restores their amounts).
+    pub fn proc_edit_no_bill_ins(&mut self, v: &mut ProcEdit, checked: bool) -> Result<()> {
+        self.require_dated(EnumPermType::InsWriteOffEdit, v.proc.date_entry_c, 0, -1.0)?;
+        for c in v.claim_procs.clone() {
+            if !matches!(c.status, ClaimProcStatus::Estimate | ClaimProcStatus::CapClaim | ClaimProcStatus::CapEstimate) {
+                continue;
+            }
+            let mut n = c.clone();
+            n.no_bill_ins = checked;
+            self.cp_update(&mut n, &c, false)?;
+        }
+        let data = self.ins_data(v.proc.pat_num)?;
+        let mut cps = self.db.select::<ClaimProc>("WHERE ProcNum = ?", (v.proc.proc_num,))?;
+        let proc = v.proc.clone();
+        self.compute_estimates(&proc, &mut cps, false, &data, None, true)?;
+        v.claim_procs = self.db.select::<ClaimProc>("WHERE ProcNum = ?", (v.proc.proc_num,))?;
+        self.proc_edit_rows(v)?;
+        Ok(())
+    }
+
+    /// Lock (butLock_Click): shown for a complete procedure when ProcLockingIsAllowed is on and it isn't locked; the
+    /// procedure is saved locked with the window's other changes.
+    pub fn proc_edit_lock(&mut self, v: &mut ProcEdit, f: &mut ProcFields, answered: &[ProcQuestion]) -> Result<ProcSave> {
+        v.proc.is_locked = true;
+        let r = self.proc_edit_save(v, f, answered, false);
+        if !matches!(r, Ok(ProcSave::Done)) {
+            v.proc.is_locked = false;
+        }
+        r
+    }
+
+    /// Invalidate (butInvalidate_Click), shown for a locked procedure: it is deleted (graphics hidden) with 24.3's
+    /// entry.
+    pub fn proc_edit_invalidate(&mut self, v: &ProcEdit) -> Result<()> {
+        let perm = existing(EnumPermType::ProcCompleteStatusEdit, &v.proc);
+        self.require_dated(perm, perm_date(&v.proc, None), 0, -1.0)?;
+        if is_attached_to_claim(v.proc.proc_num, &v.claim_procs, false) {
+            return fail("This procedure is attached to a claim and cannot be invalidated without first deleting the claim.");
+        }
+        self.proc_delete_as(v.proc.proc_num, true)?;
+        let text = format!(
+            "Invalidated: {} ({}), {}, {}, Deleted",
+            v.code.proc_code,
+            v.proc.proc_status.name(),
+            crate::format::short_date(v.proc.proc_date),
+            currency(v.proc.proc_fee)
+        );
+        let user = self.user.clone();
+        security_log::write(&mut self.db, &user, perm, v.patient.pat_num, &text, 0)
+    }
+
+    /// Append (FormProcNoteAppend's Save) for a locked procedure: the note gets a dated line with the appended text
+    /// under the user's name, unsigned. 24.3's SignatureCleared alert goes to the note's last author when they
+    /// subscribe to it and a signed note changes hands.
+    pub fn proc_edit_append(&mut self, v: &ProcEdit, appended: &str) -> Result<()> {
+        let now = chrono::Local::now().naive_local();
+        let user = self.user.clone();
+        let note = format!(
+            "{}\r\n{} {} {}:  {}",
+            v.note,
+            crate::format::short_date(now.date()),
+            now.format("%-I:%M %p"),
+            user.user_name,
+            appended
+        );
+        if v.note_user != user.user_num && v.signed {
+            let subscribed = self.db.rows(
+                "SELECT COUNT(*) FROM alertsub WHERE UserNum = ? AND Type = ?",
+                (v.note_user, AlertType::SignatureCleared.0),
+            )?;
+            if subscribed.first().is_some_and(|r| r[0].as_i64() > 0) {
+                let kind = if v.code.proc_code == "~GRP~" { "Group" } else { "Procedure" };
+                let description = format!(
+                    "Locked {kind} Note Changed for PatNum: {} Date: {} Procedure Code: {}",
+                    v.proc.pat_num,
+                    crate::format::short_date(v.proc.proc_date),
+                    v.code.proc_code
+                );
+                let mut a = AlertItem {
+                    actions: ActionType(ActionType::MarkAsRead.0 | ActionType::Delete.0),
+                    description,
+                    severity: SeverityType::Low,
+                    type_: AlertType::SignatureCleared,
+                    user_num: v.note_user,
+                    clinic_num: v.proc.clinic_num,
+                    ..Default::default()
+                };
+                self.db.insert(&mut a)?;
+            }
+        }
+        let mut n = ProcNote { pat_num: v.proc.pat_num, proc_num: v.proc.proc_num, user_num: user.user_num, note, ..Default::default() };
+        self.db.insert(&mut n)?;
+        Ok(())
+    }
+
     /// Procedures.Delete (ValidateDelete first).
     pub fn proc_delete(&mut self, proc_num: i64) -> Result<()> {
+        self.proc_delete_as(proc_num, false)
+    }
+
+    /// Procedures.Delete with `hide_graphics` (HideGraphics set on the deleted row).
+    pub fn proc_delete_as(&mut self, proc_num: i64, hide_graphics: bool) -> Result<()> {
         // Procedures.ValidateDelete.
         let count = |s: &mut Session, sql: &str| -> Result<i64> { Ok(s.db.rows(sql, (proc_num,))?.first().map_or(0, |r| r[0].as_i64())) };
         if count(self, &format!("SELECT COUNT(*) FROM claimproc WHERE ProcNum = ? AND ClaimNum > 0 AND Status != {}", ClaimProcStatus::Preauth.0))? != 0 {
@@ -1184,7 +1315,8 @@ impl Session {
         self.update_group_for_proc(proc_num, ProcStat::D)?;
         let Some(p) = self.db.select_one::<Procedure>(proc_num)? else { return Ok(()) };
         let reset = if p.date_complete == self.today() { ", DateComplete = '0001-01-01'" } else { "" };
-        self.db.execute(&format!("UPDATE procedurelog SET ProcStatus = ?, AptNum = 0, PlannedAptNum = 0{reset} WHERE ProcNum = ?"), (ProcStat::D.0, proc_num))?;
+        let hide = if hide_graphics { ", HideGraphics = 1" } else { "" };
+        self.db.execute(&format!("UPDATE procedurelog SET ProcStatus = ?, AptNum = 0, PlannedAptNum = 0{reset}{hide} WHERE ProcNum = ?"), (ProcStat::D.0, proc_num))?;
         for apt_num in [p.apt_num, p.planned_apt_num] {
             if apt_num == 0 {
                 continue;

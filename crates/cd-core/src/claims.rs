@@ -2112,14 +2112,9 @@ impl Session {
         let fam = self.family_of(pat_num)?;
         let list = fam.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(",");
         let plans = self.db.query::<PayPlan>(&format!("SELECT * FROM payplan WHERE Guarantor={pat_num} OR PatNum IN({list})"), ())?;
-        if plans.iter().any(|p| p.is_dynamic) {
-            return not_built("Receiving a claim for a family with dynamic payment plans (the automatic income transfer)");
-        }
+        // Payment plans for patients outside the family need production the family's charges don't load yet.
         if plans.iter().any(|p| !fam.contains(&p.pat_num) || (p.plan_num == 0 && !fam.contains(&p.guarantor))) {
             return not_built("Receiving a claim when a payment plan's patient or guarantor is outside the family (the automatic income transfer)");
-        }
-        if self.db.pref("EasyNoClinics")?.as_deref() == Some("0") {
-            return not_built("Receiving a claim with clinics on (the automatic income transfer)");
         }
         Ok(())
     }
@@ -2266,7 +2261,7 @@ impl Session {
         // PaymentEdit.MakeIncomeTransferForClaimProcs, if the user may make payments today.
         if self.income_transfer_on_receive()? && self.has_permission(EnumPermType::PaymentCreate)? && self.global_date_lock(EnumPermType::PaymentCreate, self.today()).is_ok() {
             let procs: Vec<i64> = self.db.select::<ClaimProc>("WHERE ClaimNum = ?", (v.claim.claim_num,))?.iter().map(|c| c.proc_num).collect();
-            self.income_transfer_for_procs(v.claim.pat_num, &procs)?;
+            self.income_transfer_for_claim_procs(v.claim.pat_num, &procs)?;
         }
         if recalc && v.claim.claim_type == "P" {
             self.recalc_secondaries_of(v.claim.claim_num)?;

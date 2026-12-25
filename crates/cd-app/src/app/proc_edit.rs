@@ -24,6 +24,10 @@ pub(super) struct ProcEditWindow {
     pub picker: Option<(String, Vec<cd_core::proc_edit::CodeRow>, Option<usize>)>,
     /// Change's Overpaid Procedure Warning: the code picked and the question (Yes changes the code after all).
     pub overpaid: Option<(i64, String)>,
+    /// Append (a locked procedure): the text being appended.
+    pub append: Option<String>,
+    /// ProcLockingIsAllowed, for the Lock button.
+    pub locking_allowed: bool,
 }
 
 pub(super) enum ProcEditDone {
@@ -38,14 +42,16 @@ impl ProcEditWindow {
         s.db.ensure_connected()?;
         let view = s.proc_edit_open(proc_num, false)?;
         let fields = s.proc_edit_fields(&view);
-        Ok(ProcEditWindow { view, fields, question: None, answered: vec![], from_set_complete: false, confirm_delete: false, message: None, error: None, new_from: None, reload_adjustments: false, picker: None, overpaid: None })
+        let locking_allowed = s.db.pref("ProcLockingIsAllowed")?.as_deref() == Some("1");
+        Ok(ProcEditWindow { view, fields, question: None, answered: vec![], from_set_complete: false, confirm_delete: false, message: None, error: None, new_from: None, reload_adjustments: false, picker: None, overpaid: None, append: None, locking_allowed })
     }
 
     /// A procedure just charted from the Enter Treatment panel, opened as a new one.
     pub fn open_new(s: &mut Session, proc_num: i64, tx: cd_core::chart_entry::EnterTx) -> cd_core::Result<ProcEditWindow> {
         let view = s.proc_edit_open_as(proc_num, true, Some(tx.status))?;
         let fields = s.proc_edit_fields(&view);
-        Ok(ProcEditWindow { view, fields, question: None, answered: vec![], from_set_complete: false, confirm_delete: false, message: None, error: None, new_from: Some(tx), reload_adjustments: false, picker: None, overpaid: None })
+        let locking_allowed = s.db.pref("ProcLockingIsAllowed")?.as_deref() == Some("1");
+        Ok(ProcEditWindow { view, fields, question: None, answered: vec![], from_set_complete: false, confirm_delete: false, message: None, error: None, new_from: Some(tx), reload_adjustments: false, picker: None, overpaid: None, append: None, locking_allowed })
     }
 
     fn save(&mut self, s: &mut Session) -> Result<bool, String> {
@@ -228,6 +234,39 @@ impl ProcEditWindow {
             }
             return Ok(ProcEditDone::Open);
         }
+        // Append (FormProcNoteAppend): the note so far, the text to add, Save.
+        if let Some(text) = &mut self.append {
+            let (mut ok, mut no) = (false, false);
+            let note = self.view.note.clone();
+            egui::Modal::new(egui::Id::unique("proc_note_append")).show(ctx, |ui| {
+                ui.set_width(520.0);
+                ui.label(RichText::new("Append to Procedure Note").strong().size(15.0));
+                ui.label("Note");
+                let mut shown = note.clone();
+                ui.add_enabled(false, TextEdit::multiline(&mut shown).desired_width(500.0).desired_rows(5));
+                ui.label("Append");
+                ui.add(TextEdit::multiline(text).desired_width(500.0).desired_rows(4));
+                ui.weak("Signing an appended note is not built yet; it is saved unsigned.");
+                ui.horizontal(|ui| {
+                    ok = ui.button("Save").clicked();
+                    no = ui.button("Cancel").clicked();
+                });
+            });
+            if no {
+                self.append = None;
+            } else if ok {
+                let t = text.clone();
+                s.db.ensure_connected().map_err(|e| e.to_string())?;
+                match s.proc_edit_append(&self.view, &t) {
+                    Ok(()) => return Ok(ProcEditDone::Closed { changed: true }),
+                    Err(e) => {
+                        self.error = Some(e.0);
+                        self.append = None;
+                    }
+                }
+            }
+            return Ok(ProcEditDone::Open);
+        }
         if self.confirm_delete {
             let mut answer = None;
             egui::Modal::new(egui::Id::unique("proc_edit_del")).show(ctx, |ui| {
@@ -263,6 +302,8 @@ impl ProcEditWindow {
         let mut change = false;
         let mut new_status = None;
         let mut edit_anyway = false;
+        let (mut append, mut invalidate, mut lock) = (false, false, false);
+        let mut no_bill: Option<bool> = None;
         let v = &self.view;
         // SetControlsAttachedToClaim: attached to a claim, the procedure's own fields stay locked until Edit Anyway;
         // tooth, surfaces and area stay read-only even then.
@@ -472,6 +513,17 @@ impl ProcEditWindow {
                         widgets::grid(&mut child, id, &g, None);
                     };
                     mini(ui, "pe_ins", "Insurance Estimates and Payments", &[("Carrier", 130.0), ("Status", 80.0), ("Estimate", 70.0), ("Paid", 60.0), ("Write-off", 70.0)], v.ins_rows.iter().map(|r| r.to_vec()).collect());
+                    // Do Not Bill To Ins (three states: some rows marked shows as a dash).
+                    let state = cd_core::Session::proc_edit_no_bill_state(v);
+                    let label = match state {
+                        None => "Do Not Bill To Ins (some)",
+                        _ => "Do Not Bill To Ins",
+                    };
+                    let mut on = state == Some(true);
+                    if ui.add_enabled(!v.ortho_linked && !v.proc.is_locked, egui::Checkbox::new(&mut on, label)).clicked() {
+                        // Indeterminate moves to unchecked, as 24.3 does.
+                        no_bill = Some(if state.is_none() { false } else { on });
+                    }
                     mini(ui, "pe_pay", "Patient Payments", &[("Date", 90.0), ("Amount", 80.0)], v.pay_rows.iter().map(|r| r[..2].to_vec()).collect());
                     mini(ui, "pe_adj", "Adjustments", &[("Date", 90.0), ("Amount", 80.0), ("Type", 180.0)], v.adj_rows.iter().map(|r| r.to_vec()).collect());
                     if ui.add_enabled(!v.ortho_linked, Button::new("Add Adjustment")).clicked() {
@@ -487,14 +539,27 @@ impl ProcEditWindow {
             if let Some(e) = &self.error {
                 ui.colored_label(Color32::DARK_RED, e);
             }
+            // A locked (or invalidated) procedure: only Append and Invalidate (FormProcEdit's load).
+            let proc_locked = v.proc.is_locked && matches!(v.old.proc_status, ProcStat::C | ProcStat::D);
+            let invalidated = v.old.proc_status == ProcStat::D && v.proc.is_locked;
+            if proc_locked {
+                ui.colored_label(Color32::DARK_RED, if invalidated { "Invalidated" } else { "Locked" });
+            }
             ui.horizontal(|ui| {
-                delete = ui.add_enabled(!(v.attached_claim && !v.edit_anyway), Button::new("Delete").min_size(vec2(75.0, 24.0))).clicked();
+                delete = ui.add_enabled(!proc_locked && !(v.attached_claim && !v.edit_anyway), Button::new("Delete").min_size(vec2(75.0, 24.0))).clicked();
                 if v.started_attached && !v.edit_anyway {
-                    edit_anyway = ui.add(Button::new("Edit Anyway").min_size(vec2(90.0, 24.0))).clicked();
+                    edit_anyway = ui.add_enabled(!proc_locked, Button::new("Edit Anyway").min_size(vec2(90.0, 24.0))).clicked();
+                }
+                if proc_locked && !invalidated {
+                    append = ui.add(Button::new("Append").min_size(vec2(75.0, 24.0))).clicked();
+                    invalidate = ui.add(Button::new("Invalidate").min_size(vec2(80.0, 24.0))).clicked();
+                }
+                if !v.is_new && v.old.proc_status == ProcStat::C && self.locking_allowed && !v.proc.is_locked {
+                    lock = ui.add(Button::new("Lock").min_size(vec2(75.0, 24.0))).clicked();
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     cancel = ui.add(Button::new("Cancel").min_size(vec2(75.0, 24.0))).clicked();
-                    save = ui.add(Button::new(RichText::new("Save").strong()).fill(widgets::ACCENT.gamma_multiply(0.25)).min_size(vec2(75.0, 24.0))).clicked();
+                    save = ui.add_enabled(!proc_locked, Button::new(RichText::new("Save").strong()).fill(widgets::ACCENT.gamma_multiply(0.25)).min_size(vec2(75.0, 24.0))).clicked();
                 });
             });
         });
@@ -502,6 +567,29 @@ impl ProcEditWindow {
             return Ok(ProcEditDone::Closed { changed: false });
         }
         s.db.ensure_connected().map_err(|e| e.to_string())?;
+        if append {
+            self.append = Some(String::new());
+        }
+        if let Some(on) = no_bill {
+            if let Err(e) = s.proc_edit_no_bill_ins(&mut self.view, on) {
+                self.error = Some(e.0);
+            }
+        }
+        if invalidate {
+            match s.proc_edit_invalidate(&self.view) {
+                Ok(()) => return Ok(ProcEditDone::Closed { changed: true }),
+                Err(e) => self.error = Some(e.0),
+            }
+        }
+        if lock {
+            self.error = None;
+            self.answered.clear();
+            match s.proc_edit_lock(&mut self.view, &mut self.fields, &self.answered) {
+                Ok(ProcSave::Done) => return Ok(ProcEditDone::Closed { changed: true }),
+                Ok(ProcSave::Ask(q)) => self.question = Some(q),
+                Err(e) => self.error = Some(e.0),
+            }
+        }
         if edit_anyway {
             self.error = s.proc_edit_anyway(&mut self.view).err().map(|e| e.0);
         }

@@ -133,6 +133,7 @@ pub(super) struct Main {
     /// The Edit Adjustment window.
     pub adjust: Option<Box<super::adjust::AdjustForm>>,
     pub adj_multi: Option<Box<super::adj_multi::AdjMultiForm>>,
+    pub income_transfer: Option<Box<super::income_transfer::TransferWindow>>,
     /// A message box from the Appointments toolbar.
     pub book_question: Option<super::appt_toolbar::BookQuestion>,
     /// FormApptBreak opened from the Appointments toolbar.
@@ -250,6 +251,7 @@ impl Main {
             break_flow: None,
             adjust: None,
             adj_multi: None,
+            income_transfer: None,
             move_flow: None,
             pin_next_saved: false,
             planned_after: None,
@@ -401,6 +403,7 @@ impl Main {
         result = result.and(self.show_break_flow(ui.ctx()));
         result = result.and(self.show_adjust(ui.ctx()));
         result = result.and(self.show_adj_multi(ui.ctx()));
+        result = result.and(self.show_income_transfer(ui.ctx()));
         result = result.and(self.show_payment(ui.ctx()));
         result = result.and(self.show_proc_edit(ui.ctx()));
         result = result.and(self.show_group_note(ui.ctx()));
@@ -1581,6 +1584,8 @@ pub enum PickFor {
     DynGuarantor,
     /// The Pay Split window's patient from another family.
     SplitOtherFam,
+    /// A patient payment plan's new guarantor (FormPayPlan's Change).
+    PayPlanGuarantor,
 }
 
 impl Main {
@@ -1588,6 +1593,7 @@ impl Main {
         match pick {
             PickFor::DynGuarantor => self.dyn_guarantor_picked(pat_num),
             PickFor::SplitOtherFam => self.split_other_fam_picked(pat_num),
+            PickFor::PayPlanGuarantor => self.pay_plan_guarantor_picked(pat_num),
         }
     }
 }

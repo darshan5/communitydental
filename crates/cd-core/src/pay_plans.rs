@@ -29,6 +29,8 @@ pub struct PayPlanView {
     pub charges: Vec<PayPlanCharge>,
     /// The insurance payments attached (ClaimProcs.GetBundlesForPayPlan).
     pub bundles: Vec<ClaimBundle>,
+    /// A patient plan's payments (PaySplits.GetForPayPlan, with the payment's check number, amount and type).
+    pub splits: Vec<PlanSplit>,
     pub ins_plan_text: String,
     pub amt_paid: f64,
     /// Change log lines for PayPlanChargeEdit entries (_listLogs).
@@ -52,6 +54,15 @@ pub struct ClaimBundle {
     pub pay_type: i64,
     pub prov_num: i64,
     pub ins_pay_amt: f64,
+}
+
+/// One patient payment split on a patient payment plan.
+#[derive(Clone, Debug, Default)]
+pub struct PlanSplit {
+    pub split: PaySplit,
+    pub check_num: String,
+    pub pay_amt: f64,
+    pub pay_type: i64,
 }
 
 /// What the boxes of the window hold.
@@ -82,6 +93,8 @@ pub enum RowTag {
     /// An index into `charges`.
     Charge(usize),
     Claim(i64),
+    /// A patient payment split (its SplitNum); double-click opens the payment.
+    Split(i64),
 }
 
 #[derive(Clone, Debug)]
@@ -117,6 +130,8 @@ pub enum PayPlanQuestion {
     CompletedMismatch,
     /// "Replace existing amortization schedule?" (OK/Cancel)
     ReplaceSchedule,
+    /// "Total Tx Amt and Total Amount do not match, continue?" (OK/Cancel; patient plans)
+    TxMismatch,
 }
 
 impl PayPlanQuestion {
@@ -124,6 +139,7 @@ impl PayPlanQuestion {
         match self {
             PayPlanQuestion::CompletedMismatch => "Tx Completed Amt and Total Amount do not match, continue?",
             PayPlanQuestion::ReplaceSchedule => "Replace existing amortization schedule?",
+            PayPlanQuestion::TxMismatch => "Total Tx Amt and Total Amount do not match, continue?",
         }
     }
 }
@@ -267,6 +283,12 @@ fn math_round2(x: f64) -> f64 {
 }
 
 /// Money in decimal steps as 24.3 does it (C# decimal): cents as integers.
+/// PayPlanCharge.IsCreditAdjustment.
+fn is_credit_adjustment(c: &PayPlanCharge) -> bool {
+    (c.charge_type == PayPlanChargeType::Credit && c.link_type == PayPlanLinkType::None && c.principal < -0.0000001)
+        || (c.charge_type == PayPlanChargeType::Credit && c.link_type == PayPlanLinkType::Adjustment)
+}
+
 fn cents(x: f64) -> i64 {
     (x * 100.0).round() as i64
 }
@@ -292,10 +314,9 @@ impl Session {
         if plan.is_dynamic {
             return not_built("Dynamic payment plans");
         }
-        if plan.plan_num == 0 {
-            return not_built("Opening old patient payment plans");
-        }
-        self.pay_plan_view(plan, false, true, 0.0)
+        // A patient plan (no insurance plan) opens as 24.3's "Old Payment Plan".
+        let is_ins = plan.plan_num != 0;
+        self.pay_plan_view(plan, false, is_ins, 0.0)
     }
 
     fn pay_plan_view(&mut self, plan: PayPlan, is_new: bool, is_ins: bool, total_amt: f64) -> Result<(PayPlanView, PayPlanFields)> {
@@ -344,7 +365,8 @@ impl Session {
             f.interest_delay.clear();
         }
         let bundles = self.pay_plan_bundles(plan.pay_plan_num)?;
-        let v = PayPlanView { old: plan.clone(), plan, is_new, is_ins, patient, charges, bundles, ins_plan_text, amt_paid, logs: vec![], adjustments: vec![], note_base: f.note.clone(), categories, providers };
+        let splits = if plan.plan_num == 0 { self.pay_plan_splits(plan.pay_plan_num)? } else { vec![] };
+        let v = PayPlanView { old: plan.clone(), plan, is_new, is_ins, patient, charges, bundles, splits, ins_plan_text, amt_paid, logs: vec![], adjustments: vec![], note_base: f.note.clone(), categories, providers };
         Ok((v, f))
     }
 
@@ -364,6 +386,17 @@ impl Session {
             )?
         };
         Ok(rows.first().map_or(0.0, |r| r[0].as_f64()))
+    }
+
+    /// PaySplits.GetForPayPlan: the plan's splits with their payment's check number, amount and type, by DatePay.
+    fn pay_plan_splits(&mut self, pay_plan_num: i64) -> Result<Vec<PlanSplit>> {
+        let splits = self.db.select::<PaySplit>("WHERE PayPlanNum = ? ORDER BY DatePay", (pay_plan_num,))?;
+        let mut out = vec![];
+        for sp in splits {
+            let pay = self.db.select_one::<Payment>(sp.pay_num)?.unwrap_or_default();
+            out.push(PlanSplit { split: sp, check_num: pay.check_num, pay_amt: pay.pay_amt, pay_type: pay.pay_type });
+        }
+        Ok(out)
     }
 
     /// ClaimProcs.GetBundlesForPayPlan.
@@ -475,6 +508,23 @@ impl Session {
                 ordinal += 1;
             }
         }
+        if v.plan.plan_num == 0 {
+            let pay_types: HashMap<i64, String> = self.db.select::<Def>("WHERE Category = ?", (DefCat::PaymentTypes.0,))?.into_iter().map(|d| (d.def_num, d.item_name)).collect();
+            for ps in &v.splits {
+                // PayPlanL.CreateRowForPatientPayPlanSplit.
+                let mut descript = pay_types.get(&ps.pay_type).cloned().unwrap_or_default();
+                if !ps.check_num.is_empty() {
+                    descript += &format!(" #{}", ps.check_num);
+                }
+                descript += &format!(" {}", crate::format::currency(ps.split.split_amt));
+                if ps.pay_amt != ps.split.split_amt {
+                    descript += "(split)";
+                }
+                let abbr = provs.get(&ps.split.prov_num).map_or(String::new(), |p| p.abbr.clone());
+                let cells = vec![crate::format::short_date(ps.split.date_pay), abbr, descript, String::new(), String::new(), String::new(), n2(ps.split.split_amt), String::new(), String::new()];
+                rows.push((ps.split.date_pay, PayPlanRow { cells, tag: RowTag::Split(ps.split.split_num), totals_line: false, color: color("Payment") }));
+            }
+        }
         for b in &v.bundles {
             // PayPlanL.CreateRowForClaimProcs.
             let mut descript = pay_types.get(&b.pay_type).cloned().unwrap_or_default();
@@ -505,8 +555,8 @@ impl Session {
                     _ => {}
                 }
                 match (&a.tag, &b.tag) {
-                    (RowTag::Charge(_), RowTag::Claim(_)) => return Less,
-                    (RowTag::Claim(_), RowTag::Charge(_)) => return Greater,
+                    (RowTag::Charge(_), RowTag::Claim(_) | RowTag::Split(_)) => return Less,
+                    (RowTag::Claim(_) | RowTag::Split(_), RowTag::Charge(_)) => return Greater,
                     (RowTag::Charge(_), RowTag::Charge(_)) => {
                         if a.cells[7].is_empty() && !b.cells[7].is_empty() {
                             return Less;
@@ -776,8 +826,23 @@ impl Session {
         if v.is_ins && v.plan.plan_num == 0 {
             return fail("An insurance plan must be selected.");
         }
-        if v.is_ins && pin(&f.completed_amt) != pin(&f.amount) && !answered.contains(&PayPlanQuestion::CompletedMismatch) {
-            return Ok(Some(PayPlanQuestion::CompletedMismatch));
+        if self.db.pref("RigorousAccounting")?.as_deref() == Some("0") {
+            let total_tx: f64 = v.charges.iter().filter(|c| c.charge_type == PayPlanChargeType::Credit).map(|c| c.principal).sum();
+            if total_tx != 0.0 && v.plan.plan_num == 0 && v.charges.iter().filter(|c| c.charge_type == PayPlanChargeType::Credit).any(|c| c.proc_num == 0 && !is_credit_adjustment(c)) {
+                return fail("All treatment credits (excluding adjustments) must have a procedure.");
+            }
+        }
+        if v.is_ins {
+            if pin(&f.completed_amt) != pin(&f.amount) && !answered.contains(&PayPlanQuestion::CompletedMismatch) {
+                return Ok(Some(PayPlanQuestion::CompletedMismatch));
+            }
+        } else {
+            let total_tx: f64 = v.charges.iter().filter(|c| c.charge_type == PayPlanChargeType::Credit).map(|c| c.principal).sum();
+            let version = self.db.pref("PayPlansVersion")?.unwrap_or_default();
+            // textTotalTxAmt holds the sum as "f" text; compare as 24.3 does, through that text.
+            if pin(&f2(total_tx)) != pin(&f.amount) && version != "4" && !answered.contains(&PayPlanQuestion::TxMismatch) {
+                return Ok(Some(PayPlanQuestion::TxMismatch));
+            }
         }
         self.pay_plan_save_data(v, f)?;
         Ok(None)
@@ -921,13 +986,11 @@ impl Session {
                 self.cp_update(&mut n, &c, false)?;
             }
         }
-        if !self.db.select::<CreditCard>("WHERE PayPlanNum = ?", (num,))?.is_empty() {
-            return not_built("Deleting a payment plan with recurring charges");
-        }
         self.db.execute("DELETE FROM payplancharge WHERE PayPlanNum = ?", (num,))?;
         self.db.execute("DELETE FROM payplanlink WHERE PayPlanNum = ?", (num,))?;
         self.db.execute("DELETE FROM payplan WHERE PayPlanNum = ?", (num,))?;
         self.db.execute("DELETE FROM orthoplanlink WHERE FKey = ? AND LinkType IN (1,2)", (num,))?;
+        self.remove_recurring_charges(num)?;
         Ok(())
     }
 
@@ -942,10 +1005,92 @@ impl Session {
         v.plan.is_closed = true;
         self.pay_plan_fill(v, f)?;
         self.pay_plan_save_data(v, f)?;
-        if !self.db.select::<CreditCard>("WHERE PayPlanNum = ?", (v.plan.pay_plan_num,))?.is_empty() {
-            return not_built("Closing a payment plan with recurring charges");
+        self.remove_recurring_charges(v.plan.pay_plan_num)?;
+        Ok(())
+    }
+
+    /// CreditCards.RemoveRecurringCharges: the plan's recurring charges stop and their settings are cleared.
+    pub(crate) fn remove_recurring_charges(&mut self, pay_plan_num: i64) -> Result<()> {
+        self.db.execute(
+            "UPDATE creditcard SET PayPlanNum=0,ChargeAmt=0,DateStart='0001-01-01',DateStop='0001-01-01',ChargeFrequency='' WHERE PayPlanNum=?",
+            (pay_plan_num,),
+        )?;
+        Ok(())
+    }
+
+    /// Close Plan for a patient plan (AdjustPatPayPlanChargesForClose): the Yes/No question 24.3 asks first.
+    pub fn pay_plan_close_pat_question(&mut self, v: &PayPlanView, f: &PayPlanFields) -> Result<String> {
+        let rows = self.pay_plan_fill(v, &mut f.clone())?.rows.len();
+        self.pay_plan_errors(f, rows, true, true)?;
+        let nums: Vec<i64> = v.charges.iter().filter(|c| c.proc_num != 0).map(|c| c.proc_num).collect();
+        let mut prompt = "Interest will be removed from future charges and they will be made due immediately. Would you like to continue?".to_string();
+        for n in nums {
+            if self.db.select_one::<Procedure>(n)?.is_some_and(|p| p.proc_status != ProcStat::C) {
+                prompt = format!("Credits for treatment planned procedures will be removed and total principal may be reduced. {prompt}");
+                break;
+            }
+        }
+        Ok(prompt)
+    }
+
+    /// Close Plan for a patient plan after Yes: PayPlanEdit.CalculatePatPayPlanCloseoutCharge replaces the future charges
+    /// (and the treatment planned credits, dated far ahead), then ClosePayPlan.
+    pub fn pay_plan_close_pat(&mut self, v: &mut PayPlanView, f: &mut PayPlanFields) -> Result<()> {
+        let today = self.today();
+        let nums: Vec<i64> = v.charges.iter().filter(|c| c.proc_num != 0).map(|c| c.proc_num).collect();
+        let mut tp: Vec<i64> = vec![];
+        for n in nums {
+            if let Some(p) = self.db.select_one::<Procedure>(n)? {
+                if p.proc_status != ProcStat::C {
+                    tp.push(p.proc_num);
+                }
+            }
+        }
+        let total_principal: f64 = v.charges.iter().filter(|c| c.charge_type == PayPlanChargeType::Debit).map(|c| c.principal).sum();
+        let tp_credits: f64 = v.charges.iter().filter(|c| tp.contains(&c.proc_num)).map(|c| c.principal).sum();
+        let other_credits = v.charges.iter().filter(|c| !tp.contains(&c.proc_num) && c.charge_type == PayPlanChargeType::Credit).map(|c| c.principal).sum::<f64>().max(0.0);
+        let future: f64 = v.charges.iter().filter(|c| c.charge_type == PayPlanChargeType::Debit && c.charge_date > today).map(|c| c.principal).sum();
+        let subtract = tp_credits.min(total_principal - other_credits).max(0.0);
+        let closeout = PayPlanCharge {
+            pay_plan_num: v.plan.pay_plan_num,
+            guarantor: v.plan.pat_num,
+            pat_num: v.plan.pat_num,
+            charge_date: today,
+            interest: 0.0,
+            principal: future - subtract,
+            note: "Close Out Charge".into(),
+            charge_type: PayPlanChargeType::Debit,
+            ..Default::default()
+        };
+        v.charges.retain(|c| c.charge_date <= today);
+        v.charges.push(closeout);
+        // ClosePayPlan.
+        v.plan.is_closed = true;
+        self.pay_plan_fill(v, f)?;
+        self.pay_plan_save_data(v, f)?;
+        self.remove_recurring_charges(v.plan.pay_plan_num)?;
+        Ok(())
+    }
+
+    /// Change guarantor (butChangeGuar_Click) before the patient is picked: 24.3's two refusals.
+    pub fn pay_plan_guar_check(&mut self, v: &PayPlanView, f: &PayPlanFields) -> Result<()> {
+        if self.pay_plan_amt_paid(&v.plan)? != 0.0 {
+            return fail("Not allowed to change the guarantor because payments are attached.");
+        }
+        if !self.pay_plan_fill(v, &mut f.clone())?.rows.is_empty() {
+            return fail("Not allowed to change the guarantor without first clearing the amortization schedule.");
         }
         Ok(())
+    }
+
+    /// The picked guarantor.
+    pub fn pay_plan_set_guar(&mut self, v: &mut PayPlanView, pat_num: i64) {
+        v.plan.guarantor = pat_num;
+    }
+
+    /// The guarantor's name for the window (Patients.GetLim(...).GetNameLF()).
+    pub fn pay_plan_guar_name(&mut self, v: &PayPlanView) -> Result<String> {
+        Ok(self.db.select_one::<Patient>(v.plan.guarantor)?.map(|p| crate::format::name_lf(&p.l_name, &p.f_name, &p.preferred, &p.middle_i)).unwrap_or_default())
     }
 
     /// Add (butAdd_Click): a new charge for today, edited in the charge window before it joins the schedule.

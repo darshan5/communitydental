@@ -19,6 +19,12 @@ pub(super) struct PayPlanWindow {
     /// The charge window: the grid's charge index (None for Add), the charge, and its boxes.
     pub charge: Option<ChargeEdit>,
     pub selected: Option<usize>,
+    /// A patient plan's Close Plan question (its text depends on the credits).
+    pub close_pat: Option<String>,
+    /// Change guarantor pressed: Select Patient opens next frame.
+    pub pick_requested: bool,
+    /// The guarantor's name as the window shows it.
+    pub guar_name: String,
 }
 
 pub(super) struct ChargeEdit {
@@ -55,15 +61,39 @@ impl Main {
 
     fn open_pay_plan(&mut self, view: PayPlanView, mut fields: PayPlanFields) -> Outcome<()> {
         let totals = self.session.pay_plan_fill(&view, &mut fields).map_err(|e| e.0)?;
-        self.pay_plan = Some(Box::new(PayPlanWindow { view, fields, totals, error: None, question: None, confirm: None, picker: None, charge: None, selected: None }));
+        let guar_name = self.session.pay_plan_guar_name(&view).unwrap_or_default();
+        self.pay_plan = Some(Box::new(PayPlanWindow { view, fields, totals, error: None, question: None, confirm: None, picker: None, charge: None, selected: None, close_pat: None, pick_requested: false, guar_name }));
+        Ok(())
+    }
+
+    /// Select Patient's pick for the plan's guarantor.
+    pub(super) fn pay_plan_guarantor_picked(&mut self, pat_num: i64) -> Outcome<()> {
+        if let Some(w) = &mut self.pay_plan {
+            self.session.pay_plan_set_guar(&mut w.view, pat_num);
+            w.guar_name = self.session.pay_plan_guar_name(&w.view).unwrap_or_default();
+        }
         Ok(())
     }
 
     pub(super) fn show_pay_plan(&mut self, ctx: &egui::Context) -> Outcome<()> {
+        // Hidden while Select Patient picks the new guarantor.
+        if self.pick_for == Some(super::shell::PickFor::PayPlanGuarantor) && self.find.is_some() {
+            return Ok(());
+        }
+        if self.pay_plan.as_ref().is_some_and(|w| w.pick_requested) {
+            if let Some(w) = &mut self.pay_plan {
+                w.pick_requested = false;
+            }
+            self.find = Some(super::shell::Find { is_new: true, ..Default::default() });
+            self.pick_for = Some(super::shell::PickFor::PayPlanGuarantor);
+            return Ok(());
+        }
         let Some(w) = &mut self.pay_plan else { return Ok(()) };
         let s = &mut self.session;
         let mut closed = false;
         let mut open_claim: Option<i64> = None;
+        // A payment row: its payment opens (FormPayment), the plan window closes as the claim path does.
+        let mut open_split: Option<i64> = None;
         // Questions first.
         if let Some(q) = w.question.clone() {
             let mut answer = None;
@@ -86,10 +116,10 @@ impl Main {
                     w.question = None;
                     let r = match q {
                         PayPlanQuestion::ReplaceSchedule => s.pay_plan_create_schedule(&mut w.view, &mut w.fields, true),
-                        PayPlanQuestion::CompletedMismatch => s.pay_plan_save(&mut w.view, &mut w.fields, &[q.clone()]),
+                        PayPlanQuestion::CompletedMismatch | PayPlanQuestion::TxMismatch => s.pay_plan_save(&mut w.view, &mut w.fields, &[q.clone()]),
                     };
                     match r {
-                        Ok(None) if q == PayPlanQuestion::CompletedMismatch => closed = true,
+                        Ok(None) if q != PayPlanQuestion::ReplaceSchedule => closed = true,
                         Ok(Some(q2)) => w.question = Some(q2),
                         Ok(None) => {}
                         Err(e) => w.error = Some(e.0),
@@ -142,6 +172,37 @@ impl Main {
             if closed {
                 self.pay_plan = None;
                 self.account = None;
+            }
+            return Ok(());
+        }
+        // A patient plan's Close Plan question.
+        if let Some(text) = w.close_pat.clone() {
+            let mut answer = None;
+            egui::Modal::new(egui::Id::unique("payplan_close_pat")).show(ctx, |ui| {
+                ui.set_max_width(440.0);
+                ui.label(&text);
+                ui.horizontal(|ui| {
+                    if ui.button("Yes").clicked() {
+                        answer = Some(true);
+                    }
+                    if ui.button("No").clicked() {
+                        answer = Some(false);
+                    }
+                });
+            });
+            match answer {
+                None => return Ok(()),
+                Some(false) => w.close_pat = None,
+                Some(true) => {
+                    w.close_pat = None;
+                    match s.pay_plan_close_pat(&mut w.view, &mut w.fields) {
+                        Ok(()) => {
+                            self.pay_plan = None;
+                            self.account = None;
+                        }
+                        Err(e) => w.error = Some(e.0),
+                    }
+                }
             }
             return Ok(());
         }
@@ -250,6 +311,8 @@ impl Main {
             return Ok(());
         }
         let (mut create, mut save, mut cancel, mut delete, mut close, mut add, mut clear, mut change) = (false, false, false, false, false, false, false, false);
+        let mut change_guar = false;
+        let guar_name = w.guar_name.clone();
         let mut edit_row: Option<usize> = None;
         let exclude_before = w.fields.exclude_past;
         let f = &mut w.fields;
@@ -270,11 +333,19 @@ impl Main {
                         ui.label("Patient");
                         ui.label(cd_core::format::patient_lf(&v.patient));
                         ui.end_row();
-                        ui.label("Insurance Plan");
-                        ui.horizontal(|ui| {
-                            ui.label(&v.ins_plan_text);
-                            change = ui.small_button("Change").clicked();
-                        });
+                        if v.is_ins {
+                            ui.label("Insurance Plan");
+                            ui.horizontal(|ui| {
+                                ui.label(&v.ins_plan_text);
+                                change = ui.small_button("Change").clicked();
+                            });
+                        } else {
+                            ui.label("Guarantor");
+                            ui.horizontal(|ui| {
+                                ui.label(&guar_name);
+                                change_guar = ui.small_button("Change").clicked();
+                            });
+                        }
                         ui.end_row();
                         ui.label("Date of Agreement");
                         ui.add(TextEdit::singleline(&mut f.date).desired_width(100.0));
@@ -297,8 +368,14 @@ impl Main {
                         });
                         ui.end_row();
                         ui.label("Tx Completed Amt");
-                        ui.add(TextEdit::singleline(&mut f.completed_amt).desired_width(100.0));
+                        // A patient plan's completed amount follows its treatment credits (read-only, as in 24.3).
+                        ui.add_enabled(v.is_ins, TextEdit::singleline(&mut f.completed_amt).desired_width(100.0));
                         ui.end_row();
+                        if !v.is_ins {
+                            ui.label("Total Tx Amt");
+                            ui.label(&t.total_tx);
+                            ui.end_row();
+                        }
                     });
                 });
                 ui.vertical(|ui| {
@@ -349,7 +426,8 @@ impl Main {
                     });
                     ui.horizontal(|ui| {
                         create = ui.add(Button::new("Create Schedule")).clicked();
-                        ui.add_enabled(false, Button::new("Recalculate")).on_disabled_hover_text("Insurance payment plans can't be recalculated.");
+                        let tip = if v.is_ins { "Insurance payment plans can't be recalculated." } else { "Recalculate is not built yet in this program." };
+                        ui.add_enabled(false, Button::new("Recalculate")).on_disabled_hover_text(tip);
                     });
                 });
                 ui.vertical(|ui| {
@@ -424,6 +502,7 @@ impl Main {
                     w.charge = Some(ChargeEdit { index: Some(k), date: cd_core::format::short_date(c.charge_date), principal: format!("{:.2}", c.principal), interest: format!("{:.2}", c.interest), note: c.note.clone(), charge: c });
                 }
                 Some(RowTag::Claim(n)) => open_claim = Some(n),
+                Some(RowTag::Split(n)) => open_split = Some(n),
                 None => {}
             }
         }
@@ -455,7 +534,20 @@ impl Main {
             w.confirm = Some(CONFIRM_DELETE);
         }
         if close {
-            w.confirm = Some(CONFIRM_CLOSE);
+            if w.view.is_ins {
+                w.confirm = Some(CONFIRM_CLOSE);
+            } else {
+                match s.pay_plan_close_pat_question(&w.view, &w.fields) {
+                    Ok(q) => w.close_pat = Some(q),
+                    Err(e) => w.error = Some(e.0),
+                }
+            }
+        }
+        if change_guar {
+            match s.pay_plan_guar_check(&w.view, &w.fields) {
+                Ok(()) => w.pick_requested = true,
+                Err(e) => w.error = Some(e.0),
+            }
         }
         if save {
             w.error = None;
@@ -485,6 +577,20 @@ impl Main {
         }
         if let Some(n) = open_claim {
             return self.edit_claim(n);
+        }
+        if let Some(n) = open_split {
+            let sp = self.session.db.select_one::<cd_model::PaySplit>(n).map_err(|e| e.to_string())?;
+            match sp.and_then(|sp| (sp.pay_num != 0).then_some(sp)) {
+                Some(sp) => {
+                    let pat = self.pay_plan.as_ref().map_or(sp.pat_num, |w| w.view.plan.pat_num);
+                    return self.edit_payment(sp.pay_num, pat);
+                }
+                None => {
+                    if let Some(w) = &mut self.pay_plan {
+                        w.error = Some("No payment exists.  Please run database maintenance method PaySplitWithInvalidPayNum".into());
+                    }
+                }
+            }
         }
         Ok(())
     }

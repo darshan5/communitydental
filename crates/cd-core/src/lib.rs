@@ -91,6 +91,7 @@ pub mod account_entries;
 pub mod adjust;
 pub mod adj_multi;
 pub mod payment;
+pub mod income_transfer;
 pub mod pay_plan_select;
 pub mod paysplit_edit;
 pub mod dotnet_sort;

@@ -24,6 +24,8 @@ fn main() {
         let mut from_complete = false;
         let mut stop = None;
         let mut delete = false;
+        let mut lock = false;
+        let mut locked_action: Option<(String, String)> = None;
         // One answer per question, in the order they come (Change's and Set Complete's included).
         let mut i = 0;
         for kv in parts.get(1).unwrap_or(&"").split(';').filter(|x| !x.is_empty()) {
@@ -59,6 +61,15 @@ fn main() {
                 "place" => f.place = val.parse().unwrap(),
                 "claimnote" => f.claim_note = val,
                 "note" => f.note = val,
+                // Another workstation saves a note for this procedure while the window is open.
+                "racenote" => {
+                    let (text, user) = val.split_once('~').unwrap();
+                    s.db.execute(
+                        "INSERT INTO procnote (PatNum,ProcNum,EntryDateTime,UserNum,Note,SigIsTopaz,Signature) VALUES (?,?,NOW(),?,?,0,'')",
+                        (v.proc.pat_num, v.proc.proc_num, user.parse::<i64>().unwrap(), text.to_string()),
+                    )
+                    .unwrap();
+                }
                 "delete" => delete = true,
                 "status" => {
                     let st = match val.as_str() {
@@ -87,6 +98,13 @@ fn main() {
                     from_complete = true;
                 }
                 "range" => f.range = val.split('/').map(String::from).collect(),
+                "lock" => lock = true,
+                "nobill" => {
+                    if let Err(e) = s.proc_edit_no_bill_ins(&mut v, val == "1") {
+                        stop = Some(e.0);
+                    }
+                }
+                "invalidate" | "append" => locked_action = Some((k.to_string(), val.clone())),
                 "anyway" => {
                     if let Err(e) = s.proc_edit_anyway(&mut v) {
                         stop = Some(e.0);
@@ -98,6 +116,17 @@ fn main() {
         if let Some(m) = stop {
             println!("stopped {num}: {m}");
             continue;
+        }
+        if let Some((k, val)) = locked_action {
+            let r = if k == "invalidate" { s.proc_edit_invalidate(&v) } else { s.proc_edit_append(&v, &val) };
+            match r {
+                Ok(()) => println!("{} {num}", if k == "invalidate" { "invalidated" } else { "appended" }),
+                Err(e) => println!("refused {num}: {}", e.0),
+            }
+            continue;
+        }
+        if lock {
+            v.proc.is_locked = true;
         }
         if delete {
             match s.proc_edit_delete(&v) {

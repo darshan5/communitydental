@@ -173,6 +173,7 @@ impl Main {
         let mut choose: Option<(i64, bool)> = None;
         let mut adjustment = false;
         let mut adj_multi = false;
+        let mut income_transfer = false;
         let mut payment = false;
         let mut edit_pay: Option<i64> = None;
         let mut edit_adj: Option<i64> = None;
@@ -187,6 +188,15 @@ impl Main {
         // Toolbar, as in 24.3.
         ui.horizontal(|ui| {
             payment = ui.add(Button::new("Payment").small()).on_hover_text("Make Payment").clicked();
+            // The Payment button's drop-down (contextMenuPayment).
+            ui.menu_button(RichText::new("v").small(), |ui| {
+                ui.add_enabled(false, Button::new("Allocate Unearned")).on_disabled_hover_text(NOT_BUILT);
+                if ui.button("Income Transfer").clicked() {
+                    income_transfer = true;
+                    ui.close();
+                }
+                ui.add_enabled(false, Button::new("Prepayment")).on_disabled_hover_text(NOT_BUILT);
+            });
             adjustment = ui.add(Button::new("Adjustment").small()).on_hover_text("Add Adjustment").clicked();
             // The Adjustment button's drop-down (menuItemAddAdj, menuItemAddMultAdj).
             ui.menu_button(RichText::new("v").small(), |ui| {
@@ -524,6 +534,9 @@ impl Main {
             // gridPatInfo_CellDoubleClick: the patient edit window (with the reception terminal check).
             v.pat_info_waiting = true;
             return self.patient_edit_existing(patient.pat_num, true);
+        }
+        if income_transfer {
+            return self.start_income_transfer(patient.pat_num);
         }
         if adjustment || adj_multi {
             // AddAdjustmentToSelectedProcsHelper: only procedures may be selected; several, or Add Multiple, open the

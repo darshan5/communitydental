@@ -4,6 +4,9 @@ mod statement_options;
 mod limited_custom;
 mod adjust;
 mod adj_multi;
+mod income_transfer;
+#[cfg(test)]
+mod income_transfer_test;
 mod appt_break;
 mod appt_edit;
 mod appt_toolbar;
@@ -354,5 +357,7 @@ mod reports_raw_test;
 mod acct_more_test;
 #[cfg(test)]
 mod pay_more_test;
+#[cfg(test)]
+mod plan_more_test;
 #[cfg(test)]
 mod dyn_plan_more_test;
