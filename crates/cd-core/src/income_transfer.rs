@@ -26,10 +26,10 @@ fn d(x: f64) -> f64 {
 /// What an account entry stands for.
 #[derive(Clone, Debug)]
 pub enum AeKind {
-    Proc { fee: f64, code_num: i64, surf: String, tooth: String },
+    Proc { fee: f64, code_num: i64, surf: String, tooth: String, tp: bool },
     Adj { adj_type: i64 },
     /// A payment plan charge (FauxAccountEntry).
-    Faux { guarantor: i64, is_adjustment: bool, interest: f64, principal: f64 },
+    Faux { guarantor: i64, is_adjustment: bool, interest: f64, principal: f64, is_offset: bool },
     /// A payment split; `split` is its Tag (a placeholder holding only the unearned type for combined entries).
     Split { split: PaySplit },
 }
@@ -116,9 +116,9 @@ impl Ae {
 
     fn from_pay_entry(e: &PayEntry) -> Ae {
         let kind = match &e.kind {
-            PayKind::Proc(p) => AeKind::Proc { fee: p.proc_fee, code_num: p.code_num, surf: p.surf.clone(), tooth: p.tooth_num.clone() },
+            PayKind::Proc(p) => AeKind::Proc { fee: p.proc_fee, code_num: p.code_num, surf: p.surf.clone(), tooth: p.tooth_num.clone(), tp: p.proc_status == ProcStat::TP },
             PayKind::Adj(a) => AeKind::Adj { adj_type: a.adj_type },
-            PayKind::Faux(f) => AeKind::Faux { guarantor: f.guarantor, is_adjustment: f.is_adjustment, interest: f.interest, principal: f.principal },
+            PayKind::Faux(f) => AeKind::Faux { guarantor: f.guarantor, is_adjustment: f.is_adjustment, interest: f.interest, principal: f.principal, is_offset: f.is_offset },
         };
         Ae {
             kind,
@@ -876,7 +876,17 @@ impl Session {
     /// IncomeAmt and combining of the unallocated and unearned entries (the manager and the claim's transfer);
     /// without it, FIFO's plain ExplicitlyLinkCredits.
     pub fn transfer_entries(&mut self, pat_num: i64, fam: &[i64], as_of: Option<NaiveDate>, combine: bool) -> Result<Vec<Ae>> {
-        let (entries, data) = self.transfer_charges_unsorted(pat_num, fam, false)?;
+        self.transfer_entries_inner(pat_num, fam, as_of, combine, 0, &[])
+    }
+
+    /// The payment window in transfer mode (ConstructAndLinkChargeCredits with isIncomeTxfr): the payment's saved
+    /// splits the window no longer shows are left out, and its new splits are added (after the sort) and linked first.
+    pub fn transfer_entries_window(&mut self, pat_num: i64, fam: &[i64], pay_num: i64, window: &[PaySplit]) -> Result<Vec<Ae>> {
+        self.transfer_entries_inner(pat_num, fam, None, true, pay_num, window)
+    }
+
+    fn transfer_entries_inner(&mut self, pat_num: i64, fam: &[i64], as_of: Option<NaiveDate>, combine: bool, pay_num: i64, window: &[PaySplit]) -> Result<Vec<Ae>> {
+        let (entries, mut data) = self.transfer_charges_unsorted_with(pat_num, fam, false, pay_num, window)?;
         let hidden: Vec<i64> = self.db.select::<Def>("WHERE Category = ?", (DefCat::PaySplitUnearnedType.0,))?.into_iter().filter(|d| !d.item_value.is_empty()).map(|d| d.def_num).collect();
         let mut items: Vec<Item> = entries.into_iter().map(Item::Entry).collect();
         for i in (0..data.splits.len()).rev() {
@@ -889,6 +899,11 @@ impl Session {
         crate::dotnet_sort::sort_by(&mut items, item_sort);
         if let Some(day) = as_of {
             items.retain(|it| item_view(it).0 <= day);
+        }
+        // The window's new splits, after the sort (24.3 adds them to the list afterwards).
+        for s in window.iter().filter(|s| s.split_num == 0) {
+            data.splits.push(s.clone());
+            items.push(Item::Split(data.splits.len() - 1, s.date_pay));
         }
         // Explicit linking over the charges (the splits' own entries follow what is left of each split).
         let mut charges: Vec<PayEntry> = vec![];
@@ -1191,7 +1206,7 @@ impl Session {
     }
 
     /// Ledgers.ComputeAgingForPaysplitsAllocatedToDiffPats: aging for other families the splits went to.
-    fn aging_for_other_families(&mut self, pat_num: i64, splits: &[PaySplit]) -> Result<()> {
+    pub(crate) fn aging_for_other_families(&mut self, pat_num: i64, splits: &[PaySplit]) -> Result<()> {
         let fam = self.family_of(pat_num)?;
         let mut others: Vec<i64> = splits.iter().map(|s| s.pat_num).filter(|p| !fam.contains(p)).collect();
         others.sort();
@@ -1232,18 +1247,254 @@ impl Session {
         Ok(Some(pay_num))
     }
 
+    // ======================================= Claims paid as total (on open) ========================================
+
+    /// ClaimProcs.FixClaimsNoProcedures: claims with only "as total" lines get a $0 ZZZFIX procedure (and a received
+    /// line for it) for each patient/provider/clinic of their totals. True when anything was added.
+    pub(crate) fn fix_claims_no_procedures(&mut self, fam: &[i64]) -> Result<bool> {
+        let list = fam.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(",");
+        let claim_nums: Vec<i64> = self
+            .db
+            .rows_text(&format!("SELECT claimproc.ClaimNum FROM claimproc WHERE claimproc.PatNum IN ({list}) AND claimproc.ClaimNum > 0 GROUP BY claimproc.ClaimNum HAVING SUM(claimproc.ProcNum)=0 "))?
+            .iter()
+            .map(|r| r[0].as_i64())
+            .collect();
+        if claim_nums.is_empty() {
+            return Ok(false);
+        }
+        let mut nums = claim_nums.clone();
+        nums.dedup();
+        let cl = nums.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(",");
+        let by_claim = self.db.query_text::<ClaimProc>(&format!("SELECT * FROM claimproc WHERE ClaimNum IN({cl})"))?;
+        let claims = self.db.query_text::<Claim>(&format!("SELECT * FROM claim WHERE ClaimNum IN({cl})"))?;
+        let mut new_cps: Vec<ClaimProc> = vec![];
+        for claim in &claims {
+            let totals: Vec<&ClaimProc> = by_claim.iter().filter(|c| c.claim_num == claim.claim_num && !c.is_transfer).collect();
+            // CreateDummyDataForClaimMissingClaimProcs.
+            let code = match self.db.select::<ProcedureCode>("WHERE ProcCode = 'ZZZFIX'", ())?.into_iter().next() {
+                Some(c) => c,
+                None => {
+                    let cats = self.db.select::<Def>("WHERE Category = ? ORDER BY ItemOrder", (DefCat::ProcCodeCats.0,))?;
+                    let cat = cats.iter().find(|d| d.item_name == "Obsolete").or_else(|| cats.iter().find(|d| !d.is_hidden)).map_or(0, |d| d.def_num);
+                    let mut c = ProcedureCode { proc_code: "ZZZFIX".into(), abbr_desc: "ZZZFIX".into(), descript: "ClaimPayAsTotalFix".into(), proc_cat: cat, ..Default::default() };
+                    self.db.insert(&mut c)?;
+                    let user = self.user.clone();
+                    security_log::write(&mut self.db, &user, EnumPermType::Setup, 0, &format!("Income Transfer Manager automatically added Procedure Code: {}", c.proc_code), 0)?;
+                    let mut sig = Signalod { i_type: InvalidType::ProcCodes, f_key_type: "Undefined".into(), ..Default::default() };
+                    self.db.insert(&mut sig)?;
+                    c
+                }
+            };
+            let log_text = format!("Income Transfer Manager automatically added {}, Fee: {}, {}", code.proc_code, "0.00", code.descript);
+            let mut seeds: Vec<&ClaimProc> = vec![];
+            for c in &totals {
+                if !seeds.iter().any(|x| x.pat_num == c.pat_num && x.prov_num == c.prov_num && x.clinic_num == c.clinic_num) {
+                    seeds.push(c);
+                }
+            }
+            for g in seeds {
+                let mut p = Procedure {
+                    pat_num: g.pat_num,
+                    proc_fee: 0.0,
+                    proc_status: ProcStat::C,
+                    prov_num: g.prov_num,
+                    clinic_num: g.clinic_num,
+                    code_num: code.code_num,
+                    proc_date: g.date_cp,
+                    date_entry_c: g.date_cp,
+                    ..Default::default()
+                };
+                // Procedures.Insert.
+                p.sec_user_num_entry = self.user.user_num;
+                p.date_complete = self.today();
+                self.dp_before_insert(&mut p)?;
+                self.db.insert(&mut p)?;
+                self.dp_after_insert(&p)?;
+                let user = self.user.clone();
+                security_log::write(&mut self.db, &user, EnumPermType::ProcComplCreate, g.pat_num, &log_text, 0)?;
+                new_cps.push(ClaimProc {
+                    claim_num: claim.claim_num,
+                    clinic_num: p.clinic_num,
+                    date_cp: g.date_cp,
+                    code_sent: code.proc_code.clone(),
+                    ins_pay_amt: 0.0,
+                    ins_pay_est: 0.0,
+                    ins_sub_num: claim.ins_sub_num,
+                    pat_num: p.pat_num,
+                    plan_num: claim.plan_num,
+                    proc_date: p.proc_date,
+                    proc_num: p.proc_num,
+                    prov_num: p.prov_num,
+                    status: ClaimProcStatus::Received,
+                    write_off_est: 0.0,
+                    date_entry: g.date_cp,
+                    ..Default::default()
+                });
+            }
+        }
+        if new_cps.is_empty() {
+            return Ok(false);
+        }
+        for mut c in new_cps {
+            self.db.insert(&mut c)?;
+        }
+        Ok(true)
+    }
+
+    /// PaymentEdit.TransferClaimsPayAsTotal (ClaimProcs.TransferClaimsAsTotalToProcedures): each claim paid as
+    /// total gets an offsetting supplemental line, and supplementals moving the money onto its procedures (up to
+    /// the smaller of fee and estimate, then up to the larger, then the rest on the first procedure). True when lines
+    /// were inserted.
+    pub fn transfer_claims_pay_as_total(&mut self, pat_num: i64, fam: &[i64], log_text: &str) -> Result<bool> {
+        self.fix_claims_no_procedures(fam)?;
+        let totals = self.outstanding_pay_as_total(fam)?;
+        if totals.is_empty() {
+            return Ok(false);
+        }
+        let procs = self.complete_procs_for_pats(fam)?;
+        let proc_nums: Vec<String> = procs.iter().map(|p| p.proc_num.to_string()).collect();
+        let cps = if proc_nums.is_empty() { vec![] } else { self.db.query_text::<ClaimProc>(&format!("SELECT * FROM claimproc WHERE ProcNum IN({})", proc_nums.join(",")))? };
+        let today = self.today();
+        let supp = |c: &ClaimProc| ClaimProc {
+            status: ClaimProcStatus::Supplemental,
+            pat_num: c.pat_num,
+            proc_num: c.proc_num,
+            claim_num: c.claim_num,
+            clinic_num: c.clinic_num,
+            date_entry: today,
+            proc_date: c.proc_date,
+            pay_plan_num: 0,
+            plan_num: c.plan_num,
+            prov_num: c.prov_num,
+            ins_sub_num: c.ins_sub_num,
+            code_sent: c.code_sent.clone(),
+            is_transfer: true,
+            ..Default::default()
+        };
+        // ClaimProcTxfr: (is_offset, line, supplemental already paid, min, max).
+        let mut txfrs: Vec<(bool, ClaimProc, f64, f64, f64)> = vec![];
+        let mut splits: Vec<PaySplit> = vec![];
+        let allow_prepay_prov = self.db.pref("AllowPrepayProvider")?.as_deref() == Some("1");
+        let prepay_type: i64 = self.db.pref("PrepaymentUnearnedType")?.and_then(|v| v.parse().ok()).unwrap_or(0);
+        for t in &totals {
+            let claim_num = t.claim_num;
+            let mut to_alloc = t.summed.max(0.0);
+            if is0(to_alloc) {
+                continue;
+            }
+            let for_claim: Vec<&ClaimProc> = cps.iter().filter(|c| c.claim_num == claim_num).collect();
+            let claim_procs: Vec<i64> = for_claim.iter().map(|c| c.proc_num).collect();
+            let other: Vec<&ClaimProc> = cps.iter().filter(|c| c.claim_num != claim_num && c.status != ClaimProcStatus::Supplemental && claim_procs.contains(&c.proc_num)).collect();
+            let offset = ClaimProc {
+                status: ClaimProcStatus::Supplemental,
+                pat_num: t.pat_num,
+                proc_num: 0,
+                claim_num,
+                clinic_num: t.clinic_num,
+                date_entry: today,
+                proc_date: t.proc_date,
+                plan_num: t.plan_num,
+                prov_num: t.prov_num,
+                ins_sub_num: t.ins_sub_num,
+                code_sent: t.code_sent.clone(),
+                is_transfer: true,
+                ins_pay_amt: -t.summed,
+                ..Default::default()
+            };
+            txfrs.push((true, offset, 0.0, 0.0, 0.0));
+            for c in &for_claim {
+                if is0(to_alloc) {
+                    break;
+                }
+                if txfrs.iter().any(|x| !x.0 && x.1.claim_num == claim_num && x.1.proc_num == c.proc_num) {
+                    continue;
+                }
+                let proc = procs.iter().find(|p| p.proc_num == c.proc_num);
+                let mut other_ins: f64 = other.iter().filter(|o| o.proc_num == c.proc_num).map(|o| o.ins_pay_amt).sum();
+                other_ins += txfrs.iter().filter(|x| x.1.claim_num != claim_num && x.1.proc_num == c.proc_num).map(|x| x.1.ins_pay_amt).sum::<f64>();
+                let supplemental: f64 = cps.iter().filter(|o| o.proc_num == c.proc_num && o.status == ClaimProcStatus::Supplemental).map(|o| o.ins_pay_amt).sum();
+                let ins_pay_est = c.ins_pay_est.max(0.0);
+                let covered = (c.ins_pay_amt + c.write_off).max(0.0);
+                let can = (ins_pay_est - covered).max(0.0);
+                let fee = proc.map_or(0.0, |p| p.proc_fee * crate::appt_edit::quantity(p) - other_ins - covered);
+                txfrs.push((false, supp(c), supplemental, can.min(fee), can.max(fee)));
+            }
+            let idx: Vec<usize> = (0..txfrs.len()).filter(|&i| !txfrs[i].0 && txfrs[i].1.claim_num == claim_num).collect();
+            let take = |line: &ClaimProc, supp_paid: f64, est: f64, to_alloc: f64| -> f64 {
+                let remaining = est - line.ins_pay_amt;
+                if est != 0.0 && to_alloc != 0.0 {
+                    let amt = to_alloc.min(est) - supp_paid;
+                    remaining.min(amt).max(0.0)
+                } else {
+                    0.0
+                }
+            };
+            for layer in 0..2 {
+                for &i in &idx {
+                    if is0(to_alloc) {
+                        break;
+                    }
+                    let est = if layer == 0 { txfrs[i].3 } else { txfrs[i].4 };
+                    let amt = take(&txfrs[i].1, txfrs[i].2, est, to_alloc);
+                    txfrs[i].1.ins_pay_amt += amt;
+                    to_alloc -= amt;
+                }
+                if is0(to_alloc) {
+                    break;
+                }
+            }
+            if is0(to_alloc) {
+                continue;
+            }
+            if let Some(&i) = idx.first() {
+                txfrs[i].1.ins_pay_amt += to_alloc;
+                continue;
+            }
+            // A claim with only totals and no procedures: the money goes to unearned.
+            // 24.3 puts the claim number in ClinicNum here; kept.
+            let mut payment = Payment { pat_num: t.pat_num, clinic_num: claim_num, pay_date: today, pay_amt: to_alloc, pay_note: "Transfer from claim with no claim procedures".into(), ..Default::default() };
+            payment.sec_user_num_entry = self.user.user_num;
+            self.db.insert(&mut payment)?;
+            splits.push(PaySplit {
+                clinic_num: 0,
+                date_entry: today,
+                date_pay: today,
+                pat_num: t.pat_num,
+                pay_num: payment.pay_num,
+                prov_num: if allow_prepay_prov { t.prov_num } else { 0 },
+                split_amt: payment.pay_amt,
+                unearned_type: prepay_type,
+                ..Default::default()
+            });
+        }
+        let total: f64 = txfrs.iter().map(|x| x.1.ins_pay_amt + x.1.write_off).sum::<f64>() + splits.iter().map(|x| x.split_amt).sum::<f64>();
+        if !is0(total) {
+            return fail("Transfer returned a value other than 0. Please call support.");
+        }
+        txfrs.retain(|x| !(is0(x.1.ins_pay_amt) && is0(x.1.write_off)));
+        let inserted = !txfrs.is_empty();
+        for (_, mut c, ..) in txfrs {
+            self.db.insert(&mut c)?;
+        }
+        for mut sp in splits {
+            self.db.insert(&mut sp)?;
+        }
+        if inserted {
+            let user = self.user.clone();
+            security_log::write(&mut self.db, &user, EnumPermType::ClaimProcReceivedEdit, pat_num, log_text, 0)?;
+        }
+        Ok(inserted)
+    }
+
     // ===================================== The Income Transfer Manager window =====================================
 
-    /// FormIncomeTransferManage_Load (without TransferClaimsPayAsTotal, refused first when there is anything to move).
+    /// FormIncomeTransferManage_Load: claims paid as total moved to their procedures first, then the window.
     pub fn transfer_manager_open(&mut self, pat_num: i64) -> Result<TransferManager> {
         let family = self.family_of(pat_num)?;
-        let list = family.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(",");
-        let plans = self.db.query::<PayPlan>(&format!("SELECT * FROM payplan WHERE Guarantor={pat_num} OR PatNum IN({list})"), ())?;
-        if plans.iter().any(|p| !family.contains(&p.pat_num) || (p.plan_num == 0 && !family.contains(&p.guarantor))) {
-            return fail("The Income Transfer Manager for a family with a payment plan whose patient or guarantor is outside the family is not built yet in this program. Use the original program for this family.");
-        }
-        if self.has_permission(EnumPermType::PaymentCreate)? && !self.outstanding_pay_as_total(&family)?.is_empty() {
-            return fail("Claims paid as total in the Income Transfer Manager (moving them to their procedures) is not built yet in this program. Use the original program for this family.");
+        // Intentionally checked by the payment create permission (24.3 does, though it is claim supplementals).
+        let today = self.today();
+        if self.require_dated(EnumPermType::PaymentCreate, today, 0, -1.0).is_ok() {
+            self.transfer_claims_pay_as_total(pat_num, &family, "Automatic transfer of claims pay as total from income transfer.")?;
         }
         let clinics_on = self.db.pref("EasyNoClinics")?.as_deref() == Some("0");
         let mut m = TransferManager { pat_num, family, as_of: self.today(), show_breakdown: false, entries: vec![], transfers: vec![], can_transfer: false, can_fifo: false, clinics_on };

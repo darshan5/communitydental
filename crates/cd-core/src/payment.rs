@@ -228,13 +228,18 @@ impl PayFirst {
 }
 
 /// An insurance payment made "as total" on a claim, not yet transferred (PayAsTotal).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct PayAsTotal {
     pub claim_num: i64,
     pub pat_num: i64,
     pub prov_num: i64,
     pub clinic_num: i64,
     pub summed: f64,
+    /// From the group's first claimproc (the offsetting supplemental copies them).
+    pub code_sent: String,
+    pub ins_sub_num: i64,
+    pub plan_num: i64,
+    pub proc_date: chrono::NaiveDate,
 }
 
 /// ConstructChargesData.
@@ -250,6 +255,39 @@ pub struct ChargesData {
     /// Dynamic plans' production (PayPlanProductionEntry) and each plan's treatment-planned option.
     pub dyn_prod: Vec<crate::dyn_plans::ProdEntry>,
     pub dyn_plans: Vec<(i64, DynamicPayPlanTPOptions)>,
+    /// Every loaded plan's links (PayPlanLinks.GetForPayPlans).
+    pub links: Vec<PayPlanLink>,
+}
+
+/// ConstructListCharges' "Production Outside the Family": production of patients outside the family that sits on
+/// one of the family's payment plans counts only as much as the plans hold of it (the credits, or the dynamic
+/// plan's override when set).
+fn cap_outside_family(entries: &mut [PayEntry], fam: &[i64], charges: &[PayPlanCharge], links: &[PayPlanLink]) {
+    let credit_procs: Vec<i64> = charges.iter().filter(|c| c.charge_type == PayPlanChargeType::Credit && c.proc_num > 0).map(|c| c.proc_num).collect();
+    let dyn_procs: Vec<i64> = links.iter().filter(|l| l.link_type == PayPlanLinkType::Procedure).map(|l| l.f_key).collect();
+    for e in entries.iter_mut() {
+        if !(e.is_proc() && e.proc_num > 0 && !fam.contains(&e.pat_num)) {
+            continue;
+        }
+        if !credit_procs.contains(&e.proc_num) && !dyn_procs.contains(&e.proc_num) {
+            continue;
+        }
+        let total = match links.iter().find(|l| l.link_type == PayPlanLinkType::Procedure && l.f_key == e.proc_num) {
+            None => charges.iter().filter(|c| c.charge_type == PayPlanChargeType::Credit && c.proc_num == e.proc_num).map(|c| c.principal).sum(),
+            Some(l) if l.amount_override == 0.0 => e.amount_end,
+            Some(l) => l.amount_override,
+        };
+        e.amount_end = e.amount_end.min(total);
+    }
+    let adj_links: Vec<&PayPlanLink> = links.iter().filter(|l| l.link_type == PayPlanLinkType::Adjustment).collect();
+    for e in entries.iter_mut() {
+        if !(e.is_adj() && e.adj_num > 0 && !fam.contains(&e.pat_num)) {
+            continue;
+        }
+        let Some(l) = adj_links.iter().find(|l| l.f_key == e.adj_num) else { continue };
+        let total = if l.amount_override == 0.0 { e.amount_end } else { l.amount_override };
+        e.amount_end = e.amount_end.min(total);
+    }
 }
 
 /// Groups in order of first appearance, as LINQ's GroupBy does.
@@ -361,9 +399,6 @@ impl Session {
         if plans.iter().any(|p| p.plan_num > 0) {
             return not_built("Payments for a family with insurance payment plans");
         }
-        if plans.iter().any(|p| !pats.contains(&p.pat_num) || !pats.contains(&p.guarantor)) {
-            return not_built("Payments when a payment plan's patient or guarantor is outside the family");
-        }
         if self.db.pref("PrePayAllowedForTpProcs")?.as_deref() == Some("1") {
             return not_built("Prepayments on treatment-planned procedures (PrePayAllowedForTpProcs)");
         }
@@ -373,15 +408,13 @@ impl Session {
     /// ClaimProcs.GetOutstandingClaimPayByTotal.
     pub(crate) fn outstanding_pay_as_total(&mut self, pats: &[i64]) -> Result<Vec<PayAsTotal>> {
         let list = pats.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(", ");
-        let mut cps = self.db.query::<ClaimProc>(
-            &format!(
-                "SELECT * from claimproc WHERE PatNum IN({list}) AND ProcNum=0 AND (InsPayAmt!=0 OR WriteOff!=0) AND Status IN ({},{},{})",
-                ClaimProcStatus::Received.0,
-                ClaimProcStatus::Supplemental.0,
-                ClaimProcStatus::CapClaim.0
-            ),
-            (),
-        )?;
+        // Read as 24.3 reads it (text protocol): the groups follow the rows' order.
+        let mut cps = self.db.query_text::<ClaimProc>(&format!(
+            "SELECT * from claimproc WHERE PatNum IN({list}) AND ProcNum=0 AND (InsPayAmt!=0 OR WriteOff!=0) AND Status IN ({},{},{})",
+            ClaimProcStatus::Received.0,
+            ClaimProcStatus::Supplemental.0,
+            ClaimProcStatus::CapClaim.0
+        ))?;
         cps.retain(|c| !matches!(c.status, ClaimProcStatus::CapClaim | ClaimProcStatus::CapComplete | ClaimProcStatus::CapEstimate));
         let mut drop = vec![];
         for c in &cps {
@@ -403,7 +436,7 @@ impl Session {
             if sum.abs() <= EPS {
                 continue;
             }
-            out.push(PayAsTotal { claim_num: s.claim_num, pat_num: s.pat_num, prov_num: s.prov_num, clinic_num: s.clinic_num, summed: sum });
+            out.push(PayAsTotal { claim_num: s.claim_num, pat_num: s.pat_num, prov_num: s.prov_num, clinic_num: s.clinic_num, summed: sum, code_sent: s.code_sent.clone(), ins_sub_num: s.ins_sub_num, plan_num: s.plan_num, proc_date: s.proc_date });
         }
         Ok(out)
     }
@@ -447,7 +480,51 @@ impl Session {
             let links = self.db.query::<PayPlanLink>(&format!("SELECT * FROM payplanlink WHERE PayPlanNum IN ({nums})"), ())?;
             dyn_prod = self.production_for_links(&links)?;
         }
-        Ok(ChargesData { splits, procs, ins_pay_as_total, adjustments, claim_procs, pay_plans, pay_plan_charges, dyn_prod, dyn_plans })
+        let links = if pay_plans.is_empty() {
+            vec![]
+        } else {
+            let nums = pay_plans.iter().map(|p| p.pay_plan_num.to_string()).collect::<Vec<_>>().join(",");
+            self.db.query_text::<PayPlanLink>(&format!("SELECT * FROM payplanlink WHERE PayPlanNum IN ({nums})"))?
+        };
+        let mut procs = procs;
+        let mut adjustments = adjustments;
+        // A payment plan for a patient outside the family: its production (and that production's adjustments and
+        // claim lines) comes too, so debits and credits balance.
+        if pay_plans.iter().any(|p| p.guarantor != p.pat_num && !pats.contains(&p.pat_num)) {
+            let linked: Vec<String> = links.iter().filter(|l| l.link_type == PayPlanLinkType::Procedure).map(|l| l.f_key.to_string()).collect();
+            if !linked.is_empty() {
+                for p in self.db.query_text::<Procedure>(&format!("SELECT * FROM procedurelog WHERE ProcNum IN({})", linked.join(",")))? {
+                    if !procs.iter().any(|x| x.proc_num == p.proc_num) {
+                        procs.push(p);
+                    }
+                }
+            }
+            let proc_list: Vec<String> = procs.iter().map(|p| p.proc_num.to_string()).collect();
+            if !proc_list.is_empty() {
+                for a in self.db.query_text::<Adjustment>(&format!("SELECT * FROM adjustment WHERE ProcNum IN({})", proc_list.join(",")))? {
+                    if !adjustments.iter().any(|x| x.adj_num == a.adj_num) {
+                        adjustments.push(a);
+                    }
+                }
+            }
+            let adj_links: Vec<String> = links.iter().filter(|l| l.link_type == PayPlanLinkType::Adjustment).map(|l| l.f_key.to_string()).collect();
+            if !adj_links.is_empty() {
+                for a in self.db.query_text::<Adjustment>(&format!("SELECT * FROM adjustment WHERE AdjNum IN({})", adj_links.join(",")))? {
+                    if !adjustments.iter().any(|x| x.adj_num == a.adj_num) {
+                        adjustments.push(a);
+                    }
+                }
+            }
+            let with_procs: Vec<String> = procs.iter().filter(|p| p.proc_num != 0).map(|p| p.proc_num.to_string()).collect();
+            if !with_procs.is_empty() {
+                for c in self.db.query_text::<ClaimProc>(&format!("SELECT * FROM claimproc WHERE ProcNum IN({})", with_procs.join(",")))? {
+                    if !claim_procs.iter().any(|x| x.claim_proc_num == c.claim_proc_num) {
+                        claim_procs.push(c);
+                    }
+                }
+            }
+        }
+        Ok(ChargesData { splits, procs, ins_pay_as_total, adjustments, claim_procs, pay_plans, pay_plan_charges, dyn_prod, dyn_plans, links })
     }
 
     /// The hidden unearned types ("do not show on account"), which implicit linking leaves alone.
@@ -488,6 +565,17 @@ impl Session {
         entries.extend(data.adjustments.iter().map(PayEntry::from_adj));
         let version: i64 = self.db.pref("PayPlansVersion")?.and_then(|v| v.parse().ok()).unwrap_or(1);
         let use_guar = version != 4;
+        if !data.pay_plan_charges.is_empty() || !data.links.is_empty() {
+            // PaymentEdit.Init's patients: the family and Patients.GetAssociatedPatients (those on open plans a
+            // family member guarantees).
+            let mut fam_for_cap = self.family_of(pat_num)?;
+            let assoc = self.db.rows_text(&format!(
+                "SELECT pplans.PatNum FROM patient pat LEFT JOIN patient fam ON fam.Guarantor = pat.Guarantor LEFT JOIN payplan ON payplan.Guarantor = fam.PatNum \
+                 LEFT JOIN patient pplans ON pplans.PatNum = payplan.PatNum WHERE pat.PatNum = {pat_num} AND payplan.IsClosed = 0 GROUP BY pplans.PatNum"
+            ))?;
+            fam_for_cap.extend(assoc.iter().map(|r| r[0].as_i64()));
+            cap_outside_family(&mut entries, &fam_for_cap, &data.pay_plan_charges, &data.links);
+        }
         if !data.pay_plan_charges.is_empty() {
             let today = self.today();
             let faux = build_faux(&mut entries, &data.pay_plan_charges, today, &data.dyn_prod, &data.dyn_plans);
@@ -656,9 +744,13 @@ impl Session {
     /// The income transfer's charges (GetConstructChargesData with isIncomeTransfer and ConstructListCharges), before
     /// they are sorted: procedures, adjustments and payment plan charges. Splits are the caller's to add.
     pub(crate) fn transfer_charges_unsorted(&mut self, pat_num: i64, fam: &[i64], include_tp: bool) -> Result<(Vec<PayEntry>, ChargesData)> {
+        self.transfer_charges_unsorted_with(pat_num, fam, include_tp, 0, &[])
+    }
+
+    pub(crate) fn transfer_charges_unsorted_with(&mut self, pat_num: i64, fam: &[i64], include_tp: bool, pay_num: i64, window: &[PaySplit]) -> Result<(Vec<PayEntry>, ChargesData)> {
         let fam = fam.to_vec();
         // GetConstructChargesData with isIncomeTransfer.
-        let mut data = self.charges_data(pat_num, &fam, 0, &[])?;
+        let mut data = self.charges_data(pat_num, &fam, pay_num, window)?;
         if include_tp {
             let tp = self.procs_for_status(&fam, ProcStat::TP)?;
             data.procs.extend(tp);
@@ -688,6 +780,10 @@ impl Session {
         entries.extend(data.adjustments.iter().map(PayEntry::from_adj));
         let version: i64 = self.db.pref("PayPlansVersion")?.and_then(|v| v.parse().ok()).unwrap_or(1);
         let use_guar = version != 4;
+        if !data.pay_plan_charges.is_empty() || !data.links.is_empty() {
+            let fam_for_cap = fam.to_vec();
+            cap_outside_family(&mut entries, &fam_for_cap, &data.pay_plan_charges, &data.links);
+        }
         if !data.pay_plan_charges.is_empty() {
             let today = self.today();
             let faux = build_faux(&mut entries, &data.pay_plan_charges, today, &data.dyn_prod, &data.dyn_plans);
@@ -702,7 +798,17 @@ impl Session {
     /// (GetLoadData, no income transfer), explicit linking with hasInsOverpay, then implicit linking unless
     /// `explicit_only` (isIncomeTxfr). Nothing is paid first and nothing is split.
     pub(crate) fn construct_linked(&mut self, pat_num: i64, fam: &[i64], explicit_only: bool) -> Result<Vec<PayEntry>> {
+        self.construct_linked_with(pat_num, fam, explicit_only, false, true)
+    }
+
+    /// ConstructAndLinkChargeCredits with doIncludeTreatmentPlanned and hasInsOverpay as given (the payment plan's Tx
+    /// Credits window asks for treatment-planned procedures and no insurance overpayment).
+    pub(crate) fn construct_linked_with(&mut self, pat_num: i64, fam: &[i64], explicit_only: bool, include_tp: bool, ins_overpay: bool) -> Result<Vec<PayEntry>> {
         let mut data = self.charges_data(pat_num, fam, 0, &[])?;
+        if include_tp {
+            let tp = self.procs_for_status(fam, ProcStat::TP)?;
+            data.procs.extend(tp);
+        }
         let include_estimates = self.db.pref("BalancesDontSubtractIns")?.as_deref() != Some("1");
         let mut entries: Vec<PayEntry> = data.procs.iter().map(PayEntry::from_proc).collect();
         for e in entries.iter_mut() {
@@ -724,6 +830,10 @@ impl Session {
         entries.extend(data.adjustments.iter().map(PayEntry::from_adj));
         let version: i64 = self.db.pref("PayPlansVersion")?.and_then(|v| v.parse().ok()).unwrap_or(1);
         let use_guar = version != 4;
+        if !data.pay_plan_charges.is_empty() || !data.links.is_empty() {
+            let fam_for_cap = fam.to_vec();
+            cap_outside_family(&mut entries, &fam_for_cap, &data.pay_plan_charges, &data.links);
+        }
         if !data.pay_plan_charges.is_empty() {
             let today = self.today();
             let faux = build_faux(&mut entries, &data.pay_plan_charges, today, &data.dyn_prod, &data.dyn_plans);
@@ -736,7 +846,7 @@ impl Session {
         order.sort_by(|&a, &b| (current[a].split_num > 0).cmp(&(current[b].split_num > 0)).then(current[a].date_pay.cmp(&current[b].date_pay)));
         let zzzfix = self.db.select::<ProcedureCode>("WHERE ProcCode = 'ZZZFIX'", ())?.first().map(|c| c.code_num);
         let offset_adjs = self.db.pref("AdjustmentsOffsetEachOther")?.as_deref() == Some("1");
-        explicitly_link(&mut entries, &mut current, &order, zzzfix, offset_adjs, use_guar, true);
+        explicitly_link(&mut entries, &mut current, &order, zzzfix, offset_adjs, use_guar, ins_overpay);
         if !explicit_only {
             let mut historic: Vec<PaySplit> = current.clone();
             let hidden = self.hidden_unearned()?;
@@ -1699,6 +1809,13 @@ pub struct PaymentForm {
     pub date_entry: String,
     pub paid_by: String,
     pub pay_first: Vec<PayFirst>,
+    /// checkPayTypeNone: the payment is an income transfer (no payment type; Pay becomes Transfer and the charges
+    /// group by patient and provider).
+    pub transfer: bool,
+    /// Whether the box can be changed.
+    pub transfer_enabled: bool,
+    /// The charges as the transfer mode builds them (ConstructAndLinkChargeCredits with isIncomeTxfr).
+    pub transfer_entries: Vec<crate::income_transfer::Ae>,
 }
 
 /// The questions Save and Delete can ask.
@@ -1804,9 +1921,6 @@ impl Session {
     /// A double click on a payment in the ledger.
     pub fn open_payment(&mut self, pay_num: i64, current_pat: i64) -> Result<PaymentForm> {
         let Some(p) = self.db.select_one::<Payment>(pay_num)? else { return fail("No payment exists.") };
-        if p.pay_type == 0 {
-            return not_built("Income transfers");
-        }
         if p.payment_source != CreditCardSource::None || p.is_cc_completed || !p.receipt.is_empty() {
             return not_built("Credit card payments");
         }
@@ -1825,7 +1939,10 @@ impl Session {
         let prompt = is_new && self.db.pref("PaymentsPromptForPayType")?.as_deref() == Some("1");
         let pay_type = if prompt { None } else { pay_types.iter().position(|d| d.def_num == payment.pay_type) };
         let splits_old: Vec<PaySplit> = init.splits.iter().filter(|s| s.split_num > 0).cloned().collect();
-        Ok(PaymentForm {
+        let accounting = !self.db.select::<AccountingAutoPay>("WHERE PayType = ?", (payment.pay_type,))?.is_empty();
+        let transfer_enabled = is_new || !(payment.deposit_num != 0 || payment.pay_type == 0 || accounting || payment.pay_amt != 0.0 || payment.payment_source != CreditCardSource::None);
+        let transfer = payment.pay_type == 0;
+        let mut f = PaymentForm {
             pay_first,
             paid_by: self.paid_by(payment.pat_num)?,
             date_entry: crate::format::short_date(payment.date_entry),
@@ -1843,7 +1960,137 @@ impl Session {
             can_edit,
             deposit,
             payment,
-        })
+            transfer,
+            transfer_enabled,
+            transfer_entries: vec![],
+        };
+        if f.transfer {
+            self.payment_reinit(&mut f, false)?;
+        }
+        Ok(f)
+    }
+
+    /// FormClaimEdit.ShowProviderTransferWindow, after an insurance payment: with "Show provider income transfer
+    /// window after entering insurance payment" on (and not for preauthorizations), a $0 income transfer payment is
+    /// inserted and the payment window opens on it as new.
+    pub fn provider_transfer_payment(&mut self, claim_type: &str, pat_num: i64) -> Result<Option<PaymentForm>> {
+        if self.db.pref("ProviderIncomeTransferShows")?.as_deref() != Some("1") || claim_type == "PreAuth" {
+            return Ok(None);
+        }
+        let patient = self.db.select_one::<Patient>(pat_num)?.ok_or_else(|| crate::Error("The patient no longer exists.".into()))?;
+        let today = self.today();
+        let clinics_on = self.db.pref("EasyNoClinics")?.as_deref() == Some("0");
+        let mut p = Payment {
+            pay_date: today,
+            pat_num,
+            clinic_num: if clinics_on { patient.clinic_num } else { 0 },
+            pay_type: 0,
+            date_entry: today,
+            payment_source: CreditCardSource::None,
+            process_status: ProcessStat::OfficeProcessed,
+            ..Default::default()
+        };
+        p.sec_user_num_entry = self.user.user_num;
+        self.db.insert(&mut p)?;
+        let p = self.db.select_one::<Payment>(p.pay_num)?.unwrap_or(p);
+        // FormPayment_Load for a new payment: PaymentCreate for its date, else the window closes (and the new payment
+        // goes with it).
+        if let Err(e) = self.require_dated(EnumPermType::PaymentCreate, p.pay_date, 0, -1.0) {
+            self.db.execute("DELETE FROM payment WHERE PayNum = ?", (p.pay_num,))?;
+            return Err(e);
+        }
+        let family = self.family_of(pat_num)?;
+        let pay_types = self.pay_types()?;
+        Ok(Some(self.payment_form(patient, family, p, true, pay_types, vec![])?))
+    }
+
+    /// checkPayTypeNone clicked: Reinitialize with the construct data refreshed.
+    pub fn payment_set_transfer(&mut self, f: &mut PaymentForm, on: bool) -> Result<()> {
+        f.transfer = on;
+        self.payment_reinit(f, true)
+    }
+
+    /// The Transfer button (Pay in transfer mode): the window's splits are replaced by TryCreateIncomeTransfer's over
+    /// the family's charges (the payment's own saved splits left out). Returns the messages 24.3 shows: the errors
+    /// when no transfer can be made, then any warnings.
+    pub fn payment_transfer(&mut self, f: &mut PaymentForm) -> Result<Vec<String>> {
+        let removed: Vec<PaySplit> = f.splits.drain(..).filter(|s| s.split_num != 0).collect();
+        f.deleted.extend(removed);
+        let entries = self.transfer_entries_window(f.patient.pat_num, &f.family.clone(), f.payment.pay_num, &[])?;
+        let today = self.today();
+        let (ok, data) = self.income_transfer_create(entries, today, f.patient.pat_num)?;
+        let mut msgs = vec![];
+        if ok {
+            f.splits = data.splits.iter().cloned().map(|mut s| {
+                s.pay_num = f.payment.pay_num;
+                s
+            }).collect();
+            self.payment_reinit(f, true)?;
+        } else {
+            msgs.push(data.errors.trim_end().to_string());
+        }
+        if !data.warnings.is_empty() {
+            msgs.push(format!("The following warnings happened during the income transfer process.\r\n{}", data.warnings));
+        }
+        Ok(msgs)
+    }
+
+    /// The Outstanding Charges grid in transfer mode (grouped by Provider, or Clinic and Provider with clinics on):
+    /// (the entries of the row, cells: Prov, Patient, [Clinic,] Codes, Amt End).
+    pub fn payment_transfer_rows(&mut self, f: &PaymentForm, show_all: bool) -> Result<Vec<(Vec<usize>, Vec<String>)>> {
+        use crate::income_transfer::AeKind;
+        let today = self.today();
+        let clinics_on = self.db.pref("EasyNoClinics")?.as_deref() == Some("0");
+        let shown: Vec<usize> = (0..f.transfer_entries.len())
+            .filter(|&i| {
+                let e = &f.transfer_entries[i];
+                // DoShowAccountEntry and the completed procedures only.
+                match &e.kind {
+                    AeKind::Faux { is_offset, .. } => !(*is_offset || (is_zero(e.amount_end) && e.date > today)),
+                    AeKind::Split { .. } => false,
+                    AeKind::Proc { tp, .. } => f.family.contains(&e.pat_num) && !*tp,
+                    AeKind::Adj { .. } => f.family.contains(&e.pat_num),
+                }
+            })
+            .filter(|&i| show_all || !is_zero(f.transfer_entries[i].amount_end))
+            .collect();
+        let mut keys: Vec<(i64, i64, i64)> = vec![];
+        for &i in &shown {
+            let e = &f.transfer_entries[i];
+            let k = (e.prov_num, e.pat_num, if clinics_on { e.clinic_num } else { 0 });
+            if !keys.contains(&k) {
+                keys.push(k);
+            }
+        }
+        let mut rows = vec![];
+        for k in keys {
+            let idx: Vec<usize> = shown.iter().copied().filter(|&i| {
+                let e = &f.transfer_entries[i];
+                (e.prov_num, e.pat_num, if clinics_on { e.clinic_num } else { 0 }) == k
+            }).collect();
+            let prov = self.db.select_one::<Provider>(k.0)?.map(|p| p.abbr).unwrap_or_default();
+            let pat = self.db.select_one::<Patient>(k.1)?.unwrap_or_default();
+            let mut cells = vec![prov, crate::format::name_lf(&pat.l_name, &pat.f_name, "", &pat.middle_i)];
+            if clinics_on {
+                cells.push(self.db.select_one::<Clinic>(k.2)?.map(|c| c.abbr).unwrap_or_default());
+            }
+            // GetCodesDescriptForEntries.
+            let limit = if clinics_on { 9 } else { 10 };
+            let mut codes: Vec<String> = vec![];
+            for &i in &idx {
+                let AeKind::Proc { code_num, tp, .. } = &f.transfer_entries[i].kind else { continue };
+                if codes.len() >= limit {
+                    codes.push("(...)".into());
+                    break;
+                }
+                let c = self.db.select_one::<ProcedureCode>(*code_num)?.map(|c| c.proc_code).unwrap_or_default();
+                codes.push(if *tp { format!("(TP){c}") } else { c });
+            }
+            cells.push(codes.join(", "));
+            cells.push(f2(idx.iter().map(|&i| f.transfer_entries[i].amount_end).sum()));
+            rows.push((idx, cells));
+        }
+        Ok(rows)
     }
 
     /// Reinitialize: the charges again, with the window's splits linked (no auto split).
@@ -1854,6 +2101,9 @@ impl Session {
         let splits = f.splits.clone();
         let (entries, _) = self.link_and_auto_split(&mut f.data, f.patient.pat_num, f.payment.pay_num, f.payment.clinic_num, 0.0, f.payment.pay_date, &splits, false, &[])?;
         f.entries = entries;
+        if f.transfer {
+            f.transfer_entries = self.transfer_entries_window(f.patient.pat_num, &f.family.clone(), f.payment.pay_num, &splits)?;
+        }
         Ok(())
     }
 
@@ -2034,11 +2284,17 @@ impl Session {
         if date > self.today() && !future_ok {
             return fail("Payment date cannot be in the future.");
         }
-        if amt == 0.0 && f.splits.is_empty() {
-            return fail("Please enter an amount or create payment splits.");
-        }
-        if amt != 0.0 && inp.pay_type.is_none() {
-            return fail("A payment type must be selected.");
+        if f.transfer {
+            if amt != 0.0 {
+                return fail("Amount must be zero for a transfer.");
+            }
+        } else {
+            if amt == 0.0 && f.splits.is_empty() {
+                return fail("Please enter an amount or create payment splits.");
+            }
+            if amt != 0.0 && inp.pay_type.is_none() {
+                return fail("A payment type must be selected.");
+            }
         }
         // CheckDynamicPaymentPlanRebalance: splits overpaying a dynamic plan's charges (PayPlanEdit.AreAnyPayPlansOverpaid).
         let plan_nums: Vec<i64> = f.splits.iter().filter(|x| x.pay_plan_num > 0).map(|x| x.pay_plan_num).collect();
@@ -2073,11 +2329,16 @@ impl Session {
         if unearned_cur < -EPS && !(unearned_cur + unearned_total >= -EPS) && !answered.contains(&PayQuestion::NegativeUnearned) {
             return Ok(PaySave::Ask(PayQuestion::NegativeUnearned));
         }
-        if amt == 0.0 && inp.pay_type.is_none() {
+        if (amt == 0.0 && inp.pay_type.is_none()) || f.transfer {
             let procs = group_by(f.splits.iter().enumerate().filter(|(_, s)| s.proc_num > 0).map(|(i, s)| (i, s.proc_num)));
             let warn = procs.iter().any(|(proc_num, idx)| {
                 let sum: f64 = idx.iter().map(|&i| f.splits[i].split_amt).sum();
-                sum < -EPS && f.entries.iter().any(|e| e.is_proc() && e.proc_num == *proc_num && gt_zero(e.amount_end))
+                sum < -EPS
+                    && if f.transfer {
+                        f.transfer_entries.iter().any(|e| matches!(e.kind, crate::income_transfer::AeKind::Proc { .. }) && e.proc_num == *proc_num && gt_zero(e.amount_end))
+                    } else {
+                        f.entries.iter().any(|e| e.is_proc() && e.proc_num == *proc_num && gt_zero(e.amount_end))
+                    }
             });
             if warn && !answered.contains(&PayQuestion::TransferFromProc) {
                 return Ok(PaySave::Ask(PayQuestion::TransferFromProc));
@@ -2094,7 +2355,7 @@ impl Session {
         f.payment.bank_branch = inp.bank_branch.clone();
         f.payment.pay_note = inp.note.replace("\r\n", "\n").replace('\n', "\r\n");
         f.payment.pay_type = match inp.pay_type {
-            Some(i) if !(amt == 0.0 && inp.pay_type.is_none()) => f.pay_types[i].def_num,
+            Some(i) if !f.transfer => f.pay_types[i].def_num,
             _ => 0,
         };
         if f.splits.is_empty() {
@@ -2112,6 +2373,12 @@ impl Session {
                     } else if !answered.contains(&PayQuestion::AllocateFamilyDeclined) {
                         return Ok(PaySave::Ask(PayQuestion::AllocateFamily));
                     }
+                }
+                if f.splits.is_empty() && f.transfer {
+                    // No splits created and it's an income transfer: the payment is deleted (it's not a useful payment).
+                    self.db.execute("DELETE FROM paysplit WHERE PayNum = ?", (f.payment.pay_num,))?;
+                    self.db.execute("DELETE FROM payment WHERE PayNum = ?", (f.payment.pay_num,))?;
+                    return Ok(PaySave::Saved);
                 }
                 if f.splits.is_empty() && !self.add_one_split_dont_enforce(f, amt, answered)? {
                     return Ok(PaySave::Ask(PayQuestion::ChoosePlan));
@@ -2151,7 +2418,7 @@ impl Session {
         for s in f.splits.iter_mut() {
             s.date_pay = f.payment.pay_date;
         }
-        self.sync_splits(f)?;
+        let changed = self.sync_splits(f)?;
         let user = self.user.clone();
         for s in f.deleted.clone() {
             let text = format!("Paysplit deleted for: {}, {}, with payment type '{}'", self.name_lf_of(s.pat_num)?, crate::format::currency(s.split_amt), self.pay_type_desc(&f.payment)?);
@@ -2162,6 +2429,11 @@ impl Session {
             security_log::write(&mut self.db, &user, EnumPermType::PaymentCreate, f.payment.pat_num, &text, 0)?;
         } else {
             security_log::write_full(&mut self.db, &user, EnumPermType::PaymentEdit, f.payment.pat_num, &text, 0, f.old.sec_date_t_edit)?;
+        }
+        if changed {
+            // Ledgers.ComputeAgingForPaysplitsAllocatedToDiffPats: aging for the other families the splits reach.
+            let all: Vec<PaySplit> = f.splits.iter().chain(f.splits_old.iter()).cloned().collect();
+            self.aging_for_other_families(f.patient.pat_num, &all)?;
         }
         Ok(PaySave::Saved)
     }
@@ -2200,7 +2472,7 @@ impl Session {
     }
 
     /// PaySplits.Sync: inserts (by SplitNum, as 24.3 sorts them), updates, then deletes.
-    fn sync_splits(&mut self, f: &mut PaymentForm) -> Result<()> {
+    fn sync_splits(&mut self, f: &mut PaymentForm) -> Result<bool> {
         let mut new = f.splits.clone();
         crate::dotnet_sort::sort_by(&mut new, |a, b| a.split_num.cmp(&b.split_num));
         let mut db = self.db.select::<PaySplit>("WHERE PayNum = ?", (f.payment.pay_num,))?;
@@ -2220,6 +2492,7 @@ impl Session {
                 j += 1;
             }
         }
+        let mut changed = !ins.is_empty() || !del.is_empty();
         for k in ins {
             new[k].sec_user_num_entry = self.user.user_num;
             new[k].pay_num = f.payment.pay_num;
@@ -2228,14 +2501,14 @@ impl Session {
         for (a, b) in upd {
             let mut s = new[a].clone();
             s.sec_date_t_edit = db[b].sec_date_t_edit;
-            self.db.update(&s, &db[b])?;
+            changed |= self.db.update(&s, &db[b])?;
         }
         if !del.is_empty() {
             let list = del.iter().map(|&k| db[k].split_num.to_string()).collect::<Vec<_>>().join(",");
             self.db.execute(&format!("DELETE FROM paysplit WHERE SplitNum IN({list})"), ())?;
         }
         f.splits = new;
-        Ok(())
+        Ok(changed)
     }
 
     /// Delete payment (butDeletePayment_Click) after its OK/Cancel question.

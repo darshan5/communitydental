@@ -128,3 +128,106 @@ fn old_patient_plan_close_and_locked_procedure_append_invalidate() {
     assert_eq!(one(&mut d, "SELECT CONCAT(ProcStatus,'|',HideGraphics) FROM procedurelog WHERE ProcNum=997470"), "6|1");
     assert_eq!(one(&mut d, "SELECT COUNT(*) FROM securitylog WHERE PatNum=9749 AND LogText LIKE 'Invalidated: T1356 (C), 12/1/2026, $100.00, Deleted'"), "1");
 }
+
+const PAT2: i64 = 9747;
+
+struct Guard2;
+impl Guard2 {
+    fn new() -> Guard2 {
+        let g = Guard2;
+        g.clean();
+        let mut d = Db::connect(&settings()).unwrap();
+        for sql in [
+            "INSERT INTO patient (PatNum,LName,FName,Guarantor,PatStatus,PriProv,BillingType,Birthdate) VALUES (9747,'Zzplankit','Fay',9747,0,1,0,'1980-01-01')",
+            "INSERT INTO payplan (PayPlanNum,PatNum,Guarantor,PayPlanDate,APR,Note,PlanNum,CompletedAmt,IsClosed,Signature,PlanCategory,DatePayPlanStart,DateInterestStart,SecurityHash,NumberOfPayments) VALUES \
+             (8747,9747,9747,'2026-10-01',0,'',0,300,0,'',0,'2026-10-01','0001-01-01','',3)",
+            "INSERT INTO payplancharge (PayPlanChargeNum,PayPlanNum,Guarantor,PatNum,ChargeDate,Principal,Interest,Note,ProvNum,ChargeType,ProcNum,SecDateTEntry) VALUES \
+             (8747,8747,9747,9747,'2026-10-01',300,0,'credit',1,1,0,NOW()),(8753,8747,9747,9747,'2026-11-01',100,0,'',1,0,0,NOW()),\
+             (8754,8747,9747,9747,'2027-01-01',100,0,'',1,0,0,NOW()),(8755,8747,9747,9747,'2027-02-01',100,0,'',1,0,0,NOW())",
+            "INSERT INTO procedurelog (ProcNum,PatNum,ProcDate,ProcFee,ProcStatus,CodeNum,ProvNum,DateTP,DateEntryC,UnitQty) VALUES (997471,9747,'2026-12-01',80,2,25,1,'2026-12-01','2026-12-01',1)",
+        ] {
+            d.execute(sql, ()).unwrap();
+        }
+        g
+    }
+    fn clean(&self) {
+        let mut d = Db::connect(&settings()).unwrap();
+        for sql in [
+            "DELETE l,h FROM securitylog l LEFT JOIN securityloghash h ON h.SecurityLogNum=l.SecurityLogNum WHERE l.PatNum=9747",
+            "DELETE FROM payplancharge WHERE PayPlanNum=8747",
+            "DELETE FROM payplan WHERE PayPlanNum=8747",
+            "DELETE FROM claimproc WHERE ProcNum=997471",
+            "DELETE FROM procedurelog WHERE ProcNum=997471",
+            "DELETE FROM recall WHERE PatNum=9747",
+            "DELETE FROM patientnote WHERE PatNum=9747",
+            "DELETE FROM patient WHERE PatNum=9747",
+        ] {
+            let _ = d.execute(sql, ());
+        }
+    }
+}
+impl Drop for Guard2 {
+    fn drop(&mut self) {
+        self.clean();
+    }
+}
+
+/// View Tx Credits adds a credit for the patient's procedure, Recalculate redoes the future charges, Add Adjustment
+/// gives 24.3's message while no default adjustment type is set, and Save writes the new credit.
+#[test]
+fn old_patient_plan_tx_credits_recalculate_and_adjustment() {
+    let _g = Guard2::new();
+    let mut h = started();
+    let mut d = Db::connect(&settings()).unwrap();
+    main(&mut h).select_patient_num(PAT2).unwrap();
+    h.run_steps(3);
+    main(&mut h).edit_pay_plan(8747).unwrap();
+    h.run_steps(6);
+
+    press(&mut h, "View Tx Credits");
+    {
+        let m = main(&mut h);
+        let c = m.pay_plan.as_mut().unwrap().credits.as_mut().expect("the Tx Credits window");
+        let row = c.w.entries.iter().position(|e| !e.is_charge && e.proc_num_ord == 997471).expect("the procedure row");
+        c.sel = vec![row];
+        c.boxes = m.session.pay_plan_credit_boxes(&c.w, &[row]);
+        assert_eq!((c.boxes.button.as_str(), c.boxes.amt.as_str(), c.boxes.code.as_str()), ("Add", "80.00", "T1356"));
+    }
+    assert!(h.query_by_label("Payment Plan Credits").is_some(), "the window's title");
+    press(&mut h, "Add");
+    assert_eq!(main(&mut h).pay_plan.as_ref().unwrap().credits.as_ref().unwrap().w.credits.len(), 2);
+    press(&mut h, "Save");
+    {
+        let w = main(&mut h).pay_plan.as_ref().unwrap();
+        assert!(w.credits.is_none(), "the credits window closes");
+        assert_eq!(w.fields.completed_amt, "380.00");
+        assert_eq!(w.totals.total_tx, "380.00");
+    }
+
+    // Recalculate: its window, Save, and the future charges recalculated.
+    press(&mut h, "Recalculate");
+    assert!(main(&mut h).pay_plan.as_ref().unwrap().recalc.is_some(), "the recalculate window");
+    press(&mut h, "Save");
+    {
+        let w = main(&mut h).pay_plan.as_ref().unwrap();
+        assert!(w.recalc.is_none());
+        assert_eq!(w.error, None);
+        assert!(w.view.charges.iter().any(|c| c.charge_type == cd_model::PayPlanChargeType::Debit && c.pay_plan_charge_num == 0), "recalculated charges");
+    }
+
+    // Add Adjustment: no default adjustment type in cdtest.
+    press(&mut h, "Add Adjustment");
+    assert_eq!(
+        main(&mut h).pay_plan.as_ref().unwrap().error.as_deref(),
+        Some("Adjustments cannot be created for payment plans until a default adjustment type has been selected in account preferences.")
+    );
+
+    // Save: the Tx mismatch question, OK, and the credit for the procedure is written.
+    press(&mut h, "Save");
+    if main(&mut h).pay_plan.as_ref().is_some_and(|w| w.question.is_some()) {
+        press(&mut h, "OK");
+    }
+    assert!(main(&mut h).pay_plan.is_none(), "the plan window closes");
+    assert_eq!(one(&mut d, "SELECT Principal FROM payplancharge WHERE PayPlanNum=8747 AND ChargeType=1 AND ProcNum=997471"), "80");
+    assert_eq!(one(&mut d, "SELECT CompletedAmt FROM payplan WHERE PayPlanNum=8747"), "380");
+}

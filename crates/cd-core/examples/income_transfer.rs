@@ -102,6 +102,42 @@ fn main() {
             let (ok, d) = s.income_transfer_create(list, today, pat).unwrap();
             splits(&d, ok);
         }
+        "wintxfr" | "winsave" => {
+            let pay_num: i64 = a[2].parse().unwrap();
+            let mut f = s.open_payment(pay_num, pat).unwrap();
+            assert!(f.transfer, "a transfer payment");
+            let fam = f.family.clone();
+            let entries = s.transfer_entries_window(pat, &fam, pay_num, &[]).unwrap();
+            let today = s.today();
+            let (ok, d) = s.income_transfer_create(entries, today, pat).unwrap();
+            splits(&d, ok);
+            if !ok {
+                return;
+            }
+            let msgs = s.payment_transfer(&mut f).unwrap();
+            for m in msgs {
+                eprintln!("MSG|{}", m.replace("\r\n", " "));
+            }
+            for (_, cells) in s.payment_transfer_rows(&f, false).unwrap() {
+                println!("R|{}", cells.join("|"));
+            }
+            if a[0] == "winsave" {
+                let inp = cd_core::payment::PayInput { date: cd_core::format::short_date(f.payment.pay_date), amount: "0.00".into(), check_num: f.payment.check_num.clone(), bank_branch: f.payment.bank_branch.clone(), note: f.payment.pay_note.clone(), pay_type: None };
+                let mut answered = vec![];
+                loop {
+                    match s.payment_save(&mut f, &inp, &answered).unwrap() {
+                        cd_core::payment::PaySave::Saved => break,
+                        cd_core::payment::PaySave::Ask(q) => answered.push(q),
+                    }
+                }
+                println!("SAVED");
+            }
+        }
+        "payastotal" => {
+            let fam = s.family_of(pat).unwrap();
+            let ins = s.transfer_claims_pay_as_total(pat, &fam, "Automatic transfer of claims pay as total from income transfer.").unwrap();
+            println!("INS|{}", ins);
+        }
         "runrig" | "runfifo" => {
             let mut m = s.transfer_manager_open(pat).unwrap();
             let msgs = s.transfer_manager_run(&mut m, a[0] == "runrig").unwrap();

@@ -41,6 +41,12 @@ pub(super) struct PaymentWindow {
     pub split: Option<(SplitWindow, Option<usize>)>,
     /// FormPayPlanSelect with None, asked by Save (PayQuestion::ChoosePlan).
     pub plan_pick: Option<super::pay_plan_pick::PlanPick>,
+    /// Transfer mode's Outstanding Charges rows (grouped by patient and provider).
+    pub transfer_rows: Vec<(Vec<usize>, Vec<String>)>,
+    /// "Performing a transfer will overwrite all Current Payment Splits.  Continue?"
+    pub confirm_transfer: bool,
+    /// The transfer's errors and warnings (MsgBoxCopyPaste), one at a time.
+    pub notices: Vec<String>,
 }
 
 /// FormPaySplitEdit.
@@ -85,6 +91,9 @@ impl PaymentWindow {
             error: None,
             split: None,
             plan_pick: None,
+            transfer_rows: vec![],
+            confirm_transfer: false,
+            notices: vec![],
         };
         w.fill(s)?;
         Ok(w)
@@ -92,9 +101,18 @@ impl PaymentWindow {
 
     fn fill(&mut self, s: &mut Session) -> cd_core::Result<()> {
         self.charge_rows = s.payment_charge_rows(&self.form, self.show_all)?;
+        self.transfer_rows = if self.form.transfer { s.payment_transfer_rows(&self.form, self.show_all)? } else { vec![] };
         self.split_rows = s.payment_split_rows(&self.form)?;
         self.sel_charges.clear();
         self.sel_splits.clear();
+        Ok(())
+    }
+
+    /// butPay_Click in transfer mode (after the overwrite question).
+    fn transfer(&mut self, s: &mut Session) -> Result<(), String> {
+        let msgs = s.payment_transfer(&mut self.form).map_err(|e| e.to_string())?;
+        self.notices.extend(msgs);
+        self.fill(s).map_err(|e| e.to_string())?;
         Ok(())
     }
 
@@ -127,6 +145,42 @@ impl PaymentWindow {
                     return self.save(s);
                 }
             }
+        }
+        if !self.notices.is_empty() {
+            let mut ok = false;
+            egui::Modal::new(egui::Id::unique("pay_notice")).show(ctx, |ui| {
+                ui.set_width(460.0);
+                egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+                    ui.label(&self.notices[0]);
+                });
+                ok = ui.add(Button::new("OK").min_size(vec2(75.0, 24.0))).clicked();
+            });
+            if ok {
+                self.notices.remove(0);
+            }
+            return Ok(false);
+        }
+        if self.confirm_transfer {
+            let mut answer = None;
+            egui::Modal::new(egui::Id::unique("pay_transfer_q")).show(ctx, |ui| {
+                ui.label("Performing a transfer will overwrite all Current Payment Splits.  Continue?");
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.add(Button::new("OK").min_size(vec2(75.0, 24.0))).clicked() {
+                        answer = Some(true);
+                    }
+                    if ui.add(Button::new("Cancel").min_size(vec2(75.0, 24.0))).clicked() {
+                        answer = Some(false);
+                    }
+                });
+            });
+            if let Some(yes) = answer {
+                self.confirm_transfer = false;
+                if yes {
+                    self.transfer(s)?;
+                }
+            }
+            return Ok(false);
         }
         if let Some(q) = self.question {
             let mut answer = None;
@@ -257,6 +311,7 @@ impl PaymentWindow {
         let mut delete_all = false;
         let mut refill = false;
         let mut open_split: Option<Option<usize>> = None;
+        let mut toggle_transfer: Option<bool> = None;
         let editable = self.form.can_edit;
         egui::Modal::new(egui::Id::unique("payment")).show(ctx, |ui| {
             ui.set_width(1100.0);
@@ -289,15 +344,20 @@ impl PaymentWindow {
                             ui.end_row();
                         }
                     });
-                    ui.add_enabled(false, egui::Checkbox::new(&mut false, "None")).on_disabled_hover_text(format!("Income transfers. {NOT_BUILT}"));
-                    ui.label(RichText::new("Payment Type").strong());
-                    egui::ScrollArea::vertical().id_salt("pay_types").max_height(140.0).show(ui, |ui| {
-                        for (i, d) in self.form.pay_types.iter().enumerate() {
-                            if ui.add_enabled(editable, egui::Button::selectable(self.input.pay_type == Some(i), &d.item_name)).clicked() {
-                                self.input.pay_type = Some(i);
+                    let mut none = self.form.transfer;
+                    if ui.add_enabled(editable && self.form.transfer_enabled, egui::Checkbox::new(&mut none, "None")).on_hover_text("An income transfer: no payment type").changed() {
+                        toggle_transfer = Some(none);
+                    }
+                    if !self.form.transfer {
+                        ui.label(RichText::new("Payment Type").strong());
+                        egui::ScrollArea::vertical().id_salt("pay_types").max_height(140.0).show(ui, |ui| {
+                            for (i, d) in self.form.pay_types.iter().enumerate() {
+                                if ui.add_enabled(editable, egui::Button::selectable(self.input.pay_type == Some(i), &d.item_name)).clicked() {
+                                    self.input.pay_type = Some(i);
+                                }
                             }
-                        }
-                    });
+                        });
+                    }
                     let l = ui.label("Note");
                     super::spell::note_enabled(ui, editable, &mut self.input.note, |t| t.desired_rows(4).desired_width(320.0)).labelled_by(l.id);
                     ui.horizontal(|ui| {
@@ -312,12 +372,34 @@ impl PaymentWindow {
                         if ui.checkbox(&mut self.show_all, "Show All").changed() {
                             refill = true;
                         }
-                        ui.add_enabled(false, Button::new("Group By").small()).on_disabled_hover_text(NOT_BUILT);
+                        if self.form.transfer {
+                            ui.label("Grouped by Provider");
+                        } else {
+                            ui.add_enabled(false, Button::new("Group By").small()).on_disabled_hover_text(NOT_BUILT);
+                        }
                     });
+                    if self.form.transfer {
+                        // Transfer mode: grouped by patient and provider, no selection.
+                        let clinic = self.transfer_rows.first().is_some_and(|r| r.1.len() == 5);
+                        let cols: Vec<(&str, f32)> = if clinic { vec![("Prov", 70.0), ("Patient", 100.0), ("Clinic", 60.0), ("Codes", 260.0), ("Amt End", 70.0)] } else { vec![("Prov", 70.0), ("Patient", 119.0), ("Codes", 300.0), ("Amt End", 70.0)] };
+                        let mut g = cd_core::grid::Grid::new("", &cols);
+                        for (_, cells) in &self.transfer_rows {
+                            g.add(cd_core::grid::cells(cells.clone()));
+                        }
+                        ui.allocate_ui(vec2(740.0, 260.0), |ui| {
+                            widgets::grid_with(ui, "pay_transfer_charges", &g, |_| false);
+                        });
+                        let total: f64 = self.transfer_rows.iter().flat_map(|r| r.0.iter()).map(|&i| self.form.transfer_entries[i].amount_end).sum();
+                        ui.horizontal(|ui| {
+                            pay = ui.add_enabled(editable, Button::new("Transfer").min_size(vec2(75.0, 24.0))).clicked();
+                            ui.label(format!("Total: {}", cd_core::account::f2(total)));
+                        });
+                    }
                     let mut g = cd_core::grid::Grid::new("", &[("Date", 65.0), ("Patient", 140.0), ("Prov", 45.0), ("Code", 55.0), ("Tth", 30.0), ("Type", 170.0), ("AmtOrig", 65.0), ("AmtEnd", 65.0)]);
                     for (_, cells) in &self.charge_rows {
                         g.add(cd_core::grid::cells(cells.clone()));
                     }
+                    if !self.form.transfer {
                     ui.allocate_ui(vec2(740.0, 260.0), |ui| {
                         let r = widgets::grid_with(ui, "pay_charges", &g, |i| self.sel_charges.contains(&i));
                         if let Some(i) = r.clicked {
@@ -339,6 +421,7 @@ impl PaymentWindow {
                         partial = ui.add_enabled(editable && !self.sel_charges.is_empty(), Button::new("Add Partial").min_size(vec2(85.0, 24.0))).clicked();
                         ui.label(format!("Total: {}", cd_core::account::f2(total)));
                     });
+                    }
                     ui.add_space(6.0);
                     ui.label(RichText::new("Current Payment Splits").strong());
                     let mut g = cd_core::grid::Grid::new("", &[("Prov", 60.0), ("Patient", 160.0), ("Code", 60.0), ("Type", 300.0), ("Amount", 70.0)]);
@@ -434,6 +517,18 @@ impl PaymentWindow {
         }
         if refill {
             self.fill(s).map_err(|e| e.to_string())?;
+        }
+        if let Some(on) = toggle_transfer {
+            s.payment_set_transfer(&mut self.form, on).map_err(|e| e.to_string())?;
+            self.fill(s).map_err(|e| e.to_string())?;
+        }
+        if pay && self.form.transfer {
+            if !self.split_rows.is_empty() {
+                self.confirm_transfer = true;
+            } else {
+                self.transfer(s)?;
+            }
+            return Ok(false);
         }
         if pay {
             let charges = self.charges_for_pay();

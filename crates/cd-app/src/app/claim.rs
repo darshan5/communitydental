@@ -6,6 +6,9 @@ use cd_core::claims::{ClaimFields, ClaimQuestion, ClaimSave, ClaimView, ClaimsCr
 use eframe::egui::{self, vec2, Button, Color32, ComboBox, RichText, TextEdit};
 
 pub(super) struct ClaimWindow {
+    /// An insurance payment was just entered (OK with status Received, or Finalize Payment): the provider income
+    /// transfer window follows when the window closes (ShowProviderTransferWindow).
+    pub provider_transfer: bool,
     pub view: ClaimView,
     pub fields: ClaimFields,
     pub question: Option<ClaimQuestion>,
@@ -148,7 +151,7 @@ impl Main {
         let view = self.session.claim_open(made[0], true).map_err(|e| e.0)?;
         self.session.claim_shown_automation(&view).map_err(|e| e.0)?;
         let fields = self.session.claim_fields(&view);
-        self.claim = Some(Box::new(ClaimWindow { view, fields, question: None, answered: vec![], confirm: None, error: None, chosen, pay: None, pay_question: None, allowed_question: None, allowed_answer: None, mark_all_question: false, payment_entered: false, secondary_prompt: false, check: None, check_question: None, batch_cancel_question: false, stamp: Default::default(), total_input: None, pay_total: false, pay_supp: false, picked: vec![], preview: None, plan_pick: None, total_line: None }));
+        self.claim = Some(Box::new(ClaimWindow { provider_transfer: false, view, fields, question: None, answered: vec![], confirm: None, error: None, chosen, pay: None, pay_question: None, allowed_question: None, allowed_answer: None, mark_all_question: false, payment_entered: false, secondary_prompt: false, check: None, check_question: None, batch_cancel_question: false, stamp: Default::default(), total_input: None, pay_total: false, pay_supp: false, picked: vec![], preview: None, plan_pick: None, total_line: None }));
         Ok(())
     }
 
@@ -162,7 +165,7 @@ impl Main {
         let view = self.session.claim_open(claim_num, is_new).map_err(|e| e.0)?;
         self.session.claim_shown_automation(&view).map_err(|e| e.0)?;
         let fields = self.session.claim_fields(&view);
-        self.claim = Some(Box::new(ClaimWindow { view, fields, question: None, answered: vec![], confirm: None, error: None, chosen: vec![], pay: None, pay_question: None, allowed_question: None, allowed_answer: None, mark_all_question: false, payment_entered: false, secondary_prompt: false, check: None, check_question: None, batch_cancel_question: false, stamp: Default::default(), total_input: None, pay_total: false, pay_supp: false, picked: vec![], preview: None, plan_pick: None, total_line: None }));
+        self.claim = Some(Box::new(ClaimWindow { provider_transfer: false, view, fields, question: None, answered: vec![], confirm: None, error: None, chosen: vec![], pay: None, pay_question: None, allowed_question: None, allowed_answer: None, mark_all_question: false, payment_entered: false, secondary_prompt: false, check: None, check_question: None, batch_cancel_question: false, stamp: Default::default(), total_input: None, pay_total: false, pay_supp: false, picked: vec![], preview: None, plan_pick: None, total_line: None }));
         Ok(())
     }
 
@@ -212,8 +215,10 @@ impl Main {
                 if let Err(e) = r {
                     self.info = Some(e);
                 }
+                let after = (w.provider_transfer, w.view.claim.claim_type.clone(), w.view.claim.pat_num);
                 self.claim = None;
                 self.account = None;
+                self.provider_transfer_after(after);
                 return Ok(());
             }
             if let Some(c) = choice {
@@ -221,8 +226,10 @@ impl Main {
                 if let Err(e) = s.claim_received_followup(&v, c) {
                     self.info = Some(e.0);
                 }
+                let after = (w.provider_transfer, w.view.claim.claim_type.clone(), w.view.claim.pat_num);
                 self.claim = None;
                 self.account = None;
+                self.provider_transfer_after(after);
             }
             return Ok(());
         }
@@ -941,6 +948,9 @@ impl Main {
                 }
             }
         }
+        if closed && w.fields.status == "R" {
+            w.provider_transfer = true;
+        }
         // A received claim with a payment entered: the secondary claims prompt first.
         if closed && w.payment_entered && w.fields.status == "R" && w.view.claim.claim_type != "PreAuth" {
             let prompt = s.db.pref("PromptForSecondaryClaim").ok().flatten().as_deref() == Some("1") && !s.claim_secondaries_waiting(w.view.claim.claim_num).map_err(|e| e.0)?.is_empty();
@@ -955,6 +965,7 @@ impl Main {
         }
         if closed {
             let w = self.claim.take().unwrap();
+            let after = (w.provider_transfer, w.view.claim.claim_type.clone(), w.view.claim.pat_num);
             if saved_new && w.view.claim.claim_type != "PreAuth" {
                 // The secondary and tertiary claims follow the primary's Save.
                 let p = CreatePending { pat_num: w.view.claim.pat_num, selected: w.chosen.clone(), rest: true, answers: vec![], question: String::new(), notices: vec![], shown: 0 };
@@ -965,8 +976,24 @@ impl Main {
             self.account = None;
             // ModuleSelected: the Treatment Plan module reloads (its preauthorizations and estimates).
             self.treat_plan = None;
+            self.provider_transfer_after(after);
         }
         Ok(())
+    }
+
+    /// ShowProviderTransferWindow: the $0 transfer payment and its window, when the setting asks for it.
+    fn provider_transfer_after(&mut self, after: (bool, String, i64)) {
+        if !after.0 {
+            return;
+        }
+        match self.session.provider_transfer_payment(&after.1, after.2) {
+            Ok(Some(form)) => match super::payment::PaymentWindow::new(&mut self.session, form) {
+                Ok(w) => self.payment = Some(Box::new(w)),
+                Err(e) => self.info = Some(e.0),
+            },
+            Ok(None) => {}
+            Err(e) => self.info = Some(e.0),
+        }
     }
 }
 
@@ -1223,6 +1250,7 @@ impl Main {
                     w.check = None;
                     let stamp = w.stamp;
                     s.claim_finalize_done(&mut w.view, stamp).map_err(|e| e.0)?;
+                    w.provider_transfer = true;
                     // FinalizePayment ends with SaveCleanup: the received follow-ups, then the window closes.
                     let prompt = w.payment_entered
                         && w.fields.status == "R"
@@ -1238,8 +1266,10 @@ impl Main {
                             self.info = Some(e.0);
                         }
                     }
+                    let after = (w.provider_transfer, w.view.claim.claim_type.clone(), w.view.claim.pat_num);
                     self.claim = None;
                     self.account = None;
+                    self.provider_transfer_after(after);
                 }
                 Err(e) => w.error = Some(e.0),
             }

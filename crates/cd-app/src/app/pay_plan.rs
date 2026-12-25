@@ -25,6 +25,14 @@ pub(super) struct PayPlanWindow {
     pub pick_requested: bool,
     /// The guarantor's name as the window shows it.
     pub guar_name: String,
+    /// View Tx Credits, Recalculate and Add Adjustment (pay_plan_more.rs).
+    pub credits: Option<super::pay_plan_more::CreditsUi>,
+    pub recalc: Option<cd_core::pay_plans::more::RecalcChoice>,
+    pub adj: Option<super::pay_plan_more::AdjUi>,
+    /// "Change term Total Amount to match Total Tx Amount?" after the credits are saved.
+    pub ask_amount: bool,
+    /// A payment opened from a payment row: its splits are read again when it closes.
+    pub awaiting_payment: bool,
 }
 
 pub(super) struct ChargeEdit {
@@ -62,7 +70,7 @@ impl Main {
     fn open_pay_plan(&mut self, view: PayPlanView, mut fields: PayPlanFields) -> Outcome<()> {
         let totals = self.session.pay_plan_fill(&view, &mut fields).map_err(|e| e.0)?;
         let guar_name = self.session.pay_plan_guar_name(&view).unwrap_or_default();
-        self.pay_plan = Some(Box::new(PayPlanWindow { view, fields, totals, error: None, question: None, confirm: None, picker: None, charge: None, selected: None, close_pat: None, pick_requested: false, guar_name }));
+        self.pay_plan = Some(Box::new(PayPlanWindow { view, fields, totals, error: None, question: None, confirm: None, picker: None, charge: None, selected: None, close_pat: None, pick_requested: false, guar_name, credits: None, recalc: None, adj: None, ask_amount: false, awaiting_payment: false }));
         Ok(())
     }
 
@@ -88,8 +96,24 @@ impl Main {
             self.pick_for = Some(super::shell::PickFor::PayPlanGuarantor);
             return Ok(());
         }
+        // Waiting while a payment opened from the plan is open; its splits are read again when it closes.
+        if self.pay_plan.as_ref().is_some_and(|w| w.awaiting_payment) {
+            if self.payment.is_some() {
+                return Ok(());
+            }
+            if let Some(w) = &mut self.pay_plan {
+                w.awaiting_payment = false;
+                if let Err(e) = self.session.pay_plan_refresh_splits(&mut w.view) {
+                    w.error = Some(e.0);
+                }
+                w.refill(&mut self.session);
+            }
+        }
         let Some(w) = &mut self.pay_plan else { return Ok(()) };
         let s = &mut self.session;
+        if w.show_more(ctx, s) {
+            return Ok(());
+        }
         let mut closed = false;
         let mut open_claim: Option<i64> = None;
         // A payment row: its payment opens (FormPayment), the plan window closes as the claim path does.
@@ -312,6 +336,7 @@ impl Main {
         }
         let (mut create, mut save, mut cancel, mut delete, mut close, mut add, mut clear, mut change) = (false, false, false, false, false, false, false, false);
         let mut change_guar = false;
+        let (mut recalc, mut adj, mut tx_credits) = (false, false, false);
         let guar_name = w.guar_name.clone();
         let mut edit_row: Option<usize> = None;
         let exclude_before = w.fields.exclude_past;
@@ -373,7 +398,10 @@ impl Main {
                         ui.end_row();
                         if !v.is_ins {
                             ui.label("Total Tx Amt");
-                            ui.label(&t.total_tx);
+                            ui.horizontal(|ui| {
+                                ui.label(&t.total_tx);
+                                tx_credits = ui.small_button("View Tx Credits").clicked();
+                            });
                             ui.end_row();
                         }
                     });
@@ -426,8 +454,11 @@ impl Main {
                     });
                     ui.horizontal(|ui| {
                         create = ui.add(Button::new("Create Schedule")).clicked();
-                        let tip = if v.is_ins { "Insurance payment plans can't be recalculated." } else { "Recalculate is not built yet in this program." };
-                        ui.add_enabled(false, Button::new("Recalculate")).on_disabled_hover_text(tip);
+                        if v.is_ins {
+                            ui.add_enabled(false, Button::new("Recalculate")).on_disabled_hover_text("Insurance payment plans can't be recalculated.");
+                        } else {
+                            recalc = ui.button("Recalculate").clicked();
+                        }
                     });
                 });
                 ui.vertical(|ui| {
@@ -474,7 +505,9 @@ impl Main {
             ui.horizontal(|ui| {
                 add = ui.button("Add").clicked();
                 clear = ui.button("Clear Schedule").clicked();
-                ui.add_enabled(false, Button::new("Adj")).on_disabled_hover_text("Payment plan adjustments are not built yet in this program.");
+                if !v.is_ins {
+                    adj = ui.button("Add Adjustment").clicked();
+                }
                 ui.checkbox(&mut f.exclude_past, "Exclude past activity");
             });
             if let Some(e) = &w.error {
@@ -504,6 +537,23 @@ impl Main {
                 Some(RowTag::Claim(n)) => open_claim = Some(n),
                 Some(RowTag::Split(n)) => open_split = Some(n),
                 None => {}
+            }
+        }
+        if tx_credits {
+            w.open_credits(s);
+        }
+        if recalc {
+            w.error = None;
+            match s.pay_plan_recalc_check(&w.view, &mut w.fields) {
+                Ok(()) => w.recalc = Some(Default::default()),
+                Err(e) => w.error = Some(e.0),
+            }
+        }
+        if adj {
+            w.error = None;
+            match s.pay_plan_adj_check(&w.view) {
+                Ok(allowed) => w.adj = Some(super::pay_plan_more::AdjUi { amount: String::new(), line_item: false, line_enabled: allowed, error: None }),
+                Err(e) => w.error = Some(e.0),
             }
         }
         if change {
@@ -583,6 +633,9 @@ impl Main {
             match sp.and_then(|sp| (sp.pay_num != 0).then_some(sp)) {
                 Some(sp) => {
                     let pat = self.pay_plan.as_ref().map_or(sp.pat_num, |w| w.view.plan.pat_num);
+                    if let Some(w) = &mut self.pay_plan {
+                        w.awaiting_payment = true;
+                    }
                     return self.edit_payment(sp.pay_num, pat);
                 }
                 None => {
@@ -597,6 +650,10 @@ impl Main {
 }
 
 impl PayPlanWindow {
+    pub(super) fn refill_pub(&mut self, s: &mut cd_core::Session) {
+        self.refill(s);
+    }
+
     fn refill(&mut self, s: &mut cd_core::Session) {
         match s.pay_plan_fill(&self.view, &mut self.fields) {
             Ok(t) => self.totals = t,

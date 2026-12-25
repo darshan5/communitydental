@@ -13,6 +13,9 @@ pub(super) struct TransferWindow {
     pub m: TransferManager,
     pub date_text: String,
     pub messages: Vec<String>,
+    /// A transfer double-clicked: the payment window opens on it, then the window refreshes.
+    pub open_pay: Option<i64>,
+    pub waiting: bool,
 }
 
 pub(super) enum Closed {
@@ -24,7 +27,7 @@ impl TransferWindow {
     fn open(s: &mut Session, pat_num: i64) -> cd_core::Result<TransferWindow> {
         let m = s.transfer_manager_open(pat_num)?;
         let date_text = cd_core::format::short_date(m.as_of);
-        Ok(TransferWindow { m, date_text, messages: vec![] })
+        Ok(TransferWindow { m, date_text, messages: vec![], open_pay: None, waiting: false })
     }
 
     pub fn show(&mut self, ctx: &egui::Context, s: &mut Session) -> Closed {
@@ -59,8 +62,8 @@ impl TransferWindow {
                                 g.add(cells);
                             }
                             let resp = widgets::grid(ui, "it_transfers", &g, None);
-                            if resp.double_clicked.is_some() {
-                                self.messages.push("Opening an income transfer payment is not built yet in this program. Use the original program to view it.".into());
+                            if let Some(i) = resp.double_clicked {
+                                self.open_pay = self.m.transfers.get(i).map(|t| t.pay_num);
                             }
                         });
                         // Imbalances.
@@ -167,6 +170,28 @@ impl Main {
     }
 
     pub(super) fn show_income_transfer(&mut self, ctx: &egui::Context) -> Outcome<()> {
+        let Some(w) = &mut self.income_transfer else { return Ok(()) };
+        if w.waiting {
+            if self.payment.is_some() {
+                return Ok(());
+            }
+            // RefreshWindow after the payment window closes.
+            w.waiting = false;
+            if let Err(e) = self.session.transfer_manager_refresh(&mut w.m) {
+                w.messages.push(e.0);
+            }
+        }
+        if let Some(pay_num) = w.open_pay.take() {
+            let pat = w.m.pat_num;
+            w.waiting = true;
+            if let Err(e) = self.edit_payment(pay_num, pat) {
+                if let Some(w) = &mut self.income_transfer {
+                    w.waiting = false;
+                    w.messages.push(e);
+                }
+            }
+            return Ok(());
+        }
         let Some(w) = &mut self.income_transfer else { return Ok(()) };
         if let Closed::Closed = w.show(ctx, &mut self.session) {
             self.income_transfer = None;

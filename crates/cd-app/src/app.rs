@@ -20,6 +20,7 @@ mod proc_edit;
 mod group_note;
 mod claim;
 mod pay_plan;
+mod pay_plan_more;
 mod dyn_plan;
 mod manage;
 mod deposit;

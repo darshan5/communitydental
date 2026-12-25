@@ -877,9 +877,6 @@ impl Session {
         }
         let mut drec = drec;
         if f.status == "R" {
-            if f.status == "R" && self.db.pref("ProviderIncomeTransferShows")?.as_deref() == Some("1") {
-                return not_built("The provider income transfer window after receiving a claim");
-            }
             v.claim_procs = self.db.select::<ClaimProc>("WHERE ClaimNum = ? ORDER BY LineNumber", (v.claim.claim_num,))?;
             let all_rec = !v.claim_procs.iter().any(|c| c.status == ClaimProcStatus::NotReceived && !c.is_overpay);
             if !all_rec {
@@ -2035,10 +2032,6 @@ impl Session {
                 Some(yes) => save_allowed = yes,
             }
         }
-        // The automatic income transfer on receiving runs after Save; what it can't do yet is refused before anything is saved.
-        if self.income_transfer_on_receive()? {
-            self.income_transfer_refusal(v.claim.pat_num)?;
-        }
         if save_allowed {
             self.save_allowed_fees(&plan, lines)?;
         }
@@ -2105,18 +2098,6 @@ impl Session {
             return Ok(self.db.pref("RigorousAccounting")?.and_then(|x| x.parse::<i64>().ok()).unwrap_or(0) == 0);
         }
         Ok(v == 1)
-    }
-
-    /// What the automatic income transfer on receiving can't do yet (checked before the payment is saved).
-    pub(crate) fn income_transfer_refusal(&mut self, pat_num: i64) -> Result<()> {
-        let fam = self.family_of(pat_num)?;
-        let list = fam.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(",");
-        let plans = self.db.query::<PayPlan>(&format!("SELECT * FROM payplan WHERE Guarantor={pat_num} OR PatNum IN({list})"), ())?;
-        // Payment plans for patients outside the family need production the family's charges don't load yet.
-        if plans.iter().any(|p| !fam.contains(&p.pat_num) || (p.plan_num == 0 && !fam.contains(&p.guarantor))) {
-            return not_built("Receiving a claim when a payment plan's patient or guarantor is outside the family (the automatic income transfer)");
-        }
-        Ok(())
     }
 
     /// ClaimL.AreCreditsGreaterThanProcFee: Some(answer) when 24.3 stops or asks.
@@ -2354,9 +2335,6 @@ impl Session {
         }
         if self.db.pref("ClaimPaymentBatchOnly")?.as_deref() == Some("1") {
             return fail("Please use Batch Insurance in Manage Module to Finalize Payments.");
-        }
-        if self.db.pref("ProviderIncomeTransferShows")?.as_deref() == Some("1") {
-            return not_built("The provider income transfer window after finalizing");
         }
         self.claim_update_only(v, f)?;
         v.claim_procs = self.db.select::<ClaimProc>("WHERE ClaimNum = ? ORDER BY LineNumber", (v.claim.claim_num,))?;

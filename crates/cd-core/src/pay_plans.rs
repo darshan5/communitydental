@@ -8,6 +8,10 @@ use cd_model::*;
 
 use crate::{security_log, Result, Session};
 
+/// Tx Credits, Recalculate and the negative adjustment of an old patient payment plan.
+#[path = "pay_plans/more.rs"]
+pub mod more;
+
 fn fail<T>(msg: impl Into<String>) -> Result<T> {
     Err(crate::Error(msg.into()))
 }
