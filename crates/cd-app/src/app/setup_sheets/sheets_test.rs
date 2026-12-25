@@ -11,7 +11,8 @@ use egui_kittest::{kittest::Queryable, Harness};
 type Ui = Harness<'static, App>;
 
 /// The sheet tests take turns: each one's clean-up removes the "ZZ" sheets it finds.
-static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// Shared with the patient forms tests: a custom sheet made here replaces the internal ones in their picker.
+pub(crate) static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
 fn turn() -> std::sync::MutexGuard<'static, ()> {
     TURN.lock().unwrap_or_else(|e| e.into_inner())
 }

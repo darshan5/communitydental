@@ -3,9 +3,11 @@
 //! SheetFiller.FillFields, SheetUtil.CalculateHeights), and the fill window's checks, save and delete
 //! (FormSheetFillEdit). Filled for patient forms, medical histories, consents, exam sheets and patient letters.
 pub mod measure;
+pub mod letters;
 pub mod sig;
+pub mod static_text;
 
-use crate::format::{date_time, name_first, name_fl, name_lf, short_date, short_date_raw, short_time};
+use crate::format::{date_time, name_first, name_fl, short_date_raw, short_time};
 use crate::setup_sheets::{self, internal_sheet};
 use crate::{fail, security_log, Result, Session};
 use cd_model::*;
@@ -85,16 +87,13 @@ pub struct Filled {
     pub loaded_edited: NaiveDateTime,
 }
 
-/// The static text fields this port fills ([name] in static text). Others refuse with a message.
-const STATIC_SUPPORTED: &[&str] = &[
-    "address", "age", "BillingType", "Birthdate", "ChartNumber", "cityStateZip", "DateFirstVisit", "dateToday", "dateTodayLong", "Email", "famFinNote", "famFinUrgNote", "gender",
-    "guarantorHmPhone", "guarantorNameF", "guarantorNameFL", "guarantorNameL", "guarantorNameLF", "guarantorNamePref", "guarantorWirelessPhone", "guarantorWkPhone", "HmPhone", "MedUrgNote",
-    "nameF", "nameFL", "nameFLFormal", "nameL", "nameLF", "nameMI", "namePref", "namePreferredOrFirst", "PatNum", "practiceTitle", "salutation", "siteDescription", "SSN", "timeNow",
-    "WirelessPhone", "WkPhone",
-];
-
 /// EnumStaticTextField's names (a [name] that isn't one of these is left as typed).
 const STATIC_ALL: &str = "activeAllergies activeProblems address age apptsAllFuture apptDateMonthSpelled apptModNote apptProcs apptProvNameFormal balTotal bal_0_30 bal_31_60 bal_61_90 balOver90 balInsEst balTotalMinusInsEst BillingType Birthdate carrierName carrier2Name carrierAddress carrier2Address carrierCityStZip carrier2CityStZip ChartNumber cityStateZip clinicDescription clinicAddress clinicCityStZip clinicPhone clinicPatDescription clinicPatAddress clinicPatCityStZip clinicPatPhone clinicCurDescription clinicCurAddress clinicCurCityStZip clinicCurPhone currentMedications DateFirstVisit dateLastAppt dateLastBW dateLastExam dateLastPanoFMX dateLastPerio dateLastProphy dateLastSrp dateOfLastSavedTP dateRecallDue dateTimeLastAppt dateTodayLong dateToday dueForBWYN dueForPanoYN Email famFinNote famFinUrgNote famPopups famRecallDue gender genderHeShe genderheshe genderHimHer genderhimher genderHimselfHerself genderhimselfherself genderHisHer genderhisher genderHisHers genderhishers guarantorHmPhone guarantorNameF guarantorNameFL guarantorNameL guarantorNamePref guarantorNameLF guarantorWirelessPhone guarantorWkPhone HmPhone insAnnualMax insDeductible insDeductibleUsed insEmployer insFeeSchedule insFreqBW insFreqExams insFreqPanoFMX insPending insPercentages insPlanGroupName insPlanGroupNumber insPlanNote insRemaining insSubBirthDate insSubNote insType insUsed ins2AnnualMax ins2Deductible ins2DeductibleUsed ins2Employer ins2FreqBW ins2FreqExams ins2FreqPanoFMX ins2Pending ins2Percentages ins2PlanGroupName ins2PlanGroupNumber ins2Remaining ins2Used medicalSummary MedUrgNote nameF nameFL nameFLFormal nameL nameLF nameMI namePref namePreferredOrFirst nextSchedApptDate nextSchedApptDateT nextSchedApptsFam patientPortalCredentials PatNum plannedAppointmentInfo practiceTitle premedicateYN priProvNameFormal recallInterval recallScheduledYN referredFrom referredTo salutation serviceNote siteDescription SSN subscriberID subscriberNameFL subscriber2NameFL timeNow tpResponsPartyAddress tpResponsPartyCityStZip tpResponsPartyNameFL treatmentNote treatmentPlanProcs treatmentPlanProcsPriority WirelessPhone WkPhone";
+
+/// EnumStaticTextField's names in its order.
+pub fn all_static_tags() -> Vec<&'static str> {
+    STATIC_ALL.split(' ').collect()
+}
 
 /// The [name] tags of static text, in order (GetAllStaticTextFieldsForSheet), keeping only EnumStaticTextField names.
 fn static_tags(fields: &[SheetField]) -> Vec<String> {
@@ -119,7 +118,7 @@ pub fn unsupported(def: &setup_sheets::Sheet, in_db_images: bool) -> Option<Stri
         return Some(format!("Filling {} sheets is not built yet in this program.", setup_sheets::type_description(t)));
     }
     let fields: Vec<SheetField> = def.fields.iter().map(field_from_def).collect();
-    let missing: Vec<String> = static_tags(&fields).into_iter().filter(|n| !STATIC_SUPPORTED.contains(&n.as_str())).collect();
+    let missing: Vec<String> = static_tags(&fields).into_iter().filter(|n| static_text::STATIC_NOT_BUILT.contains(&n.as_str())).collect();
     if !missing.is_empty() {
         return Some(format!("This sheet uses static text fields that are not built yet in this program: [{}]", missing.join("], [")));
     }
@@ -134,7 +133,6 @@ pub fn unsupported(def: &setup_sheets::Sheet, in_db_images: bool) -> Option<Stri
             SheetFieldType::Drawing => Some("drawings"),
             SheetFieldType::PatImage => Some("patient images"),
             SheetFieldType::Image if f.field_name != "Patient Info.gif" && in_db_images => Some("images while images are stored in the database"),
-            SheetFieldType::CheckBox if f.field_name == "Race" => Some("the race check boxes"),
             SheetFieldType::InputField if f.field_value.contains("[Prompt:") => Some("auto note prompts"),
             _ => None,
         };
@@ -453,6 +451,11 @@ impl Session {
     /// SheetUtil.CreateSheet then SheetFiller.FillFields and SheetUtil.CalculateHeights: a new sheet for the patient,
     /// not saved yet.
     pub fn sheet_create(&mut self, pick: &PickDef, pat_num: i64) -> Result<Filled> {
+        self.sheet_create_with(pick, pat_num, None)
+    }
+
+    /// sheet_create with the AptNum parameter set (for patient letters showing an appointment).
+    pub(crate) fn sheet_create_with(&mut self, pick: &PickDef, pat_num: i64, apt_num: Option<i64>) -> Result<Filled> {
         let in_db = self.sheet_images_in_db()?;
         if let Some(m) = unsupported(&pick.sheet, in_db) {
             return fail(m);
@@ -487,6 +490,9 @@ impl Session {
             ..Default::default()
         };
         let mut f = Filled { sheet, fields, is_new: true, ..Default::default() };
+        if let Some(a) = apt_num {
+            f.params.push(("AptNum".into(), a.to_string()));
+        }
         self.fill_fields(&mut f, &pat)?;
         let exists = self.image_exists_fn()?;
         let sheet = f.sheet.clone();
@@ -623,6 +629,7 @@ impl Session {
             }
             SheetTypeEnum::ExamSheet => {
                 let prov = self.formal_name(pat.pri_prov)?;
+                let race = if f.fields.iter().any(|x| x.field_name == "Race") { self.race_old(pat.pat_num)?.name() } else { "" };
                 let dt = date_time(f.sheet.date_time_sheet);
                 for x in f.fields.iter_mut() {
                     match x.field_name.as_str() {
@@ -633,6 +640,7 @@ impl Session {
                         "MiddleI" => x.field_value = pat.middle_i.clone(),
                         "patient.priProvNameFL" => x.field_value = prov.clone(),
                         "Preferred" => x.field_value = pat.preferred.clone(),
+                        "Race" if x.radio_button_value == race => x.field_value = "X".into(),
                         "sheet.DateTimeSheet" => x.field_value = dt.clone(),
                         _ => {}
                     }
@@ -643,11 +651,65 @@ impl Session {
         self.replace_static(f, pat)
     }
 
-    /// Providers.GetFormalName: First Last, Suffix.
+    /// PatientRaces.GetPatientRaceOldFromPatientRaces: the old single race from the patient's race rows (by the
+    /// hierarchical codes of their CDC race codes).
+    fn race_old(&mut self, pat_num: i64) -> Result<PatientRaceOld> {
+        let codes: Vec<String> = self
+            .db
+            .rows("SELECT COALESCE(c.HeirarchicalCode,'') FROM patientrace r LEFT JOIN cdcrec c ON c.CdcrecCode=r.CdcrecCode WHERE r.PatNum=?", (pat_num,))?
+            .iter()
+            .map(|r| r[0].as_str())
+            .collect();
+        if codes.is_empty() {
+            return Ok(PatientRaceOld::Unknown);
+        }
+        let any = |p: &str| codes.iter().any(|c| c == p || c.starts_with(&format!("{p}.")));
+        let hispanic = any("E1");
+        Ok(if any("R5") {
+            if hispanic { PatientRaceOld::HispanicLatino } else { PatientRaceOld::White }
+        } else if any("R3") {
+            if hispanic { PatientRaceOld::BlackHispanic } else { PatientRaceOld::AfricanAmerican }
+        } else if codes.iter().any(|c| c == "R4") {
+            PatientRaceOld::Aboriginal
+        } else if any("R1") {
+            PatientRaceOld::AmericanIndian
+        } else if any("R2") {
+            PatientRaceOld::Asian
+        } else if any("R4") {
+            PatientRaceOld::HawaiiOrPacIsland
+        } else if codes.iter().any(|c| c == "R9") {
+            PatientRaceOld::Other
+        } else {
+            PatientRaceOld::Unknown
+        })
+    }
+
+    /// Providers.GetFormalName(provNum): First Last, Suffix.
     fn formal_name(&mut self, prov_num: i64) -> Result<String> {
         Ok(match self.db.select_one::<Provider>(prov_num)? {
             Some(p) if p.suffix.is_empty() => format!("{} {}", p.f_name, p.l_name),
             Some(p) => format!("{} {}, {}", p.f_name, p.l_name, p.suffix),
+            None => String::new(),
+        })
+    }
+
+    /// Provider.GetFormalName() (the instance method, with the middle initial): First M. Last, Suffix.
+    fn formal_name_mi(&mut self, prov_num: i64) -> Result<String> {
+        Ok(match self.db.select_one::<Provider>(prov_num)? {
+            Some(p) => {
+                let mut v = format!("{} {}", p.f_name, p.mi);
+                if p.mi.chars().count() == 1 {
+                    v += ".";
+                }
+                if !p.mi.is_empty() {
+                    v += " ";
+                }
+                v += &p.l_name;
+                if !p.suffix.is_empty() {
+                    v += &format!(", {}", p.suffix);
+                }
+                v
+            }
             None => String::new(),
         })
     }
@@ -859,71 +921,14 @@ impl Session {
         Ok(())
     }
 
-    /// GetStaticTextReplacements and ReplaceStaticTextFieldsInSheet for the fields this port fills.
+    /// GetStaticTextReplacements and ReplaceStaticTextFieldsInSheet.
     fn replace_static(&mut self, f: &mut Filled, pat: &Patient) -> Result<()> {
         let tags = static_tags(&f.fields);
         if tags.is_empty() {
             return Ok(());
         }
-        let today = chrono::Local::now().naive_local();
-        let guar = self.db.select_one::<Patient>(pat.guarantor)?;
-        let need_note = tags.iter().any(|t| t == "famFinNote");
-        let fam_fin = if need_note {
-            self.patient_note_rows(pat.pat_num, pat.guarantor)?;
-            self.db.select_one::<PatientNote>(pat.guarantor)?.map(|n| n.fam_financial).unwrap_or_default()
-        } else {
-            String::new()
-        };
-        let mut values = vec![];
-        for t in &tags {
-            let g = guar.clone().unwrap_or_default();
-            let v = match t.as_str() {
-                "dateToday" => short_date_raw(today.date()),
-                "dateTodayLong" => today.format("%A, %B %-d, %Y").to_string(),
-                "practiceTitle" => self.db.pref("PracticeTitle")?.unwrap_or_default(),
-                "address" => if pat.address2.is_empty() { pat.address.clone() } else { format!("{}, {}", pat.address, pat.address2) },
-                "age" => {
-                    let a = age_years(pat.birthdate, today.date());
-                    if a == 0 { String::new() } else { a.to_string() }
-                }
-                "BillingType" => self.db.select_one::<Def>(pat.billing_type)?.map(|d| d.item_name).unwrap_or_default(),
-                "Birthdate" => short_date(pat.birthdate),
-                "ChartNumber" => pat.chart_number.clone(),
-                "cityStateZip" => format!("{}, {}  {}", pat.city, pat.state, pat.zip),
-                "DateFirstVisit" => short_date(pat.date_first_visit),
-                "Email" => pat.email.clone(),
-                "famFinNote" => fam_fin.clone(),
-                "famFinUrgNote" => g.fam_fin_urg_note.clone(),
-                "gender" => pat.gender.name().to_string(),
-                "guarantorHmPhone" => g.hm_phone.clone(),
-                "guarantorNameF" => g.f_name.clone(),
-                "guarantorNameFL" => if guar.is_some() { name_fl(&g.l_name, &g.f_name, &g.preferred, &g.middle_i) } else { String::new() },
-                "guarantorNameL" => g.l_name.clone(),
-                "guarantorNameLF" => if guar.is_some() { name_lf(&g.l_name, &g.f_name, &g.preferred, &g.middle_i) } else { String::new() },
-                "guarantorNamePref" => g.preferred.clone(),
-                "guarantorWirelessPhone" => g.wireless_phone.clone(),
-                "guarantorWkPhone" => g.wk_phone.clone(),
-                "HmPhone" => pat.hm_phone.clone(),
-                "MedUrgNote" => pat.med_urg_note.clone(),
-                "nameF" => pat.f_name.clone(),
-                "nameFL" => name_fl(&pat.l_name, &pat.f_name, &pat.preferred, &pat.middle_i),
-                "nameFLFormal" => name_fl_formal(pat),
-                "nameL" => pat.l_name.clone(),
-                "nameLF" => name_lf(&pat.l_name, &pat.f_name, &pat.preferred, &pat.middle_i),
-                "nameMI" => pat.middle_i.clone(),
-                "namePref" => pat.preferred.clone(),
-                "namePreferredOrFirst" => if pat.preferred.is_empty() { pat.f_name.clone() } else { pat.preferred.clone() },
-                "PatNum" => pat.pat_num.to_string(),
-                "salutation" => salutation(pat),
-                "siteDescription" => self.db.select_one::<Site>(pat.site_num)?.map(|s| s.description).unwrap_or_default(),
-                "SSN" => pat.ssn.clone(),
-                "timeNow" => short_time(today),
-                "WirelessPhone" => pat.wireless_phone.clone(),
-                "WkPhone" => pat.wk_phone.clone(),
-                _ => continue,
-            };
-            values.push((format!("[{t}]"), v));
-        }
+        let apt = f.params.iter().find(|(n, _)| n == "AptNum").and_then(|(_, v)| v.parse().ok()).unwrap_or(0);
+        let values = self.static_values(&tags, pat, apt)?;
         for x in f.fields.iter_mut().filter(|x| x.field_type == SheetFieldType::StaticText) {
             for (tag, v) in &values {
                 x.field_value = x.field_value.replace(tag.as_str(), v);

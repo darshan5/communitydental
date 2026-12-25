@@ -13,7 +13,7 @@ pub(super) use editor::EditorWin;
 
 #[cfg(test)]
 #[path = "setup_sheets/sheets_test.rs"]
-mod sheets_test;
+pub(crate) mod sheets_test;
 
 /// The Sheets window and its selections.
 pub(super) struct ListWin {

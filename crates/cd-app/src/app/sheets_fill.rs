@@ -9,6 +9,11 @@ use cd_core::Session;
 use cd_model::{GrowthBehaviorEnum, Sheet, SheetFieldType as T, SheetTypeEnum};
 use eframe::egui::{self, pos2, vec2, Color32, FontId, Pos2, Rect, Sense, Stroke, StrokeKind};
 
+#[path = "sheets_fill/letters.rs"]
+mod letters;
+#[cfg(test)]
+#[path = "sheets_fill/letters_test.rs"]
+mod letters_test;
 #[cfg(test)]
 #[path = "sheets_fill/sheets_fill_test.rs"]
 mod sheets_fill_test;
@@ -18,6 +23,8 @@ pub struct State {
     pub forms: Option<FormsWin>,
     pub picker: Option<PickerWin>,
     pub fill: Option<FillWin>,
+    pub exams: Option<letters::ExamWin>,
+    pub appt_choice: Option<letters::ApptChoice>,
     /// A message box (OK).
     pub notice: Option<String>,
     /// A Yes/No (or OK/Cancel) question waiting for its answer.
@@ -36,6 +43,17 @@ pub struct PickerWin {
     pub list: Vec<PickDef>,
     pub sel: Vec<usize>,
     pub search: String,
+    pub kind: PickKind,
+}
+
+/// What the picker is choosing for (FrmSheetPicker's SheetType), with the patient for letters and exam sheets.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum PickKind {
+    /// Patient forms, medical histories and consents for the Forms window's patient.
+    #[default]
+    Forms,
+    Letter(i64),
+    Exam(i64),
 }
 
 pub struct FillWin {
@@ -74,6 +92,7 @@ fn win(title: &str, id: &str) -> egui::Window<'static> {
 }
 
 fn refresh_forms(st: &mut State, s: &mut Session) {
+    letters::refresh_exams(st, s);
     if let Some(w) = st.forms.as_mut() {
         match s.patient_forms(w.pat_num) {
             Ok(mut rows) => {
@@ -96,6 +115,16 @@ impl Main {
         };
         self.sheets_fill.forms = Some(FormsWin { pat_num, title, rows: vec![], sel: None, by_description: false });
         refresh_forms(&mut self.sheets_fill, &mut self.session);
+    }
+
+    /// The main toolbar's Letter button (toolButLetter_Click): a patient letter from the custom letters.
+    pub(super) fn sheets_fill_letter(&mut self, pat_num: i64) {
+        letters::open_letter_picker(&mut self.sheets_fill, &mut self.session, pat_num);
+    }
+
+    /// The Chart's Exam Sheet button (Tool_ExamSheet_Click).
+    pub(super) fn sheets_fill_exams(&mut self, pat_num: i64) {
+        letters::open_exams(&mut self.sheets_fill, &mut self.session, pat_num);
     }
 
     pub(super) fn sheets_fill_show(&mut self, ctx: &egui::Context) -> Outcome<()> {
@@ -136,12 +165,19 @@ impl Main {
             show_fill(ctx, st, s);
             return Ok(());
         }
+        if st.appt_choice.is_some() {
+            letters::show_appt_choice(ctx, st, s);
+            return Ok(());
+        }
         if st.picker.is_some() {
             show_picker(ctx, st, s);
             return Ok(());
         }
         if st.forms.is_some() {
             show_forms(ctx, st, s);
+        }
+        if st.exams.is_some() {
+            letters::show_exams(ctx, st, s);
         }
         Ok(())
     }
@@ -199,7 +235,7 @@ fn show_forms(ctx: &egui::Context, st: &mut State, s: &mut Session) {
     let pat_num = w.pat_num;
     match act {
         Some("add") => match s.sheet_picker() {
-            Ok(list) => st.picker = Some(PickerWin { list, sel: vec![], search: String::new() }),
+            Ok(list) => st.picker = Some(PickerWin { list, sel: vec![], search: String::new(), kind: PickKind::Forms }),
             Err(e) => st.notice = Some(e.0),
         },
         Some("open") => {
@@ -251,7 +287,12 @@ fn show_picker(ctx: &egui::Context, st: &mut State, s: &mut Session) {
     let mut open = true;
     let mut ok = false;
     win("Select Sheet", "sf_picker").open(&mut open).default_width(320.0).show(ctx, |ui| {
-        ui.label(if consent { "Patient, Consent, and Medical History Forms" } else { "Patient Forms and Medical Histories" });
+        ui.label(match p.kind {
+            PickKind::Forms if consent => "Patient, Consent, and Medical History Forms",
+            PickKind::Forms => "Patient Forms and Medical Histories",
+            PickKind::Letter(_) => "PatientLetter",
+            PickKind::Exam(_) => "ExamSheet",
+        });
         ui.horizontal(|ui| {
             ui.label("Search");
             ui.text_edit_singleline(&mut p.search);
@@ -265,7 +306,8 @@ fn show_picker(ctx: &egui::Context, st: &mut State, s: &mut Session) {
                 let on = p.sel.contains(&i);
                 let r = ui.selectable_label(on, &d.sheet.def.description);
                 if r.clicked() {
-                    if ui.input(|x| x.modifiers.ctrl) {
+                    // AllowMultiSelect: patient forms and exam sheets; a letter is one.
+                    if ui.input(|x| x.modifiers.ctrl) && !matches!(p.kind, PickKind::Letter(_)) {
                         if on {
                             p.sel.retain(|x| *x != i);
                         } else {
@@ -285,7 +327,9 @@ fn show_picker(ctx: &egui::Context, st: &mut State, s: &mut Session) {
             if ui.button("OK").clicked() {
                 ok = true;
             }
-            ui.add_enabled(false, egui::Button::new("To Kiosk")).on_disabled_hover_text("The kiosk is not built yet in this program.");
+            if p.kind == PickKind::Forms {
+                ui.add_enabled(false, egui::Button::new("To Kiosk")).on_disabled_hover_text("The kiosk is not built yet in this program.");
+            }
         });
     });
     if !open {
@@ -302,7 +346,13 @@ fn show_picker(ctx: &egui::Context, st: &mut State, s: &mut Session) {
     let mut sel = p.sel.clone();
     sel.sort();
     let picks: Vec<PickDef> = sel.iter().map(|i| p.list[*i].clone()).collect();
+    let kind = p.kind;
     st.picker = None;
+    match kind {
+        PickKind::Letter(pat) => return letters::letter_picked(st, s, picks[0].clone(), pat),
+        PickKind::Exam(pat) => return letters::exams_picked(st, s, &picks, pat),
+        PickKind::Forms => {}
+    }
     let Some(pat) = st.forms.as_ref().map(|w| w.pat_num) else { return };
     // Each selected sheet is made and filled; the window shows the last one.
     let mut last = None;

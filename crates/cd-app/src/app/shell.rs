@@ -533,6 +533,9 @@ impl Main {
                     self.open_commlog();
                 }
                 if let Some(p) = self.patient.as_ref().map(|p| p.pat_num) {
+                    if ui.add_enabled(!busy, Button::new("Letter")).clicked() {
+                        self.sheets_fill_letter(p);
+                    }
                     if ui.add_enabled(!busy, Button::new("Forms")).clicked() {
                         self.sheets_fill_open(p);
                     }
@@ -543,6 +546,9 @@ impl Main {
                             if let Err(e) = self.open_rx_select(p) {
                                 self.info = Some(e);
                             }
+                        }
+                        if ui.add_enabled(!busy, Button::new("Exam Sheet")).clicked() {
+                            self.sheets_fill_exams(p);
                         }
                         if ui.add_enabled(!busy, Button::new("Perio Chart")).clicked() {
                             if let Err(e) = self.open_perio(p) {

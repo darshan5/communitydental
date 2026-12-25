@@ -82,6 +82,8 @@ fn field(h: &mut Ui, name: &str) -> usize {
 
 #[test]
 fn patient_forms_add_fill_sign_copy_delete() {
+    // Take turns with the sheet setup tests, whose custom sheets would change the picker.
+    let _turn = crate::app::setup_sheets::sheets_test::TURN.lock().unwrap_or_else(|e| e.into_inner());
     let _g = Guard::new();
     let mut h = started();
     main(&mut h).select_patient_num(PAT).unwrap();

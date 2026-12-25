@@ -124,6 +124,18 @@ fn main() {
                 println!("{}|{}|{}|{}|{}|{}", c[0], c[1], c[2], esc(&c[3]), c[4], c[5]);
             }
         }
+        "static" => {
+            let pat = s.db.select_one::<Patient>(args[1].parse::<i64>().unwrap()).unwrap().unwrap();
+            let apt: i64 = args[2].parse().unwrap();
+            let tags: Vec<String> = if args.len() > 3 {
+                args[3..].to_vec()
+            } else {
+                sheets_fill::all_static_tags().into_iter().filter(|t| !sheets_fill::static_text::STATIC_NOT_BUILT.contains(t)).map(String::from).collect()
+            };
+            for (t, v) in s.static_values(&tags, &pat, apt).unwrap() {
+                println!("{}={}", t.trim_start_matches('[').trim_end_matches(']'), v.replace('\r', "\\r").replace('\n', "\\n"));
+            }
+        }
         "picker" => {
             for p in s.sheet_picker().unwrap() {
                 println!("{}|{}", p.sheet.def.sheet_def_num, esc(&p.sheet.def.description));
@@ -140,6 +152,26 @@ fn main() {
             match s.sheet_create(&pick, args[2].parse().unwrap()) {
                 Ok(f) => window(&mut s, f, &args[3..], None),
                 Err(e) => println!("MSG|{}", e.0),
+            }
+        }
+        "letter" => {
+            let n: i64 = args[1].parse().unwrap();
+            let pick = sheets_fill::PickDef { sheet: s.sheet_load(n).unwrap().unwrap() };
+            let apt = if args[3] == "-" { None } else { Some(args[3].parse().unwrap()) };
+            match s.letter_create(&pick, args[2].parse().unwrap(), apt) {
+                Ok(f) => window(&mut s, f, &args[4..], None),
+                Err(e) => println!("MSG|{}", e.0),
+            }
+        }
+        "pickfor" => {
+            let t = (0..60).map(SheetTypeEnum).find(|t| t.name() == args[1]).unwrap();
+            for p in s.sheet_picker_for(t).unwrap() {
+                println!("{}|{}", p.sheet.def.sheet_def_num, esc(&p.sheet.def.description));
+            }
+        }
+        "exams" => {
+            for r in s.exam_sheets(args[1].parse().unwrap(), args[2].parse().unwrap()).unwrap() {
+                println!("{}|{}|{}|{}", r.sheet_num, r.date, r.time, esc(&r.description));
             }
         }
         "open" => {
