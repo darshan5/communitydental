@@ -281,3 +281,123 @@ fn payment_with_accounting_link_saved_edited_and_deleted() {
     let left = main(&mut h).session.db.rows("SELECT COUNT(*) FROM transaction WHERE TransactionNum = ?", (trans[0].transaction_num,)).unwrap()[0][0].as_i64();
     assert_eq!(left, 0);
 }
+
+/// Family 9936 with a dynamic plan 8936 on procedure 999361 ($300, charges 8936 and 8937 of $100 issued) and a
+/// treatment-planned procedure 999362 ($120); PrePayAllowedForTpProcs on.
+struct OverGuard {
+    tp: String,
+}
+impl OverGuard {
+    fn new() -> OverGuard {
+        let mut d = Db::connect(&settings()).unwrap();
+        let tp = d.pref("PrePayAllowedForTpProcs").unwrap().unwrap_or_default();
+        let g = OverGuard { tp };
+        g.clean();
+        for sql in [
+            "INSERT INTO patient (PatNum,LName,FName,Guarantor,PatStatus,PriProv,BillingType,Birthdate,EstBalance) VALUES (9936,'Zzoverkit','Uma',9936,0,1,39,'1980-01-01',0)",
+            "INSERT INTO procedurelog (ProcNum,PatNum,ProcDate,ProcFee,ProcStatus,ProvNum,CodeNum,ToothNum,Surf,DateEntryC,BaseUnits,UnitQty,ClinicNum) VALUES \
+             (999361,9936,'2026-10-05',300,2,1,1,'','','2026-10-05',0,1,0),(999362,9936,'2026-12-10',120,1,1,2,'','','0001-01-01',0,1,0)",
+            "INSERT INTO payplan (PayPlanNum,PatNum,Guarantor,PayPlanDate,APR,Note,PlanNum,CompletedAmt,InsSubNum,PaySchedule,NumberOfPayments,PayAmt,DownPayment,IsClosed,Signature,SigIsTopaz,PlanCategory,IsDynamic,ChargeFrequency,DatePayPlanStart,IsLocked,DateInterestStart,DynamicPayPlanTPOption,MobileAppDeviceNum,SheetDefNum) \
+             VALUES (8936,9936,9936,'2026-10-10',0,'',0,0,0,0,0,100,0,0,'',0,0,1,3,'2026-11-01',1,'2026-11-01',0,0,0)",
+            "INSERT INTO payplanlink (PayPlanNum,LinkType,FKey,AmountOverride,SecDateTEntry) VALUES (8936,2,999361,0,'2026-10-10 10:00:00')",
+            "INSERT INTO payplancharge (PayPlanChargeNum,PayPlanNum,Guarantor,PatNum,ChargeDate,Principal,Interest,Note,ProvNum,ClinicNum,ChargeType,ProcNum,SecDateTEntry,StatementNum,FKey,LinkType,IsOffset,IsDownPayment) VALUES \
+             (8936,8936,9936,9936,'2026-11-01',100,0,'',1,0,0,0,'2026-11-01',0,999361,2,0,0),(8937,8936,9936,9936,'2026-12-01',100,0,'',1,0,0,0,'2026-12-01',0,999361,2,0,0)",
+            "UPDATE preference SET ValueString = '1' WHERE PrefName = 'PrePayAllowedForTpProcs'",
+        ] {
+            d.execute(sql, ()).unwrap();
+        }
+        g
+    }
+    fn clean(&self) {
+        let mut d = Db::connect(&settings()).unwrap();
+        for sql in [
+            "DELETE l, h FROM securitylog l LEFT JOIN securityloghash h ON h.SecurityLogNum = l.SecurityLogNum WHERE l.PatNum = 9936",
+            "DELETE FROM paysplit WHERE PatNum = 9936 OR PayPlanNum = 8936",
+            "DELETE FROM payment WHERE PatNum = 9936",
+            "DELETE FROM payplancharge WHERE PayPlanNum = 8936",
+            "DELETE FROM payplanlink WHERE PayPlanNum = 8936",
+            "DELETE FROM payplan WHERE PayPlanNum = 8936",
+            "DELETE FROM claimproc WHERE PatNum = 9936",
+            "DELETE FROM procedurelog WHERE PatNum = 9936",
+            "DELETE FROM patientnote WHERE PatNum = 9936",
+            "DELETE FROM patient WHERE PatNum = 9936",
+        ] {
+            let _ = d.execute(sql, ());
+        }
+        let _ = d.execute("UPDATE preference SET ValueString = ? WHERE PrefName = 'PrePayAllowedForTpProcs'", (self.tp.clone(),));
+    }
+}
+impl Drop for OverGuard {
+    fn drop(&mut self) {
+        self.clean();
+    }
+}
+
+#[test]
+fn treat_plan_prepayment_and_dynamic_plan_overpayment() {
+    // Changes PrePayAllowedForTpProcs: take turns with the Preferences tests, which compare the whole table.
+    let _prefs_turn = crate::app::setup_prefs::prefs_test::TURN.lock().unwrap_or_else(|e| e.into_inner());
+    let _g = OverGuard::new();
+    let mut h = started();
+    let tp_type: i64 = main(&mut h).session.db.pref("TpUnearnedType").unwrap().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let prepay_type: i64 = main(&mut h).session.db.pref("DynamicPayPlanPrepaymentUnearnedType").unwrap().and_then(|v| v.parse().ok()).unwrap_or(0);
+    main(&mut h).select_patient_num(9936).unwrap();
+    press(&mut h, "Account");
+    main(&mut h).account.as_mut().unwrap().selected.clear();
+    press(&mut h, "Payment");
+    main(&mut h).pay_amount.as_mut().unwrap().amount = "40".into();
+    press(&mut h, "OK");
+    press(&mut h, "Delete All");
+    // The Treat Plan tab lists the treatment-planned procedure; Pay on it makes a split with the TP unearned type.
+    press(&mut h, "Treat Plan");
+    {
+        let w = main(&mut h).payment.as_ref().unwrap();
+        assert!(w.tp_allowed && w.tp_tab, "the Treat Plan tab");
+        assert_eq!(w.tp_rows.len(), 1);
+        assert_eq!(w.tp_rows[0].1[7], "120.00");
+        assert!(w.tp_rows[0].1[5].starts_with("Proc: "), "{:?}", w.tp_rows[0].1);
+    }
+    main(&mut h).payment.as_mut().unwrap().sel_charges = vec![0];
+    press(&mut h, "Pay");
+    {
+        let w = main(&mut h).payment.as_ref().unwrap();
+        assert_eq!(w.form.splits.iter().map(|s| (s.proc_num, s.unearned_type, s.split_amt)).collect::<Vec<_>>(), vec![(999362, tp_type, 40.0)]);
+    }
+    h.query_all_by_label("Save").last().unwrap().click();
+    h.run_steps(4);
+    assert!(main(&mut h).payment.is_none(), "payment saved: {:?}", main(&mut h).payment.as_ref().and_then(|w| w.error.clone()));
+
+    // A split of $250 on the plan's first charge overpays the plan's $200 of charges: Save asks; Cancel stays.
+    main(&mut h).account.as_mut().unwrap().selected.clear();
+    press(&mut h, "Payment");
+    main(&mut h).pay_amount.as_mut().unwrap().amount = "250".into();
+    press(&mut h, "OK");
+    press(&mut h, "Delete All");
+    {
+        let m = main(&mut h);
+        let w = m.payment.as_mut().unwrap();
+        let i = w.form.entries.iter().position(|e| e.faux().is_some() && e.pay_plan_charge_num == 8936 && e.pay_plan_debit_type == cd_model::PayPlanDebitTypes::Principal).expect("the plan charge");
+        m.session.payment_partial(&mut w.form, &[i], 250.0).unwrap();
+    }
+    h.query_all_by_label("Save").last().unwrap().click();
+    h.run_steps(4);
+    assert_eq!(main(&mut h).payment.as_ref().unwrap().question, Some(cd_core::payment::PayQuestion::DynamicOverpaid));
+    assert!(h.query_by_label_contains("Payment Plan Overpayment Detected").is_some());
+    press(&mut h, "Cancel");
+    {
+        let w = main(&mut h).payment.as_ref().expect("still open");
+        assert!(w.question.is_none());
+    }
+    let transfers = |h: &mut Ui| main(h).session.db.rows("SELECT COUNT(*) FROM payment WHERE PatNum = 9936 AND PayType = 0", ()).unwrap()[0][0].as_i64();
+    assert_eq!(transfers(&mut h), 0, "nothing balanced after Cancel");
+    // No makes a prepayment: the $50 over the plan goes to the plan's hidden unearned by a $0 transfer, then Save.
+    h.query_all_by_label("Save").last().unwrap().click();
+    h.run_steps(4);
+    press(&mut h, "No");
+    assert!(main(&mut h).payment.is_none(), "payment saved: {:?}", main(&mut h).payment.as_ref().and_then(|w| w.error.clone()));
+    assert_eq!(transfers(&mut h), 1);
+    let hidden = main(&mut h).session.db.rows(&format!("SELECT SUM(SplitAmt) FROM paysplit WHERE PayPlanNum = 8936 AND UnearnedType = {prepay_type}"), ()).unwrap()[0][0].as_f64();
+    assert_eq!(hidden, 50.0);
+    let log = main(&mut h).session.db.rows("SELECT COUNT(*) FROM securitylog WHERE PatNum = 9936 AND LogText LIKE '%from Payment Plan Balancer.'", ()).unwrap()[0][0].as_i64();
+    assert_eq!(log, 1);
+}

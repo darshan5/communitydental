@@ -397,10 +397,12 @@ impl Session {
         // Insurance payment plans need nothing more here: the charges take their debits (distribute_ins_pay_plans) and
         // the plan pickers leave them out, as 24.3's do.
         let _ = (pat_num, pats);
-        if self.db.pref("PrePayAllowedForTpProcs")?.as_deref() == Some("1") {
-            return not_built("Prepayments on treatment-planned procedures (PrePayAllowedForTpProcs)");
-        }
         Ok(())
+    }
+
+    /// PrePayAllowedForTpProcs is Yes (YN: 1): the payment window has its Treat Plan tab.
+    pub fn prepay_tp_allowed(&mut self) -> Result<bool> {
+        Ok(self.db.pref("PrePayAllowedForTpProcs")?.as_deref() == Some("1"))
     }
 
     /// ClaimProcs.GetOutstandingClaimPayByTotal.
@@ -442,10 +444,19 @@ impl Session {
     /// PaymentEdit.GetConstructChargesData (no income transfer). `pat_num` is the current patient, whose payment plans
     /// as guarantor count too.
     pub fn charges_data(&mut self, pat_num: i64, pats: &[i64], pay_num: i64, splits_for_payment: &[PaySplit]) -> Result<ChargesData> {
+        self.charges_data_tp(pat_num, pats, pay_num, splits_for_payment, false)
+    }
+
+    /// GetConstructChargesData with the treatment-planned procedures too when asked (PrePayAllowedForTpProcs in the
+    /// payment window, not for income transfers).
+    pub(crate) fn charges_data_tp(&mut self, pat_num: i64, pats: &[i64], pay_num: i64, splits_for_payment: &[PaySplit], with_tp: bool) -> Result<ChargesData> {
         let list = pats.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(", ");
         // Read as 24.3 reads it (text protocol), so rows without an ORDER BY come back in its order.
         let mut splits = self.db.query_text::<PaySplit>(&format!("SELECT * FROM paysplit WHERE PatNum IN({list})"))?;
-        let procs = self.complete_procs_for_pats(pats)?;
+        let mut procs = self.complete_procs_for_pats(pats)?;
+        if with_tp {
+            procs.extend(self.procs_for_status(pats, ProcStat::TP)?);
+        }
         let ins_pay_as_total = self.outstanding_pay_as_total(pats)?;
         let list2 = pats.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(",");
         let pay_plans = self.db.query::<PayPlan>(&format!("SELECT * FROM payplan WHERE Guarantor={pat_num} OR PatNum IN({list2})"), ())?;
@@ -1772,7 +1783,8 @@ impl Session {
         let family = self.family_of(pat_num)?;
         self.payment_refusals(pat_num, &family)?;
         let saved = if payment.pay_num > 0 { self.db.select::<PaySplit>("WHERE PayNum = ?", (payment.pay_num,))? } else { vec![] };
-        let mut data = self.charges_data(pat_num, &family, payment.pay_num, &saved)?;
+        let with_tp = self.prepay_tp_allowed()? && payment.pay_type != 0;
+        let mut data = self.charges_data_tp(pat_num, &family, payment.pay_num, &saved, with_tp)?;
         let split_total_saved: f64 = saved.iter().map(|s| s.split_amt).sum();
         let pay_amt = ((payment.pay_amt - split_total_saved) * 1000.0).round() / 1000.0;
         let (entries, suggested) = self.link_and_auto_split(&mut data, pat_num, payment.pay_num, payment.clinic_num, pay_amt, payment.pay_date, &saved, is_new, pay_first)?;
@@ -1839,6 +1851,11 @@ pub enum PayQuestion {
     ChoosePlan,
     /// FormPayPlanSelect's answer: the plan, or 0 for None.
     PlanPicked(i64),
+    /// Yes/No/Cancel "Payment Plan Overpayment Detected" (CheckDynamicPaymentPlanRebalance); answered, it means Yes
+    /// (pay on principal).
+    DynamicOverpaid,
+    /// The answer No to DynamicOverpaid: a prepayment.
+    DynamicOverpaidPrepay,
 }
 
 impl PayQuestion {
@@ -1848,6 +1865,7 @@ impl PayQuestion {
             PayQuestion::TransferFromProc => "You are attempting to transfer value away from a procedure with a remaining amount. Continue?",
             PayQuestion::AllocateFamily | PayQuestion::AllocateFamilyDeclined => "Apply part of payment to other family members?",
             PayQuestion::ChoosePlan | PayQuestion::PlanPicked(_) => "Attach to payment plan?",
+            PayQuestion::DynamicOverpaid | PayQuestion::DynamicOverpaidPrepay => "One or more Current Payment Splits are overpaying interest or principal for payment plan charges.\r\n\r\nDo you want to re-apply the overpayment to principal?\r\n\r\nYes pays on principal, No makes a prepayment, and Cancel returns to the Payment window.",
         }
     }
 }
@@ -2099,7 +2117,8 @@ impl Session {
     /// Reinitialize: the charges again, with the window's splits linked (no auto split).
     pub fn payment_reinit(&mut self, f: &mut PaymentForm, refresh: bool) -> Result<()> {
         if refresh {
-            f.data = self.charges_data(f.patient.pat_num, &f.family, f.payment.pay_num, &f.splits)?;
+            let with_tp = self.prepay_tp_allowed()? && !f.transfer && f.old.pay_type != 0;
+            f.data = self.charges_data_tp(f.patient.pat_num, &f.family, f.payment.pay_num, &f.splits, with_tp)?;
         }
         let splits = f.splits.clone();
         let (entries, _) = self.link_and_auto_split(&mut f.data, f.patient.pat_num, f.payment.pay_num, f.payment.clinic_num, 0.0, f.payment.pay_date, &splits, false, &[])?;
@@ -2162,6 +2181,25 @@ impl Session {
         Ok(rows)
     }
 
+    /// The Treat Plan tab's grid (FillGridTreatPlan): the family's treatment-planned procedures, with 24.3's columns
+    /// (Date, Patient, Prov, Code, Tth, Type, AmtOrig, AmtEnd).
+    pub fn payment_tp_rows(&mut self, f: &PaymentForm) -> Result<Vec<(usize, Vec<String>)>> {
+        let mut rows = vec![];
+        for (i, e) in f.entries.iter().enumerate() {
+            let PayKind::Proc(p) = &e.kind else { continue };
+            if p.proc_status != ProcStat::TP || !f.family.contains(&e.pat_num) {
+                continue;
+            }
+            let pat = self.db.select_one::<Patient>(e.pat_num)?.unwrap_or_default();
+            let pat_name = crate::format::name_lf(&pat.l_name, &pat.f_name, "", &pat.middle_i);
+            let prov = self.db.select_one::<Provider>(e.prov_num)?.map(|p| p.abbr).unwrap_or_default();
+            let c = self.db.select_one::<ProcedureCode>(p.code_num)?.unwrap_or_default();
+            let tth = if p.tooth_num.is_empty() { p.surf.clone() } else { p.tooth_num.clone() };
+            rows.push((i, vec![crate::format::short_date(e.date), pat_name, prov, c.proc_code.clone(), tth, format!("Proc: {}", proc_description(&c, &p.surf, &p.tooth_num)), f2(e.amount_original), f2(e.amount_end)]));
+        }
+        Ok(rows)
+    }
+
     /// The Current Payment Splits grid: (split, cells, unallocated). Smallest amounts first, as 24.3 orders them.
     pub fn payment_split_rows(&mut self, f: &PaymentForm) -> Result<Vec<(usize, Vec<String>, bool)>> {
         let mut order: Vec<usize> = (0..f.splits.len()).collect();
@@ -2211,6 +2249,7 @@ impl Session {
         }
         let zero_on_entry = pay_amt.abs() <= EPS;
         let today = self.today();
+        let tp_unearned: i64 = self.db.pref("TpUnearnedType")?.and_then(|v| v.parse().ok()).unwrap_or(0);
         for i in groups {
             if !zero_on_entry && pay_amt.abs() <= EPS {
                 break;
@@ -2231,7 +2270,11 @@ impl Session {
                 f.entries[i].amount_end -= split_amt;
                 split_amt
             };
-            let s = split_for_entry(&f.entries[i], amount, today, f.payment.pay_num);
+            let mut s = split_for_entry(&f.entries[i], amount, today, f.payment.pay_num);
+            // PaySplits for TP procedures always get the TpUnearnedType preference.
+            if f.entries[i].is_tp() {
+                s.unearned_type = tp_unearned;
+            }
             pay_amt -= s.split_amt;
             f.entries[i].splits.push(s.clone());
             f.splits.push(s);
@@ -2242,10 +2285,14 @@ impl Session {
     /// Add Partial (butCreatePartialSplit_Click) after FormAmountEdit: `amount` spread over the selected charges.
     pub fn payment_partial(&mut self, f: &mut PaymentForm, selected: &[usize], amount: f64) -> Result<()> {
         let today = self.today();
+        let tp_unearned: i64 = self.db.pref("TpUnearnedType")?.and_then(|v| v.parse().ok()).unwrap_or(0);
         let mut amount = amount;
         for &i in selected {
             f.entries[i].amount_end -= amount;
-            let s = split_for_entry(&f.entries[i], amount, today, f.payment.pay_num);
+            let mut s = split_for_entry(&f.entries[i], amount, today, f.payment.pay_num);
+            if f.entries[i].is_tp() {
+                s.unearned_type = tp_unearned;
+            }
             amount -= s.split_amt;
             f.entries[i].splits.push(s.clone());
             f.splits.push(s);
@@ -2297,21 +2344,6 @@ impl Session {
             }
             if amt != 0.0 && inp.pay_type.is_none() {
                 return fail("A payment type must be selected.");
-            }
-        }
-        // CheckDynamicPaymentPlanRebalance: splits overpaying a dynamic plan's charges (PayPlanEdit.AreAnyPayPlansOverpaid).
-        let plan_nums: Vec<i64> = f.splits.iter().filter(|x| x.pay_plan_num > 0).map(|x| x.pay_plan_num).collect();
-        if !plan_nums.is_empty() {
-            let list = plan_nums.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(",");
-            let dynamic: Vec<i64> = self.db.query::<PayPlan>(&format!("SELECT * FROM payplan WHERE PayPlanNum IN ({list}) AND IsDynamic = 1"), ())?.iter().map(|p| p.pay_plan_num).collect();
-            for plan in dynamic {
-                let mut others: Vec<PaySplit> = self.db.select::<PaySplit>("WHERE PayPlanNum = ?", (plan,))?;
-                others.retain(|x| x.pay_num != f.payment.pay_num);
-                let paid: f64 = others.iter().chain(f.splits.iter().filter(|x| x.pay_plan_num == plan)).filter(|x| x.unearned_type == 0).map(|x| x.split_amt).sum();
-                let charged: f64 = self.db.select::<PayPlanCharge>("WHERE PayPlanNum = ?", (plan,))?.iter().map(|c| c.interest + c.principal).sum();
-                if paid > charged + 0.0000001 {
-                    return not_built("Overpaying a dynamic payment plan's charges (the payment plan overpayment transfer)");
-                }
             }
         }
         let rigorous: i64 = self.db.pref("RigorousAccounting")?.and_then(|v| v.parse().ok()).unwrap_or(0);
@@ -2414,6 +2446,33 @@ impl Session {
             let total_text: f64 = f2(total).parse().unwrap_or(total);
             if f.payment.pay_amt != total_text {
                 return fail("Split totals must equal payment amount.");
+            }
+        }
+        // CheckDynamicPaymentPlanRebalance: splits overpaying a dynamic plan's charges (PayPlanEdit.AreAnyPayPlansOverpaid)
+        // are balanced by a $0 transfer, paying on principal (Yes) or making a prepayment (No); Cancel stays.
+        let dyn_plans: Vec<i64> = {
+            let mut nums: Vec<i64> = vec![];
+            for x in f.splits.iter().filter(|x| x.pay_plan_num > 0) {
+                if !nums.contains(&x.pay_plan_num) {
+                    nums.push(x.pay_plan_num);
+                }
+            }
+            if nums.is_empty() {
+                vec![]
+            } else {
+                let list = nums.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(",");
+                self.db.query::<PayPlan>(&format!("SELECT * FROM payplan WHERE PayPlanNum IN ({list})"), ())?.into_iter().filter(|p| p.is_dynamic).map(|p| p.pay_plan_num).collect()
+            }
+        };
+        if !dyn_plans.is_empty() {
+            let dyn_splits: Vec<PaySplit> = f.splits.iter().filter(|x| dyn_plans.contains(&x.pay_plan_num)).cloned().collect();
+            if self.dyn_any_overpaid(f.payment.pay_num, &dyn_splits)? {
+                let principal = answered.contains(&PayQuestion::DynamicOverpaid);
+                let prepay = answered.contains(&PayQuestion::DynamicOverpaidPrepay);
+                if !principal && !prepay {
+                    return Ok(PaySave::Ask(PayQuestion::DynamicOverpaid));
+                }
+                self.dyn_rebalance(f.payment.pay_num, &dyn_splits, principal)?;
             }
         }
         if f.is_new {

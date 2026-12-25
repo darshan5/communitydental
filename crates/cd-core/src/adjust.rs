@@ -521,13 +521,19 @@ impl Session {
 
     /// FormProcSelect as the adjustment window opens it (not the simple view, no treatment-planned procedures).
     pub fn proc_picker(&mut self, pat_num: i64, calc: Option<CreditCalc>) -> Result<ProcPicker> {
-        self.proc_picker_cur(pat_num, calc, &[])
+        self.proc_picker_with(pat_num, calc, &[], false)
     }
 
     /// FormProcSelect with the splits of a payment being edited (ListPaySplits): new ones count, changed ones count as
     /// changed.
     pub fn proc_picker_cur(&mut self, pat_num: i64, calc: Option<CreditCalc>, splits_cur: &[PaySplit]) -> Result<ProcPicker> {
-        let mut data = self.charge_data(pat_num)?;
+        // The Pay Split window shows treatment-planned procedures too when prepayments on them are allowed.
+        let with_tp = self.prepay_tp_allowed()?;
+        self.proc_picker_with(pat_num, calc, splits_cur, with_tp)
+    }
+
+    fn proc_picker_with(&mut self, pat_num: i64, calc: Option<CreditCalc>, splits_cur: &[PaySplit], with_tp: bool) -> Result<ProcPicker> {
+        let mut data = self.charge_data_tp(pat_num, with_tp)?;
         for c in splits_cur {
             match data.splits.iter_mut().find(|x| c.split_num > 0 && x.split_num == c.split_num) {
                 Some(x) => {

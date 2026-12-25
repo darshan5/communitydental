@@ -26,6 +26,10 @@ pub(super) struct PaymentWindow {
     pub input: PayInput,
     pub show_all: bool,
     pub charge_rows: Vec<(usize, Vec<String>)>,
+    /// The Treat Plan tab (PrePayAllowedForTpProcs): shown, chosen, and its rows.
+    pub tp_allowed: bool,
+    pub tp_tab: bool,
+    pub tp_rows: Vec<(usize, Vec<String>)>,
     pub split_rows: Vec<(usize, Vec<String>, bool)>,
     pub sel_charges: Vec<usize>,
     pub sel_splits: Vec<usize>,
@@ -94,13 +98,18 @@ impl PaymentWindow {
             transfer_rows: vec![],
             confirm_transfer: false,
             notices: vec![],
+            tp_allowed: false,
+            tp_tab: false,
+            tp_rows: vec![],
         };
+        w.tp_allowed = s.prepay_tp_allowed()?;
         w.fill(s)?;
         Ok(w)
     }
 
     fn fill(&mut self, s: &mut Session) -> cd_core::Result<()> {
         self.charge_rows = s.payment_charge_rows(&self.form, self.show_all)?;
+        self.tp_rows = if self.tp_allowed { s.payment_tp_rows(&self.form)? } else { vec![] };
         self.transfer_rows = if self.form.transfer { s.payment_transfer_rows(&self.form, self.show_all)? } else { vec![] };
         self.split_rows = s.payment_split_rows(&self.form)?;
         self.sel_charges.clear();
@@ -117,11 +126,16 @@ impl PaymentWindow {
     }
 
     /// The selected charges, or all shown when none are (GetAccountEntriesFromGrid).
+    /// The rows of the charges tab showing: Outstanding Charges or Treat Plan.
+    fn rows(&self) -> &Vec<(usize, Vec<String>)> {
+        if self.tp_tab { &self.tp_rows } else { &self.charge_rows }
+    }
+
     fn charges_for_pay(&self) -> Vec<usize> {
         if self.sel_charges.is_empty() {
-            self.charge_rows.iter().map(|r| r.0).collect()
+            self.rows().iter().map(|r| r.0).collect()
         } else {
-            self.sel_charges.iter().map(|&i| self.charge_rows[i].0).collect()
+            self.sel_charges.iter().map(|&i| self.rows()[i].0).collect()
         }
     }
 
@@ -184,9 +198,14 @@ impl PaymentWindow {
         }
         if let Some(q) = self.question {
             let mut answer = None;
+            let mut cancel = false;
+            let three = q == PayQuestion::DynamicOverpaid;
             egui::Modal::new(egui::Id::unique("pay_question")).show(ctx, |ui| {
                 ui.set_width(380.0);
-                ui.label(q.text());
+                if three {
+                    ui.strong("Payment Plan Overpayment Detected");
+                }
+                ui.label(q.text().replace("\r\n", "\n"));
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     if ui.add(Button::new("Yes").min_size(vec2(75.0, 24.0))).clicked() {
@@ -195,10 +214,25 @@ impl PaymentWindow {
                     if ui.add(Button::new("No").min_size(vec2(75.0, 24.0))).clicked() {
                         answer = Some(false);
                     }
+                    if three && ui.add(Button::new("Cancel").min_size(vec2(75.0, 24.0))).clicked() {
+                        cancel = true;
+                    }
                 });
             });
+            if cancel {
+                // Cancel returns to the Payment window.
+                self.question = None;
+                self.answered.clear();
+                return Ok(false);
+            }
             return match answer {
                 None => Ok(false),
+                Some(false) if q == PayQuestion::DynamicOverpaid => {
+                    // No makes a prepayment.
+                    self.question = None;
+                    self.answered.push(PayQuestion::DynamicOverpaidPrepay);
+                    self.save(s)
+                }
                 Some(false) if q == PayQuestion::AllocateFamily => {
                     // No: one split for the patient.
                     self.question = None;
@@ -387,7 +421,19 @@ impl PaymentWindow {
                 });
                 ui.vertical(|ui| {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("Outstanding Charges").strong());
+                        if self.tp_allowed && !self.form.transfer {
+                            // tabControlCharges: Outstanding Charges and Treat Plan.
+                            if ui.selectable_label(!self.tp_tab, RichText::new("Outstanding Charges").strong()).clicked() && self.tp_tab {
+                                self.tp_tab = false;
+                                self.sel_charges.clear();
+                            }
+                            if ui.selectable_label(self.tp_tab, RichText::new("Treat Plan").strong()).clicked() && !self.tp_tab {
+                                self.tp_tab = true;
+                                self.sel_charges.clear();
+                            }
+                        } else {
+                            ui.label(RichText::new("Outstanding Charges").strong());
+                        }
                         if ui.checkbox(&mut self.show_all, "Show All").changed() {
                             refill = true;
                         }
@@ -415,7 +461,7 @@ impl PaymentWindow {
                         });
                     }
                     let mut g = cd_core::grid::Grid::new("", &[("Date", 65.0), ("Patient", 140.0), ("Prov", 45.0), ("Code", 55.0), ("Tth", 30.0), ("Type", 170.0), ("AmtOrig", 65.0), ("AmtEnd", 65.0)]);
-                    for (_, cells) in &self.charge_rows {
+                    for (_, cells) in self.rows() {
                         g.add(cd_core::grid::cells(cells.clone()));
                     }
                     if !self.form.transfer {
@@ -434,7 +480,7 @@ impl PaymentWindow {
                             }
                         }
                     });
-                    let total: f64 = if self.sel_charges.is_empty() { self.charge_rows.iter().map(|r| self.form.entries[r.0].amount_end).sum() } else { self.sel_charges.iter().map(|&i| self.form.entries[self.charge_rows[i].0].amount_end).sum() };
+                    let total: f64 = if self.sel_charges.is_empty() { self.rows().iter().map(|r| self.form.entries[r.0].amount_end).sum() } else { self.sel_charges.iter().map(|&i| self.form.entries[self.rows()[i].0].amount_end).sum() };
                     ui.horizontal(|ui| {
                         pay = ui.add_enabled(editable, Button::new("Pay").min_size(vec2(75.0, 24.0))).on_hover_text("Splits for the selected charges, or all when none are selected").clicked();
                         partial = ui.add_enabled(editable && !self.sel_charges.is_empty(), Button::new("Add Partial").min_size(vec2(85.0, 24.0))).clicked();
@@ -560,7 +606,7 @@ impl PaymentWindow {
             self.fill(s).map_err(|e| e.to_string())?;
         }
         if partial {
-            let charges: Vec<usize> = self.sel_charges.iter().map(|&i| self.charge_rows[i].0).collect();
+            let charges: Vec<usize> = self.sel_charges.iter().map(|&i| self.rows()[i].0).collect();
             let total: f64 = charges.iter().map(|&i| self.form.entries[i].amount_end).sum();
             self.partial = Some((charges, cd_core::account::f2(total)));
         }

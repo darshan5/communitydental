@@ -1547,3 +1547,427 @@ fn proc_status_name(s: ProcStat) -> &'static str {
 
 #[allow(dead_code)]
 fn _unused(_: Duration) {}
+
+/// DynamicPaymentPlanRecalculationBuckets.
+#[derive(Clone, Copy, Default, Debug)]
+struct Buckets {
+    interest_split_rem: f64,
+    principal_split_rem: f64,
+    unknown_split_rem: f64,
+    interest_charged_rem: f64,
+    principal_charged_rem: f64,
+}
+
+/// CompareDouble's epsilon (0.0000001f).
+const FEPS: f64 = 0.0000001f32 as f64;
+
+fn gt(a: f64, b: f64) -> bool {
+    a - b > FEPS
+}
+
+/// GetDynamicPaymentPlanRecalculationBuckets (the splits with an unearned type are left out first).
+fn buckets(charges: &[PayPlanCharge], splits: &[PaySplit], overpaid_interest_principal: bool) -> Buckets {
+    let splits: Vec<&PaySplit> = splits.iter().filter(|x| x.unearned_type <= 0).collect();
+    let mut r = Buckets::default();
+    if charges.is_empty() || splits.is_empty() {
+        if !charges.is_empty() {
+            r.interest_charged_rem = charges.iter().map(|c| c.interest).sum();
+            r.principal_charged_rem = charges.iter().map(|c| c.principal).sum();
+        }
+        return r;
+    }
+    let pos = |t: PayPlanDebitTypes| -> f64 { splits.iter().filter(|x| x.pay_plan_debit_type == t && x.split_amt >= 0.0).map(|x| x.split_amt).sum() };
+    let neg = |t: PayPlanDebitTypes| -> f64 { splits.iter().filter(|x| x.pay_plan_debit_type == t && x.split_amt < 0.0).map(|x| -x.split_amt).sum() };
+    r.principal_split_rem = pos(PayPlanDebitTypes::Principal);
+    let transfer_principal = neg(PayPlanDebitTypes::Principal);
+    r.interest_split_rem = pos(PayPlanDebitTypes::Interest);
+    let transfer_interest = neg(PayPlanDebitTypes::Interest);
+    r.unknown_split_rem = pos(PayPlanDebitTypes::Unknown);
+    let mut transfer_unknown = neg(PayPlanDebitTypes::Unknown);
+    r.interest_charged_rem = charges.iter().map(|c| c.interest).sum();
+    r.principal_charged_rem = charges.iter().map(|c| c.principal).sum();
+    r.principal_split_rem -= transfer_principal.min(r.principal_split_rem);
+    r.interest_split_rem -= transfer_interest.min(r.interest_split_rem);
+    let a = transfer_unknown.min(r.unknown_split_rem);
+    transfer_unknown -= a;
+    r.unknown_split_rem -= a;
+    if transfer_unknown.abs() >= FEPS {
+        let b = transfer_unknown.min(r.principal_split_rem);
+        r.principal_split_rem -= b;
+        transfer_unknown -= b;
+    }
+    if transfer_unknown.abs() >= FEPS {
+        let c = transfer_unknown.min(r.interest_split_rem);
+        r.interest_split_rem -= c;
+    }
+    let x = r.interest_split_rem.min(r.interest_charged_rem);
+    r.interest_charged_rem -= x;
+    r.interest_split_rem -= x;
+    if r.interest_charged_rem != 0.0 {
+        let y = r.unknown_split_rem.min(r.interest_charged_rem);
+        r.unknown_split_rem -= y;
+        r.interest_charged_rem -= y;
+    }
+    if overpaid_interest_principal {
+        r.principal_split_rem += r.interest_split_rem;
+        r.interest_split_rem = 0.0;
+    }
+    let z = r.principal_split_rem.min(r.principal_charged_rem);
+    r.principal_charged_rem -= z;
+    r.principal_split_rem -= z;
+    if r.principal_charged_rem != 0.0 {
+        let w = r.unknown_split_rem.min(r.principal_charged_rem);
+        r.unknown_split_rem -= w;
+        r.principal_charged_rem -= w;
+    }
+    r
+}
+
+/// IsDynamicPaymentPlanInterestOrPrincipalOverpaid.
+fn interest_or_principal_overpaid(charges: &[PayPlanCharge], splits: &[PaySplit]) -> bool {
+    let b = buckets(charges, splits, false);
+    gt(b.interest_split_rem, 0.0) || gt(b.principal_split_rem, 0.0) || gt(b.unknown_split_rem, 0.0)
+}
+
+/// IsDynamicPaymentPlanInterestOrPrincipalUnderpaid.
+fn interest_or_principal_underpaid(charges: &[PayPlanCharge], splits: &[PaySplit]) -> bool {
+    let b = buckets(charges, splits, false);
+    gt(b.interest_charged_rem, 0.0) || gt(b.principal_charged_rem, 0.0)
+}
+
+/// PayPlanChargeSplits: a charge, the splits already on it and the new transfer splits for it.
+struct ChargeSplits {
+    charge: PayPlanCharge,
+    splits: Vec<PaySplit>,
+    to_transfer: Vec<PaySplit>,
+}
+
+impl ChargeSplits {
+    fn all(&self) -> Vec<PaySplit> {
+        self.splits.iter().chain(self.to_transfer.iter()).cloned().collect()
+    }
+    fn is_overpaid(&self) -> bool {
+        self.all().iter().filter(|x| x.unearned_type == 0).map(|x| x.split_amt).sum::<f64>() > self.charge.principal + self.charge.interest
+    }
+    fn is_underpaid(&self) -> bool {
+        let all: Vec<PaySplit> = self.all().into_iter().filter(|x| x.unearned_type == 0).collect();
+        interest_or_principal_underpaid(std::slice::from_ref(&self.charge), &all)
+    }
+}
+
+/// What the payment plan overpayment transfer needs (PayPlanRecalculationData, the parts it uses).
+struct RecalcData {
+    plan: PayPlan,
+    terms: DynTerms,
+    charges: Vec<PayPlanCharge>,
+    past_debits: Vec<PayPlanCharge>,
+    splits: Vec<PaySplit>,
+    links: Vec<PayPlanLink>,
+    prod: Vec<ProdEntry>,
+}
+
+impl RecalcData {
+    /// GetOverpaidAmount.
+    fn overpaid(&self) -> f64 {
+        let s: f64 = self.splits.iter().map(|x| x.split_amt).sum();
+        let d: f64 = self.past_debits.iter().map(|x| x.principal + x.interest).sum();
+        (s - d).max(0.0)
+    }
+}
+
+impl Session {
+    /// GetPaymentPlanSplitsWithPaymentOverride: the plans' splits in the database with this payment's replaced by the
+    /// splits given.
+    fn plan_splits_with_override(&mut self, pay_num: i64, cur: &[PaySplit]) -> Result<Vec<PaySplit>> {
+        let mut nums: Vec<i64> = vec![];
+        for s in cur.iter().filter(|x| x.pay_plan_num != 0) {
+            if !nums.contains(&s.pay_plan_num) {
+                nums.push(s.pay_plan_num);
+            }
+        }
+        if nums.is_empty() {
+            return Ok(vec![]);
+        }
+        let list = nums.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(",");
+        let mut all = self.db.query_text::<PaySplit>(&format!("SELECT paysplit.* FROM paysplit WHERE paysplit.PayPlanNum IN ({list}) ORDER BY DatePay"))?;
+        all.retain(|x| x.pay_num != pay_num);
+        all.extend(cur.iter().filter(|x| x.pay_plan_num != 0).cloned());
+        Ok(all)
+    }
+
+    /// PayPlanEdit.AreAnyPayPlansOverpaid, for the splits on dynamic plans.
+    pub(crate) fn dyn_any_overpaid(&mut self, pay_num: i64, cur: &[PaySplit]) -> Result<bool> {
+        if cur.is_empty() {
+            return Ok(false);
+        }
+        let mut nums: Vec<i64> = vec![];
+        for s in cur.iter().filter(|x| x.pay_plan_num != 0) {
+            if !nums.contains(&s.pay_plan_num) {
+                nums.push(s.pay_plan_num);
+            }
+        }
+        if nums.is_empty() {
+            return Ok(false);
+        }
+        let list = nums.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(",");
+        let charges = self.db.query::<PayPlanCharge>(&format!("SELECT * FROM payplancharge WHERE PayPlanNum IN ({list}) ORDER BY ChargeDate"), ())?;
+        let splits = self.plan_splits_with_override(pay_num, cur)?;
+        for n in nums {
+            let paid: f64 = splits.iter().filter(|x| x.pay_plan_num == n && x.unearned_type == 0).map(|x| x.split_amt).sum();
+            let charged: f64 = charges.iter().filter(|x| x.pay_plan_num == n).map(|x| x.interest + x.principal).sum();
+            if gt(paid, charged) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// GetRecalculationDataForDynamicPaymentPlans: the plans of the splits given whose charges are overpaid.
+    fn dyn_recalc_data(&mut self, pay_num: i64, cur: &[PaySplit]) -> Result<Vec<RecalcData>> {
+        let mut out = vec![];
+        if cur.iter().all(|x| x.pay_plan_num == 0) {
+            return Ok(out);
+        }
+        let mut nums: Vec<i64> = vec![];
+        for s in cur.iter().filter(|x| x.pay_plan_num != 0) {
+            if !nums.contains(&s.pay_plan_num) {
+                nums.push(s.pay_plan_num);
+            }
+        }
+        let list = nums.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(",");
+        let today = self.today();
+        let plans = self.db.query_text::<PayPlan>(&format!("SELECT * FROM payplan WHERE PayPlanNum IN ({list})"))?;
+        let mut charges = self.db.query::<PayPlanCharge>(&format!("SELECT * FROM payplancharge WHERE PayPlanNum IN ({list}) ORDER BY ChargeDate"), ())?;
+        charges.retain(|c| c.charge_date <= today);
+        let splits = self.plan_splits_with_override(pay_num, cur)?;
+        let links = self.db.query::<PayPlanLink>(&format!("SELECT * FROM payplanlink WHERE PayPlanNum IN ({list})"), ())?;
+        let prod_all = self.dyn_with_remaining(&links, &charges)?;
+        for plan in plans {
+            let links_p: Vec<PayPlanLink> = links.iter().filter(|l| l.pay_plan_num == plan.pay_plan_num).cloned().collect();
+            let terms = self.dyn_terms_of(&plan, &links_p)?;
+            let charges_p: Vec<PayPlanCharge> = charges.iter().filter(|c| c.pay_plan_num == plan.pay_plan_num).cloned().collect();
+            let splits_p: Vec<PaySplit> = splits.iter().filter(|s| s.pay_plan_num == plan.pay_plan_num).cloned().collect();
+            let mut prod_p: Vec<ProdEntry> = prod_all.iter().filter(|e| e.link.pay_plan_num == plan.pay_plan_num).cloned().collect();
+            let earned: Vec<PaySplit> = splits_p.iter().filter(|s| s.unearned_type == 0).cloned().collect();
+            if interest_or_principal_overpaid(&charges_p, &earned) {
+                if plan.dynamic_pay_plan_tp_option == DynamicPayPlanTPOptions::AwaitComplete {
+                    prod_p.retain(|e| !(e.link_type == PayPlanLinkType::Procedure && !e.is_completed));
+                }
+                let past_debits = charges_p.iter().filter(|c| c.charge_type == PayPlanChargeType::Debit && c.charge_date <= today).cloned().collect();
+                out.push(RecalcData { plan, terms, charges: charges_p, past_debits, splits: splits_p, links: links_p, prod: prod_p });
+            }
+        }
+        Ok(out)
+    }
+
+    /// PayPlanEdit.CreateUnearnedTransfer(splitAmount, charge, debitType, unearnedType): PaymentEdit.CreateUnearnedTransfer
+    /// with isForDynamicPaymentPlanBalancing.
+    fn dyn_unearned_transfer(&mut self, amt: f64, c: &PayPlanCharge, debit: PayPlanDebitTypes, unearned_type: i64) -> Result<Vec<PaySplit>> {
+        let today = self.today();
+        let (proc_num, adj_num) = match c.link_type {
+            PayPlanLinkType::Procedure if debit != PayPlanDebitTypes::Interest => (c.f_key, 0),
+            PayPlanLinkType::Adjustment if debit != PayPlanDebitTypes::Interest => (0, c.f_key),
+            _ => (0, 0),
+        };
+        let pat = if self.db.pref("PayPlansVersion")?.as_deref() == Some("4") { c.pat_num } else { c.guarantor };
+        let prepay_prov = self.db.pref("AllowPrepayProvider")?.as_deref() == Some("1");
+        let regular: i64 = self.db.pref("PrepaymentUnearnedType")?.and_then(|v| v.parse().ok()).unwrap_or(0);
+        Ok(vec![
+            PaySplit { adj_num, clinic_num: c.clinic_num, date_pay: today, pat_num: pat, pay_plan_charge_num: c.pay_plan_charge_num, pay_plan_debit_type: debit, pay_plan_num: c.pay_plan_num, proc_num, prov_num: c.prov_num, split_amt: amt, unearned_type: 0, ..Default::default() },
+            PaySplit {
+                clinic_num: c.clinic_num,
+                date_pay: today,
+                pat_num: pat,
+                pay_plan_num: c.pay_plan_num,
+                prov_num: if prepay_prov { c.prov_num } else { 0 },
+                split_amt: -amt,
+                unearned_type: if unearned_type == 0 { regular } else { unearned_type },
+                ..Default::default()
+            },
+        ])
+    }
+
+    /// CreateTransferSplitForDynamicPaymentPlanCharge: CreatePaySplitHelper on the charge's principal entry, with the
+    /// debit type given.
+    fn dyn_transfer_split(&mut self, amt: f64, c: &PayPlanCharge, debit: PayPlanDebitTypes) -> Result<PaySplit> {
+        let today = self.today();
+        // IsCreditAdjustment / IsDebitAdjustment for a charge not linked to anything: a negative principal.
+        let is_adjustment = c.principal < -FEPS;
+        let (mut proc_num, mut adj_num) = match c.link_type {
+            PayPlanLinkType::Adjustment => (0, c.f_key),
+            PayPlanLinkType::Procedure => (c.f_key, 0),
+            PayPlanLinkType::OrthoCase => (0, 0),
+            _ => (c.proc_num, if is_adjustment { c.f_key } else { 0 }),
+        };
+        if debit == PayPlanDebitTypes::Interest {
+            proc_num = 0;
+            adj_num = 0;
+        }
+        let pat = if self.db.pref("PayPlansVersion")?.as_deref() == Some("4") { c.pat_num } else { c.guarantor };
+        Ok(PaySplit {
+            adj_num,
+            proc_num,
+            clinic_num: c.clinic_num,
+            date_pay: today,
+            pat_num: pat,
+            pay_plan_charge_num: if c.charge_type == PayPlanChargeType::Credit { 0 } else { c.pay_plan_charge_num },
+            pay_plan_debit_type: debit,
+            pay_plan_num: c.pay_plan_num,
+            prov_num: c.prov_num,
+            split_amt: amt,
+            ..Default::default()
+        })
+    }
+
+    /// BalanceOverpaidChargeForDynamicPaymentPlan.
+    fn dyn_balance_overpaid_charge(&mut self, mut overpaid: f64, debit: PayPlanDebitTypes, list: &mut [ChargeSplits], taking: usize, unearned_type: i64) -> Result<()> {
+        while gt(overpaid, 0.0) {
+            let Some(giving) = list.iter().position(|x| x.is_underpaid()) else {
+                if unearned_type > 0 {
+                    let c = list[taking].charge.clone();
+                    let t = self.dyn_unearned_transfer(-overpaid, &c, debit, unearned_type)?;
+                    list[taking].to_transfer.extend(t);
+                }
+                return Ok(());
+            };
+            let b = buckets(std::slice::from_ref(&list[giving].charge), &list[giving].all(), false);
+            let take_c = list[taking].charge.clone();
+            let give_c = list[giving].charge.clone();
+            let amt = overpaid.min(b.interest_charged_rem);
+            let negative = self.dyn_transfer_split(-amt, &take_c, debit)?;
+            list[taking].to_transfer.push(negative);
+            let positive = self.dyn_transfer_split(amt, &give_c, PayPlanDebitTypes::Interest)?;
+            list[giving].to_transfer.push(positive);
+            overpaid -= amt;
+            if overpaid <= FEPS {
+                return Ok(());
+            }
+            let amt = overpaid.min(b.principal_charged_rem);
+            let negative = self.dyn_transfer_split(-amt, &take_c, debit)?;
+            list[taking].to_transfer.push(negative);
+            let positive = self.dyn_transfer_split(amt, &give_c, PayPlanDebitTypes::Principal)?;
+            list[giving].to_transfer.push(positive);
+            overpaid -= amt;
+        }
+        Ok(())
+    }
+
+    /// CreateTransferForDynamicPaymentPlan: one $0 income transfer that balances the plan's charges, then (pay on
+    /// principal) makes principal charges for the overpayment, and moves what is still over the plan's value from its
+    /// hidden unearned to regular unearned.
+    fn dyn_transfer_for_plan(&mut self, mut r: RecalcData, pay_on_principal: bool) -> Result<()> {
+        let prepay: i64 = self.db.pref("DynamicPayPlanPrepaymentUnearnedType")?.and_then(|v| v.parse().ok()).unwrap_or(0);
+        let today = self.today();
+        let mut list: Vec<ChargeSplits> = r
+            .charges
+            .iter()
+            .map(|c| ChargeSplits { charge: c.clone(), splits: r.splits.iter().filter(|s| s.pay_plan_charge_num == c.pay_plan_charge_num).cloned().collect(), to_transfer: vec![] })
+            .collect();
+        // BalancePayPlanChargeSplits (the overpaid ones are found first; the buckets drop the splits with an unearned
+        // type from the charge's own list, as 24.3's do).
+        let overpaid: Vec<usize> = (0..list.len()).filter(|&i| list[i].is_overpaid()).collect();
+        for i in overpaid {
+            list[i].splits.retain(|x| x.unearned_type <= 0);
+            let b = buckets(std::slice::from_ref(&list[i].charge), &list[i].splits, false);
+            self.dyn_balance_overpaid_charge(b.interest_split_rem, PayPlanDebitTypes::Interest, &mut list, i, prepay)?;
+            self.dyn_balance_overpaid_charge(b.principal_split_rem, PayPlanDebitTypes::Principal, &mut list, i, prepay)?;
+            self.dyn_balance_overpaid_charge(b.unknown_split_rem, PayPlanDebitTypes::Unknown, &mut list, i, prepay)?;
+        }
+        let mut to_insert: Vec<PaySplit> = list.iter().flat_map(|x| x.to_transfer.clone()).collect();
+        // Pay on principal: principal charges from the production still to be charged, paid from unearned.
+        let first_principal = list.len();
+        if pay_on_principal {
+            let mut amount = r.overpaid();
+            let fam = self.family_of(r.plan.pat_num)?;
+            let mut new_charges = vec![];
+            if amount > FEPS {
+                for e in r.prod.iter_mut().filter(|e| e.amount_remaining > FEPS) {
+                    if amount <= FEPS {
+                        break;
+                    }
+                    let principal = amount.min(e.amount_remaining);
+                    let guarantor = if fam.contains(&r.plan.guarantor) { r.plan.pat_num } else { r.plan.guarantor };
+                    new_charges.push(PayPlanCharge {
+                        charge_date: today,
+                        charge_type: PayPlanChargeType::Debit,
+                        link_type: e.link_type,
+                        f_key: e.pri_key,
+                        proc_num: 0,
+                        pat_num: e.pat_num,
+                        prov_num: e.prov_num,
+                        clinic_num: e.clinic_num,
+                        guarantor,
+                        pay_plan_num: r.plan.pay_plan_num,
+                        interest: 0.0,
+                        principal,
+                        note: "(Charge created for pay on principal)".into(),
+                        ..Default::default()
+                    });
+                    e.amount_remaining -= principal;
+                    amount -= principal;
+                }
+            }
+            let mut requesting = r.overpaid();
+            for c in new_charges {
+                let amt = requesting.min(c.principal);
+                requesting -= amt;
+                let t = self.dyn_unearned_transfer(amt, &c, PayPlanDebitTypes::Principal, prepay)?;
+                list.push(ChargeSplits { charge: c, splits: vec![], to_transfer: t });
+            }
+        }
+        // The plan overpaid: hidden unearned beyond the plan's value goes to regular unearned.
+        let consider_charges: Vec<PayPlanCharge> = list.iter().map(|x| x.charge.clone()).collect();
+        let consider_splits: Vec<PaySplit> = list.iter().flat_map(|x| x.all()).collect();
+        let expected = self.dyn_expected(&consider_charges, &mut r.terms, &r.links, &consider_splits, &r.plan, false, false, None)?;
+        let total_charges: f64 = consider_charges.iter().map(|c| c.principal + c.interest).sum::<f64>() + expected.iter().map(|c| c.principal + c.interest).sum::<f64>();
+        let total_splits: f64 = consider_splits.iter().map(|s| s.split_amt).sum();
+        if total_splits > total_charges {
+            let over = total_splits - total_charges;
+            let hidden: f64 = consider_splits.iter().filter(|s| s.unearned_type == prepay).map(|s| s.split_amt).sum();
+            let amt = over.min(hidden);
+            if amt > 0.0 {
+                // CreateUnearnedTransfer moving from hidden unearned to unearned: the amount negated.
+                let regular: i64 = self.db.pref("PrepaymentUnearnedType")?.and_then(|v| v.parse().ok()).unwrap_or(0);
+                let a = -amt;
+                to_insert.push(PaySplit { date_pay: today, pat_num: r.plan.guarantor, pay_plan_num: r.plan.pay_plan_num, split_amt: a, unearned_type: prepay, ..Default::default() });
+                to_insert.push(PaySplit { date_pay: today, pat_num: r.plan.guarantor, split_amt: -a, unearned_type: regular, ..Default::default() });
+            }
+        }
+        // Insert the principal charges and give their splits the charge numbers.
+        for x in list.iter_mut().skip(first_principal) {
+            self.db.insert(&mut x.charge)?;
+            for s in x.to_transfer.iter_mut().filter(|s| s.unearned_type == 0) {
+                s.pay_plan_charge_num = x.charge.pay_plan_charge_num;
+            }
+            to_insert.extend(x.to_transfer.clone());
+        }
+        to_insert.retain(|s| s.split_amt.abs() >= FEPS);
+        if to_insert.is_empty() {
+            return Ok(());
+        }
+        if to_insert.iter().map(|s| s.split_amt).sum::<f64>().abs() >= FEPS {
+            return fail("Balancing overpaid interest for payment plan tried to create a non-zero amount income transfer.");
+        }
+        let user = self.user.clone();
+        let mut pay = Payment { date_entry: today, pay_date: today, pat_num: r.plan.pat_num, process_status: ProcessStat::OfficeProcessed, sec_user_num_entry: user.user_num, ..Default::default() };
+        self.db.insert(&mut pay)?;
+        for mut s in to_insert {
+            s.pay_num = pay.pay_num;
+            s.sec_user_num_entry = user.user_num;
+            self.db.insert(&mut s)?;
+        }
+        let name = self.db.select_one::<Patient>(r.plan.pat_num)?.map(|p| crate::format::patient_lf(&p)).unwrap_or_default();
+        let text = format!("Payment created for {name} with payment type 'Income Transfer', amount '$0.00', from Payment Plan Balancer.");
+        security_log::write(&mut self.db, &user, EnumPermType::PaymentCreate, r.plan.pat_num, &text, 0)?;
+        Ok(())
+    }
+
+    /// FormPayment's CheckDynamicPaymentPlanRebalance after the answer (Yes pays on principal, No makes a prepayment).
+    pub(crate) fn dyn_rebalance(&mut self, pay_num: i64, cur: &[PaySplit], pay_on_principal: bool) -> Result<()> {
+        let data = self.dyn_recalc_data(pay_num, cur)?;
+        for r in data {
+            self.dyn_transfer_for_plan(r, pay_on_principal)?;
+        }
+        Ok(())
+    }
+}

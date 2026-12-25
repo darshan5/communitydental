@@ -214,7 +214,16 @@ impl Session {
 
     /// What FormProcSelect_Load reads for one patient (TP procedures left out, as from the adjustment window).
     pub fn charge_data(&mut self, pat_num: i64) -> Result<ChargeData> {
+        self.charge_data_tp(pat_num, false)
+    }
+
+    /// FormProcSelect_Load with the treatment-planned procedures too (PrePayAllowedForTpProcs and
+    /// doShowTreatmentPlanProcs, as the Pay Split window opens it).
+    pub fn charge_data_tp(&mut self, pat_num: i64, with_tp: bool) -> Result<ChargeData> {
         let mut procs = self.complete_procs_for_pat(pat_num)?;
+        if with_tp {
+            procs.extend(self.procs_for_status(&[pat_num], ProcStat::TP)?);
+        }
         procs.retain(|p| p.pat_num == pat_num);
         let adjustments = self.db.query::<Adjustment>(&format!("SELECT * FROM adjustment WHERE PatNum IN({pat_num}) "), ())?;
         let plans: Vec<i64> = self.db.rows(&format!("SELECT PayPlanNum FROM payplan WHERE Guarantor={pat_num}"), ())?.iter().map(|r| r[0].as_i64()).collect();

@@ -102,6 +102,18 @@ fn write_mode(s: &mut cd_core::Session, mode: &str, f: &[&str]) -> cd_core::Resu
                         n => answered.push(cd_core::payment::PayQuestion::PlanPicked(n.parse().unwrap())),
                     }
                 }
+                PaySave::Ask(cd_core::payment::PayQuestion::DynamicOverpaid) => {
+                    // DYNOVER=Y pays on principal, N makes a prepayment, anything else cancels.
+                    println!("Q|Payment Plan Overpayment Detected");
+                    match std::env::var("DYNOVER").unwrap_or_default().as_str() {
+                        "Y" => answered.push(cd_core::payment::PayQuestion::DynamicOverpaid),
+                        "N" => answered.push(cd_core::payment::PayQuestion::DynamicOverpaidPrepay),
+                        _ => {
+                            println!("R|cancel");
+                            return Ok(());
+                        }
+                    }
+                }
                 PaySave::Ask(q) => answered.push(q),
             }
         }
@@ -120,6 +132,29 @@ fn write_mode(s: &mut cd_core::Session, mode: &str, f: &[&str]) -> cd_core::Resu
                 let nums: Vec<i64> = procs.split('+').map(|x| x.parse().unwrap()).collect();
                 let sel: Vec<usize> = nums.iter().map(|n| form.entries.iter().position(|e| matches!(e.kind, cd_core::payment::PayKind::Proc(_)) && e.proc_num == *n).unwrap()).collect();
                 s.payment_pay(&mut form, &sel, f[1])?;
+            }
+            let inp = PayInput { date: cd_core::format::short_date(s.today()), amount: f[1].into(), check_num: String::new(), bank_branch: String::new(), note: f[2].into(), pay_type: Some(0) };
+            acct_env(s, &mut form)?;
+            answer_all(s, &mut form, &inp)
+        }
+        "paypartial" => {
+            // pat:amount:note:spec — the suggested splits deleted, then Add Partial of the whole amount on one charge:
+            // C<payPlanChargeNum> (its principal entry) or P<procNum>; then Save.
+            let pat: i64 = f[0].parse().unwrap();
+            let amount: f64 = f[1].parse().unwrap();
+            let mut form = s.new_payment(pat, amount, vec![])?;
+            let all: Vec<usize> = (0..form.splits.len()).collect();
+            s.payment_delete_splits(&mut form, &all)?;
+            s.payment_reinit(&mut form, true)?;
+            let key: i64 = f[3][1..].parse().unwrap();
+            let i = if f[3].starts_with('C') {
+                form.entries.iter().position(|e| e.faux().is_some() && e.pay_plan_charge_num == key && e.pay_plan_debit_type == cd_model::PayPlanDebitTypes::Principal).unwrap()
+            } else {
+                form.entries.iter().position(|e| matches!(e.kind, cd_core::payment::PayKind::Proc(_)) && e.proc_num == key).unwrap()
+            };
+            s.payment_partial(&mut form, &[i], amount)?;
+            for sp in &form.splits {
+                println!("S|{}|{}|{}|{}|{}|{}|{}|{}|{:.2}", sp.pat_num, sp.prov_num, sp.proc_num, sp.adj_num, sp.unearned_type, sp.pay_plan_num, sp.pay_plan_charge_num, sp.pay_plan_debit_type.0, sp.split_amt);
             }
             let inp = PayInput { date: cd_core::format::short_date(s.today()), amount: f[1].into(), check_num: String::new(), bank_branch: String::new(), note: f[2].into(), pay_type: Some(0) };
             acct_env(s, &mut form)?;
