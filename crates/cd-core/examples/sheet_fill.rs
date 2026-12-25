@@ -154,6 +154,30 @@ fn main() {
                 Err(e) => println!("MSG|{}", e.0),
             }
         }
+        "createp" => {
+            let list = s.sheet_picker().unwrap();
+            let pick = if let Some(name) = args[1].strip_prefix("int:") {
+                sheets_fill::PickDef { sheet: cd_core::setup_sheets::internal_sheet(name, false).unwrap() }
+            } else {
+                let n: i64 = args[1].parse().unwrap();
+                list.into_iter().find(|p| p.sheet.def.sheet_def_num == n).unwrap_or_else(|| sheets_fill::PickDef { sheet: s.sheet_load(n).unwrap().unwrap() })
+            };
+            let procs: Option<Vec<i64>> = if args[3] == "-" { None } else { Some(args[3].split(',').map(|x| x.parse().unwrap()).collect()) };
+            match s.sheet_create_with_procs(&pick, args[2].parse().unwrap(), procs.as_deref()) {
+                Ok(f) => {
+                    // Grid fields in the sheet's order, as the reference loops them.
+                    for x in f.fields.iter().filter(|x| x.field_type == cd_model::SheetFieldType::Grid) {
+                        if let Some((_, g)) = f.grids.iter().find(|(n, _)| *n == x.field_name) {
+                            for r in &g.rows {
+                                println!("grid|{}|{}", x.field_name, r.cells.iter().map(|c| esc(c)).collect::<Vec<_>>().join("|"));
+                            }
+                        }
+                    }
+                    window(&mut s, f, &args[4..], None)
+                }
+                Err(e) => println!("MSG|{}", e.0),
+            }
+        }
         "letter" => {
             let n: i64 = args[1].parse().unwrap();
             let pick = sheets_fill::PickDef { sheet: s.sheet_load(n).unwrap().unwrap() };

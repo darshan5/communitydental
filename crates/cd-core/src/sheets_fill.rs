@@ -7,6 +7,7 @@ pub mod letters;
 pub mod sig;
 pub mod static_text;
 pub mod import;
+pub mod grids;
 
 use crate::format::{date_time, name_first, name_fl, short_date_raw, short_time};
 use crate::setup_sheets::{self, internal_sheet};
@@ -88,6 +89,8 @@ pub struct Filled {
     pub loaded_edited: NaiveDateTime,
     /// For a referral slip: the referral attachment's provider (FillFields' refAttachProvNum), 0 for none.
     pub slip_prov: i64,
+    /// The sheet's grids (its procedure grids) by field name, as drawn.
+    pub grids: Vec<(String, crate::sheets_print::grid::Grid)>,
 }
 
 /// EnumStaticTextField's names (a [name] that isn't one of these is left as typed).
@@ -130,7 +133,7 @@ pub fn unsupported(def: &setup_sheets::Sheet, in_db_images: bool) -> Option<Stri
     }
     for f in &fields {
         let why = match f.field_type {
-            SheetFieldType::Grid => Some("grids"),
+            SheetFieldType::Grid if !grids::PROC_GRIDS.contains(&f.field_name.as_str()) => Some("grids"),
             SheetFieldType::Special => Some("special fields"),
             SheetFieldType::ScreenChart => Some("screening charts"),
             SheetFieldType::Drawing => Some("drawings"),
@@ -266,7 +269,7 @@ pub fn resize_text(fields: &mut [SheetField], i: usize) {
 
 /// SheetUtil.CalculateHeights for these sheet types (on screen): signature boxes split by a page break move to the
 /// next page, text fields grow to their text. The fields end in drawing order.
-fn calculate_heights(sheet: &Sheet, fields: &mut Vec<SheetField>, image_exists: &dyn Fn(&str) -> bool) {
+fn calculate_heights(sheet: &Sheet, fields: &mut Vec<SheetField>, image_exists: &dyn Fn(&str) -> bool, grids: &[(String, crate::sheets_print::grid::Grid)]) {
     // OrderBy(YPos).ThenBy(XPos): stable.
     fields.sort_by(|a, b| a.y_pos.cmp(&b.y_pos).then(a.x_pos.cmp(&b.x_pos)));
     let (top, bottom) = (40, 60);
@@ -298,6 +301,11 @@ fn calculate_heights(sheet: &Sheet, fields: &mut Vec<SheetField>, image_exists: 
         let f = &fields[i];
         let calc = match t {
             SheetFieldType::Special => f.height,
+            // CalculateGridHeightHelper: the grid's rows laid out from the field down (other grids keep their height).
+            SheetFieldType::Grid => match grids.iter().find(|(n, _)| *n == f.field_name) {
+                Some((_, g)) => g.sheet_rows(&g.row_heights(), f.y_pos, height_page(sheet), 40, 60).1,
+                None => f.height,
+            },
             _ => measure::height(&f.field_value, &f.font_name, f.font_size, f.font_is_bold, f.width),
         };
         if calc <= f.height {
@@ -457,6 +465,13 @@ impl Session {
         self.sheet_create_with(pick, pat_num, None)
     }
 
+    /// sheet_create with the procedures picked for its procedure grids (FormSheetProcSelect's ListProcNums parameter;
+    /// None when the picker was cancelled, which leaves the grids empty).
+    pub fn sheet_create_with_procs(&mut self, pick: &PickDef, pat_num: i64, procs: Option<&[i64]>) -> Result<Filled> {
+        let params = procs.map(|p| vec![("ListProcNums".to_string(), p.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(","))]).unwrap_or_default();
+        self.sheet_create_params(pick, pat_num, params, 0)
+    }
+
     /// sheet_create with the AptNum parameter set (for patient letters showing an appointment).
     pub(crate) fn sheet_create_with(&mut self, pick: &PickDef, pat_num: i64, apt_num: Option<i64>) -> Result<Filled> {
         let params = apt_num.map(|a| vec![("AptNum".to_string(), a.to_string())]).unwrap_or_default();
@@ -525,7 +540,8 @@ impl Session {
     pub(crate) fn sheet_finish(&mut self, f: &mut Filled) -> Result<()> {
         let exists = self.image_exists_fn()?;
         let sheet = f.sheet.clone();
-        calculate_heights(&sheet, &mut f.fields, &*exists);
+        f.grids = self.sheet_fill_grids(&f.fields, &f.params)?;
+        calculate_heights(&sheet, &mut f.fields, &*exists, &f.grids);
         self.prepare(f)
     }
 
@@ -565,6 +581,9 @@ impl Session {
                     }
                 }
             }
+        }
+        if f.grids.is_empty() {
+            f.grids = self.sheet_fill_grids(&f.fields, &f.params)?;
         }
         f.date_text = format!("{} {}", short_date_raw(f.sheet.date_time_sheet.date()), short_time(f.sheet.date_time_sheet));
         f.description = f.sheet.description.clone();

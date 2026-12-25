@@ -28,7 +28,8 @@ fn main() {
             let mut fields = Session::sheet_print_fields(&f);
             let loader = s.sheet_image_loader();
             let exists = |x: &SheetField| loader(x).is_some();
-            sheets_print::calculate_heights(&f.sheet, &mut fields, false, &exists);
+            let grids = |x: &SheetField| f.grids.iter().find(|(n, _)| *n == x.field_name).map(|(_, g)| g.clone());
+            sheets_print::calculate_heights_with(&f.sheet, &mut fields, false, &exists, &grids);
             for x in fields {
                 let x = x.f;
                 println!("{}|{}|{}|{}|{}|{}|{}", x.field_type.name(), x.field_name, x.x_pos, x.y_pos, x.width, x.height, x.field_value.replace('\r', "\\r").replace('\n', "\\n"));

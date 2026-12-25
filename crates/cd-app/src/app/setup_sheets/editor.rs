@@ -37,6 +37,10 @@ pub(super) enum Ask {
     Snap(String),
     /// A mobile header's box: the field (None for a new one) and its text.
     MobileHeader(Option<usize>, String),
+    /// FrmSheetFieldGridType: the grid types the sheet offers and the one picked.
+    GridType(Vec<&'static str>, usize),
+    /// FormSheetFieldGrid's growth behavior question.
+    GridGrowth,
 }
 
 impl EditorWin {
@@ -64,6 +68,14 @@ impl EditorWin {
             }
             return;
         }
+        if f.field_type == T::Grid {
+            // FormSheetFieldGrid sizes the field itself as it loads.
+            let width = s.sheet_grid_width(&f.field_name).unwrap_or(0);
+            let sheet = self.e.sheet.clone();
+            let w = edit::grid_window(&sheet, &mut self.e.sheet.fields[field], width);
+            self.field_win = Some((Some(field), FieldWin::Grid(w)));
+            return;
+        }
         let mut w = FieldWin::open(&self.e.sheet, &f, false, &self.lists);
         if let FieldWin::Image(iw) = &mut w {
             iw.files = s.sheet_image_files().unwrap_or_default();
@@ -79,6 +91,14 @@ impl EditorWin {
     pub(in crate::app) fn add_button(&mut self, t: T, s: &mut Session) -> Option<String> {
         if let Some(m) = edit::add_refusal(self.e.sheet.def.sheet_type, t) {
             return Some(m.into());
+        }
+        if t == T::Grid {
+            // FrmSheetFieldGridType first (nothing when the sheet type offers no grids).
+            let types = cd_core::sheets_fill::grids::grids_available(self.e.sheet.def.sheet_type);
+            if !types.is_empty() {
+                self.ask = Some(Ask::GridType(types, 0));
+            }
+            return None;
         }
         if (t == T::Image || t == T::PatImage) && self.images_in_db {
             return Some("Not allowed because not using AtoZ folder".into());
@@ -155,7 +175,7 @@ const TYPE_LABELS: &[(T, &str)] = &[
 
 /// The field types this part of the port adds and edits.
 fn editable(t: T) -> bool {
-    matches!(t, T::OutputText | T::InputField | T::StaticText | T::CheckBox | T::Image | T::Line | T::Rectangle | T::SigBox | T::SigBoxPractice | T::ComboBox | T::PatImage)
+    matches!(t, T::OutputText | T::InputField | T::StaticText | T::CheckBox | T::Image | T::Line | T::Rectangle | T::SigBox | T::SigBoxPractice | T::ComboBox | T::PatImage | T::Grid)
 }
 
 pub(super) fn show(ctx: &egui::Context, st: &mut State, s: &mut Session) -> Result<(), String> {
@@ -210,6 +230,66 @@ pub(super) fn show(ctx: &egui::Context, st: &mut State, s: &mut Session) -> Resu
             },
             Some(false) => ew.ask = None,
             None => {}
+        }
+        return Ok(());
+    }
+    if let Some(Ask::GridType(types, mut sel)) = ew.ask.clone() {
+        let mut answer = None;
+        egui::Modal::new(egui::Id::unique("sheets_grid_type")).show(ctx, |ui| {
+            ui.set_max_width(300.0);
+            ui.label("Grid Type");
+            egui::ComboBox::from_id_salt("sheets_grid_type_combo").selected_text(types[sel]).width(220.0).show_ui(ui, |ui| {
+                for (i, t) in types.iter().enumerate() {
+                    if ui.selectable_label(sel == i, *t).clicked() {
+                        sel = i;
+                    }
+                }
+            });
+            ui.horizontal(|ui| {
+                if btn(ui, "OK", 80.0) {
+                    answer = Some(true);
+                }
+                if btn(ui, "Cancel", 80.0) {
+                    answer = Some(false);
+                }
+            });
+        });
+        ew.ask = Some(Ask::GridType(types.clone(), sel));
+        match answer {
+            Some(true) => {
+                ew.ask = None;
+                let mut f = edit::new_grid(types[sel]);
+                if sh::is_chart_module(ew.e.sheet.def.sheet_type) {
+                    f.growth_behavior = cd_model::GrowthBehaviorEnum::None;
+                }
+                let width = s.sheet_grid_width(&f.field_name).unwrap_or(0);
+                let w = edit::grid_window(&ew.e.sheet, &mut f, width);
+                ew.field_win = Some((None, FieldWin::Grid(w)));
+            }
+            Some(false) => ew.ask = None,
+            None => {}
+        }
+        return Ok(());
+    }
+    if let Some(Ask::GridGrowth) = ew.ask {
+        let mut answer = None;
+        egui::Modal::new(egui::Id::unique("sheets_grid_growth")).show(ctx, |ui| {
+            ui.set_max_width(400.0);
+            ui.label(edit::GRID_GROWTH_QUESTION);
+            ui.horizontal(|ui| {
+                if btn(ui, "Yes", 80.0) {
+                    answer = Some(true);
+                }
+                if btn(ui, "No", 80.0) {
+                    answer = Some(false);
+                }
+            });
+        });
+        if let Some(yes) = answer {
+            ew.ask = None;
+            if let Some((_, FieldWin::Grid(w))) = &mut ew.field_win {
+                w.growth_enabled = yes;
+            }
         }
         return Ok(());
     }
@@ -268,7 +348,7 @@ pub(super) fn show(ctx: &egui::Context, st: &mut State, s: &mut Session) -> Resu
             Ask::DeleteSheet => "Delete entire sheet?".to_string(),
             Ask::DeleteFields => "Delete selected fields?".to_string(),
             Ask::Copy(m) => m.clone(),
-            Ask::EClipboard(_) | Ask::EClipboardSure | Ask::Snap(_) | Ask::MobileHeader(..) => String::new(),
+            Ask::EClipboard(_) | Ask::EClipboardSure | Ask::Snap(_) | Ask::MobileHeader(..) | Ask::GridType(..) | Ask::GridGrowth => String::new(),
         };
         let mut answer = None;
         egui::Modal::new(egui::Id::unique("sheets_ask")).show(ctx, |ui| {
@@ -300,7 +380,7 @@ pub(super) fn show(ctx: &egui::Context, st: &mut State, s: &mut Session) -> Resu
                         }
                     }
                     Ask::Copy(_) => ew.e.copy(),
-                    Ask::EClipboard(_) | Ask::EClipboardSure | Ask::Snap(_) | Ask::MobileHeader(..) => {}
+                    Ask::EClipboard(_) | Ask::EClipboardSure | Ask::Snap(_) | Ask::MobileHeader(..) | Ask::GridType(..) | Ask::GridGrowth => {}
                 }
             }
         }
@@ -800,6 +880,7 @@ fn show_field_win(ctx: &egui::Context, st: &mut State, s: &mut Session) -> Resul
         FieldWin::Sig(_) => "Edit Signature Box Field",
         FieldWin::Combo(_) => "Edit ComboBox",
         FieldWin::PatImage(_) => "Edit Patient Image",
+        FieldWin::Grid(_) => "Edit Grid",
         FieldWin::Other(_) => "Field",
     };
     let mut open = true;
@@ -807,6 +888,7 @@ fn show_field_win(ctx: &egui::Context, st: &mut State, s: &mut Session) -> Resul
     let mut check_reselect = false;
     let mut image_changed = false;
     let mut preset: Option<&'static str> = None;
+    let mut grid_growth_ask = false;
     egui::Window::new(title).id(egui::Id::unique("sheets_field_win")).open(&mut open).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_TOP, vec2(0.0, 40.0)).max_width(700.0).max_height(ctx.content_rect().height() - 60.0).show(ctx, |ui| {
         egui::ScrollArea::vertical().max_height(ctx.content_rect().height() - 140.0).show(ui, |ui| {
             ui.add_enabled_ui(!read_only, |ui| match win {
@@ -1138,6 +1220,52 @@ fn show_field_win(ctx: &egui::Context, st: &mut State, s: &mut Session) -> Resul
                         });
                     });
                 }
+                FieldWin::Grid(w) => {
+                    ui.horizontal(|ui| {
+                        ui.label("Grid Type");
+                        ui.add_enabled(false, egui::TextEdit::singleline(&mut w.field.field_name.clone()).desired_width(200.0));
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("X");
+                        ui.add(egui::TextEdit::singleline(&mut w.pos.x).desired_width(50.0));
+                        ui.label("Y");
+                        ui.add(egui::TextEdit::singleline(&mut w.pos.y).desired_width(50.0));
+                    });
+                    ui.add_enabled_ui(w.chart, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label("Width");
+                            ui.add(egui::TextEdit::singleline(&mut w.pos.w).desired_width(50.0));
+                            ui.label("Height");
+                            ui.add(egui::TextEdit::singleline(&mut w.pos.h).desired_width(50.0));
+                        });
+                    });
+                    if w.tp_benefits {
+                        let mut on = w.growth_enabled;
+                        if ui.checkbox(&mut on, "Enable Growth Behavior").changed() {
+                            if on {
+                                grid_growth_ask = true;
+                            } else {
+                                w.growth_enabled = false;
+                            }
+                        }
+                    }
+                    ui.add_enabled_ui(w.growth_enabled, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label("Growth Behavior");
+                            egui::ComboBox::from_id_salt("sheets_grid_growth_combo").selected_text(w.growth.name()).show_ui(ui, |ui| {
+                                let mut opts = edit::GROWTH.to_vec();
+                                if w.chart {
+                                    opts.extend([cd_model::GrowthBehaviorEnum::FillRightDown, cd_model::GrowthBehaviorEnum::FillDown, cd_model::GrowthBehaviorEnum::FillRight, cd_model::GrowthBehaviorEnum::FillDownFitColumns]);
+                                }
+                                for g in opts {
+                                    if ui.selectable_label(w.growth == g, g.name()).clicked() {
+                                        w.growth = g;
+                                    }
+                                }
+                            });
+                        });
+                    });
+                }
                 FieldWin::Other(f) => {
                     ui.label(format!("{} ({})", f.field_name, sh::field_type_description(f.field_type)));
                     ui.label("Editing this kind of field is not built yet in this program.");
@@ -1156,6 +1284,10 @@ fn show_field_win(ctx: &egui::Context, st: &mut State, s: &mut Session) -> Resul
             }
         });
     });
+    if grid_growth_ask {
+        st.editor.as_mut().unwrap().ask = Some(Ask::GridGrowth);
+        return Ok(());
+    }
     if let Some(p) = preset {
         let (hide, snomed) = s.sheet_combo_preset_checks().map_err(|e| e.0)?;
         if let Some((_, FieldWin::Combo(w))) = &mut st.editor.as_mut().unwrap().field_win {

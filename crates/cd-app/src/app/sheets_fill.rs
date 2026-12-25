@@ -7,7 +7,7 @@ use cd_core::grid::{cells, Grid};
 use cd_core::sheets_fill::{self, Filled, FormRow, PickDef, FORM_COLUMNS};
 use cd_core::Session;
 use cd_model::{GrowthBehaviorEnum, Sheet, SheetFieldType as T, SheetTypeEnum};
-use eframe::egui::{self, pos2, vec2, Color32, FontId, Pos2, Rect, Sense, Stroke, StrokeKind};
+use eframe::egui::{self, pos2, vec2, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, StrokeKind};
 
 #[path = "sheets_fill/letters.rs"]
 mod letters;
@@ -28,6 +28,10 @@ mod rx_routing_test;
 pub mod import;
 
 #[cfg(test)]
+#[path = "sheets_fill/sheets_grid_test.rs"]
+mod sheets_grid_test;
+
+#[cfg(test)]
 #[path = "sheets_fill/import_test.rs"]
 mod import_test;
 
@@ -37,6 +41,8 @@ pub struct State {
     pub import: Option<import::ImportWin>,
     pub forms: Option<FormsWin>,
     pub picker: Option<PickerWin>,
+    /// FormSheetProcSelect for a sheet with procedure grids, with the sheets still to make.
+    pub proc_select: Option<ProcSelectWin>,
     pub fill: Option<FillWin>,
     pub exams: Option<letters::ExamWin>,
     pub appt_choice: Option<letters::ApptChoice>,
@@ -55,6 +61,17 @@ pub struct FormsWin {
     pub rows: Vec<FormRow>,
     pub sel: Option<usize>,
     pub by_description: bool,
+}
+
+/// FormSheetProcSelect: the patient's procedures to show in the sheet's procedure grids.
+pub struct ProcSelectWin {
+    pub pat_num: i64,
+    pub rows: Vec<cd_core::sheets_fill::grids::ProcPick>,
+    pub sel: Vec<usize>,
+    /// The sheet being made, then the ones after it (each made in turn as FormPatientForms' loop does).
+    pub pending: Vec<PickDef>,
+    /// The last sheet made so far.
+    pub last: Option<Filled>,
 }
 
 pub struct PickerWin {
@@ -213,6 +230,10 @@ impl Main {
         }
         if st.appt_choice.is_some() {
             letters::show_appt_choice(ctx, st, s);
+            return Ok(());
+        }
+        if st.proc_select.is_some() {
+            show_proc_select(ctx, st, s);
             return Ok(());
         }
         if st.picker.is_some() {
@@ -406,10 +427,22 @@ fn show_picker(ctx: &egui::Context, st: &mut State, s: &mut Session) {
         PickKind::Forms => {}
     }
     let Some(pat) = st.forms.as_ref().map(|w| w.pat_num) else { return };
-    // Each selected sheet is made and filled; the window shows the last one.
-    let mut last = None;
-    for pick in &picks {
-        match s.sheet_create(pick, pat) {
+    make_sheets(st, s, pat, picks, None);
+}
+
+/// FormPatientForms' loop over the picked sheets: each is made and filled, the ones with procedure grids after
+/// FormSheetProcSelect; the fill window shows the last one.
+fn make_sheets(st: &mut State, s: &mut Session, pat: i64, mut pending: Vec<PickDef>, mut last: Option<Filled>) {
+    while !pending.is_empty() {
+        if cd_core::sheets_fill::grids::has_proc_grids(&pending[0].sheet.fields) {
+            match s.sheet_proc_picks(pat) {
+                Ok(rows) => st.proc_select = Some(ProcSelectWin { pat_num: pat, rows, sel: vec![], pending, last }),
+                Err(e) => st.notice = Some(e.0),
+            }
+            return;
+        }
+        let pick = pending.remove(0);
+        match s.sheet_create(&pick, pat) {
             Ok(f) => last = Some(f),
             Err(e) => {
                 st.notice = Some(e.0);
@@ -419,6 +452,67 @@ fn show_picker(ctx: &egui::Context, st: &mut State, s: &mut Session) {
     }
     if let Some(f) = last {
         st.fill = Some(FillWin { f, editing: None, drawing: None, copy_of: None, saved_label: false });
+    }
+}
+
+/// FormSheetProcSelect: OK needs at least one procedure; Cancel makes the sheet without them.
+fn show_proc_select(ctx: &egui::Context, st: &mut State, s: &mut Session) {
+    let Some(w) = st.proc_select.as_mut() else { return };
+    let mut open = true;
+    let (mut ok, mut cancel) = (false, false);
+    win("Select Procedures", "sf_proc_select").open(&mut open).default_width(620.0).show(ctx, |ui| {
+        let heads = [("Date", 67.0), ("Th", 27.0), ("Surf", 40.0), ("Description", 318.0), ("Stat", 30.0), ("Amount", 63.0), ("Code", 60.0)];
+        ui.horizontal(|ui| {
+            for (h, wd) in heads {
+                ui.add_sized(vec2(wd, 16.0), egui::Label::new(RichText::new(h).strong()));
+            }
+        });
+        egui::ScrollArea::vertical().max_height(360.0).stick_to_bottom(true).show(ui, |ui| {
+            for (i, r) in w.rows.iter().enumerate() {
+                let on = w.sel.contains(&i);
+                let resp = ui.horizontal(|ui| {
+                    let mut any = false;
+                    for (j, (_, wd)) in heads.iter().enumerate() {
+                        let text = r.cells.get(j).cloned().unwrap_or_default();
+                        any |= ui.add_sized(vec2(*wd, 16.0), egui::Button::selectable(on, text)).clicked();
+                    }
+                    any
+                });
+                if resp.inner {
+                    // Click toggles the row (the grid is multi-select).
+                    if let Some(k) = w.sel.iter().position(|x| *x == i) {
+                        w.sel.remove(k);
+                    } else {
+                        w.sel.push(i);
+                    }
+                }
+            }
+        });
+        ui.horizontal(|ui| {
+            if ui.button("OK").clicked() {
+                ok = true;
+            }
+            if ui.button("Cancel").clicked() {
+                cancel = true;
+            }
+        });
+    });
+    if ok && w.sel.is_empty() {
+        st.notice = Some("Please select at least 1 procedure.".into());
+        return;
+    }
+    if !(ok || cancel || !open) {
+        return;
+    }
+    let mut w = st.proc_select.take().unwrap();
+    let mut sel = w.sel.clone();
+    sel.sort();
+    let procs: Vec<i64> = sel.iter().map(|i| w.rows[*i].proc_num).collect();
+    let pick = w.pending.remove(0);
+    let made = if ok { s.sheet_create_with_procs(&pick, w.pat_num, Some(&procs)) } else { s.sheet_create(&pick, w.pat_num) };
+    match made {
+        Ok(f) => make_sheets(st, s, w.pat_num, w.pending, Some(f)),
+        Err(e) => st.notice = Some(e.0),
     }
 }
 
@@ -790,6 +884,37 @@ fn canvas(ui: &mut egui::Ui, w: &mut FillWin, editable: bool) {
             T::Image if f.field_name == "Patient Info.gif" => {
                 painter.rect_stroke(r, 0.0, Stroke::new(1.0, Color32::from_gray(200)), StrokeKind::Inside);
                 text_at(&painter, r, "Patient Info", Color32::DARK_GRAY, 9.0, false, 0);
+            }
+            T::Grid if w.f.grids.iter().any(|(n, _)| *n == f.field_name) => {
+                // The grid as DrawFieldGridHelper lays it out: a header band, then each row at its place.
+                let g = &w.f.grids.iter().find(|(n, _)| *n == f.field_name).unwrap().1;
+                let heights = g.row_heights();
+                let page = if sheet.is_landscape { sheet.width } else { sheet.height };
+                let (rows, _) = g.sheet_rows(&heights, f.y_pos, page, 40, 60);
+                let gw = g.width() as f32;
+                for (k, sr) in rows.iter().enumerate() {
+                    let mut y = sr.y as f32;
+                    if sr.header {
+                        let hr = Rect::from_min_size(at(f.x_pos as f32, y), vec2(gw, 15.0));
+                        painter.rect_filled(hr, 0.0, Color32::from_gray(211));
+                        painter.rect_stroke(hr, 0.0, Stroke::new(1.0, Color32::BLACK), StrokeKind::Inside);
+                        let mut cx = f.x_pos as f32;
+                        for c in &g.cols {
+                            let cr = Rect::from_min_size(at(cx, y), vec2(c.width as f32, 15.0));
+                            text_at(&painter, cr, &c.heading, Color32::BLACK, 8.5, true, 2);
+                            cx += c.width as f32;
+                        }
+                        y += 15.0;
+                    }
+                    let rr = Rect::from_min_size(at(f.x_pos as f32, y), vec2(gw, heights[k] as f32));
+                    painter.line_segment([rr.left_bottom(), rr.right_bottom()], Stroke::new(1.0, Color32::from_gray(220)));
+                    let mut cx = f.x_pos as f32;
+                    for (j, c) in g.cols.iter().enumerate() {
+                        let cr = Rect::from_min_size(at(cx + 2.0, y), vec2(c.width as f32 - 2.0, heights[k] as f32));
+                        text_at(&painter, cr, g.rows[k].cells.get(j).map(|x| x.as_str()).unwrap_or(""), Color32::BLACK, g.size, g.font_bold, 0);
+                        cx += c.width as f32;
+                    }
+                }
             }
             T::MobileHeader | T::Parameter => {}
             _ => {

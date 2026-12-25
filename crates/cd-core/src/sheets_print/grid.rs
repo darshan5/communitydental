@@ -249,13 +249,15 @@ impl Grid {
     }
 
     /// SheetDrawRowX for a sheet grid.
-    fn draw_row(&self, ops: &mut Vec<Op>, i: usize, h: i32, x: i32, y: i32, is_bottom: bool) {
+    /// `field_bold`: the printer path (SheetDrawRow) keeps the field font's style; the PDF path (SheetDrawRowX) makes
+    /// its cell font from the name and size only, so only bold rows are bold there.
+    fn draw_row(&self, ops: &mut Vec<Op>, i: usize, h: i32, x: i32, y: i32, is_bottom: bool, field_bold: bool) {
         let tp = |v: i32| to_points(v as f64);
         let r = &self.rows[i];
         let w = self.width();
         ops.push(Op::Fill { x: tp(x + 1) as f32, y: tp(y + 1) as f32, w: tp(w) as f32, h: tp(h - 1) as f32, color: [255, 255, 255], outline: None });
         let lower = if i == self.rows.len() - 1 { SEPARATOR } else { r.lower_border.unwrap_or(GRIDLINE) };
-        let bold = self.font_bold || r.bold;
+        let bold = (field_bold && self.font_bold) || r.bold;
         for (j, c) in self.cols.iter().enumerate() {
             let cx = self.col_x(j);
             let right = cx + c.width;
@@ -289,7 +291,8 @@ impl Grid {
     /// DrawFieldGridHelper for one PDF page: the rows that belong on the page starting `y_print` pixels into the
     /// sheet, with their titles, headers and footer. `field` is the grid's (x, y, width); `sheet_width` for the footer.
     #[allow(clippy::too_many_arguments)]
-    pub fn draw_page(&self, ops: &mut Vec<Op>, field: (i32, i32, i32), sheet_width: i32, page_height: i32, top: i32, bottom: i32, y_print: i32) {
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_page(&self, ops: &mut Vec<Op>, field: (i32, i32, i32), sheet_width: i32, page_height: i32, top: i32, bottom: i32, y_print: i32, printing: bool) {
         let heights = self.row_heights();
         let (rows, _) = self.sheet_rows(&heights, field.1, page_height, top, bottom);
         let (fx, _, fw) = field;
@@ -320,7 +323,7 @@ impl Grid {
                 self.draw_header(ops, fx, y0 + adj);
                 adj += HEIGHT_HEADER;
             }
-            self.draw_row(ops, i, heights[i], fx, y0 + adj, sr.bottom);
+            self.draw_row(ops, i, heights[i], fx, y0 + adj, sr.bottom, printing);
             adj += heights[i];
             if sr.footer {
                 adj += 2;

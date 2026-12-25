@@ -923,6 +923,7 @@ pub enum FieldWin {
     Sig(SigWin),
     Combo(ComboWin),
     PatImage(PatImageWin),
+    Grid(GridWin),
     /// A field type not editable yet: shown read only.
     Other(SheetFieldDef),
 }
@@ -937,6 +938,46 @@ pub struct SigWin {
     pub allow_electronic: bool,
     pub restrict_to_providers: bool,
     pub ui_label: String,
+}
+
+/// The grid window (FormSheetFieldGrid): the grid type shown, its position; the width and height follow the grid
+/// type (only chart module sheets set them, and the growth behavior), and the treatment plan benefit grids may change
+/// their growth behavior after a question.
+#[derive(Clone, Debug)]
+pub struct GridWin {
+    pub field: SheetFieldDef,
+    pub pos: Pos,
+    /// Chart module sheets: width, height and growth behavior are the user's.
+    pub chart: bool,
+    /// TreatPlanBenefitsFamily / TreatPlanBenefitsIndividual: the "enable growth behavior" box.
+    pub tp_benefits: bool,
+    pub growth_enabled: bool,
+    pub growth: GrowthBehaviorEnum,
+}
+
+/// FormSheetFieldGrid's question when the growth behavior box is checked.
+pub const GRID_GROWTH_QUESTION: &str = "Changing the growth behavior of a grid element might produce unexpected results. Do you want to proceed?";
+
+/// SheetFieldDef.NewGrid as the Grid button makes it (the window then sizes it).
+pub fn new_grid(name: &str) -> SheetFieldDef {
+    let mut f = new_field(SheetFieldType::Grid, name, "", 8.5, "", 0, 0, 100, 100);
+    f.growth_behavior = GrowthBehaviorEnum::DownGlobal;
+    f
+}
+
+/// FormSheetFieldGrid's Load: outside the chart module the grid's width becomes its columns' total (`width`, from
+/// `Session::sheet_grid_width`) and its height the header and one row's; 24.3 writes these into the field itself, so
+/// they stay even when the window is cancelled.
+pub fn grid_window(sheet: &Sheet, f: &mut SheetFieldDef, width: i32) -> GridWin {
+    let chart = is_chart_module(sheet.def.sheet_type);
+    if !chart {
+        f.width = width;
+        if f.field_name != "EraClaimsPaid" {
+            f.height = crate::sheets_fill::grids::grid_field_height(&f.field_name);
+        }
+    }
+    let tp_benefits = f.field_name == "TreatPlanBenefitsFamily" || f.field_name == "TreatPlanBenefitsIndividual";
+    GridWin { field: f.clone(), pos: Pos::of(f), chart, tp_benefits, growth_enabled: chart, growth: f.growth_behavior }
 }
 
 /// The patient image window (FormSheetFieldPatImage): which image category's picture the sheet shows.
@@ -1544,6 +1585,26 @@ pub fn field_save(win: &FieldWin, sheet: &mut Sheet) -> std::result::Result<Shee
             Ok(f)
         }
         FieldWin::Check(w) => check_save(w, sheet),
+        FieldWin::Grid(w) => {
+            if w.growth == GrowthBehaviorEnum::FillDownFitColumns && w.field.field_name != "ProgressNotes" {
+                return Err("FillDownFitColumns can only be selected for the ProgressNotes grid.".into());
+            }
+            if !w.pos.valid(2000, 1, 2000) {
+                return fix();
+            }
+            let mut f = w.field.clone();
+            f.x_pos = num(&w.pos.x);
+            f.y_pos = num(&w.pos.y);
+            if w.chart {
+                f.height = num(&w.pos.h);
+                f.width = num(&w.pos.w);
+                f.growth_behavior = w.growth;
+            }
+            if w.tp_benefits {
+                f.growth_behavior = w.growth;
+            }
+            Ok(f)
+        }
         FieldWin::PatImage(w) => {
             if !w.pos.valid(y_max, 1, 2000) {
                 return fix();

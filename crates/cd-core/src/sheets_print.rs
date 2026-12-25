@@ -562,7 +562,7 @@ pub fn layout_ex(sheet: &Sheet, fields: Vec<PField>, mode: Mode, image: &dyn Fn(
                 SheetFieldType::Grid => {
                     if let Some(g) = grids(f) {
                         let gx = (ex.grid_x)(f).unwrap_or(f.x_pos);
-                        g.draw_page(&mut ops, (gx, f.y_pos, f.width), sheet.width, hp, top, bottom, y_pos);
+                        g.draw_page(&mut ops, (gx, f.y_pos, f.width), sheet.width, hp, top, bottom, y_pos, mode == Mode::Print);
                     }
                 }
                 SheetFieldType::Special => (ex.special)(f, &mut ops, y_pos),
@@ -691,7 +691,9 @@ impl Session {
     /// A loaded sheet's pages for the PDF or the printer.
     pub fn sheet_layout(&mut self, f: &Filled, mode: Mode) -> Doc {
         let loader = self.sheet_image_loader();
-        layout(&f.sheet, Self::sheet_print_fields(f), mode, &*loader)
+        // The sheet's grids (its procedure grids), measured and drawn as DrawFieldGridHelper draws them.
+        let grids = |fld: &SheetField| f.grids.iter().find(|(n, _)| *n == fld.field_name).map(|(_, g)| g.clone());
+        layout_with(&f.sheet, Self::sheet_print_fields(f), mode, &*loader, &grids)
     }
 
     /// The PDF button's file (SheetPrinting.CreatePdf) for a saved sheet as reloaded after saving.
