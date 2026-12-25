@@ -48,6 +48,14 @@ struct PatPick {
 pub(super) struct TaskEditWin {
     id: u64,
     pub(super) e: TaskEdit,
+    /// The user Reply sends to (0: no Reply button), worked out when the window opens.
+    reply_to: Option<(i64, String)>,
+    /// The note being written for Reply (the window then goes to the reply-to user's inbox).
+    reply_note: bool,
+    /// FormTaskHist's rows, while it is open.
+    hist: Option<Vec<[String; 4]>>,
+    /// Change User: the simple switch log on (user name, password).
+    change_user: Option<(String, String)>,
     pub(super) note: Option<NoteForm>,
     send: Option<SendForm>,
     pick: Option<PatPick>,
@@ -77,7 +85,36 @@ pub(super) struct FilterForm {
     task_pat: i64,
 }
 
+/// FormTaskSearch: the boxes (dates as typed) and the rows found.
+pub(super) struct SearchForm {
+    users: Vec<(i64, String)>,
+    /// 0 All, 1 Me, else users[i - 2].
+    user: usize,
+    priorities: Vec<(i64, String)>,
+    /// 0 All, else priorities[i - 1].
+    priority: usize,
+    task_list: String,
+    task_nums: String,
+    pat_num: String,
+    created_from: String,
+    created_to: String,
+    completed_from: String,
+    completed_to: String,
+    including: String,
+    excluding: String,
+    notes: bool,
+    completed: bool,
+    attachments: bool,
+    limit: bool,
+    rows: Vec<cd_core::task_search::TaskSearchRow>,
+    error: Option<String>,
+}
+
 pub(super) struct TasksState {
+    /// Search, while open.
+    search: Option<SearchForm>,
+    /// The date box's text while being typed (the dated tabs).
+    date_text: Option<String>,
     filter_form: Option<FilterForm>,
     filter_shown: bool,
     pub(super) view: TaskView,
@@ -327,7 +364,7 @@ impl TaskEditWin {
     }
 
     fn new(id: u64, e: TaskEdit) -> Self {
-        TaskEditWin { id, e, note: None, send: None, pick: None, ask: None, error: None }
+        TaskEditWin { id, e, reply_to: None, reply_note: false, hist: None, change_user: None, note: None, send: None, pick: None, ask: None, error: None }
     }
 }
 
@@ -350,6 +387,15 @@ enum EditAct {
     GoTo,
     NowEntry,
     NowFinished,
+    Reply,
+    History,
+    ChangeUserOpen,
+    ChangeUser(String, String),
+}
+
+/// Reply's last step: the task moved to the inbox and saved; the window closes.
+fn return_reply(s: &mut cd_core::Session, w: &mut TaskEditWin, to: i64, closed: &mut Vec<u64>) -> Result<(), cd_core::Error> {
+    s.task_edit_reply(&mut w.e, to).map(|_| closed.push(w.id))
 }
 
 fn show_edit(ctx: &egui::Context, w: &mut TaskEditWin) -> EditAct {
@@ -391,7 +437,12 @@ fn show_edit(ctx: &egui::Context, w: &mut TaskEditWin) -> EditAct {
                         });
                         ui.end_row();
                         ui.label("From");
-                        ui.label(&e.user_name);
+                        ui.horizontal(|ui| {
+                            ui.label(&e.user_name);
+                            if ui.add_enabled(!e.deleted, Button::new("Change User")).clicked() {
+                                act = EditAct::ChangeUserOpen;
+                            }
+                        });
                         ui.end_row();
                         ui.label("Task List");
                         ui.horizontal(|ui| {
@@ -545,6 +596,14 @@ fn show_edit(ctx: &egui::Context, w: &mut TaskEditWin) -> EditAct {
                 if ui.button("Copy").on_hover_text("Copy the task and its notes to the clipboard").clicked() {
                     act = EditAct::Copy;
                 }
+                if ui.button("Audit").on_hover_text("The task's history").clicked() {
+                    act = EditAct::History;
+                }
+                if let Some((n, name)) = &w.reply_to {
+                    if *n != 0 && ui.add_enabled(!e.deleted, Button::new("Reply")).on_hover_text(format!("(Send to {name})")).clicked() {
+                        act = EditAct::Reply;
+                    }
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.add(Button::new("Cancel").min_size(vec2(75.0, 24.0))).clicked() {
                         act = EditAct::Cancel;
@@ -563,6 +622,58 @@ fn show_edit(ctx: &egui::Context, w: &mut TaskEditWin) -> EditAct {
         act = EditAct::Cancel;
     }
     // The windows it opens, over it.
+    if let Some(rows) = &w.hist {
+        let mut close = false;
+        egui::Modal::new(egui::Id::unique(("task_hist", w.id))).show(ctx, |ui| {
+            ui.set_min_width(720.0);
+            ui.label(RichText::new("Task History").strong().size(15.0));
+            egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+                egui::Grid::new(("task_hist_g", w.id)).num_columns(4).striped(true).show(ui, |ui| {
+                    for h in ["Create Date", "Edit Date", "Editing User", "Changes"] {
+                        ui.strong(h);
+                    }
+                    ui.end_row();
+                    for r in rows {
+                        ui.label(&r[0]);
+                        ui.label(&r[1]);
+                        ui.label(&r[2]);
+                        ui.add(egui::Label::new(r[3].replace("\r\n", "\n")).wrap());
+                        ui.end_row();
+                    }
+                });
+            });
+            close = ui.add(Button::new("Close").min_size(vec2(75.0, 24.0))).clicked();
+        });
+        if close {
+            w.hist = None;
+        }
+    }
+    if let Some((name, pw)) = &mut w.change_user {
+        let (mut ok, mut cancel) = (false, false);
+        egui::Modal::new(egui::Id::unique(("task_cu", w.id))).show(ctx, |ui| {
+            ui.set_min_width(320.0);
+            ui.label(RichText::new("Log On").strong().size(15.0));
+            egui::Grid::new(("task_cu_g", w.id)).num_columns(2).show(ui, |ui| {
+                ui.label("User");
+                ui.add(TextEdit::singleline(name).desired_width(180.0));
+                ui.end_row();
+                ui.label("Password");
+                ui.add(TextEdit::singleline(pw).password(true).desired_width(180.0));
+                ui.end_row();
+            });
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    cancel = ui.add(Button::new("Cancel").min_size(vec2(75.0, 24.0))).clicked();
+                    ok = ui.add(Button::new(RichText::new("OK").strong()).min_size(vec2(75.0, 24.0))).clicked();
+                });
+            });
+        });
+        if ok {
+            act = EditAct::ChangeUser(name.clone(), pw.clone());
+        } else if cancel {
+            w.change_user = None;
+        }
+    }
     let (mut close_note, mut note_ask) = (false, None);
     if let Some(n) = &mut w.note {
         egui::Modal::new(egui::Id::unique(("task_note", w.id))).show(ctx, |ui| {
@@ -597,6 +708,7 @@ fn show_edit(ctx: &egui::Context, w: &mut TaskEditWin) -> EditAct {
     }
     if close_note {
         w.note = None;
+        w.reply_note = false;
     }
     if note_ask.is_some() {
         w.ask = note_ask;
@@ -715,6 +827,8 @@ impl Main {
         let tracked = s.db.pref("TasksNewTrackedByUser").map_err(|e| e.to_string())?.as_deref() == Some("1");
         let filter_shown = s.tasks_filter_shown().map_err(|e| e.0)?;
         self.tasks = Some(Box::new(TasksState {
+            search: None,
+            date_text: None,
             filter_form: None,
             filter_shown,
             view,
@@ -778,6 +892,11 @@ impl Main {
                 }
                 continue;
             }
+            if w.reply_to.is_none() {
+                let n = s.task_reply_to(&w.e).unwrap_or(0);
+                let name = s.db.select_one::<cd_model::Userod>(n).ok().flatten().map_or(String::new(), |u| u.user_name);
+                w.reply_to = Some((n, name));
+            }
             let act = show_edit(ctx, w);
             let r: Result<(), cd_core::Error> = match act {
                 EditAct::None => Ok(()),
@@ -805,11 +924,43 @@ impl Main {
                     };
                     if r.is_ok() {
                         w.note = None;
+                        if w.reply_note {
+                            // FormTaskNoteEdit_FormClosed_Reply: the note saved, the task goes to the inbox.
+                            w.reply_note = false;
+                            let to = w.reply_to.as_ref().map_or(0, |x| x.0);
+                            return_reply(s, w, to, &mut closed)
+                        } else {
+                            Ok(())
+                        }
+                    } else {
+                        r
                     }
-                    r
                 }
+                EditAct::Reply => {
+                    let to = w.reply_to.as_ref().map_or(0, |x| x.0);
+                    match s.task_reply_needs_note(&w.e, to) {
+                        Ok(true) => {
+                            w.reply_note = true;
+                            w.note = Some(NoteForm { num: None, when: cd_core::format::date_time(cd_core::tasks_edit::client_now()), user: s.user.user_name.clone(), text: String::new() });
+                            Ok(())
+                        }
+                        Ok(false) => return_reply(s, w, to, &mut closed),
+                        Err(e) => Err(e),
+                    }
+                }
+                EditAct::History => s.task_history(w.e.task.task_num).map(|rows| w.hist = Some(rows)),
+                EditAct::ChangeUserOpen => {
+                    if w.e.is_new {
+                        Err(cd_core::Error("From User cannot be changed on new tasks. Save the task first.".into()))
+                    } else {
+                        w.change_user = Some((String::new(), String::new()));
+                        Ok(())
+                    }
+                }
+                EditAct::ChangeUser(name, pw) => s.task_edit_change_user(&mut w.e, &name, &pw).map(|_| w.change_user = None),
                 EditAct::NoteDelete => {
                     w.note = None;
+                    w.reply_note = false;
                     Ok(())
                 }
                 EditAct::SendOpen => {
@@ -1103,6 +1254,8 @@ impl Main {
         let mut act: Option<Act> = None;
         let mut tab_pick: Option<TaskTab> = None;
         let mut tree_to: Option<usize> = None;
+        let mut date_pick: Option<chrono::NaiveDate> = None;
+        let mut search_btn = false;
         let (mut add_list, mut add_task, mut add_reminder, mut options, mut refilter) = (false, false, false, false, false);
         let mut filter_btn = false;
         let filter_text = if t.view.tree.is_empty() { String::new() } else { s.tasks_filter_text(&t.view).unwrap_or_default() };
@@ -1118,7 +1271,7 @@ impl Main {
                         ui.close();
                     }
                 });
-                ui.add_enabled(false, Button::new("Search")).on_disabled_hover_text("Not built yet.");
+                search_btn = ui.button("Search").clicked();
                 ui.add_enabled(false, Button::new("Manage Blocks")).on_disabled_hover_text("Not built yet.");
                 if t.filter_shown {
                     filter_btn = ui.button("Task Filter").on_hover_text("Select filter.").clicked();
@@ -1131,6 +1284,31 @@ impl Main {
                     }
                 }
             });
+            if cd_core::Session::tasks_tab_dated(&t.view) {
+                // 24.3's month calendar: the date the dated tabs show (and copy repeating items onto).
+                ui.horizontal(|ui| {
+                    ui.label("Date");
+                    if ui.small_button("<").on_hover_text("Previous day").clicked() {
+                        date_pick = Some(t.view.date - chrono::Duration::days(1));
+                    }
+                    let mut txt = t.date_text.clone().unwrap_or_else(|| cd_core::format::short_date_raw(t.view.date));
+                    let r = ui.add(TextEdit::singleline(&mut txt).desired_width(90.0));
+                    if r.changed() {
+                        t.date_text = Some(txt.clone());
+                    }
+                    if r.lost_focus() {
+                        if let Some(d) = t.date_text.take().and_then(|x| cd_core::format::parse_short_date(&x)) {
+                            date_pick = Some(d);
+                        }
+                    }
+                    if ui.small_button(">").on_hover_text("Next day").clicked() {
+                        date_pick = Some(t.view.date + chrono::Duration::days(1));
+                    }
+                    if ui.small_button("Today").clicked() {
+                        date_pick = Some(chrono::Local::now().date_naive());
+                    }
+                });
+            }
             ui.horizontal(|ui| {
                 // The lists opened (24.3's tree): click one to go back to it.
                 if ui.link("Top").on_hover_text("Back to the tab's own lists").clicked() {
@@ -1187,6 +1365,175 @@ impl Main {
                     t.filter_form = Some(FilterForm { clinics, regions, pick_clinics, pick_regions, start: sd(t.view.filter.date_start), end: sd(t.view.filter.date_end), pat_mode, main_pat, task_pat });
                 }
                 Err(e) => err = Some(e.0),
+            }
+        }
+        if search_btn && t.search.is_none() {
+            let users = s.task_search_users().unwrap_or_default();
+            let priorities: Vec<(i64, String)> = t.priorities.iter().map(|d| (d.def_num, d.item_name.clone())).collect();
+            t.search = Some(SearchForm {
+                users,
+                user: 0,
+                priorities,
+                priority: 0,
+                task_list: String::new(),
+                task_nums: String::new(),
+                pat_num: String::new(),
+                created_from: String::new(),
+                created_to: String::new(),
+                completed_from: String::new(),
+                completed_to: String::new(),
+                including: String::new(),
+                excluding: String::new(),
+                notes: false,
+                completed: false,
+                attachments: false,
+                limit: true,
+                rows: vec![],
+                error: None,
+            });
+        }
+        // The Patient Tickets tab follows the patient selected in the main window.
+        let main_pat = self.patient.as_ref().map_or(0, |p| p.pat_num);
+        if t.view.pat_num != main_pat {
+            t.view.pat_num = main_pat;
+            if t.view.tab == TaskTab::PatientTickets {
+                if let Err(e) = s.tasks_refresh(&mut t.view, false) {
+                    err = Some(e.0);
+                }
+            }
+        }
+        let mut search_open: Option<i64> = None;
+        if let Some(f) = &mut t.search {
+            let (mut go, mut close) = (false, false);
+            egui::Window::new("Task Search").id(egui::Id::unique("task_search")).default_size([860.0, 560.0]).show(ctx, |ui| {
+                egui::Grid::new("task_search_g").num_columns(4).show(ui, |ui| {
+                    ui.label("Users");
+                    let uname = match f.user {
+                        0 => "All".to_string(),
+                        1 => "Me".to_string(),
+                        i => f.users.get(i - 2).map_or(String::new(), |u| u.1.clone()),
+                    };
+                    ComboBox::from_id_salt("ts_user").selected_text(uname).show_ui(ui, |ui| {
+                        ui.selectable_value(&mut f.user, 0, "All");
+                        ui.selectable_value(&mut f.user, 1, "Me");
+                        for (i, u) in f.users.iter().enumerate() {
+                            ui.selectable_value(&mut f.user, i + 2, &u.1);
+                        }
+                    });
+                    ui.label("Priority");
+                    let pname = if f.priority == 0 { "All".to_string() } else { f.priorities.get(f.priority - 1).map_or(String::new(), |p| p.1.clone()) };
+                    ComboBox::from_id_salt("ts_pri").selected_text(pname).show_ui(ui, |ui| {
+                        ui.selectable_value(&mut f.priority, 0, "All");
+                        for (i, p) in f.priorities.iter().enumerate() {
+                            ui.selectable_value(&mut f.priority, i + 1, &p.1);
+                        }
+                    });
+                    ui.end_row();
+                    ui.label("Task List");
+                    ui.text_edit_singleline(&mut f.task_list);
+                    ui.label("Task Num(s)");
+                    ui.text_edit_singleline(&mut f.task_nums);
+                    ui.end_row();
+                    ui.label("PatNum");
+                    ui.text_edit_singleline(&mut f.pat_num);
+                    ui.label("");
+                    ui.label("");
+                    ui.end_row();
+                    ui.label("Created From");
+                    ui.text_edit_singleline(&mut f.created_from);
+                    ui.label("To");
+                    ui.text_edit_singleline(&mut f.created_to);
+                    ui.end_row();
+                    ui.label("Completed From");
+                    ui.text_edit_singleline(&mut f.completed_from);
+                    ui.label("To");
+                    ui.text_edit_singleline(&mut f.completed_to);
+                    ui.end_row();
+                    ui.label("Including");
+                    ui.text_edit_singleline(&mut f.including);
+                    ui.label("Excluding");
+                    ui.text_edit_singleline(&mut f.excluding);
+                    ui.end_row();
+                });
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut f.notes, "Include Task Notes");
+                    ui.checkbox(&mut f.completed, "Include Completed");
+                    ui.checkbox(&mut f.attachments, "Include Attachments");
+                    ui.checkbox(&mut f.limit, "Limit Results (50)");
+                    go = ui.add(Button::new(RichText::new("Search").strong()).min_size(vec2(75.0, 24.0))).clicked();
+                });
+                if let Some(e) = &f.error {
+                    ui.colored_label(Color32::DARK_RED, e);
+                }
+                egui::ScrollArea::vertical().max_height(ui.available_height() - 34.0).show(ui, |ui| {
+                    egui::Grid::new("task_search_rows").num_columns(3).striped(true).show(ui, |ui| {
+                        ui.strong("Created");
+                        ui.strong("Completed");
+                        ui.strong("Description");
+                        ui.end_row();
+                        for r in &f.rows {
+                            let c = Color32::from_rgb((r.color >> 16) as u8, (r.color >> 8) as u8, r.color as u8);
+                            ui.colored_label(c, &r.created);
+                            ui.colored_label(c, &r.completed);
+                            let resp = ui.add(egui::Label::new(RichText::new(format!("{}\n{}", r.description, r.note.replace("\r\n", "\n"))).color(c)).wrap().sense(Sense::click()));
+                            if resp.double_clicked() {
+                                search_open = Some(r.task_num);
+                            }
+                            ui.end_row();
+                        }
+                    });
+                });
+                close = ui.add(Button::new("Close").min_size(vec2(75.0, 24.0))).clicked();
+            });
+            if go {
+                let d = |x: &str| cd_core::format::parse_short_date(x);
+                let q = cd_core::task_search::TaskSearch {
+                    user_num: match f.user {
+                        0 => 0,
+                        1 => s.user.user_num,
+                        i => f.users.get(i - 2).map_or(0, |u| u.0),
+                    },
+                    task_list: f.task_list.clone(),
+                    task_nums: f.task_nums.clone(),
+                    created_from: d(&f.created_from),
+                    created_to: d(&f.created_to),
+                    completed_from: d(&f.completed_from),
+                    completed_to: d(&f.completed_to),
+                    including: f.including.clone(),
+                    excluding: f.excluding.clone(),
+                    priority: if f.priority == 0 { 0 } else { f.priorities.get(f.priority - 1).map_or(0, |p| p.0) },
+                    pat_num: f.pat_num.clone(),
+                    include_notes: f.notes,
+                    include_completed: f.completed,
+                    include_attachments: f.attachments,
+                    limit: f.limit,
+                };
+                match s.task_search(&q) {
+                    Ok(rows) => {
+                        f.rows = rows;
+                        f.error = None;
+                    }
+                    Err(e) => f.error = Some(e.0),
+                }
+            }
+            if close {
+                t.search = None;
+            }
+        }
+        if let Some(num) = search_open {
+            match s.task_edit_open(num) {
+                Ok(e) => {
+                    t.edits.push(TaskEditWin::new(t.next_id, e));
+                    t.next_id += 1;
+                }
+                Err(e) => err = Some(e.0),
+            }
+        }
+        if let Some(d) = date_pick {
+            t.selected = None;
+            t.date_text = None;
+            if let Err(e) = s.tasks_set_date(&mut t.view, d) {
+                err = Some(e.0);
             }
         }
         if let Some(level) = tree_to {

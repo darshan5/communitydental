@@ -41,6 +41,14 @@ fn min_dt() -> NaiveDateTime {
     NaiveDate::from_ymd_opt(1, 1, 1).unwrap().and_hms_opt(0, 0, 0).unwrap()
 }
 
+fn dated_type(t: TaskTab) -> TaskDateType {
+    match t {
+        TaskTab::ByDate => TaskDateType::Day,
+        TaskTab::ByWeek => TaskDateType::Week,
+        _ => TaskDateType::Month,
+    }
+}
+
 fn min_date() -> NaiveDate {
     NaiveDate::from_ymd_opt(1, 1, 1).unwrap()
 }
@@ -1184,6 +1192,122 @@ impl Session {
         self.task_closing_read(e)
     }
 
+    /// The user Reply sends to (0: no Reply button): the task's author when it has no notes, else the latest note
+    /// author who is not this user; none for a new task, a task in no list, or this user's own task without notes.
+    pub fn task_reply_to(&mut self, e: &TaskEdit) -> Result<i64> {
+        if e.is_new || self.db.select_one::<TaskList>(e.task.task_list_num)?.is_none() {
+            return Ok(0);
+        }
+        let me = self.user.user_num;
+        if e.notes.is_empty() {
+            return Ok(if e.task.user_num == me { 0 } else { e.task.user_num });
+        }
+        Ok(e.notes.iter().rev().find(|n| n.user_num != me).map_or(0, |n| n.user_num))
+    }
+
+    /// Reply: true when nothing changed in the window yet, so a note has to be written first (the caller asks for it,
+    /// adds it with `task_note_add`, then calls `task_edit_reply`). The inbox check comes first.
+    pub fn task_reply_needs_note(&mut self, e: &TaskEdit, reply_to: i64) -> Result<bool> {
+        let inbox = self.db.select_one::<Userod>(reply_to)?.map_or(0, |u| u.task_list_in_box);
+        if inbox == 0 {
+            return fail("No inbox has been set up for this user yet.");
+        }
+        Ok(!e.did_notes_change && e.descript == e.task.descript)
+    }
+
+    /// Reply: the task moved to the reply-to user's inbox and saved, with its popup and unread entries and the lists'
+    /// signals; the window then closes.
+    pub fn task_edit_reply(&mut self, e: &mut TaskEdit, reply_to: i64) -> Result<()> {
+        let inbox = self.db.select_one::<Userod>(reply_to)?.map_or(0, |u| u.task_list_in_box);
+        if inbox == 0 {
+            return fail("No inbox has been set up for this user yet.");
+        }
+        let list_old = e.task.task_list_num;
+        e.task.task_list_num = inbox;
+        e.list_desc = self.db.select_one::<TaskList>(inbox)?.map_or(String::new(), |l| l.descript);
+        self.task_save_cur(e)?;
+        let me = self.user.user_num;
+        self.task_signal(InvalidType::TaskPopup, true, e.task.task_num)?;
+        self.add_unreads(e.task.task_num, me)?;
+        self.task_send_signals(e, list_old)?;
+        self.task_closing_read(e)
+    }
+
+    /// Change User (From): the task's author becomes the user who logged on in the simple switch (not for a new task).
+    pub fn task_edit_change_user(&mut self, e: &mut TaskEdit, name: &str, password: &str) -> Result<()> {
+        if e.is_new {
+            return fail("From User cannot be changed on new tasks. Save the task first.");
+        }
+        let u = crate::auth::check_user_password(&mut self.db, name, password)?;
+        e.task.user_num = u.user_num;
+        e.user_name = u.user_name;
+        Ok(())
+    }
+
+    /// FormOpenDental.RefreshOpenTasksOrPopupNewTasks and TaskPopupHelper for signals just read: the tasks named by
+    /// TaskPopup signals that pop up for this user (not open already, not a future reminder, not this user's own
+    /// task or last note unless a reminder, in a list this user subscribes to or under one, the list not blocked),
+    /// each opened as a popup; a reminder shown gets 24.3's TaskReminderPopup entry.
+    pub fn task_popups(&mut self, signals: &[Signalod], open: &[i64]) -> Result<Vec<TaskEdit>> {
+        let me = self.user.user_num;
+        let mut nums: Vec<i64> = vec![];
+        for sig in signals {
+            if sig.i_type == InvalidType::TaskPopup && sig.f_key_type == "Task" && !open.contains(&sig.f_key) && !nums.contains(&sig.f_key) {
+                nums.push(sig.f_key);
+            }
+        }
+        if nums.is_empty() {
+            return Ok(vec![]);
+        }
+        let now = client_now();
+        let subs: Vec<i64> = self.db.rows("SELECT TaskListNum FROM tasksubscription WHERE UserNum = ? AND TaskListNum != 0", (me,))?.iter().map(|r| r[0].as_i64()).collect();
+        let blocked: Vec<i64> = self
+            .db
+            .select::<UserOdPref>("WHERE UserNum = ? AND FkeyType = ?", (me, UserOdFkeyType::TaskListBlock.0))?
+            .iter()
+            .filter(|p| p.value_string == "1" || p.value_string.eq_ignore_ascii_case("true"))
+            .map(|p| p.fkey)
+            .collect();
+        let mut out = vec![];
+        for n in nums {
+            let Some(t) = self.db.select_one::<Task>(n)? else { continue };
+            if t.date_time_entry > now && t.reminder_type != TaskReminderType::NoReminder {
+                continue;
+            }
+            if t.reminder_type == TaskReminderType::NoReminder {
+                let notes = self.db.select::<TaskNote>("WHERE TaskNum = ? ORDER BY DateTimeNote", (n,))?;
+                let sender = notes.last().map_or(t.user_num, |x| x.user_num);
+                if sender == me {
+                    continue;
+                }
+            }
+            // Subscribed to the list or one of its ancestors (TaskLists.IsAncestor walks up from the task's list).
+            let mut subscribed = subs.contains(&t.task_list_num);
+            if !subscribed {
+                let mut p = t.task_list_num;
+                let mut guard = 0;
+                while p != 0 && guard < 100 {
+                    guard += 1;
+                    p = self.db.rows("SELECT Parent FROM tasklist WHERE TaskListNum = ?", (p,))?.first().map_or(0, |r| r[0].as_i64());
+                    if subs.contains(&p) {
+                        subscribed = true;
+                        break;
+                    }
+                }
+            }
+            if !subscribed || blocked.contains(&t.task_list_num) {
+                continue;
+            }
+            let mut e = self.task_edit_open(n)?;
+            e.is_popup = true;
+            if t.reminder_type != TaskReminderType::NoReminder {
+                self.task_log(EnumPermType::TaskReminderPopup, &format!("Reminder task {n} shown to user"), Some(&t))?;
+            }
+            out.push(e);
+        }
+        Ok(out)
+    }
+
     // ---- the control's actions ----
 
     fn grid_task(&mut self, task_num: i64) -> Result<Task> {
@@ -1404,6 +1528,9 @@ impl Session {
                 n.parent = p;
                 if v.tab == TaskTab::Repeating {
                     n.date_tl = min_date();
+                } else if matches!(v.tab, TaskTab::ByDate | TaskTab::ByWeek | TaskTab::ByMonth) {
+                    n.date_tl = min_date();
+                    n.date_type = TaskDateType::None;
                 }
             } else {
                 n.parent = 0;
@@ -1414,6 +1541,10 @@ impl Session {
                         n.date_type = TaskDateType::None;
                     }
                     TaskTab::Repeating => n.date_tl = min_date(),
+                    TaskTab::ByDate | TaskTab::ByWeek | TaskTab::ByMonth => {
+                        n.date_tl = v.date;
+                        n.date_type = dated_type(v.tab);
+                    }
                     _ => return fail("Pasting into this tab is not built yet in this program."),
                 }
             }
@@ -1459,6 +1590,9 @@ impl Session {
             n.task_list_num = p;
             if v.tab == TaskTab::Repeating {
                 n.date_task = min_date();
+            } else if matches!(v.tab, TaskTab::ByDate | TaskTab::ByWeek | TaskTab::ByMonth) {
+                n.date_task = min_date();
+                n.date_type = TaskDateType::None;
             }
         } else {
             n.task_list_num = 0;
@@ -1469,6 +1603,10 @@ impl Session {
                     n.date_type = TaskDateType::None;
                 }
                 TaskTab::Repeating => n.date_task = min_date(),
+                TaskTab::ByDate | TaskTab::ByWeek | TaskTab::ByMonth => {
+                    n.date_task = v.date;
+                    n.date_type = dated_type(v.tab);
+                }
                 _ => return fail("Pasting into this tab is not built yet in this program."),
             }
         }
@@ -1519,6 +1657,250 @@ impl Session {
         }
         clip.was_cut = false;
         self.tasks_refresh(v, false)
+    }
+
+    /// Tasks.RefreshChildren's tasks in TaskComparer order (unread first when tracked by user, priority, entry time);
+    /// `normal` leaves out future reminders (TaskType.Normal), else all (TaskType.All).
+    fn child_tasks_sorted(&mut self, list_num: i64, normal: bool) -> Result<Vec<Task>> {
+        let user = self.user.user_num;
+        let clause = if normal { " AND NOT(COALESCE(ReminderGroupId,'') != '' AND DateTimeEntry > NOW())" } else { "" };
+        let mut tasks = self.db.select::<Task>(&format!("WHERE TaskListNum = ?{clause} ORDER BY DateTimeEntry"), (list_num,))?;
+        let tracked = self.db.pref("TasksNewTrackedByUser")?.as_deref() == Some("1");
+        let unread: Vec<i64> = self.db.rows("SELECT TaskNum FROM taskunread WHERE UserNum = ?", (user,))?.iter().map(|r| r[0].as_i64()).collect();
+        let defs = self.db.select::<Def>("WHERE Category = ?", (DefCat::TaskPriorities.0,))?;
+        let default_pri = defs.iter().filter(|d| !d.is_hidden).find(|d| d.item_value.to_uppercase() == "D").map_or(0, |d| d.def_num);
+        let order = |n: i64| -> i32 {
+            let n = if n == 0 { default_pri } else { n };
+            defs.iter().find(|d| d.def_num == n).map_or(0, |d| d.item_order)
+        };
+        crate::dotnet_sort::sort_by(&mut tasks, |a, b| {
+            let (ua, ub) = (unread.contains(&a.task_num), unread.contains(&b.task_num));
+            if tracked && ua != ub {
+                return ub.cmp(&ua);
+            }
+            if a.priority_def_num != b.priority_def_num {
+                return order(a.priority_def_num).cmp(&order(b.priority_def_num));
+            }
+            a.date_time_entry.cmp(&b.date_time_entry)
+        });
+        Ok(tasks)
+    }
+
+    /// FormTaskHist: one row per change (Create Date, Edit Date, Editing User, Changes), each history entry compared
+    /// with the next and the last with the task as it is now (TaskHists.GetChangesDescription).
+    pub fn task_history(&mut self, task_num: i64) -> Result<Vec<[String; 4]>> {
+        let hists = self.db.select::<TaskHist>("WHERE TaskNum = ? ORDER BY DateTStamp", (task_num,))?;
+        let users: std::collections::HashMap<i64, String> = self.db.select::<Userod>("", ())?.into_iter().map(|u| (u.user_num, u.user_name)).collect();
+        let defs: std::collections::HashMap<i64, String> = self.db.select::<Def>("WHERE Category = ?", (DefCat::TaskPriorities.0,))?.into_iter().map(|d| (d.def_num, d.item_name)).collect();
+        let lists: std::collections::HashMap<i64, String> = self.db.select::<TaskList>("", ())?.into_iter().map(|l| (l.task_list_num, l.descript)).collect();
+        let uname = |n: i64| users.get(&n).cloned().unwrap_or_else(|| format!("INVALID ({n})"));
+        let dt = crate::format::date_time;
+        let tf = |b: bool| if b { "True" } else { "False" };
+        let changes = |h: &TaskHist, n: &TaskHist| -> String {
+            const CUT: &str = "This task was cut from task list ";
+            const COPY: &str = "This task was copied from task ";
+            if h.descript.starts_with(CUT) || h.descript.starts_with(COPY) {
+                return h.descript.clone();
+            }
+            if h.date_time_entry == min_dt() {
+                return "New task.".into();
+            }
+            let mut sb = String::new();
+            if n.task_list_num != h.task_list_num {
+                let one = lists.get(&h.task_list_num).cloned().unwrap_or_else(|| "(DELETED)".into());
+                let two = lists.get(&n.task_list_num).cloned().unwrap_or_else(|| "(DELETED)".into());
+                sb += &format!("Task list changed from {one} to {two}.\r\n");
+            }
+            if n.object_type != h.object_type {
+                sb += &format!("Task attachment changed from {} to {}.\r\n", h.object_type.name(), n.object_type.name());
+            }
+            if n.key_num != h.key_num {
+                sb += "Task account attachment changed.\r\n";
+            }
+            if n.descript != h.descript && !n.descript.starts_with(CUT) && !n.descript.starts_with(COPY) {
+                sb += "Task description changed.\r\n";
+            }
+            if n.task_status != h.task_status {
+                sb += &format!("Task status changed from {} to {}.\r\n", h.task_status.name(), n.task_status.name());
+            }
+            if n.date_time_entry != h.date_time_entry {
+                sb += &format!("Task date added changed from {} to {}.\r\n", dt(h.date_time_entry), dt(n.date_time_entry));
+            }
+            if n.user_num != h.user_num {
+                sb += &format!("Task author changed from {} to {}.\r\n", uname(h.user_num), uname(n.user_num));
+            }
+            if n.date_time_finished != h.date_time_finished {
+                sb += &format!("Task date finished changed from {} to {}.\r\n", dt(h.date_time_finished), dt(n.date_time_finished));
+            }
+            if n.priority_def_num != h.priority_def_num {
+                let name = |d: i64| defs.get(&d).cloned().unwrap_or_default();
+                sb += &format!("Task priority changed from {} to {}.\r\n", name(h.priority_def_num), name(n.priority_def_num));
+            }
+            if h.is_note_change {
+                sb += "Task notes changed.";
+            }
+            if h.is_read_only != n.is_read_only {
+                sb += &format!("Task IsReadOnly changed from {} to {}.\r\n", tf(h.is_read_only), tf(n.is_read_only));
+            }
+            sb
+        };
+        let row = |h: &TaskHist, n: &TaskHist, created: NaiveDateTime| -> [String; 4] {
+            let who = if h.user_num_hist == 0 { h.user_num } else { h.user_num_hist };
+            [dt(created), dt(h.date_t_stamp), uname(who), changes(h, n)]
+        };
+        let mut rows = vec![];
+        for i in 1..hists.len() {
+            let (h, n) = (&hists[i - 1], &hists[i]);
+            let created = if h.date_time_entry == min_dt() { n.date_time_entry } else { h.date_time_entry };
+            rows.push(row(h, n, created));
+        }
+        if let Some(last) = hists.last() {
+            if let Some(t) = self.db.select_one::<Task>(task_num)? {
+                let n = hist_of(&t);
+                let created = if last.date_time_entry == min_dt() { n.date_time_entry } else { last.date_time_entry };
+                rows.push(row(last, &n, created));
+            }
+        }
+        Ok(rows)
+    }
+
+    /// UserControlTasks.AnyAreMarkedComplete: a done task anywhere under the list.
+    fn any_marked_complete(&mut self, list_num: i64) -> Result<bool> {
+        for c in self.child_lists(list_num)? {
+            if self.any_marked_complete(c.task_list_num)? {
+                return Ok(true);
+            }
+        }
+        Ok(self.child_tasks_sorted(list_num, true)?.iter().any(|t| t.task_status == TaskStatusEnum::Done))
+    }
+
+    /// UserControlTasks.DeleteEntireList: children first, then the list (TaskLists.Delete's refusal for an inbox is
+    /// shown by 24.3 in a message box and the rest goes on; here it is skipped quietly).
+    fn delete_entire_list(&mut self, l: &TaskList) -> Result<()> {
+        for c in self.child_lists(l.task_list_num)? {
+            self.delete_entire_list(&c)?;
+        }
+        for t in self.child_tasks_sorted(l.task_list_num, false)? {
+            self.task_delete_rows(t.task_num)?;
+        }
+        let children = self.db.rows("SELECT COUNT(*) FROM tasklist WHERE Parent = ?", (l.task_list_num,))?[0][0].as_i64();
+        let tasks = self.db.rows("SELECT COUNT(*) FROM task WHERE TaskListNum = ?", (l.task_list_num,))?[0][0].as_i64();
+        let inbox = self.db.rows("SELECT COUNT(*) FROM userod WHERE TaskListInBox = ?", (l.task_list_num,))?[0][0].as_i64();
+        if children == 0 && tasks == 0 && inbox == 0 {
+            self.db.execute("DELETE FROM tasklist WHERE TaskListNum = ?", (l.task_list_num,))?;
+        }
+        Ok(())
+    }
+
+    /// UserControlTasks.DuplicateExistingList for a copy (not a cut): the list inserted, its child lists duplicated under
+    /// it and its tasks copied with their notes.
+    fn duplicate_list(&mut self, mut n: TaskList, in_main_or_user: bool) -> Result<()> {
+        let orig = n.task_list_num;
+        let children = self.child_lists(orig)?;
+        let tasks = self.child_tasks_sorted(orig, false)?;
+        Self::list_checks(&n)?;
+        n.task_list_num = 0;
+        self.db.insert(&mut n)?;
+        for mut c in children {
+            c.parent = n.task_list_num;
+            if n.is_repeating {
+                c.is_repeating = true;
+                c.date_tl = min_date();
+            } else {
+                c.is_repeating = false;
+            }
+            c.from_num = 0;
+            if !in_main_or_user {
+                c.date_tl = min_date();
+                c.date_type = TaskDateType::None;
+            }
+            self.duplicate_list(c, in_main_or_user)?;
+        }
+        for mut t in tasks {
+            t.task_list_num = n.task_list_num;
+            if n.is_repeating {
+                t.is_repeating = true;
+                t.date_task = min_date();
+            } else {
+                t.is_repeating = false;
+            }
+            t.from_num = 0;
+            if !in_main_or_user {
+                t.date_task = min_date();
+                t.date_type = TaskDateType::None;
+            }
+            if !t.reminder_group_id.is_empty() {
+                self.set_reminder_group(&mut t)?;
+            }
+            let notes = self.db.select::<TaskNote>("WHERE TaskNum = ? ORDER BY DateTimeNote", (t.task_num,))?;
+            self.task_insert(&mut t)?;
+            for note in notes {
+                let mut x = note.clone();
+                x.task_num = t.task_num;
+                self.db.insert(&mut x)?;
+                let stamped = self.db.select_one::<TaskNote>(x.task_note_num)?.unwrap_or_default();
+                let mut back = stamped.clone();
+                back.date_time_note = note.date_time_note;
+                self.db.update(&back, &stamped)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The dated trunk automation (UserControlTasks.FillGrid, By Date/Week/Month with no list open): copies made from
+    /// repeating lists with nothing checked off, and copies of repeating tasks still new, are cleared; then each
+    /// repeating list and task of the tab's type not yet copied is copied onto the date shown. True when anything
+    /// changed (the caller fills again).
+    pub(crate) fn tasks_dated_trunk(&mut self, v: &TaskView, rep_lists: Vec<TaskList>, rep_tasks: Vec<Task>) -> Result<bool> {
+        let mut changed = false;
+        let mut lists_left: Vec<TaskList> = vec![];
+        for li in &v.lists {
+            let l = &li.list;
+            if l.from_num == 0 {
+                lists_left.push(l.clone());
+                continue;
+            }
+            if !self.any_marked_complete(l.task_list_num)? {
+                self.delete_entire_list(l)?;
+                changed = true;
+            } else {
+                lists_left.push(l.clone());
+            }
+        }
+        let mut tasks_left: Vec<Task> = vec![];
+        for ti in &v.tasks {
+            let t = &ti.task;
+            if t.from_num != 0 && t.task_status == TaskStatusEnum::New {
+                self.task_delete_rows(t.task_num)?;
+                changed = true;
+            } else {
+                tasks_left.push(t.clone());
+            }
+        }
+        for mut l in rep_lists {
+            if lists_left.iter().any(|x| x.from_num == l.task_list_num) {
+                continue;
+            }
+            l.date_tl = v.date;
+            l.from_num = l.task_list_num;
+            l.is_repeating = false;
+            l.parent = 0;
+            l.object_type = TaskObjectType::None;
+            self.duplicate_list(l, true)?;
+            changed = true;
+        }
+        for mut t in rep_tasks {
+            if tasks_left.iter().any(|x| x.from_num == t.task_num) {
+                continue;
+            }
+            t.date_task = v.date;
+            t.from_num = t.task_num;
+            t.is_repeating = false;
+            t.task_list_num = 0;
+            self.task_insert(&mut t)?;
+            changed = true;
+        }
+        Ok(changed)
     }
 
     /// The user's subscribed tasks not done (Tasks.GetNewTasksThisUser) that are reminders.

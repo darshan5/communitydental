@@ -1602,6 +1602,15 @@ impl Main {
         let Some(last) = list.last() else { return };
         self.last_signal = last.signal_num;
         self.light_grid_signals(&list);
+        // Task popups (TaskPopupHelper): the Tasks window opens to hold them.
+        let open_tasks: Vec<i64> = self.tasks.as_ref().map_or(vec![], |t| t.edits.iter().map(|w| w.e.task.task_num).collect());
+        if let Ok(pops) = self.session.task_popups(&list, &open_tasks) {
+            if !pops.is_empty() && (self.tasks.is_some() || self.open_tasks().is_ok()) {
+                for e in pops {
+                    let _ = self.tasks_push_edit(e);
+                }
+            }
+        }
         use cd_model::InvalidType as T;
         let pat = self.patient.as_ref().map_or(0, |p| p.pat_num);
         let (mut book, mut patient, mut speller) = (false, false, false);

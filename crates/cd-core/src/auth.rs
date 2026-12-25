@@ -27,6 +27,27 @@ pub fn log_on(mut db: Db, name: &str, password: &str) -> std::result::Result<Ses
     }
 }
 
+/// Userods.CheckUserAndPassword, as FormLogOn's simple switch uses it (Change User in a task): the user and password
+/// checked with the failed-attempt count kept, and no log-on entry.
+pub fn check_user_password(db: &mut Db, name: &str, password: &str) -> Result<Userod> {
+    let found = db.select::<Userod>("WHERE UserName = ? AND IsHidden = 0", (name,))?;
+    let Some(old) = found.into_iter().find(|u| u.user_name.to_lowercase() == name.to_lowercase()) else {
+        return fail("Invalid username or password.");
+    };
+    let now = db.now()?;
+    if is_locked_out(&old, now) {
+        return fail("Account has been locked due to failed log in attempts.\nCall your security admin to unlock your account or wait at least 5 minutes.");
+    }
+    let valid = check_password(&old.password, password);
+    let mut user = old.clone();
+    apply_attempt(&mut user, valid, now);
+    db.update(&user, &old)?;
+    if !valid {
+        return fail("Invalid username or password.");
+    }
+    Ok(user)
+}
+
 fn check(db: &mut Db, name: &str, password: &str) -> Result<(Userod, Vec<i64>)> {
     let found = db.select::<Userod>("WHERE UserName = ? AND IsHidden = 0", (name,))?;
     let Some(old) = found.into_iter().find(|u| u.user_name.to_lowercase() == name.to_lowercase()) else {

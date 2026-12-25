@@ -82,6 +82,7 @@ pub mod images;
 pub mod mounts;
 pub mod tasks;
 pub mod tasks_edit;
+pub mod task_search;
 pub mod tooth_chart;
 pub mod tooth_lines;
 pub mod tooth_render;

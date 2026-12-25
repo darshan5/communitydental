@@ -170,6 +170,17 @@ impl Session {
     }
 
     /// SetFiltersToDefault for the list open (the last of the tree), or the trunk.
+    /// The calendar's date changed (the dated tabs show the day, week or month around it).
+    pub fn tasks_set_date(&mut self, v: &mut TaskView, date: NaiveDate) -> Result<()> {
+        v.date = date;
+        self.tasks_refresh(v, false)
+    }
+
+    /// True for By Date, By Week and By Month, which show the calendar.
+    pub fn tasks_tab_dated(v: &TaskView) -> bool {
+        v.tab.dated().is_some()
+    }
+
     pub fn tasks_filter_default(&mut self, v: &mut TaskView) -> Result<()> {
         let (t, f) = crate::clinics_billing::task_filter_default(&mut self.db, v.tree.last())?;
         v.filter_type = t;
@@ -216,6 +227,10 @@ impl Session {
 
     /// RefreshMainLists and FillGrid.
     pub fn tasks_refresh(&mut self, v: &mut TaskView, switched: bool) -> Result<()> {
+        self.tasks_refresh_inner(v, switched, true)
+    }
+
+    fn tasks_refresh_inner(&mut self, v: &mut TaskView, switched: bool, automate: bool) -> Result<()> {
         let user = self.user.user_num;
         let tracked = self.new_tracked()?;
         let reminder = v.tab == TaskTab::Reminders;
@@ -362,7 +377,7 @@ impl Session {
                     };
                     (
                         Some(format!(
-                            "SELECT tasklist.TaskListNum,(SELECT COUNT(*) FROM taskancestor,task WHERE taskancestor.TaskListNum=tasklist.TaskListNum AND task.TaskNum=taskancestor.TaskNum AND COALESCE(task.ReminderGroupId,'')='' AND {new_count_simple}) NewTaskCount,'' \
+                            "SELECT tasklist.TaskListNum,(SELECT COUNT(*) FROM taskancestor,task {lj}WHERE taskancestor.TaskListNum=tasklist.TaskListNum AND task.TaskNum=taskancestor.TaskNum AND COALESCE(task.ReminderGroupId,'')='' AND {new_count_simple}{lw}) NewTaskCount,'' \
                              FROM tasklist WHERE DateTL >= '{}' AND DateTL <= '{}' AND DateType={} ORDER BY tasklist.Descript,tasklist.DateTimeEntry",
                             d(from),
                             d(to),
@@ -370,7 +385,7 @@ impl Session {
                         )),
                         Some(format!(
                             "SELECT task.TaskNum,(SELECT COUNT(*) FROM taskunread WHERE task.TaskNum=taskunread.TaskNum AND taskunread.UserNum={user}),'',patient.LName,patient.FName,patient.Preferred \
-                             FROM task LEFT JOIN patient ON task.KeyNum=patient.PatNum AND task.ObjectType={} WHERE DateTask >= '{}' AND DateTask <= '{}' AND DateType={} AND COALESCE(task.ReminderGroupId,'')='' AND {done_clause} ORDER BY DateTimeEntry",
+                             FROM task LEFT JOIN patient ON task.KeyNum=patient.PatNum AND task.ObjectType={}{tj} WHERE DateTask >= '{}' AND DateTask <= '{}' AND DateType={} AND COALESCE(task.ReminderGroupId,'')=''{tw} AND {done_clause} ORDER BY DateTimeEntry",
                             TaskObjectType::Patient.0,
                             d(from),
                             d(to),
@@ -380,9 +395,6 @@ impl Session {
                 }
             }
         };
-        if v.tab.dated().is_some() && v.tree.is_empty() {
-            return fail("The dated and repeating task tabs are not built yet in this program.");
-        }
         v.lists.clear();
         if let Some(sql) = lists_sql {
             for r in self.db.rows(&sql, ())? {
@@ -422,6 +434,31 @@ impl Session {
         for (num, is_unread, parent, name) in &unread {
             if let Some(t) = self.db.select_one::<Task>(*num)? {
                 v.tasks.push(TaskItem { task: t, is_unread: *is_unread, parent_desc: parent.clone(), patient_name: name.clone() });
+            }
+        }
+        // The dated trunk automation: repeating lists and tasks of the tab's type copied onto the date shown.
+        if let (true, true, Some(dt)) = (automate, v.tree.is_empty(), v.tab.dated()) {
+            let mut rep_lists = vec![];
+            for r in self.db.rows(&format!("SELECT TaskListNum FROM tasklist WHERE IsRepeating=1 AND DateType={} ORDER BY tasklist.Descript,tasklist.DateTimeEntry", dt.0), ())? {
+                if let Some(l) = self.db.select_one::<TaskList>(r[0].as_i64())? {
+                    rep_lists.push(l);
+                }
+            }
+            let mut rep_tasks = vec![];
+            for r in self.db.rows(
+                &format!(
+                    "SELECT task.TaskNum FROM task LEFT JOIN patient ON task.KeyNum=patient.PatNum AND task.ObjectType={}{tj} WHERE IsRepeating=1 AND COALESCE(task.ReminderGroupId,'')='' AND DateType={}{tw} ORDER BY DateTimeEntry",
+                    TaskObjectType::Patient.0,
+                    dt.0
+                ),
+                (),
+            )? {
+                if let Some(t) = self.db.select_one::<Task>(r[0].as_i64())? {
+                    rep_tasks.push(t);
+                }
+            }
+            if self.tasks_dated_trunk(v, rep_lists, rep_tasks)? {
+                return self.tasks_refresh_inner(v, switched, false);
             }
         }
         // TaskComparer for children and New: unread first (when tracked by user), priority order, then entry time.

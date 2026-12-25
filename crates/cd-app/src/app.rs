@@ -57,6 +57,8 @@ mod msg_buttons;
 mod appt_task;
 #[cfg(test)]
 mod msg_print_test;
+#[cfg(test)]
+mod tasks_more_test;
 mod setup_sheets;
 mod setup_misc;
 mod clinics;
@@ -391,6 +393,8 @@ mod pay_more_test;
 mod plan_more_test;
 #[cfg(test)]
 mod dyn_plan_more_test;
+#[cfg(test)]
+mod era_pay_test;
 #[cfg(test)]
 mod controls_test;
 #[cfg(test)]
