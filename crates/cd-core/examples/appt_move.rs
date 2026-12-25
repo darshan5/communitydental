@@ -1,6 +1,6 @@
 //! Moves or resizes appointments on cdtest as the book does (to compare with the reference program):
 //! appt_move apptmove apt:op:yyyyMMddHHmm:answers... (answers Y/N: change provider, change length, arrive early,
-//! reset confirmation) | appt_move apptresize apt:minutes...
+//! reset confirmation, prospective OK; pinmove: change provider, change length, prospective OK) | appt_move apptresize apt:minutes...
 use cd_core::appt_move::{MoveAnswers, MoveQuestion, MoveStep};
 use cd_core::{auth, open};
 use cd_db::Settings;
@@ -34,12 +34,38 @@ fn main() {
                     println!("stopped {num}");
                     break;
                 }
+                Ok(MoveStep::BreakFirst) => {
+                    // FrmApptBreakRequired answered from BREAK (M missed, C cancelled, else closed).
+                    let pick = std::env::var("BREAK").unwrap_or_default();
+                    if pick != "M" && pick != "C" {
+                        println!("break closed {num}");
+                        break;
+                    }
+                    let code_num = s.break_required_code(pick == "M").unwrap();
+                    let code = if code_num == 0 { None } else { s.db.select_one::<cd_model::ProcedureCode>(code_num).unwrap() };
+                    let (appt, proc) = s.book_break_moved(num, f[1].parse().unwrap(), at, code.as_ref()).unwrap();
+                    if let Some(p) = proc {
+                        // FormProcBroken saved as it opens.
+                        let v = s.proc_broken_view(p).unwrap();
+                        s.save_proc_broken(&v, &v.proc_date.clone(), &v.amount.clone(), &v.note.clone(), &v.proc.billing_note.clone(), v.proc.prov_num, true).unwrap();
+                    }
+                    s.book_break_finish(&appt, cd_core::appt_break::BreakTo::ApptBook).unwrap();
+                    println!("broke {num}");
+                }
+                Ok(MoveStep::OpenNew(n)) => {
+                    // The message and Edit Appointment (as new) follow; the rest runs as after its OK with nothing changed.
+                    println!("opennew {num}");
+                    s.planned_after_edit(n).unwrap();
+                    println!("moved {num}");
+                    break;
+                }
                 Ok(MoveStep::Ask(q)) => {
                     let yes = match q {
                         MoveQuestion::ChangeProvider => ans[0],
                         MoveQuestion::ChangeLength => ans[1],
                         MoveQuestion::ArriveEarly(_) => ans[2],
                         MoveQuestion::ResetConfirmation => ans[3],
+                        MoveQuestion::Prospective(_) => *ans.get(if mode == "pinmove" { 2 } else { 4 }).unwrap_or(&false),
                         _ => true,
                     };
                     println!("asked {num}: {}", q.text().replace("\r\n", " / "));

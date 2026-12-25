@@ -212,11 +212,11 @@ impl Main {
             Some(Picked::Empty(op_num, at)) => self.start_appointment_at(op_num, at),
             Some(Picked::Move(apt_num, op_num, at)) => {
                 self.schedule.selected_apt = apt_num;
-                self.move_flow = Some(super::appt_toolbar::MoveFlow { apt_num, op_num, at, answers: Default::default(), asking: None, from_pin: false });
+                self.move_flow = Some(super::appt_toolbar::MoveFlow { apt_num, op_num, at, answers: Default::default(), asking: None, from_pin: false, breaking: false });
                 self.step_move()
             }
             Some(Picked::FromPin(apt_num, op_num, at)) => {
-                self.move_flow = Some(super::appt_toolbar::MoveFlow { apt_num, op_num, at, answers: Default::default(), asking: None, from_pin: true });
+                self.move_flow = Some(super::appt_toolbar::MoveFlow { apt_num, op_num, at, answers: Default::default(), asking: None, from_pin: true, breaking: false });
                 self.step_move()
             }
             Some(Picked::Menu(apt_num, action)) => {

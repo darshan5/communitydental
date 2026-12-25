@@ -174,6 +174,14 @@ impl Main {
         if let Some(others) = &mut self.others {
             others.refresh(&mut self.session).map_err(|e| e.to_string())?;
         }
+        // A move waiting on its required break goes on now.
+        if let Some(f) = &mut self.move_flow {
+            if f.breaking {
+                f.breaking = false;
+                self.after_change()?;
+                return self.step_move();
+            }
+        }
         self.after_change()
     }
 }

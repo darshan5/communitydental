@@ -160,6 +160,19 @@ impl Session {
     /// `code` is given. Returns (the appointment as it was read, the procedure for FormProcBroken).
     pub fn book_break(&mut self, apt_num: i64, code: Option<&ProcedureCode>, to: BreakTo) -> Result<(Appointment, Option<i64>)> {
         let a = self.book_appt(apt_num)?;
+        self.book_break_with(a, code, to)
+    }
+
+    /// BrokenApptRequiredOnMove in the middle of a move (MoveAppointment): BreakApptHelper on the appointment as 24.3
+    /// holds it then, with its new time and operatory (they show in the entry and the procedure's note).
+    pub fn book_break_moved(&mut self, apt_num: i64, op_num: i64, at: chrono::NaiveDateTime, code: Option<&ProcedureCode>) -> Result<(Appointment, Option<i64>)> {
+        let mut a = self.book_appt(apt_num)?;
+        a.apt_date_time = at;
+        a.op = op_num;
+        self.book_break_with(a, code, BreakTo::ApptBook)
+    }
+
+    fn book_break_with(&mut self, a: Appointment, code: Option<&ProcedureCode>, to: BreakTo) -> Result<(Appointment, Option<i64>)> {
         self.check_break(&a, to, code.map(|c| c.code_num))?;
         let previous = a.date_t_stamp;
         let suppress = code.is_some_and(|c| c.proc_code == "D9986" || c.proc_code == "D9987");

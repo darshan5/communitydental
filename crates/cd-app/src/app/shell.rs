@@ -125,6 +125,8 @@ pub(super) struct Main {
     pub claim_create: Option<super::claim::CreatePending>,
     /// The next appointment saved in Edit Appointment goes to the pinboard (Make Appt, Create New Appt without a slot).
     pub pin_next_saved: bool,
+    /// A planned appointment's new appointment opened from the pinboard drop (new one, the pinned planned one).
+    pub planned_after: Option<(i64, i64)>,
     /// An appointment dropped in the book, waiting on its questions.
     pub move_flow: Option<super::appt_toolbar::MoveFlow>,
     /// The Edit Adjustment window.
@@ -249,6 +251,7 @@ impl Main {
             adj_multi: None,
             move_flow: None,
             pin_next_saved: false,
+            planned_after: None,
             pay_amount: None,
             payment: None,
             proc_edit: None,
@@ -1207,6 +1210,16 @@ impl Main {
                 self.add_to_pinboard(num)?;
                 self.after_change()?;
             }
+            Some(super::appt_edit::Closed::Saved(num)) if self.planned_after.is_some_and(|p| p.0 == num) => {
+                // The rest of the pinboard drop, then off the pinboard.
+                self.appt_edit = None;
+                let pinned = self.planned_after.take().map_or(0, |p| p.1);
+                self.session.planned_after_edit(num).map_err(|e| e.to_string())?;
+                self.schedule.pinboard.retain(|p| p.apt_num != pinned);
+                self.schedule.pin_selected = self.schedule.pinboard.len().checked_sub(1);
+                self.schedule.selected_apt = num;
+                self.after_change()?;
+            }
             Some(super::appt_edit::Closed::Saved(num)) => {
                 self.appt_edit = None;
                 if let Some((op, at)) = into {
@@ -1227,9 +1240,13 @@ impl Main {
             Some(super::appt_edit::Closed::Cancelled) => {
                 self.appt_edit = None;
                 self.pin_next_saved = false;
+                if self.planned_after.take().is_some() {
+                    self.after_change()?;
+                }
             }
             Some(super::appt_edit::Closed::Deleted) => {
                 self.appt_edit = None;
+                self.planned_after = None;
                 if let Some(others) = &mut self.others {
                     others.refresh(&mut self.session).map_err(|e| e.to_string())?;
                 }

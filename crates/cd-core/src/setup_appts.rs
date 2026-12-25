@@ -5,6 +5,7 @@ use cd_model::*;
 
 pub mod appt_types;
 pub mod recall_types;
+pub mod rules;
 pub mod views;
 
 /// An operatory in the window, with its Web Sched appointment types (None: never looked at, as 24.3's null lists).

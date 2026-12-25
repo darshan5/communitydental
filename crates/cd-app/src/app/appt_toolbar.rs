@@ -50,6 +50,8 @@ pub(super) enum RequiredThen {
     Unsched,
     Pinboard,
     Delete,
+    /// A drag to another day (MoveAppointment): the move goes on after the break.
+    Move,
 }
 
 impl Main {
@@ -257,6 +259,11 @@ impl Main {
         });
         if close {
             self.book_break = None;
+            if then == RequiredThen::Move {
+                // Closing FrmApptBreakRequired ends the move, with nothing written.
+                self.move_flow = None;
+                return Ok(());
+            }
             if then == RequiredThen::Delete {
                 // The entry and commlog are written already, as in 24.3; the appointment stays.
                 return self.after_change();
@@ -268,10 +275,23 @@ impl Main {
         self.session.db.ensure_connected().map_err(|e| e.to_string())?;
         let num = self.session.break_required_code(missed).map_err(|e| e.to_string())?;
         let code = if num == 0 { None } else { self.session.db.select_one::<cd_model::ProcedureCode>(num).map_err(|e| e.to_string())? };
+        if then == RequiredThen::Move {
+            // BreakApptHelper on the appointment as the move holds it (its new time and operatory), then its windows.
+            let Some(f) = &self.move_flow else { return Ok(()) };
+            let (op, at) = (f.op_num, f.at);
+            let (appt, proc) = self.session.book_break_moved(apt, op, at, code.as_ref()).map_err(|e| e.to_string())?;
+            let proc = match proc {
+                Some(p) => Some(ProcBrokenForm::new(self.session.proc_broken_view(p).map_err(|e| e.to_string())?)),
+                None => None,
+            };
+            self.break_flow = Some(BreakFlow { apt_num: apt, pat_num: appt.pat_num, to: BreakTo::ApptBook, previous: appt.date_t_stamp, proc, commlog_done: false, adjust_offered: false, adjust_done: false, from_book: Some(appt), then_delete: false });
+            return Ok(());
+        }
         let to = match then {
             RequiredThen::Unsched => BreakTo::Unsched,
             RequiredThen::Pinboard => BreakTo::Pinboard,
             RequiredThen::Delete => BreakTo::None,
+            RequiredThen::Move => BreakTo::ApptBook,
         };
         self.book_break_now(apt, code, to)?;
         if then == RequiredThen::Delete {
@@ -365,6 +385,8 @@ pub(super) struct MoveFlow {
     pub asking: Option<cd_core::appt_move::MoveQuestion>,
     /// Dropped from the pinboard rather than dragged on the book.
     pub from_pin: bool,
+    /// Waiting on the required break (BrokenApptRequiredOnMove) before it goes on.
+    pub breaking: bool,
 }
 
 impl Main {
@@ -393,6 +415,27 @@ impl Main {
                 self.move_flow = None;
                 Ok(())
             }
+            Ok(cd_core::appt_move::MoveStep::BreakFirst) => {
+                // FrmApptBreakRequired; the move resumes when the break's windows are done.
+                f.breaking = true;
+                let apt = f.apt_num;
+                if !self.ask_break_required(apt, RequiredThen::Move)? {
+                    self.move_flow = None;
+                }
+                Ok(())
+            }
+            Ok(cd_core::appt_move::MoveStep::OpenNew(num)) => {
+                // Some procedures were on another appointment: the message, then Edit Appointment on the new one as new
+                // (Cancel deletes it; OK goes on with the rest of the drop).
+                let pinned = f.apt_num;
+                self.move_flow = None;
+                self.info = Some(cd_core::appt_move::PLANNED_ALREADY_ATTACHED.into());
+                let mut form = super::appt_edit::ApptEditForm::open(&mut self.session, num).map_err(|e| e.to_string())?;
+                form.saved_new = Some(num);
+                self.appt_edit = Some(Box::new(form));
+                self.planned_after = Some((num, pinned));
+                self.after_change()
+            }
             Err(e) => {
                 self.move_flow = None;
                 self.schedule.day = None;
@@ -415,10 +458,11 @@ impl Main {
                         answer = Some(true);
                     }
                 } else {
-                    if ui.add(Button::new("Yes").min_size(vec2(75.0, 24.0))).clicked() {
+                    let (y, n) = if q.is_ok_cancel() { ("OK", "Cancel") } else { ("Yes", "No") };
+                    if ui.add(Button::new(y).min_size(vec2(75.0, 24.0))).clicked() {
                         answer = Some(true);
                     }
-                    if ui.add(Button::new("No").min_size(vec2(75.0, 24.0))).clicked() {
+                    if ui.add(Button::new(n).min_size(vec2(75.0, 24.0))).clicked() {
                         answer = Some(false);
                     }
                 }

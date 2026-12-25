@@ -11,6 +11,9 @@ use cd_core::setup_appts::{OpEdit, OpsSetup};
 use cd_core::Session;
 use eframe::egui::{self, vec2, Button, Color32, ComboBox, RichText, TextEdit};
 
+#[path = "setup_appts/rules.rs"]
+mod rules;
+
 #[derive(Clone, Copy, PartialEq)]
 enum Ask {
     DeleteType,
@@ -51,6 +54,8 @@ pub(super) struct State {
     /// The element being edited (FrmApptViewItemEdit): list, row, color, alignment.
     item_edit: Option<(Area, usize, i32, usize)>,
     item_picked: bool,
+    /// Appointment Rules and its edit window.
+    pub(super) rules: rules::RulesState,
 }
 
 fn argb(c: i32) -> Color32 {
@@ -75,6 +80,10 @@ impl Main {
             return;
         }
         ui.menu_button("Appointments", |ui| {
+            if ui.button("Appointment Rules").clicked() {
+                self.appt_rules_open();
+                ui.close();
+            }
             let st = &mut self.setup_appts;
             let s = &mut self.session;
             if ui.button("Operatories").clicked() {
@@ -112,6 +121,7 @@ impl Main {
     }
 
     pub(super) fn setup_appts_show(&mut self, ctx: &egui::Context) -> Outcome<()> {
+        self.appt_rules_show(ctx)?;
         let st = &mut self.setup_appts;
         let s = &mut self.session;
         if let Some(m) = st.notice.clone() {

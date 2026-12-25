@@ -30,13 +30,15 @@ pub enum MoveQuestion {
     Frequency(String),
     /// "Reset Confirmation Status?" Yes/No.
     ResetConfirmation,
+    /// The patient status change for a prospective operatory, OK/Cancel (Cancel moves on without changing it).
+    Prospective(String),
 }
 
 impl MoveQuestion {
     pub fn text(&self) -> String {
         match self {
             MoveQuestion::Confirm => "Move Appointment?".into(),
-            MoveQuestion::ArriveInfo(t) | MoveQuestion::ArriveEarly(t) | MoveQuestion::Frequency(t) => t.clone(),
+            MoveQuestion::ArriveInfo(t) | MoveQuestion::ArriveEarly(t) | MoveQuestion::Frequency(t) | MoveQuestion::Prospective(t) => t.clone(),
             MoveQuestion::ChangeProvider => "Change provider?".into(),
             MoveQuestion::ChangeLength => "Change length for new provider?".into(),
             MoveQuestion::ResetConfirmation => "Reset Confirmation Status?".into(),
@@ -45,6 +47,10 @@ impl MoveQuestion {
     /// An OK-only message rather than a question.
     pub fn is_info(&self) -> bool {
         matches!(self, MoveQuestion::ArriveInfo(_))
+    }
+    /// OK and Cancel rather than Yes and No.
+    pub fn is_ok_cancel(&self) -> bool {
+        matches!(self, MoveQuestion::Prospective(_))
     }
     fn key(&self) -> u8 {
         match self {
@@ -55,6 +61,7 @@ impl MoveQuestion {
             MoveQuestion::ChangeLength => 4,
             MoveQuestion::Frequency(_) => 5,
             MoveQuestion::ResetConfirmation => 6,
+            MoveQuestion::Prospective(_) => 7,
         }
     }
 }
@@ -79,9 +86,51 @@ pub enum MoveStep {
     Ask(MoveQuestion),
     /// Stopped by a No, with nothing written.
     Stopped,
+    /// A planned appointment scheduled while some of its procedures were on another appointment: 24.3 shows its
+    /// message (PLANNED_ALREADY_ATTACHED) and opens Edit Appointment on the new one as new; Cancel deletes it, OK
+    /// goes on with `planned_after_edit`.
+    OpenNew(i64),
+    /// BrokenApptRequiredOnMove, moving a scheduled appointment to another day: break it first (FrmApptBreakRequired
+    /// and the break), then call again. Closing the break window ends the move.
+    BreakFirst,
+}
+
+/// The message 24.3 shows before opening the new appointment.
+pub const PLANNED_ALREADY_ATTACHED: &str = "One or more procedures could not be scheduled because they were already attached to another appointment. Someone probably forgot to update the planned appointment in the Chart Module.";
+
+/// What the prospective operatory question would change: (question, the new status, "to" or "from").
+fn prospective_change(old_op: Option<&Operatory>, op: &Operatory, pat: &Patient) -> Option<(MoveQuestion, PatientStatus, &'static str)> {
+    if old_op.is_some_and(|o| o.set_prospective == op.set_prospective) {
+        return None;
+    }
+    if op.set_prospective && pat.pat_status != PatientStatus::Prospective {
+        Some((MoveQuestion::Prospective("Patient's status will be set to Prospective.".into()), PatientStatus::Prospective, "to"))
+    } else if !op.set_prospective && pat.pat_status == PatientStatus::Prospective {
+        Some((MoveQuestion::Prospective("Patient's status will change from Prospective to Patient.".into()), PatientStatus::Patient, "from"))
+    } else {
+        None
+    }
 }
 
 impl Session {
+    /// The OK of the prospective operatory question: recalls, the patient row and the PatientEdit entry, as 24.3 writes
+    /// them at that point of the move.
+    fn prospective_apply(&mut self, pat: &Patient, status: PatientStatus, dir: &str) -> Result<()> {
+        let mut n = pat.clone();
+        n.pat_status = status;
+        let sender = if dir == "to" { "Appointment Module, Appointment moved to prospective operatory" } else { "Appointment Module, Appointment moved from prospective operatory" };
+        self.update_recalls_from(&n, pat, sender)?;
+        self.db.update(&n, pat)?;
+        let text = format!(
+            "Patient's status changed from {} to {} by moving the patient appointment {} a prospective operatory.",
+            crate::automation::pat_status_description(pat.pat_status),
+            crate::automation::pat_status_description(status),
+            dir
+        );
+        let user = self.user.clone();
+        security_log::write(&mut self.db, &user, EnumPermType::PatientEdit, pat.pat_num, &text, 0)
+    }
+
     pub(crate) fn pref_is(&mut self, name: &str, v: &str) -> Result<bool> {
         Ok(self.db.pref(name)?.as_deref() == Some(v))
     }
@@ -351,8 +400,9 @@ impl Session {
         if (at + TimeDelta::minutes(a.pattern.chars().count() as i64 * 5)).day() != at.day() {
             return fail("You cannot have an appointment that starts and ends on different days.");
         }
-        if !self.db.select::<AppointmentRule>("", ())?.is_empty() {
-            return not_built("Moving appointments when double-booking rules exist (Setup, Appointment Rules)");
+        // IsDoubleBooked (before the operatory changes, with the appointment's providers as they are).
+        if let Some(m) = self.appt_double_booked(&a)? {
+            return fail(m);
         }
         a.op = op_num;
         // MoveAppointment.
@@ -361,7 +411,9 @@ impl Session {
         let Some(op) = self.db.select_one::<Operatory>(a.op)? else { return fail("Invalid operatory") };
         let pat = self.db.select_one::<Patient>(a.pat_num)?.unwrap_or_default();
         if at.date() != old.apt_date_time.date() && self.pref_is("BrokenApptRequiredOnMove", "1")? && a.apt_status == ApptStatus::Scheduled {
-            return not_built("Breaking an appointment before it is moved to another day (BrokenApptRequiredOnMove)");
+            // FrmApptBreakRequired, then BreakApptHelper (the screen's break flow); the move goes on afterwards with
+            // the answers kept, finding the appointment broken as 24.3's in-memory copy is.
+            return Ok(MoveStep::BreakFirst);
         }
         let dent = self.assigned_prov_for_spot(&op, false, a.apt_date_time)?;
         let hyg = self.assigned_prov_for_spot(&op, true, a.apt_date_time)?;
@@ -449,9 +501,15 @@ impl Session {
                 }
             }
         }
+        // Patient status: the prospective operatory question; OK writes at once, as 24.3 does.
         let old_op = self.db.select_one::<Operatory>(old.op)?;
-        if old_op.as_ref().is_none_or(|o| o.set_prospective != op.set_prospective) && (op.set_prospective != (pat.pat_status == PatientStatus::Prospective)) {
-            return not_built("Moving appointments into or out of a prospective operatory");
+        let mut prospective = None;
+        if let Some((q, status, dir)) = prospective_change(old_op.as_ref(), &op, &pat) {
+            match answers.get(&q) {
+                None => return Ok(MoveStep::Ask(q)),
+                Some(true) => prospective = Some((status, dir)),
+                Some(false) => {}
+            }
         }
         let mut old_status = old.apt_status;
         if a.apt_status == ApptStatus::Broken && (time_moved || op_changed) {
@@ -480,6 +538,10 @@ impl Session {
         }
         if old_status != a.apt_status && matches!(a.apt_status, ApptStatus::Scheduled | ApptStatus::Complete) {
             self.refuse_per_visit(a.pat_num)?;
+        }
+        // The prospective operatory answer's writes (24.3 makes them right after the question).
+        if let Some((status, dir)) = prospective {
+            self.prospective_apply(&pat, status, dir)?;
         }
         // The procedures as they were before the move, for the second provider pass ContrAppt makes.
         let procs_before = self.db.select::<Procedure>("WHERE AptNum = ? ORDER BY ProcNum", (a.apt_num,))?;
@@ -529,18 +591,16 @@ impl Session {
             if self.db.select::<PatRestriction>("WHERE PatNum = ? AND PatRestrictType = ?", (a.pat_num, PatRestrict::ApptSchedule.0))?.first().is_some() {
                 return fail("Not allowed due to patient restriction\r\nAppointment Scheduling");
             }
-            // Appointments.IsProcAlreadyAttached: 24.3 then opens Edit Appointment on the new one.
-            if !self.db.select::<Procedure>("WHERE PatNum = ? AND PlannedAptNum = ? AND ProcStatus != ? AND AptNum > 0", (a.pat_num, a.apt_num, ProcStat::D.0))?.is_empty() {
-                return not_built("Scheduling a planned appointment whose procedures are already on another appointment");
-            }
+
         }
         let pat = self.db.select_one::<Patient>(a.pat_num)?.unwrap_or_default();
         a.apt_date_time = at;
         if (at + TimeDelta::minutes(a.pattern.chars().count() as i64 * 5)).day() != at.day() {
             return fail("You cannot have an appointment that starts and ends on different days.");
         }
-        if !self.db.select::<AppointmentRule>("", ())?.is_empty() {
-            return not_built("Scheduling appointments when double-booking rules exist (Setup, Appointment Rules)");
+        // IsDoubleBooked (before the operatory changes, with the appointment's providers as they are).
+        if let Some(m) = self.appt_double_booked(&a)? {
+            return fail(m);
         }
         let Some(op) = self.db.select_one::<Operatory>(op_num)? else { return fail("Invalid operatory") };
         a.op = op_num;
@@ -635,9 +695,15 @@ impl Session {
                 }
             }
         }
+        // Patient status: the prospective operatory question; OK writes at once, as 24.3 does.
         let old_op = self.db.select_one::<Operatory>(old.op)?;
-        if old_op.as_ref().is_none_or(|o| o.set_prospective != op.set_prospective) && (op.set_prospective != (pat.pat_status == PatientStatus::Prospective)) {
-            return not_built("Scheduling into or out of a prospective operatory");
+        let mut prospective = None;
+        if let Some((q, status, dir)) = prospective_change(old_op.as_ref(), &op, &pat) {
+            match answers.get(&q) {
+                None => return Ok(MoveStep::Ask(q)),
+                Some(true) => prospective = Some((status, dir)),
+                Some(false) => {}
+            }
         }
         if matches!(a.apt_status, ApptStatus::Broken | ApptStatus::UnschedList) {
             a.apt_status = ApptStatus::Scheduled;
@@ -651,6 +717,9 @@ impl Session {
             self.refuse_per_visit(a.pat_num)?;
         }
         // Everything asked: now the writes.
+        if let Some((status, dir)) = prospective {
+            self.prospective_apply(&pat, status, dir)?;
+        }
         if old.is_new_patient && at.date() != old.apt_date_time.date() {
             let done = self.db.rows(
                 "SELECT COUNT(*) from procedurelog INNER JOIN procedurecode on procedurecode.CodeNum = procedurelog.CodeNum AND procedurecode.ProcCode NOT IN ('D9986','D9987') WHERE PatNum = ? AND ProcStatus = '2'",
@@ -662,7 +731,9 @@ impl Session {
         }
         let first_confirmed = self.db.select::<Def>("WHERE Category = ? AND IsHidden = 0 ORDER BY ItemOrder LIMIT 1", (DefCat::ApptConfirmed.0,))?.first().map_or(0, |d| d.def_num);
         if planned {
-            return self.schedule_planned(a, &old, first_confirmed);
+            // Appointments.IsProcAlreadyAttached, tested before SchedulePlannedApt.
+            let already = !self.db.select::<Procedure>("WHERE PatNum = ? AND PlannedAptNum = ? AND ProcStatus != ? AND AptNum > 0", (a.pat_num, a.apt_num, ProcStat::D.0))?.is_empty();
+            return self.schedule_planned(a, &old, first_confirmed, already);
         }
         a.confirmed = first_confirmed;
         if self.db.update(&a, &old)? {
@@ -696,7 +767,7 @@ impl Session {
 
     /// Appointments.SchedulePlannedApt and the rest of the pinboard drop for a planned appointment: a scheduled copy
     /// made from it, its procedures and lab cases moved over, then the entry, providers and recall dates.
-    fn schedule_planned(&mut self, planned: Appointment, old: &Appointment, first_confirmed: i64) -> Result<MoveStep> {
+    fn schedule_planned(&mut self, planned: Appointment, old: &Appointment, first_confirmed: i64, already: bool) -> Result<MoveStep> {
         let mut n = planned.clone();
         n.apt_num = 0;
         n.next_apt_num = planned.apt_num;
@@ -727,14 +798,25 @@ impl Session {
         if !labs.is_empty() {
             self.db.execute(&format!("UPDATE labcase SET AptNum = ? WHERE LabCaseNum IN ({})", labs.join(",")), (n.apt_num,))?;
         }
+        if already {
+            // No AppointmentCreate entry: 24.3 shows its message and opens the new appointment instead.
+            return Ok(MoveStep::OpenNew(n.apt_num));
+        }
         let user = self.user.clone();
         let text = format!("{}, {}", dt(n.apt_date_time), n.proc_descript);
         security_log::write_full(&mut self.db, &user, EnumPermType::AppointmentCreate, n.pat_num, &text, n.apt_num, old.date_t_stamp)?;
+        self.planned_after_edit(n.apt_num)?;
+        Ok(MoveStep::Done)
+    }
+
+    /// The rest of the pinboard drop of a planned appointment (after Edit Appointment's OK when it had to open): the
+    /// providers, the recall dates and the ProcSchedule automation.
+    pub fn planned_after_edit(&mut self, apt_num: i64) -> Result<()> {
+        let Some(n) = self.db.select_one::<Appointment>(apt_num)? else { return Ok(()) };
         let procs = self.db.select::<Procedure>("WHERE AptNum = ? ORDER BY ProcNum", (n.apt_num,))?;
         self.set_providers_in_appt(&n, &procs)?;
         self.recall_synch_scheduled(n.pat_num)?;
-        self.pin_proc_schedule(&n, &procs)?;
-        Ok(MoveStep::Done)
+        self.pin_proc_schedule(&n, &procs)
     }
 
     /// A new appointment put on the schedule from the pinboard: the ProcSchedule automation with its procedures' codes.
