@@ -860,7 +860,7 @@ fn was_merged(pat_num: i64, links: &[PatientLink]) -> bool {
     !links.iter().any(|l| l.pat_num_to == pat_num && l.date_time_link > last.date_time_link)
 }
 
-/// Guardians.GetGuardianRelationshipStr, by 24.3's stored values (the model's names follow the fork's numbering).
+/// Guardians.GetGuardianRelationshipStr, by 24.3's stored values.
 fn guardian_abbr(r: GuardianRelationship) -> &'static str {
     crate::patient_add::existing::relationship_abbr(r)
 }

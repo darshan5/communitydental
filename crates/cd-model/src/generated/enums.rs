@@ -2416,11 +2416,15 @@ impl EnumEFormStatus {
     pub const None: Self = Self(0);
     pub const ShowInEClipboard: Self = Self(1);
     pub const Filled: Self = Self(2);
+    pub const Imported: Self = Self(3);
+    pub const UnmatchedToPatient: Self = Self(4);
     pub fn name(self) -> &'static str {
         match self.0 {
             0 => "None",
             1 => "ShowInEClipboard",
             2 => "Filled",
+            3 => "Imported",
+            4 => "UnmatchedToPatient",
             _ => "",
         }
     }
@@ -3043,7 +3047,7 @@ impl EnumPermType {
     pub const ArchivedPatientSelect: Self = Self(249);
     pub const CloudCustomerEdit: Self = Self(250);
     pub const ChanSpy: Self = Self(251);
-    pub const ClaimProcFieldsBilledToInsEdit: Self = Self(252);
+    pub const ClaimProcFeeBilledToInsEdit: Self = Self(252);
     pub const AllergyMerge: Self = Self(253);
     pub const AiChatSession: Self = Self(254);
     pub const BadgeIdEdit: Self = Self(255);
@@ -3335,7 +3339,7 @@ impl EnumPermType {
             249 => "ArchivedPatientSelect",
             250 => "CloudCustomerEdit",
             251 => "ChanSpy",
-            252 => "ClaimProcFieldsBilledToInsEdit",
+            252 => "ClaimProcFeeBilledToInsEdit",
             253 => "AllergyMerge",
             254 => "AiChatSession",
             255 => "BadgeIdEdit",
@@ -3657,7 +3661,7 @@ impl ErxStatus {
     pub const PendingAccountId: Self = Self(3);
     pub const NeedsManualAccountId: Self = Self(4);
     pub const PendingEmail: Self = Self(5);
-    pub const Pending: Self = Self(6);
+    pub const PendingPodio: Self = Self(6);
     pub const PendingEconnTransmit: Self = Self(7);
     pub const InTransitToEconn: Self = Self(8);
     pub const NeedsManualOfficeContact: Self = Self(9);
@@ -3670,7 +3674,7 @@ impl ErxStatus {
             3 => "PendingAccountId",
             4 => "NeedsManualAccountId",
             5 => "PendingEmail",
-            6 => "Pending",
+            6 => "PendingPodio",
             7 => "PendingEconnTransmit",
             8 => "InTransitToEconn",
             9 => "NeedsManualOfficeContact",
@@ -4009,13 +4013,13 @@ impl GrowthBehaviorEnum {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct GuardianRelationship(pub i64);
 impl GuardianRelationship {
-    pub const None: Self = Self(0);
+    pub const Father: Self = Self(0);
     pub const Mother: Self = Self(1);
     pub const Stepfather: Self = Self(2);
     pub const Stepmother: Self = Self(3);
     pub const Grandfather: Self = Self(4);
     pub const Grandmother: Self = Self(5);
-    pub const Father: Self = Self(6);
+    pub const Sitter: Self = Self(6);
     pub const Brother: Self = Self(7);
     pub const CareGiver: Self = Self(8);
     pub const FosterChild: Self = Self(9);
@@ -4032,16 +4036,15 @@ impl GuardianRelationship {
     pub const LifePartner: Self = Self(20);
     pub const Friend: Self = Self(21);
     pub const Grandchild: Self = Self(22);
-    pub const Sitter: Self = Self(23);
     pub fn name(self) -> &'static str {
         match self.0 {
-            0 => "None",
+            0 => "Father",
             1 => "Mother",
             2 => "Stepfather",
             3 => "Stepmother",
             4 => "Grandfather",
             5 => "Grandmother",
-            6 => "Father",
+            6 => "Sitter",
             7 => "Brother",
             8 => "CareGiver",
             9 => "FosterChild",
@@ -4058,7 +4061,6 @@ impl GuardianRelationship {
             20 => "LifePartner",
             21 => "Friend",
             22 => "Grandchild",
-            23 => "Sitter",
             _ => "",
         }
     }
@@ -4280,7 +4282,7 @@ impl InsBlueBookRuleType {
     pub const InsuranceCarrier: Self = Self(2);
     pub const InsuranceCarrierGroup: Self = Self(3);
     pub const ManualBlueBookSchedule: Self = Self(4);
-    pub const ProviderFee: Self = Self(5);
+    pub const UcrFee: Self = Self(5);
     pub fn name(self) -> &'static str {
         match self.0 {
             0 => "InsurancePlan",
@@ -4288,7 +4290,7 @@ impl InsBlueBookRuleType {
             2 => "InsuranceCarrier",
             3 => "InsuranceCarrierGroup",
             4 => "ManualBlueBookSchedule",
-            5 => "ProviderFee",
+            5 => "UcrFee",
             _ => "",
         }
     }
@@ -6330,12 +6332,12 @@ impl RxTypes {
 pub struct SchedStatus(pub i64);
 impl SchedStatus {
     pub const Open: Self = Self(0);
-    pub const Override: Self = Self(1);
+    pub const Closed: Self = Self(1);
     pub const Holiday: Self = Self(2);
     pub fn name(self) -> &'static str {
         match self.0 {
             0 => "Open",
-            1 => "Override",
+            1 => "Closed",
             2 => "Holiday",
             _ => "",
         }
@@ -7946,7 +7948,7 @@ impl eServiceAction {
     pub const PayPortalArrived: Self = Self(102);
     pub const PayPortalArrivedWithSessionToken: Self = Self(103);
     pub const PayPortalArrivedWithPayGuid: Self = Self(104);
-    pub const SelectedPatient: Self = Self(105);
+    pub const PayPortalSelectedPatient: Self = Self(105);
     pub const PayPortalSwitchedToCorrectClinic: Self = Self(106);
     pub const PayPortalRequestedCodeViaEmail: Self = Self(107);
     pub const PayPortalRequestedCodeViaSms: Self = Self(108);
@@ -7958,7 +7960,7 @@ impl eServiceAction {
     pub const PayPortalHostedFormLoaded: Self = Self(114);
     pub const PayPortalPaymentSucceeded: Self = Self(115);
     pub const PayPortalClickedPrint: Self = Self(116);
-    pub const WebAppError: Self = Self(117);
+    pub const PayPortalPaymentPortalError: Self = Self(117);
     pub const BetterDiagPass: Self = Self(118);
     pub const BetterDiagFail: Self = Self(119);
     pub const BetterDiagException: Self = Self(120);
@@ -8087,7 +8089,7 @@ impl eServiceAction {
             102 => "PayPortalArrived",
             103 => "PayPortalArrivedWithSessionToken",
             104 => "PayPortalArrivedWithPayGuid",
-            105 => "SelectedPatient",
+            105 => "PayPortalSelectedPatient",
             106 => "PayPortalSwitchedToCorrectClinic",
             107 => "PayPortalRequestedCodeViaEmail",
             108 => "PayPortalRequestedCodeViaSms",
@@ -8099,7 +8101,7 @@ impl eServiceAction {
             114 => "PayPortalHostedFormLoaded",
             115 => "PayPortalPaymentSucceeded",
             116 => "PayPortalClickedPrint",
-            117 => "WebAppError",
+            117 => "PayPortalPaymentPortalError",
             118 => "BetterDiagPass",
             119 => "BetterDiagFail",
             120 => "BetterDiagException",

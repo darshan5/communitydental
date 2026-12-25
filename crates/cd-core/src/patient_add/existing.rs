@@ -21,14 +21,14 @@ pub struct GuardianEdit {
     pub relationship: Option<usize>,
 }
 
-/// 24.3's GuardianRelationship, by value (the fork's numbering in the model differs: it adds None and moves Father).
+/// 24.3's GuardianRelationship, by value (the model has the same numbering).
 pub const RELATIONSHIPS: [&str; 23] = [
     "Father", "Mother", "Stepfather", "Stepmother", "Grandfather", "Grandmother", "Sitter", "Brother", "CareGiver", "FosterChild", "Guardian", "Grandparent",
     "Other", "Parent", "Stepchild", "Self", "Sibling", "Sister", "Spouse", "Child", "LifePartner", "Friend", "Grandchild",
 ];
-const FATHER: GuardianRelationship = GuardianRelationship(0);
-const MOTHER: GuardianRelationship = GuardianRelationship(1);
-const CHILD: GuardianRelationship = GuardianRelationship(19);
+const FATHER: GuardianRelationship = GuardianRelationship::Father;
+const MOTHER: GuardianRelationship = GuardianRelationship::Mother;
+const CHILD: GuardianRelationship = GuardianRelationship::Child;
 
 /// The relationship names, sorted as the window lists them.
 pub fn relationship_names() -> Vec<&'static str> {

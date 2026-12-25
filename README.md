@@ -112,9 +112,9 @@ They need `cdtest`, a throwaway copy of the demo database, on 127.0.0.1:3306 (us
 
 ## Generating the model
 
-    python -I tools/gen_model.py reference/<program>/<business layer> crates/cd-model/src/generated Old=New ...
+    python -I tools/gen_model.py reference/<program>/<business layer> crates/cd-model/src/generated --match=<24.3 business layer> Old=New ...
 
-`Old=New` replaces words in enum names; the original program's names become `Main` and `Practice`.
+`Old=New` replaces words in enum names; the original program's names become `Main` and `Practice`. `--match` gives every enum 24.3 also has 24.3's numbering, so values stored by 24.3 workstations sharing the database mean the same here; members only the newer layout has are kept where they don't clash.
 
 ## Where the code comes from
 

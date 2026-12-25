@@ -1,6 +1,9 @@
 """Generates crates/cd-model/src/generated/ from the original C# data layer.
 
-    python -I tools/gen_model.py <folder of the C# business layer> crates/cd-model/src/generated [Old=New ...]
+    python -I tools/gen_model.py <folder of the C# business layer> crates/cd-model/src/generated [--match=<24.3 business layer>] [Old=New ...]
+
+With --match, every enum 24.3 also has takes 24.3's numbering: this program shares databases with 24.3 workstations, so
+a stored number must mean what it means to them. See match_enums.
 
 Each Crud/*.cs file is itself generated and regular, so it says exactly which columns a table has, how each is
 read, and which may be inserted or updated. Any line this script does not understand stops it: nothing is skipped silently.
@@ -12,8 +15,9 @@ SRC, OUT = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
 KIND = {'Long': ('i64', 'I64'), 'Int': ('i32', 'I32'), 'Byte': ('u8', 'U8'), 'Bool': ('bool', 'Bool'), 'Double': ('f64', 'F64'),
         'Float': ('f32', 'F32'), 'String': ('String', 'Str'), 'DateT': ('NaiveDateTime', 'DateTime'), 'Date': ('NaiveDate', 'Date'),
         'Time': ('TimeDelta', 'Time'), 'TSpan': ('TimeDelta', 'Time')}
+MATCH = next((pathlib.Path(x[len('--match='):]) for x in sys.argv[3:] if x.startswith('--match=')), None)
 # Words to replace inside enum names. Only names change: the database stores the numbers.
-RENAMES = [x.split('=') for x in sys.argv[3:]]
+RENAMES = [x.split('=') for x in sys.argv[3:] if not x.startswith('--match=')]
 def neutral(name):
     for old, new in RENAMES:
         name = name.replace(old, new)
@@ -28,8 +32,8 @@ def snake(name):
     s = re.sub(r'_+', '_', s)
     return s + '_' if s in RUST_WORDS else s
 
-def read(path):
-    return path.read_text(encoding='utf-8-sig', errors='strict').replace('\r\n', '\n')
+def read(path, errors='strict'):
+    return path.read_text(encoding='utf-8-sig', errors=errors).replace('\r\n', '\n')
 
 def strip_code(text):
     """Removes comments, attributes and string contents, so that braces and commas mean what they say."""
@@ -38,10 +42,11 @@ def strip_code(text):
     text = re.sub(r'//[^\n]*', '', text)
     return re.sub(r'^\s*\[[^\n]*\]\s*$', '', text, flags=re.M)
 
-def parse_enums():
+def parse_enums(src=None):
     enums = {}
-    for path in sorted(SRC.rglob('*.cs')):
-        for m in re.finditer(r'\benum\s+(\w+)\s*(?::\s*\w+\s*)?\{([^{}]*)\}', strip_code(read(path))):
+    for path in sorted((src or SRC).rglob('*.cs')):
+        # 24.3's source has a few files that aren't UTF-8 (in comments); only its enums are read from it.
+        for m in re.finditer(r'\benum\s+(\w+)\s*(?::\s*\w+\s*)?\{([^{}]*)\}', strip_code(read(path, 'replace' if src else 'strict'))):
             values, nxt, names = [], 0, {}
             for item in m.group(2).split(','):
                 item = re.sub(r'\[[^\]]*\]', '', item).strip()
@@ -66,6 +71,33 @@ def parse_enums():
     return enums
 
 READ = re.compile(r'^\s*\w+\.(\w+)\s*=\s*(.*);\s*$')
+def match_enums(enums, older):
+    """24.3's numbering wins for every enum both have: each number 24.3 defines gets 24.3's name (members the newer
+    layout renamed or removed come back), and the newer layout's own members are kept only at numbers 24.3 leaves free
+    and under names 24.3 doesn't use for another number (GuardianRelationship: the fork added None at 0 and moved
+    Father to 6 and Sitter to 23; 24.3 has Father 0 and Sitter 6)."""
+    changed = []
+    for name, values in enums.items():
+        if name not in older:
+            continue
+        old = older[name]
+        by_num, old_names = {}, {v for v, _ in old}
+        for v, n in old:
+            by_num.setdefault(n, v)
+        merged, done = [], set()
+        for v, n in values:
+            if n in by_num:
+                if n not in done:
+                    merged.append((by_num[n], n))
+                    done.add(n)
+            elif v not in old_names:
+                merged.append((v, n))
+        merged += [(v, n) for n, v in by_num.items() if n not in done]
+        if merged != values:
+            changed.append(name)
+            enums[name] = merged
+    return changed
+
 def parse_crud(path):
     text = read(path)
     cls = re.search(r'public class (\w+)Crud', text).group(1)
@@ -112,6 +144,8 @@ def parse_crud(path):
 
 def main():
     enums = parse_enums()
+    if MATCH:
+        print('enums given 24.3 numbering:', match_enums(enums, parse_enums(MATCH)))
     crud = [parse_crud(p) for p in sorted((SRC / 'Crud').glob('*Crud.cs'))]
     seen = {}
     for t in crud:
