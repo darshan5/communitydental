@@ -297,11 +297,11 @@ impl OverGuard {
             "INSERT INTO patient (PatNum,LName,FName,Guarantor,PatStatus,PriProv,BillingType,Birthdate,EstBalance) VALUES (9936,'Zzoverkit','Uma',9936,0,1,39,'1980-01-01',0)",
             "INSERT INTO procedurelog (ProcNum,PatNum,ProcDate,ProcFee,ProcStatus,ProvNum,CodeNum,ToothNum,Surf,DateEntryC,BaseUnits,UnitQty,ClinicNum) VALUES \
              (999361,9936,'2026-10-05',300,2,1,1,'','','2026-10-05',0,1,0),(999362,9936,'2026-12-10',120,1,1,2,'','','0001-01-01',0,1,0)",
-            "INSERT INTO payplan (PayPlanNum,PatNum,Guarantor,PayPlanDate,APR,Note,PlanNum,CompletedAmt,InsSubNum,PaySchedule,NumberOfPayments,PayAmt,DownPayment,IsClosed,Signature,SigIsTopaz,PlanCategory,IsDynamic,ChargeFrequency,DatePayPlanStart,IsLocked,DateInterestStart,DynamicPayPlanTPOption,MobileAppDeviceNum,SheetDefNum) \
-             VALUES (8936,9936,9936,'2026-10-10',0,'',0,0,0,0,0,100,0,0,'',0,0,1,3,'2026-11-01',1,'2026-11-01',0,0,0)",
+            "INSERT INTO payplan (PayPlanNum,PatNum,Guarantor,PayPlanDate,APR,Note,PlanNum,CompletedAmt,InsSubNum,PaySchedule,NumberOfPayments,PayAmt,DownPayment,IsClosed,Signature,SigIsTopaz,PlanCategory,IsDynamic,ChargeFrequency,DatePayPlanStart,IsLocked,DateInterestStart,DynamicPayPlanTPOption,MobileAppDeviceNum) \
+             VALUES (8936,9936,9936,'2026-10-10',0,'',0,0,0,0,0,100,0,0,'',0,0,1,3,'2026-11-01',1,'2026-11-01',0,0)",
             "INSERT INTO payplanlink (PayPlanNum,LinkType,FKey,AmountOverride,SecDateTEntry) VALUES (8936,2,999361,0,'2026-10-10 10:00:00')",
-            "INSERT INTO payplancharge (PayPlanChargeNum,PayPlanNum,Guarantor,PatNum,ChargeDate,Principal,Interest,Note,ProvNum,ClinicNum,ChargeType,ProcNum,SecDateTEntry,StatementNum,FKey,LinkType,IsOffset,IsDownPayment) VALUES \
-             (8936,8936,9936,9936,'2026-11-01',100,0,'',1,0,0,0,'2026-11-01',0,999361,2,0,0),(8937,8936,9936,9936,'2026-12-01',100,0,'',1,0,0,0,'2026-12-01',0,999361,2,0,0)",
+            "INSERT INTO payplancharge (PayPlanChargeNum,PayPlanNum,Guarantor,PatNum,ChargeDate,Principal,Interest,Note,ProvNum,ClinicNum,ChargeType,ProcNum,SecDateTEntry,StatementNum,FKey,LinkType,IsOffset) VALUES \
+             (8936,8936,9936,9936,'2026-11-01',100,0,'',1,0,0,0,'2026-11-01',0,999361,2,0),(8937,8936,9936,9936,'2026-12-01',100,0,'',1,0,0,0,'2026-12-01',0,999361,2,0)",
             "UPDATE preference SET ValueString = '1' WHERE PrefName = 'PrePayAllowedForTpProcs'",
         ] {
             d.execute(sql, ()).unwrap();
