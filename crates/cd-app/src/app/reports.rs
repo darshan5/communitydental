@@ -27,6 +27,8 @@ pub(super) enum ReportNav {
     RefAttach(i64, i64),
     /// The User Query window with this query and title, run as it opens (Patients - Raw's OK).
     UserQuery(String, String),
+    /// An ERA's window (EtransL.ViewFormForEra), by its etrans.
+    Era(i64),
 }
 
 pub(super) struct ReportsState {
@@ -157,6 +159,7 @@ impl Main {
                 }
                 Some(ReportNav::RefAttach(pat, num)) => self.referral_attach_open(pat, num),
                 Some(ReportNav::UserQuery(sql, title)) => self.user_query_open_with(sql, title)?,
+                Some(ReportNav::Era(n)) => self.era_view_from(n)?,
                 None => {}
             }
             return Ok(());

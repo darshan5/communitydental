@@ -46,6 +46,8 @@ pub struct SetupWin {
     pub custom: String,
     /// Opened from the ortho chart's Setup menu (its grid refreshes after Save).
     pub from_chart: bool,
+    /// Opened from Setup > Preferences > Ortho (no Display Fields log entry follows; the Preferences window waits).
+    pub from_prefs: bool,
 }
 
 pub struct TabsWin {
@@ -81,6 +83,8 @@ pub struct State {
     pub ask: Option<Ask>,
     /// The chart toolbar button (caption and the other tabs), read every few seconds.
     pub button: Option<(Instant, Option<(String, Vec<String>)>)>,
+    /// The appointment menu's item caption, read every few seconds.
+    pub appt_item: Option<(Instant, Option<String>)>,
     /// The setup window opened from Setup > Display Fields has closed (its log entry and refresh follow).
     pub display_closed: bool,
 }
@@ -133,6 +137,16 @@ impl Main {
         self.ortho_chart.button.as_ref().and_then(|(_, b)| b.clone())
     }
 
+    /// The appointment menu's ortho chart item, read every few seconds.
+    pub(super) fn appt_ortho_item(&mut self) -> Option<String> {
+        let fresh = self.ortho_chart.appt_item.as_ref().is_some_and(|(t, _)| t.elapsed() < Duration::from_secs(5));
+        if !fresh {
+            let b = self.session.appt_ortho_item().ok().flatten();
+            self.ortho_chart.appt_item = Some((Instant::now(), b));
+        }
+        self.ortho_chart.appt_item.as_ref().and_then(|(_, b)| b.clone())
+    }
+
     /// Tool_Ortho_Click / menuOrthoChart_Click: the chart on a tab (0 for the button itself).
     pub(super) fn ortho_chart_open(&mut self, pat_num: i64, tab: usize) {
         match self.session.ortho_chart_open(pat_num, tab) {
@@ -152,9 +166,17 @@ impl Main {
         match self.session.ortho_setup_open() {
             Ok(mut st) => {
                 let grid = st.grid();
-                self.ortho_chart.setup = Some(SetupWin { st, grid, sel: vec![], avail_sel: vec![], custom: String::new(), from_chart });
+                self.ortho_chart.setup = Some(SetupWin { st, grid, sel: vec![], avail_sel: vec![], custom: String::new(), from_chart, from_prefs: false });
             }
             Err(e) => self.ortho_chart.notice = Some(e.0),
+        }
+    }
+
+    /// Preferences > Ortho > Ortho Chart Display Fields (butOrthoDisplayFields_Click: the window alone).
+    pub(super) fn ortho_setup_open_from_prefs(&mut self) {
+        self.ortho_setup_open(false);
+        if let Some(w) = self.ortho_chart.setup.as_mut() {
+            w.from_prefs = true;
         }
     }
 
@@ -720,7 +742,7 @@ fn show_setup(ctx: &egui::Context, st: &mut State, s: &mut Session) -> Outcome<(
         match s.ortho_setup_save(&mut sw.st) {
             Ok(()) => {
                 let from_chart = sw.from_chart;
-                st.display_closed = !from_chart;
+                st.display_closed = !from_chart && !sw.from_prefs;
                 st.setup = None;
                 st.button = None;
                 if from_chart {
@@ -734,7 +756,8 @@ fn show_setup(ctx: &egui::Context, st: &mut State, s: &mut Session) -> Outcome<(
             Err(e) => err = Some(e.0),
         }
     } else if cancel || !open {
-        st.display_closed = !st.setup.as_ref().unwrap().from_chart;
+        let sw = st.setup.as_ref().unwrap();
+        st.display_closed = !sw.from_chart && !sw.from_prefs;
         st.setup = None;
     }
     if let Some(e) = err {

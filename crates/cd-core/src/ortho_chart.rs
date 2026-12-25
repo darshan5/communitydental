@@ -925,6 +925,15 @@ impl Session {
     }
 
     /// Whether the chart toolbar shows the ortho chart button (OrthoShowInChart), and its caption (the first visible tab).
+    /// The appointment menu's ortho chart item (ApptModuleShowOrthoChartItem): "Go To " and the first visible tab.
+    pub fn appt_ortho_item(&mut self) -> Result<Option<String>> {
+        if self.db.pref("ApptModuleShowOrthoChartItem")?.as_deref() != Some("1") {
+            return Ok(None);
+        }
+        let first = self.db.select::<OrthoChartTab>("WHERE IsHidden = 0 ORDER BY ItemOrder LIMIT 1", ())?;
+        Ok(first.into_iter().next().map(|t| format!("Go To {}", t.tab_name)))
+    }
+
     pub fn ortho_chart_button(&mut self) -> Result<Option<(String, Vec<String>)>> {
         if self.db.pref("OrthoShowInChart")?.as_deref() != Some("1") {
             return Ok(None);

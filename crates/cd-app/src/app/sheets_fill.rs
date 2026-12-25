@@ -44,6 +44,9 @@ pub struct State {
     pub notice: Option<String>,
     /// A Yes/No (or OK/Cancel) question waiting for its answer.
     pub ask: Option<Ask>,
+    /// The fill window closed with OK (saved, printed, made a PDF or deleted the sheet): its DialogResult, for the
+    /// window that opened it (the Rx window's View).
+    pub closed_ok: bool,
 }
 
 pub struct FormsWin {
@@ -130,6 +133,19 @@ impl Main {
         };
         self.sheets_fill.forms = Some(FormsWin { pat_num, title, rows: vec![], sel: None, by_description: false });
         refresh_forms(&mut self.sheets_fill, &mut self.session);
+    }
+
+    /// FormRxEdit.butView_Click (after SaveRx): the prescription's saved sheet in the fill window, non-modal.
+    pub(super) fn sheets_fill_view(&mut self, sheet_num: i64) -> Result<(), String> {
+        match self.session.sheet_open(sheet_num) {
+            Ok(Some(f)) => {
+                self.sheets_fill.closed_ok = false;
+                self.sheets_fill.fill = Some(FillWin { f, editing: None, drawing: None, copy_of: None, saved_label: false });
+                Ok(())
+            }
+            Ok(None) => Err("The sheet has been deleted.".into()),
+            Err(e) => Err(e.0),
+        }
     }
 
     /// The main toolbar's Letter button (toolButLetter_Click): a patient letter from the custom letters.
@@ -420,6 +436,7 @@ fn delete(st: &mut State, s: &mut Session) {
         return;
     }
     st.fill = None;
+    st.closed_ok = true;
     refresh_forms(st, s);
 }
 
@@ -454,6 +471,7 @@ fn save(st: &mut State, s: &mut Session, close: bool, asked: bool) {
             }
         }
         st.fill = None;
+        st.closed_ok = true;
     } else {
         w.saved_label = true;
     }
@@ -503,6 +521,7 @@ fn output(st: &mut State, s: &mut Session, pdf: bool) {
         }
     }
     st.fill = None;
+    st.closed_ok = true;
     refresh_forms(st, s);
 }
 

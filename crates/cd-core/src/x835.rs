@@ -1216,6 +1216,8 @@ pub struct ShortClaimProc {
     pub status: ClaimProcStatus,
     pub ins_pay_amt: f64,
     pub write_off: f64,
+    pub write_off_est: f64,
+    pub write_off_est_override: f64,
     pub code_sent: String,
     pub allowed_override: f64,
     pub sec_date_entry: NaiveDate,
@@ -1330,7 +1332,7 @@ impl Era {
     }
 
     /// Hx835_Claim.GetIsSupplemental.
-    fn is_supplemental(&self, i: usize, attaches: &[Attach], cps: &[ShortClaimProc]) -> bool {
+    pub(crate) fn is_supplemental(&self, i: usize, attaches: &[Attach], cps: &[ShortClaimProc]) -> bool {
         let c = &self.claims[i];
         if c.claim_num == 0 {
             return false;
@@ -1369,6 +1371,8 @@ impl Session {
                 status: ClaimProcStatus(r[6].as_i64()),
                 ins_pay_amt: r[7].as_f64(),
                 write_off: r[8].as_f64(),
+                write_off_est: r[9].as_f64(),
+                write_off_est_override: r[10].as_f64(),
                 code_sent: r[11].as_str(),
                 allowed_override: r[12].as_f64(),
                 sec_date_entry: r[13].as_date(),
@@ -1994,7 +1998,7 @@ impl Session {
         Ok(())
     }
 
-    fn etrans_message(&mut self, num: i64) -> Result<String> {
+    pub(crate) fn etrans_message(&mut self, num: i64) -> Result<String> {
         Ok(self.db.rows("SELECT MessageText FROM etransmessagetext WHERE EtransMessageTextNum=?", (num,))?.first().map_or(String::new(), |r| r[0].as_str()))
     }
 

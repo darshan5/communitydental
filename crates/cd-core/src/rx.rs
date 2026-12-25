@@ -39,6 +39,8 @@ pub struct RxEdit {
     pub days_of_supply: String,
     pub can_edit: bool,
     pub has_sheet: bool,
+    /// Sheets.GetRx: the prescription's saved sheet (the first found), for View.
+    pub sheet_num: i64,
     pub provs: Vec<(i64, String)>,
     pub prov_num: i64,
     pub has_proc: bool,
@@ -175,14 +177,18 @@ impl Session {
     fn rx_load(&mut self, rx: RxPat, is_new: bool, pat: &Patient) -> Result<RxEdit> {
         let user_prov = if self.user.prov_num != 0 { self.db.select_one::<Provider>(self.user.prov_num)? } else { None };
         let can_edit = is_new || self.has_permission(EnumPermType::RxEdit)?;
-        let has_sheet = !is_new
-            && !self
-                .db
+        let sheet_num = if is_new {
+            0
+        } else {
+            self.db
                 .rows(
                     "SELECT sheet.SheetNum FROM sheet,sheetfield WHERE sheet.PatNum=? AND sheet.SheetType=? AND sheetfield.FieldType=? AND sheetfield.FieldName='RxNum' AND sheetfield.FieldValue=? AND IsDeleted=0",
                     (rx.pat_num, SheetTypeEnum::Rx.0, SheetFieldType::Parameter.0, rx.rx_num.to_string()),
                 )?
-                .is_empty();
+                .first()
+                .map_or(0, |r| r[0].as_i64())
+        };
+        let has_sheet = sheet_num != 0;
         let has_proc = self.db.pref("RxHasProc")?.as_deref() == Some("1");
         let mut procs = vec![];
         if has_proc {
@@ -250,6 +256,7 @@ impl Session {
             rx_cui: 0,
             can_edit,
             has_sheet,
+            sheet_num,
             provs: provs.into_iter().map(|p| (p.prov_num, p.abbr)).collect(),
             prov_num,
             has_proc,

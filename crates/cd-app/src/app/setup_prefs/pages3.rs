@@ -19,6 +19,8 @@ pub(super) enum Act3 {
     /// "Store patient phone numbers in a separate table" checked for the first time: the sync question.
     PhoneAsk,
     PhoneSync,
+    /// Ortho Chart Display Fields: the ortho display fields window opens (the Preferences window waits).
+    OrthoDisplayFields,
 }
 
 /// The pages' open pickers and questions.
@@ -32,6 +34,8 @@ pub(super) struct State3 {
     phone_ask: bool,
     /// The ortho placement list's selected rows.
     placement_sel: Vec<usize>,
+    /// The ortho display fields window was asked for.
+    pub(super) open_ortho_fields: bool,
 }
 
 fn enum_pick(ui: &mut egui::Ui, id: &str, label: &str, p: &mut EnumPick) -> Option<usize> {
@@ -224,7 +228,13 @@ pub(super) fn page_ortho(ui: &mut egui::Ui, w: &mut PrefsWindow, st: &mut State3
             act = Some(Act3::ProcPick(false));
         }
     });
-    for label in ["Ortho Chart Display Fields", "Ortho Hardware Specs", "Ortho Prescriptions"] {
+    ui.horizontal(|ui| {
+        ui.label("Ortho Chart Display Fields");
+        if ui.button("Setup").clicked() {
+            act = Some(Act3::OrthoDisplayFields);
+        }
+    });
+    for label in ["Ortho Hardware Specs", "Ortho Prescriptions"] {
         ui.horizontal(|ui| {
             ui.label(label);
             ui.add_enabled(false, Button::new("Setup")).on_disabled_hover_text("Not built yet in this program");
@@ -572,6 +582,10 @@ pub(super) fn act(s: &mut Session, w: &mut PrefsWindow, st: &mut State3, a: Act3
             None
         }
         Act3::PhoneSync => Some(phone_sync(s, w)),
+        Act3::OrthoDisplayFields => {
+            st.open_ortho_fields = true;
+            None
+        }
     }
 }
 

@@ -8,6 +8,7 @@ use cd_core::report::ReportOutput;
 use cd_core::report_more::net_prod::NetProdOpts;
 use cd_core::report_more::payroll::PayrollOpts;
 use cd_core::report_more::prod_goal::ProdGoalOpts;
+use cd_core::report_more::era_auto::{EraAutoClaims, EraAutoOpts, EraAutoRow, AUTO_STATUSES};
 use cd_core::report_more::referred::{ReferredGrid, ReferredOpts};
 use cd_core::Session;
 use eframe::egui::{self, Button, RichText, TextEdit};
@@ -41,6 +42,13 @@ pub(super) fn open(name: &str, s: &mut Session) -> Option<Result<Box<dyn ReportD
         })(),
         // Rows of the newer layout that 24.3's report list falls through on.
         "ODProductionByProcedure" | "ODPendingSupplementals" => Err("Error finding the report".into()),
+        "ODEraAutoProcessed" => (|| {
+            // FormReportsMore logs the run, then FormRpEraAutoProcessed's Shown its own entry.
+            s.report_log("ERAs Automatically Processed report run.").map_err(|e| e.0)?;
+            let o = s.era_auto_open().map_err(|e| e.0)?;
+            let rows = s.era_auto_fill(&o).map_err(|e| e.0)?;
+            Ok(Box::new(EraAutoDialog { o, rows, sel: vec![], claims: None, claim_sel: None, notice: None, nav: None }) as Box<dyn ReportDialog>)
+        })(),
         _ => return None,
     };
     Some(r)
@@ -312,6 +320,214 @@ impl ReportDialog for ReferredDialog {
                 *close = true;
             }
         });
+        None
+    }
+}
+
+/// FormRpEraAutoProcessed: the ERA grid with its filters, the selected ERA's claims and the selected claim's
+/// procedure adjustments.
+pub(super) struct EraAutoDialog {
+    pub(super) o: EraAutoOpts,
+    pub(super) rows: Vec<EraAutoRow>,
+    pub(super) sel: Vec<usize>,
+    /// The claims of the ERA shown (the first selected row's).
+    pub(super) claims: Option<(i64, EraAutoClaims)>,
+    pub(super) claim_sel: Option<usize>,
+    pub(super) notice: Option<String>,
+    nav: Option<ReportNav>,
+}
+
+impl EraAutoDialog {
+    fn refill(&mut self, s: &mut Session) {
+        // RefreshGridEras: selection and the claim grids cleared, then the ERAs again.
+        self.sel.clear();
+        self.claims = None;
+        self.claim_sel = None;
+        match s.era_auto_fill(&self.o) {
+            Ok(r) => self.rows = r,
+            Err(e) => self.notice = Some(e.0),
+        }
+    }
+
+    /// RefreshGridClaims: only when the first selected ERA changed.
+    fn refresh_claims(&mut self, s: &mut Session) {
+        let Some(&i) = self.sel.iter().min() else {
+            self.claims = None;
+            self.claim_sel = None;
+            return;
+        };
+        let Some(r) = self.rows.get(i) else { return };
+        if self.claims.as_ref().is_some_and(|(n, _)| *n == r.etrans.etrans_num) {
+            return;
+        }
+        self.claim_sel = None;
+        match s.era_auto_claims(r, self.o.clinics_on) {
+            Ok(c) => self.claims = Some((r.etrans.etrans_num, c)),
+            Err(e) => {
+                self.claims = None;
+                self.notice = Some(e.0);
+            }
+        }
+    }
+
+    pub(super) fn acknowledge(&mut self, s: &mut Session) {
+        let sel = self.sel.clone();
+        let r = s.era_auto_acknowledge(&mut self.rows, &sel, self.o.show_acknowledged);
+        if !self.o.show_acknowledged {
+            self.sel.clear();
+        }
+        self.claims = None;
+        self.claim_sel = None;
+        if let Err(e) = r {
+            self.notice = Some(e.0);
+        }
+    }
+}
+
+fn era_grid(ui: &mut egui::Ui, id: &str, cols: &[(String, i32)], rows: &[Vec<String>], is_sel: impl Fn(usize) -> bool, height: f32) -> (Option<usize>, Option<usize>, Option<usize>) {
+    let (mut click, mut dbl, mut right) = (None, None, None);
+    egui::ScrollArea::both().id_salt(id).max_height(height).max_width(1060.0).show(ui, |ui| {
+        egui::Grid::new(id).striped(true).show(ui, |ui| {
+            for c in cols {
+                ui.add_sized([c.1 as f32 * 0.8, 18.0], egui::Label::new(RichText::new(&c.0).strong()));
+            }
+            ui.end_row();
+            for (i, r) in rows.iter().enumerate() {
+                for c in r {
+                    let resp = ui.add(Button::selectable(is_sel(i), c.as_str()));
+                    if resp.double_clicked() {
+                        dbl = Some(i);
+                    } else if resp.clicked() {
+                        click = Some(i);
+                    }
+                    if resp.secondary_clicked() {
+                        right = Some(i);
+                    }
+                }
+                ui.end_row();
+            }
+        });
+    });
+    (click, dbl, right)
+}
+
+impl ReportDialog for EraAutoDialog {
+    fn title(&self) -> String {
+        "ERAs Automatically Processed".into()
+    }
+
+    fn take_nav(&mut self) -> Option<ReportNav> {
+        self.nav.take()
+    }
+
+    fn show(&mut self, ui: &mut egui::Ui, s: &mut Session, close: &mut bool) -> Option<Result<ReportOutput, String>> {
+        let mut refill = false;
+        let mut ack = false;
+        ui.horizontal(|ui| {
+            ui.label("From");
+            ui.add(TextEdit::singleline(&mut self.o.from).desired_width(80.0));
+            ui.label("To");
+            ui.add(TextEdit::singleline(&mut self.o.to).desired_width(80.0));
+            ui.label("Carrier");
+            ui.add(TextEdit::singleline(&mut self.o.carrier).desired_width(110.0));
+            ui.label("Check/Trace");
+            ui.add(TextEdit::singleline(&mut self.o.check_trace).desired_width(90.0));
+            refill |= ui.checkbox(&mut self.o.show_acknowledged, "Show Acknowledged").clicked();
+            refill |= ui.button("Refresh").clicked();
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Automation Status");
+            for (i, (_, label)) in AUTO_STATUSES.iter().enumerate() {
+                refill |= ui.checkbox(&mut self.o.auto[i], *label).clicked();
+            }
+        });
+        if refill {
+            self.refill(s);
+        }
+        let cols = Session::era_auto_columns(&self.o);
+        let cells: Vec<Vec<String>> = self.rows.iter().map(|r| r.cells.clone()).collect();
+        let sel = self.sel.clone();
+        let (click, dbl, right) = era_grid(ui, "era_auto_eras", &cols, &cells, |i| sel.contains(&i), 200.0);
+        if let Some(i) = click {
+            if ui.input(|i| i.modifiers.ctrl) {
+                if let Some(p) = self.sel.iter().position(|x| *x == i) {
+                    self.sel.remove(p);
+                } else {
+                    self.sel.push(i);
+                }
+            } else {
+                self.sel = vec![i];
+            }
+            self.refresh_claims(s);
+        }
+        if let Some(i) = right {
+            if !self.sel.contains(&i) {
+                self.sel = vec![i];
+                self.refresh_claims(s);
+            }
+        }
+        // gridEras_CellDoubleClick: EtransL.ViewFormForEra.
+        if let Some(i) = dbl {
+            self.sel = vec![i];
+            if let Some(r) = self.rows.get(i) {
+                self.nav = Some(ReportNav::Era(r.etrans.etrans_num));
+            }
+        }
+        ui.horizontal(|ui| {
+            ack = ui.button("Acknowledge").clicked();
+        });
+        if ack {
+            self.acknowledge(s);
+        }
+        ui.separator();
+        ui.label(RichText::new("Claims").strong());
+        let mut go_account = false;
+        let mut claim_dbl: Option<usize> = None;
+        if let Some((_, c)) = &self.claims {
+            let csel = self.claim_sel;
+            let (click, dbl, right) = era_grid(ui, "era_auto_claims", &c.columns, &c.rows, |i| csel == Some(i), 160.0);
+            if let Some(i) = click.or(right) {
+                self.claim_sel = Some(i);
+            }
+            claim_dbl = dbl;
+            if dbl.is_some() {
+                self.claim_sel = dbl;
+            }
+        }
+        ui.horizontal(|ui| {
+            go_account = ui.button("Go to Account").clicked();
+            ui.add_enabled(false, Button::new("Process Unsent Secondary Claims")).on_disabled_hover_text("Not built yet in this program.");
+        });
+        if let Some(i) = claim_dbl {
+            // gridClaims_CellDoubleClick: the attached claim's edit window.
+            let num = self.claims.as_ref().and_then(|(_, c)| c.claim_num.get(i).copied()).unwrap_or(0);
+            let exists = num != 0 && s.db.select_one::<cd_model::Claim>(num).ok().flatten().is_some();
+            if !exists {
+                self.notice = Some("The selected claim payment is not attached to a claim.".into());
+            } else if s.has_permission(cd_model::EnumPermType::ClaimView).unwrap_or(false) {
+                self.nav = Some(ReportNav::Claim(num));
+            }
+        }
+        if go_account {
+            match (self.claim_sel, &self.claims) {
+                (Some(i), Some((_, c))) => match s.era_auto_account_patient(&c.era, c.claim_index[i]) {
+                    Ok(pat) => self.nav = Some(ReportNav::Module(super::shell::Module::Account, pat)),
+                    Err(e) => self.notice = Some(e.0),
+                },
+                _ => self.notice = Some("No claim is selected.".into()),
+            }
+        }
+        ui.label(RichText::new("Claim Procedure Adjustments").strong());
+        let adj: Vec<Vec<String>> = match (self.claim_sel, &self.claims) {
+            (Some(i), Some((_, c))) => Session::era_auto_adjustments(&c.era, c.claim_index[i]),
+            _ => vec![],
+        };
+        let adj_cols: Vec<(String, i32)> = vec![("Proc".into(), 35), ("ProcCode".into(), 70), ("Description".into(), 200), ("Reason".into(), 300), ("AdjAmt".into(), 65)];
+        era_grid(ui, "era_auto_adj", &adj_cols, &adj, |_| false, 120.0);
+        notice(ui, &mut self.notice);
+        if ui.button("Close").clicked() {
+            *close = true;
+        }
         None
     }
 }

@@ -1003,6 +1003,14 @@ impl Main {
     }
 
     pub(super) fn setup_prefs_show(&mut self, ctx: &egui::Context) -> Outcome<()> {
+        // Ortho Chart Display Fields (ShowDialog): the Preferences window waits while it is open.
+        if self.ortho_chart.setup.as_ref().is_some_and(|w| w.from_prefs) {
+            return Ok(());
+        }
+        if std::mem::take(&mut self.setup_prefs.p3.open_ortho_fields) {
+            self.ortho_setup_open_from_prefs();
+            return Ok(());
+        }
         let st = &mut self.setup_prefs;
         let s = &mut self.session;
         if st.saved {

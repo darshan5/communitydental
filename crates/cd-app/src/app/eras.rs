@@ -101,6 +101,19 @@ impl Main {
         Ok(())
     }
 
+    /// EtransL.ViewFormForEra from another window (ERAs Automatically Processed): the ERA's window. It is shown from
+    /// the ERAs window here, which opens behind it when it was not open.
+    pub(super) fn era_view_from(&mut self, etrans_num: i64) -> Outcome<()> {
+        let v = self.session.era_view_open(etrans_num).map_err(|e| e.0)?;
+        if self.eras.is_none() {
+            self.open_eras()?;
+        }
+        if let Some(st) = self.eras.as_mut() {
+            st.view = Some(EraViewState { v, selected: vec![], eob: None, raw: false });
+        }
+        Ok(())
+    }
+
     pub(super) fn show_eras(&mut self, ctx: &egui::Context) -> Outcome<()> {
         let Some(st) = &mut self.eras else { return Ok(()) };
         let s = &mut self.session;

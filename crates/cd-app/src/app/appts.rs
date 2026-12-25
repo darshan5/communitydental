@@ -55,6 +55,7 @@ pub(super) enum MenuAction {
     Delete,
     PatAppts,
     RoutingSlip,
+    OrthoChart,
 }
 
 /// What a pinboard item carries while dragged.
@@ -142,6 +143,7 @@ impl Main {
                 }
             }
         }
+        let ortho_item = self.appt_ortho_item();
         let Some(day) = &self.schedule.day else { return Ok(()) };
         if day.hidden > 0 {
             ui.colored_label(RED, format!("{} appointment(s) are in operatories this view does not show.", day.hidden));
@@ -155,7 +157,7 @@ impl Main {
         let (picked, drawn) = ui
             .horizontal_top(|ui| {
                 let book_w = (ui.available_width() - 190.0).max(300.0);
-                let out = ui.allocate_ui_with_layout(vec2(book_w, ui.available_height()), egui::Layout::top_down(egui::Align::Min), |ui| draw_day(ui, day, self.schedule.selected_apt, scroll_to)).inner;
+                let out = ui.allocate_ui_with_layout(vec2(book_w, ui.available_height()), egui::Layout::top_down(egui::Align::Min), |ui| draw_day(ui, day, self.schedule.selected_apt, scroll_to, ortho_item.as_deref())).inner;
                 ui.vertical(|ui| {
                     ui.set_width(180.0);
                     ui.label(RichText::new("Pinboard").strong());
@@ -241,7 +243,7 @@ fn hour_text(hour: u32) -> String {
 }
 
 /// Draws the day. Returns a clicked appointment, and where each was drawn.
-fn draw_day(ui: &mut egui::Ui, day: &Day, selected: i64, scroll_to: Option<f32>) -> (Option<Picked>, Vec<(Rect, i64)>) {
+fn draw_day(ui: &mut egui::Ui, day: &Day, selected: i64, scroll_to: Option<f32>, ortho_item: Option<&str>) -> (Option<Picked>, Vec<(Rect, i64)>) {
     let ops = day.columns.len().max(1) as f32;
     let provs_width = PROV_WIDTH * day.prov_bars.len() as f32;
     let column = ((ui.available_width() - 2.0 * TIME_WIDTH - provs_width - 16.0) / ops).max(120.0);
@@ -475,6 +477,12 @@ fn draw_day(ui: &mut egui::Ui, day: &Day, selected: i64, scroll_to: Option<f32>)
                     ui.close();
                 }
                 ui.add_enabled(false, egui::Button::new("Show eClipboard QR")).on_disabled_hover_text("Not built yet in this program.");
+                if let Some(caption) = ortho_item {
+                    if ui.button(caption).clicked() {
+                        picked = Some(Picked::Menu(apt_num, MenuAction::OrthoChart));
+                        ui.close();
+                    }
+                }
             });
             if picked.is_some() {
             } else if let Some((b, _)) = hovered {

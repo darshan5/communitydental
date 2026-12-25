@@ -9,3 +9,4 @@ pub mod payroll;
 pub mod net_prod;
 pub mod prod_goal;
 pub mod referred;
+pub mod era_auto;

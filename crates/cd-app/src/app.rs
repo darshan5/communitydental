@@ -323,4 +323,6 @@ mod tp_print_test;
 #[cfg(test)]
 mod patsel_search_test;
 #[cfg(test)]
+mod small_gaps_test;
+#[cfg(test)]
 mod reports_raw_test;

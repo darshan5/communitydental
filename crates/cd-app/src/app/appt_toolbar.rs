@@ -413,6 +413,12 @@ impl Main {
                 let def = self.session.routing_slip_menu_def().map_err(|e| e.to_string())?;
                 super::sheets_fill::print_routing_slips(&mut self.session, &[apt_num], def)
             }
+            M::OrthoChart => {
+                // ControlAppt's "Go To {first tab}": the patient's ortho chart.
+                let Some(a) = self.session.db.select_one::<cd_model::Appointment>(apt_num).map_err(|e| e.to_string())? else { return Ok(()) };
+                self.ortho_chart_open(a.pat_num, 0);
+                Ok(())
+            }
             M::PatAppts => {
                 let Some(a) = self.session.db.select_one::<cd_model::Appointment>(apt_num).map_err(|e| e.to_string())? else { return Ok(()) };
                 let form = super::appts_other::OthersForm::open(&mut self.session, a.pat_num, None).map_err(|e| e.to_string())?;

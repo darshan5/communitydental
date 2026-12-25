@@ -415,3 +415,34 @@ fn preferences_later_pages() {
     assert_eq!(one(&mut h, "SELECT ValueString FROM preference WHERE PrefName='ImagingOrderDescending'"), flip(&desc));
     assert_eq!(one(&mut h, "SELECT ValueString FROM preference WHERE PrefName='IntermingleFamilyDefault'"), flip(&mingle));
 }
+
+/// Ortho > Ortho Chart Display Fields opens the ortho display fields window alone (butOrthoDisplayFields_Click): the
+/// Preferences window waits behind it, and its Cancel writes no Display Fields entry.
+#[test]
+fn preferences_ortho_display_fields_button() {
+    let _turn = turn();
+    let mut h = started();
+    let _restore = Restore::new(&mut h);
+    let w = main(&mut h).session.prefs_open().unwrap();
+    main(&mut h).setup_prefs.win = Some(w);
+    main(&mut h).setup_prefs.page = 0;
+    h.run_steps(4);
+    press(&mut h, "Ortho");
+    assert!(h.query_by_label("Ortho Chart Display Fields").is_some());
+    // The main menu has a Setup item too; the page's first Setup button follows it.
+    let n = h.get_all_by_role_and_label(Role::Button, "Setup").count();
+    assert!(n >= 2, "Setup buttons: {n}");
+    h.get_all_by_role_and_label(Role::Button, "Setup").nth(n - 3).unwrap().click();
+    h.run_steps(6);
+    let from_prefs = main(&mut h).ortho_chart.setup.as_ref().map(|w| (w.from_prefs, w.from_chart));
+    let notice = main(&mut h).ortho_chart.notice.clone();
+    assert_eq!(from_prefs, Some((true, false)), "{notice:?}");
+    // The Preferences window waits: its page list is not drawn while the display fields window is open.
+    assert!(h.query_by_label("Ortho Chart Display Fields").is_none());
+    press(&mut h, "Cancel");
+    assert!(main(&mut h).ortho_chart.setup.is_none(), "the display fields window closed");
+    assert!(!main(&mut h).ortho_chart.display_closed && !main(&mut h).setup_display.closed);
+    assert!(h.query_by_label("Ortho Chart Display Fields").is_some(), "the Preferences window is back");
+    main(&mut h).setup_prefs.win = None;
+    h.run_steps(2);
+}

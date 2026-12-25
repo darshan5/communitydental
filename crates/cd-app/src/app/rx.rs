@@ -20,23 +20,36 @@ pub(super) struct RxState {
     pharmacies: Option<Vec<cd_model::Pharmacy>>,
     ask_delete: bool,
     notice: Option<String>,
+    /// View opened the prescription's sheet: the Rx window closes when the fill window closes with OK.
+    viewing: bool,
 }
 
 impl Main {
     pub(super) fn open_rx_select(&mut self, pat_num: i64) -> Outcome<()> {
         let sel = self.session.rx_select_open().map_err(|e| e.0)?;
-        self.rx = Some(Box::new(RxState { pat_num, select: Some(sel), selected: None, alerts: vec![], alert_def: None, edit: None, proc_index: 0, pharmacies: None, ask_delete: false, notice: None }));
+        self.rx = Some(Box::new(RxState { pat_num, select: Some(sel), selected: None, alerts: vec![], alert_def: None, edit: None, proc_index: 0, pharmacies: None, ask_delete: false, notice: None, viewing: false }));
         Ok(())
     }
 
     pub(super) fn open_rx_edit(&mut self, rx_num: i64) -> Outcome<()> {
         let e = self.session.rx_open(rx_num).map_err(|e| e.0)?;
         let pi = e.procs.iter().position(|p| p.0 == e.rx.proc_num).unwrap_or(0);
-        self.rx = Some(Box::new(RxState { pat_num: e.rx.pat_num, select: None, selected: None, alerts: vec![], alert_def: None, edit: Some(e), proc_index: pi, pharmacies: None, ask_delete: false, notice: None }));
+        self.rx = Some(Box::new(RxState { pat_num: e.rx.pat_num, select: None, selected: None, alerts: vec![], alert_def: None, edit: Some(e), proc_index: pi, pharmacies: None, ask_delete: false, notice: None, viewing: false }));
         Ok(())
     }
 
     pub(super) fn show_rx(&mut self, ctx: &egui::Context) -> Outcome<()> {
+        // FormSheetFillEdit_FormClosing: the sheet opened by View closed; with OK the Rx window closes too.
+        if self.rx.as_ref().is_some_and(|r| r.viewing) && self.sheets_fill.fill.is_none() {
+            if let Some(r) = self.rx.as_mut() {
+                r.viewing = false;
+            }
+            if std::mem::take(&mut self.sheets_fill.closed_ok) {
+                self.rx = None;
+                self.chart = None;
+                return Ok(());
+            }
+        }
         let Some(st) = &mut self.rx else { return Ok(()) };
         let s = &mut self.session;
         let mut done = false;
@@ -146,6 +159,7 @@ impl Main {
             let mut open = true;
             let (mut save, mut cancel, mut delete, mut pick) = (false, false, false, false);
             let mut print: Option<bool> = None;
+            let mut view = false;
             let enabled = e.can_edit;
             egui::Window::new("Rx").id(egui::Id::unique("rx_edit")).default_size([560.0, 600.0]).open(&mut open).show(ctx, |ui| {
                 ui.add_enabled_ui(enabled, |ui| {
@@ -221,7 +235,8 @@ impl Main {
                 ui.horizontal(|ui| {
                     delete = ui.add_enabled(enabled, Button::new("Delete")).clicked();
                     if e.has_sheet {
-                        ui.add_enabled(false, Button::new("View")).on_disabled_hover_text("Viewing a prescription's saved sheet is not built yet in this program.");
+                        // Not disabled without RxEdit in 24.3 (only the edit controls are).
+                        view = ui.add(Button::new("View")).clicked();
                     } else if ui.add_enabled(enabled, Button::new("Print")).clicked() {
                         print = Some(false);
                     }
@@ -267,6 +282,23 @@ impl Main {
                             }
                             done = true;
                         }
+                    }
+                    Err(err) => st.notice = Some(err.0),
+                }
+            }
+            if view {
+                // butView_Click: SaveRx, then the saved sheet in the fill window (the Rx window stays open).
+                match s.rx_save(e, st.proc_index) {
+                    Ok(()) => {
+                        let num = e.sheet_num;
+                        st.viewing = true;
+                        if let Err(m) = self.sheets_fill_view(num) {
+                            if let Some(r) = self.rx.as_mut() {
+                                r.viewing = false;
+                                r.notice = Some(m);
+                            }
+                        }
+                        return Ok(());
                     }
                     Err(err) => st.notice = Some(err.0),
                 }
