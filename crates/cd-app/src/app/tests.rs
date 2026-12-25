@@ -2170,6 +2170,8 @@ fn view_schedule() {
 
 #[test]
 fn accounting_window() {
+    // Changes preferences: take turns with the Preferences tests, which compare the whole table.
+    let _prefs_turn = crate::app::setup_prefs::prefs_test::TURN.lock().unwrap_or_else(|e| e.into_inner());
     // Manage > Accounting: the chart; the Checking register; Add Entry with Supplies for -12.34, saved; the register
     // shows it; the transaction is deleted again.
     let mut h = started("cd-test-accounting");

@@ -120,6 +120,8 @@ fn claims(h: &mut Ui) -> Vec<(i64, String)> {
 
 #[test]
 fn claim_notice_zero_question_and_era_delete() {
+    // Changes preferences: take turns with the Preferences tests, which compare the whole table.
+    let _prefs_turn = crate::app::setup_prefs::prefs_test::TURN.lock().unwrap_or_else(|e| e.into_inner());
     let _g = Guard::new();
     let mut h = started();
     // New claim: the NoBillIns notice and the $0 question come before anything is written; Cancel makes no claim.

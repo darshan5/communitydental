@@ -89,6 +89,8 @@ impl Drop for Guard {
 
 #[test]
 fn ortho_menu_item_rx_view_and_era_report() {
+    // Changes preferences: take turns with the Preferences tests, which compare the whole table.
+    let _prefs_turn = crate::app::setup_prefs::prefs_test::TURN.lock().unwrap_or_else(|e| e.into_inner());
     let _g = Guard::new();
     let mut h = started();
     // The appointment menu's ortho chart item: only with ApptModuleShowOrthoChartItem, named after the first tab.

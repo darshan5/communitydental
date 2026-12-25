@@ -101,6 +101,8 @@ impl Drop for Restore {
 
 #[test]
 fn setup_misc2_windows() {
+    // Changes preferences: take turns with the Preferences tests, which compare the whole table.
+    let _prefs_turn = crate::app::setup_prefs::prefs_test::TURN.lock().unwrap_or_else(|e| e.into_inner());
     let r = Restore::new();
     let mut h = started();
 
