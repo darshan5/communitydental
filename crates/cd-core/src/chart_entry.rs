@@ -402,9 +402,6 @@ impl Session {
 
     /// The cases where 24.3 would open the Edit Procedure window or another window, and data not ported.
     pub(crate) fn refuse_chart_entry(&mut self, pat_num: i64, _code: &ProcedureCode, tx: &EnterTx) -> Result<()> {
-        if !self.db.select::<DiscountPlanSub>("WHERE PatNum = ?", (pat_num,))?.is_empty() {
-            return not_built("Charting for a patient with a discount plan");
-        }
         if !self.db.select::<OrthoCase>("WHERE PatNum = ? AND IsActive = 1", (pat_num,))?.is_empty() {
             return not_built("Charting for a patient with an active ortho case");
         }
@@ -726,7 +723,9 @@ impl Session {
         p.sec_user_num_entry = self.user.user_num;
         p.date_complete = if p.proc_status == ProcStat::C { self.today() } else { cd_model::table::MIN_DATE };
         p.date_entry_c = self.today();
+        self.dp_before_insert(p)?;
         self.db.insert(p)?;
+        self.dp_after_insert(p)?;
         if !note.is_empty() {
             let mut n = ProcNote { pat_num: p.pat_num, proc_num: p.proc_num, user_num: 0, note: note.clone(), ..Default::default() };
             self.db.insert(&mut n)?;
@@ -793,7 +792,7 @@ impl Session {
                     note: self.db.pref("TreatmentPlanNote")?.unwrap_or_default(),
                     tp_status: TreatPlanStatus::Active,
                     pat_num: p.pat_num,
-                    tp_type: TreatPlanType::Insurance,
+                    tp_type: self.dp_tp_type(p.pat_num)?,
                     sec_user_num_entry: self.user.user_num,
                     ..Default::default()
                 };

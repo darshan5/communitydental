@@ -60,9 +60,24 @@ impl Main {
                 }
             }
         });
+        // The toolbar's Discount Plan button, and gridIns' double click for a patient with a discount plan.
+        let mut discount_button = false;
+        let mut discount_grid = false;
         egui::CentralPanel::default().show(ui, |ui| {
-            grid(ui, "insurance", &f.ins_grid, None);
+            if ui.button("Discount Plan").clicked() {
+                discount_button = true;
+            }
+            let r = grid(ui, "insurance", &f.ins_grid, None);
+            if r.double_clicked.is_some() && f.discount_plan_num != 0 {
+                discount_grid = true;
+            }
         });
+        let shown_plan = f.discount_plan_num;
+        if discount_button {
+            self.discount_plan_family_button(patient.pat_num);
+        } else if discount_grid {
+            self.discount_plan_family_grid(patient.pat_num, shown_plan);
+        }
         match pick {
             Some(num) if num != patient.pat_num => self.select_patient_num(num)?,
             _ => {}

@@ -250,12 +250,9 @@ impl Session {
     }
 
     /// Procedures.ChangeProcInAppointment.
-    fn change_proc_in_appt(&mut self, a: &Appointment, mut p: Procedure) -> Result<Procedure> {
-        if matches!(p.proc_status, ProcStat::C | ProcStat::EO | ProcStat::EC) {
-            let date = if p.proc_status == ProcStat::C { p.proc_date } else { p.date_entry_c };
-            if self.require_dated(EnumPermType::ProcCompleteEdit, date, 0, -1.0).is_err() {
-                return Ok(p);
-            }
+    pub(crate) fn change_proc_in_appt(&mut self, a: &Appointment, mut p: Procedure) -> Result<Procedure> {
+        if !self.proc_compl_edit_authorized(&p)? {
+            return Ok(p);
         }
         if p.proc_status != ProcStat::C {
             let code = self.db.select_one::<ProcedureCode>(p.code_num)?.unwrap_or_default();
@@ -428,10 +425,18 @@ impl Session {
         } else if self.appt_overlaps(&a, true, true)? {
             return fail("Appointment overlaps existing appointment or blockout.");
         }
-        if !self.db.select::<DiscountPlanSub>("WHERE PatNum = ?", (a.pat_num,))?.is_empty() {
-            return not_built("Moving appointments for a patient with a discount plan");
-        }
-        if self.pref_is("InsChecksFrequency", "1")? {
+        // With a discount plan, its frequency limitations instead of insurance's (ControlAppt).
+        let discount_conflicts = self.dp_appt_conflicts(&a, a.apt_status == ApptStatus::Planned)?;
+        if let Some(conflicts) = &discount_conflicts {
+            if !conflicts.is_empty() {
+                let q = MoveQuestion::Frequency(format!("This appointment will cause frequency conflicts for the following procedures:\r\n{conflicts}\r\nDo you want to continue?"));
+                match answers.get(&q) {
+                    None => return Ok(MoveStep::Ask(q)),
+                    Some(false) => return Ok(MoveStep::Stopped),
+                    Some(true) => {}
+                }
+            }
+        } else if self.pref_is("InsChecksFrequency", "1")? {
             let col = if a.apt_status == ApptStatus::Planned { "PlannedAptNum" } else { "AptNum" };
             let procs = self.db.select::<Procedure>(&format!("WHERE {col} = ? ORDER BY ProcNum"), (a.apt_num,))?;
             let conflicts = self.frequency_conflicts(&a, &procs)?;
@@ -606,10 +611,18 @@ impl Session {
         } else if self.appt_overlaps(&a, true, true)? {
             return fail("Appointment overlaps existing appointment or blockout.");
         }
-        if !self.db.select::<DiscountPlanSub>("WHERE PatNum = ?", (a.pat_num,))?.is_empty() {
-            return not_built("Scheduling appointments for a patient with a discount plan");
-        }
-        if self.pref_is("InsChecksFrequency", "1")? {
+        // With a discount plan, its frequency limitations instead of insurance's (ControlAppt).
+        let discount_conflicts = self.dp_appt_conflicts(&a, planned)?;
+        if let Some(conflicts) = &discount_conflicts {
+            if !conflicts.is_empty() {
+                let q = MoveQuestion::Frequency(format!("This appointment will cause frequency conflicts for the following procedures:\r\n{conflicts}\r\nDo you want to continue?"));
+                match answers.get(&q) {
+                    None => return Ok(MoveStep::Ask(q)),
+                    Some(false) => return Ok(MoveStep::Stopped),
+                    Some(true) => {}
+                }
+            }
+        } else if self.pref_is("InsChecksFrequency", "1")? {
             let col = if planned { "PlannedAptNum" } else { "AptNum" };
             let procs = self.db.select::<Procedure>(&format!("WHERE {col} = ? ORDER BY ProcNum"), (a.apt_num,))?;
             let conflicts = self.frequency_conflicts(&a, &procs)?;

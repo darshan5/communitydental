@@ -12,6 +12,7 @@ pub mod group_note;
 pub mod claims;
 pub mod pay_plans;
 pub mod dyn_plans;
+pub mod discount;
 pub mod deposits;
 pub mod time_clock;
 pub mod time_card;

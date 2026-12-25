@@ -45,6 +45,7 @@ mod setup_automation;
 mod setup_sheets;
 mod setup_misc;
 mod referrals;
+mod discount_plans;
 mod medical;
 mod ortho_chart;
 #[cfg(test)]
@@ -332,5 +333,7 @@ mod recall_sched_test;
 mod small_gaps_test;
 #[cfg(test)]
 mod claim_more_test;
+#[cfg(test)]
+mod appt_more_test;
 #[cfg(test)]
 mod reports_raw_test;

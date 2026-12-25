@@ -65,9 +65,6 @@ impl Session {
                 return not_built("Changing the provider of procedures already complete on the appointment");
             }
         }
-        if !self.db.select::<DiscountPlanSub>("WHERE PatNum = ?", (pat,))?.is_empty() {
-            return not_built("Completing procedures for a patient with a discount plan");
-        }
         if !self.db.select::<OrthoCase>("WHERE PatNum = ? AND IsActive = 1", (pat,))?.is_empty() {
             return not_built("Completing procedures for a patient with an active ortho case");
         }
@@ -273,6 +270,7 @@ impl Session {
     /// new note row when the note changed.
     fn update_proc_completing(&mut self, p: &mut Procedure, old: &Procedure, note: &ProcNote, note_old: &(String, i64, bool, String)) -> Result<()> {
         if old.proc_status != ProcStat::C && p.proc_status == ProcStat::C {
+            p.discount_plan_amt = self.dp_create_adjustment(p)?;
             let adj_type: i64 = self.db.pref("TreatPlanDiscountAdjustmentType")?.and_then(|v| v.parse().ok()).unwrap_or(0);
             let has = self.db.select::<Adjustment>("WHERE ProcNum = ?", (p.proc_num,))?.iter().any(|a| a.adj_type == adj_type && (a.adj_amt + p.discount).abs() < 0.0000001);
             if p.discount.abs() >= 0.0000001 && !has {

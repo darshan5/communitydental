@@ -792,9 +792,6 @@ impl Session {
         if status == ProcStat::C {
             self.refuse_sales_tax_transworld()?;
             if v.old.proc_status != ProcStat::C {
-                if !self.db.select::<DiscountPlanSub>("WHERE PatNum = ?", (v.proc.pat_num,))?.is_empty() {
-                    return not_built("Completing a procedure for a patient with a discount plan");
-                }
                 if !self.db.select::<OrthoCase>("WHERE PatNum = ? AND IsActive = 1", (v.proc.pat_num,))?.is_empty() {
                     return not_built("Completing a procedure for a patient with an active ortho case");
                 }
@@ -821,6 +818,7 @@ impl Session {
             }
         }
         if old.proc_status != ProcStat::C && p.proc_status == ProcStat::C {
+            p.discount_plan_amt = self.dp_create_adjustment(p)?;
             let adj_type: i64 = self.db.pref("TreatPlanDiscountAdjustmentType")?.and_then(|v| v.parse().ok()).unwrap_or(0);
             let has = self.db.select::<Adjustment>("WHERE ProcNum = ?", (p.proc_num,))?.iter().any(|a| a.adj_type == adj_type && (a.adj_amt + p.discount).abs() < 0.0000001);
             if p.discount.abs() >= 0.0000001 && !has {
@@ -1296,9 +1294,6 @@ impl Session {
         if status == ProcStat::C {
             if self.pref_is("SalesTaxDoAutomate", "1")? {
                 return not_built("Completed procedures with automatic sales tax");
-            }
-            if !self.db.select::<DiscountPlanSub>("WHERE PatNum = ?", (pat_num,))?.is_empty() {
-                return not_built("Completing a procedure for a patient with a discount plan");
             }
         }
         if !self.db.select::<OrthoCase>("WHERE PatNum = ? AND IsActive = 1", (pat_num,))?.is_empty() {

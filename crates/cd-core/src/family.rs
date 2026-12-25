@@ -17,6 +17,8 @@ pub struct FamilyModule {
     pub family_grid: Grid,
     pub recall_grid: Grid,
     pub ins_grid: Grid,
+    /// The discount plan the insurance grid shows (0 for none), to notice another user's change.
+    pub discount_plan_num: i64,
 }
 
 /// Indexes into the MiscColors definitions (DefCatMiscColors).
@@ -104,6 +106,7 @@ impl Session {
             family_grid: family_grid(&ctx, &patient, &family, &links, &recalls),
             recall_grid: self.recall_grid(&ctx, &patient, &recalls)?,
             ins_grid: self.ins_grid(&ctx, &patient, &family)?,
+            discount_plan_num: self.db.select::<DiscountPlanSub>("WHERE PatNum = ? LIMIT 1", (patient.pat_num,))?.pop().map_or(0, |s| s.discount_plan_num),
             members,
             patient,
         })

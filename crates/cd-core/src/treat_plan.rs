@@ -197,15 +197,25 @@ impl Session {
     /// one active plan, puts loose inactive procedures on an "Unassigned" plan, and keeps procedure statuses, priorities
     /// and attachments in step.
     pub fn audit_plans(&mut self, pat_num: i64) -> Result<()> {
-        if self.db.select::<DiscountPlanSub>("WHERE PatNum = ?", (pat_num,))?.first().is_some() {
-            return fail("Treatment plans for patients with a discount plan are not built yet in this program.");
-        }
+        // The callers pass Discount when the patient has a discount plan, else Insurance.
+        let tp_type = self.dp_tp_type(pat_num)?;
+        let discount_sub = self.dp_sub_for_pat(pat_num)?;
+        let discount_plan = self.dp_plan_for_pat(pat_num)?;
         let mut plans = self.db.select::<TreatPlan>("WHERE PatNum = ?", (pat_num,))?;
         let mut active = plans.iter().find(|p| p.tp_status == TreatPlanStatus::Active).cloned();
         let mut unassigned = plans.iter().find(|p| p.tp_status == TreatPlanStatus::Inactive && p.heading == "Unassigned").cloned();
         let plan_nums: Vec<String> = plans.iter().map(|p| p.treat_plan_num.to_string()).collect();
         let mut attaches = if plan_nums.is_empty() { vec![] } else { self.db.select::<TreatPlanAttach>(&format!("WHERE TreatPlanNum IN ({})", plan_nums.join(",")), ())? };
-        let procs = self.db.select::<Procedure>("WHERE PatNum = ? AND ProcStatus IN (?, ?)", (pat_num, ProcStat::TP.0, ProcStat::TPi.0))?;
+        let mut procs = self.db.select::<Procedure>("WHERE PatNum = ? AND ProcStatus IN (?, ?)", (pat_num, ProcStat::TP.0, ProcStat::TPi.0))?;
+        // Procedures.GetProcsByStatusForPat has no ORDER BY, and the discount plan amounts follow its order: the rows as
+        // 24.3's text query returns them (a prepared statement can come back in another order).
+        let order: Vec<i64> = self
+            .db
+            .rows_text(&format!("SELECT * FROM procedurelog WHERE PatNum={pat_num} AND ProcStatus IN ({},{})", ProcStat::TP.0, ProcStat::TPi.0))?
+            .iter()
+            .map(|r| r[0].as_i64())
+            .collect();
+        procs.sort_by_key(|p| order.iter().position(|n| *n == p.proc_num).unwrap_or(usize::MAX));
         let attached: Vec<i64> = attaches.iter().map(|a| a.proc_num).collect();
         let (mut for_active, mut for_inactive): (Vec<Procedure>, Vec<Procedure>) = (vec![], vec![]);
         for p in &procs {
@@ -224,7 +234,7 @@ impl Session {
                 tp_status: TreatPlanStatus::Active,
                 pat_num,
                 sec_user_num_entry: self.user.user_num,
-                tp_type: TreatPlanType::Insurance,
+                tp_type,
                 ..Default::default()
             };
             self.db.insert(&mut tp)?;
@@ -245,13 +255,14 @@ impl Session {
                 tp_status: TreatPlanStatus::Inactive,
                 pat_num,
                 sec_user_num_entry: self.user.user_num,
-                tp_type: TreatPlanType::Insurance,
+                tp_type,
                 ..Default::default()
             };
             self.db.insert(&mut tp)?;
             plans.push(tp.clone());
             unassigned = Some(tp);
         }
+        let discounts = if discount_sub.is_some() && !for_active.is_empty() { self.dp_procs(&for_active, discount_sub.as_ref(), discount_plan.as_ref(), None)? } else { vec![] };
         let un_num = unassigned.as_ref().map(|u| u.treat_plan_num);
         for p in &mut for_active {
             let old = p.clone();
@@ -268,7 +279,12 @@ impl Session {
             } else {
                 attaches.push(TreatPlanAttach { proc_num: p.proc_num, treat_plan_num: ap, priority: p.priority, ..Default::default() });
             }
-            p.discount_plan_amt = 0.0;
+            p.discount_plan_amt = if discount_sub.is_some() {
+                // First(): a missing entry would throw in 24.3; the plan is always found here.
+                discounts.iter().find(|d| d.proc_num == p.proc_num).map_or(0.0, |d| d.amt)
+            } else {
+                0.0
+            };
             self.db.update(&*p, &old)?;
         }
         for p in &mut for_inactive {
@@ -446,6 +462,10 @@ impl Session {
             }
         };
         let priority_of = |proc_num: i64| attaches.iter().find(|a| a.proc_num == proc_num).map_or(0, |a| a.priority);
+        // The discount plan's amounts, each counting the ones before it (DiscountPlans.GetDiscountPlanProc).
+        let discount_sub = self.dp_sub_for_pat(data.patient.pat_num)?;
+        let discount_plan = self.dp_plan_for_pat(data.patient.pat_num)?;
+        let discounts = if discount_sub.is_some() && !procs.is_empty() { self.dp_procs(procs, discount_sub.as_ref(), discount_plan.as_ref(), None)? } else { vec![] };
         let mut rows = vec![];
         let mut sub = TpRow::new(TpRowType::SubTotal);
         let mut tot = TpRow::new(TpRowType::Total);
@@ -463,6 +483,10 @@ impl Session {
             let mut sec_deduct = String::new();
             let mut pri_ins = 0.0;
             let mut allowed = 0.0;
+            let dproc = if discount_sub.is_some() { discounts.iter().find(|d| d.proc_num == p.proc_num).cloned() } else { None };
+            if let Some(d) = &dproc {
+                pri_ins = d.amt;
+            }
             if let Some((plan, sub_num)) = pri {
                 let cp = estimate(p.proc_num, plan, sub_num);
                 match cp {
@@ -535,6 +559,13 @@ impl Session {
             }
             row.description += &pri_deduct;
             row.description += &sec_deduct;
+            if let Some(d) = &dproc {
+                if d.exceeds_freq {
+                    row.description += " - Frequency Limitation";
+                } else if d.exceeds_max {
+                    row.description += " - Over Annual Max";
+                }
+            }
             row.prognosis = TpModule::def_name(&m.prognoses, p.prognosis);
             row.dx = m.diagnoses.iter().find(|d| d.def_num == p.dx).map(|d| d.item_value.clone()).unwrap_or_default();
             row.fee = fee;
@@ -679,8 +710,9 @@ impl Session {
     }
 
     /// New TP: an inactive plan for the patient with the default heading and note, before its edit window opens.
-    pub fn new_tp(&self, pat_num: i64, note: String) -> TreatPlan {
-        TreatPlan { heading: "Inactive Treatment Plan".into(), note, pat_num, tp_status: TreatPlanStatus::Inactive, tp_type: TreatPlanType::Insurance, ..Default::default() }
+    pub fn new_tp(&mut self, pat_num: i64, note: String) -> TreatPlan {
+        let tp_type = if self.db.rows("SELECT 1 FROM discountplansub WHERE PatNum = ? LIMIT 1", (pat_num,)).is_ok_and(|r| !r.is_empty()) { TreatPlanType::Discount } else { TreatPlanType::Insurance };
+        TreatPlan { heading: "Inactive Treatment Plan".into(), note, pat_num, tp_status: TreatPlanStatus::Inactive, tp_type, ..Default::default() }
     }
 }
 

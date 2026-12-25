@@ -328,7 +328,9 @@ impl Session {
             // Procedures.Insert.
             p.sec_user_num_entry = self.user.user_num;
             p.date_complete = cd_model::table::MIN_DATE;
+            self.dp_before_insert(&mut p)?;
             self.db.insert(&mut p)?;
+            self.dp_after_insert(&p)?;
             if !note.is_empty() {
                 let mut n = ProcNote { pat_num: p.pat_num, proc_num: p.proc_num, user_num: 0, note, ..Default::default() };
                 self.db.insert(&mut n)?;

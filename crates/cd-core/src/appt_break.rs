@@ -43,6 +43,22 @@ impl Session {
         Ok(Some((pref == 1 || pref == 3, pref == 2 || pref == 3)))
     }
 
+    /// FrmApptBreakRequired (BrokenApptRequiredOnMove, a scheduled appointment leaving the book): whether Missed and
+    /// Cancelled are enabled, or None when the setting is off. A missing code breaks without charting.
+    pub fn break_required_choices(&mut self, appt: &Appointment) -> Result<Option<(bool, bool)>> {
+        if self.db.pref("BrokenApptRequiredOnMove")?.as_deref() != Some("1") || appt.apt_status != ApptStatus::Scheduled {
+            return Ok(None);
+        }
+        let pref = self.db.pref("BrokenApptProcedure")?.and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);
+        Ok(Some((pref != 2, pref != 1)))
+    }
+
+    /// The code FrmApptBreakRequired passes on: D9986 or D9987 when it exists (HasMissedCode / HasCancelledCode).
+    pub fn break_required_code(&mut self, missed: bool) -> Result<i64> {
+        let code = if missed { "D9986" } else { "D9987" };
+        Ok(self.db.select::<ProcedureCode>("WHERE ProcCode = ?", (code,))?.first().map_or(0, |c| c.code_num))
+    }
+
     /// The code charted for a missed (D9986) or cancelled (D9987) appointment.
     pub fn break_code(&mut self, missed: bool) -> Result<ProcedureCode> {
         let code = if missed { "D9986" } else { "D9987" };
@@ -62,9 +78,6 @@ impl Session {
         }
         if self.db.pref("SalesTaxDoAutomate")?.as_deref() == Some("1") {
             return not_built("Charting a broken procedure with automatic sales tax (Setup, Preferences)");
-        }
-        if !self.db.select::<DiscountPlanSub>("WHERE PatNum = ?", (appt.pat_num,))?.is_empty() {
-            return not_built("Charting a broken procedure for a patient with a discount plan");
         }
         if self.db.pref("PrePayAllowedForTpProcs")?.as_deref() == Some("1") {
             let splits = self.db.query::<PaySplit>(
@@ -129,7 +142,9 @@ impl Session {
         // Procedures.Insert.
         p.sec_user_num_entry = self.user.user_num;
         p.date_complete = today;
+        self.dp_before_insert(&mut p)?;
         self.db.insert(&mut p)?;
+        self.dp_after_insert(&p)?;
         let mut n = ProcNote { pat_num: p.pat_num, proc_num: p.proc_num, user_num: self.user.user_num, note, ..Default::default() };
         self.db.insert(&mut n)?;
         let mut cps = vec![];

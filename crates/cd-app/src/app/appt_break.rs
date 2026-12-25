@@ -1,5 +1,6 @@
 //! What follows breaking an appointment with a charted procedure: FormProcBroken ("Broken Appointment Procedure"), the
 //! commlog when Setup asks for one, then the appointment sent on and the recalls synced.
+use super::shell::Module;
 use super::shell::{CommlogForm, Main};
 use super::Outcome;
 use super::widgets;
@@ -154,7 +155,15 @@ impl Main {
                     self.add_to_pinboard(n)?;
                 }
             }
-            None => self.session.finish_break(flow.apt_num, flow.to, flow.previous).map_err(|e| e.to_string())?,
+            None => {
+                self.session.finish_break(flow.apt_num, flow.to, flow.previous).map_err(|e| e.to_string())?;
+                if flow.to == BreakTo::Pinboard {
+                    // AppointmentL.CopyAptToPinboardHelper: the Appointments module on today, with it on the pinboard.
+                    self.add_to_pinboard(flow.apt_num)?;
+                    self.schedule.date = self.session.today();
+                    self.switch_module(Module::Appointments)?;
+                }
+            }
         }
         if let Some(others) = &mut self.others {
             others.refresh(&mut self.session).map_err(|e| e.to_string())?;

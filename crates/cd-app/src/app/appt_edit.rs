@@ -37,6 +37,8 @@ struct BreakDialog {
     cancelled_ok: bool,
     /// The radio chosen: Some(true) Missed, Some(false) Cancelled.
     missed: Option<bool>,
+    /// FrmApptBreakRequired (BrokenApptRequiredOnMove) instead of FormApptBreak.
+    required: bool,
 }
 
 /// The window's message boxes (MsgBox in 24.3), and what each leads to.
@@ -48,6 +50,8 @@ enum Question {
     KeepNote,
     /// UnscheduledListNoRecalls: "Delete appointment instead?" Yes or No.
     RecallDelete,
+    /// A question of Save itself (plans changed, fee update), then Save again with the answer.
+    Save(cd_core::appt_edit::SaveAsk),
 }
 
 pub(super) enum Closed {
@@ -87,8 +91,12 @@ impl ApptEditForm {
             }
         }
         let out = session.save_appt_full(&self.edit, &self.changes).map_err(|e| e.to_string())?;
+        if let Some(ask) = out.ask {
+            self.question = Some(Question::Save(ask));
+            return Ok(None);
+        }
         let num = out.apt_num;
-        if self.changes.broken_code != 0 && self.edit.appt.apt_status != ApptStatus::Broken {
+        if (self.changes.broken_code != 0 || self.changes.break_required) && self.edit.appt.apt_status != ApptStatus::Broken {
             let (pat_num, previous) = (self.edit.appt.pat_num, self.edit.appt.date_t_stamp);
             return Ok(Some(Closed::Broken { apt_num: num, pat_num, proc: out.broken_proc, to: self.changes.break_to, previous }));
         }
@@ -170,6 +178,40 @@ impl ApptEditForm {
             return (None, Ok(()));
         }
         let Some(d) = &mut self.breaking else { return (None, Ok(())) };
+        if d.required {
+            // FrmApptBreakRequired: Missed or Cancelled (as BrokenApptProcedure allows); closing it leaves the status.
+            let (mut pick, mut close) = (None, false);
+            let (missed_ok, cancelled_ok) = (d.missed_ok, d.cancelled_ok);
+            egui::Modal::new(egui::Id::unique("ae_break_req")).show(ctx, |ui| {
+                ui.set_width(260.0);
+                ui.label(RichText::new("Broken Appointment Required").strong());
+                ui.add_space(4.0);
+                ui.label("The appointment must be broken before it is moved.");
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(missed_ok, Button::new("Missed").min_size(vec2(80.0, 24.0))).clicked() {
+                        pick = Some(true);
+                    }
+                    if ui.add_enabled(cancelled_ok, Button::new("Cancelled").min_size(vec2(80.0, 24.0))).clicked() {
+                        pick = Some(false);
+                    }
+                    close = ui.button("Close").clicked();
+                });
+            });
+            if let Some(missed) = pick {
+                match session.break_required_code(missed) {
+                    Ok(code) => {
+                        self.changes.broken_code = code;
+                        self.changes.break_to = BreakTo::Unsched;
+                        self.breaking = None;
+                    }
+                    Err(e) => return (None, Err(e.to_string())),
+                }
+            } else if close {
+                self.breaking = None;
+            }
+            return (None, Ok(()));
+        }
         let mut choice: Option<BreakTo> = None;
         let mut cancel = false;
         egui::Modal::new(egui::Id::unique("ae_break")).show(ctx, |ui| {
@@ -193,7 +235,9 @@ impl ApptEditForm {
             if ui.add_sized(size, Button::new("Send to Unscheduled List")).clicked() {
                 choice = Some(BreakTo::Unsched);
             }
-            ui.add_enabled(false, Button::new("Copy to Pinboard").min_size(size)).on_disabled_hover_text(NOT_BUILT);
+            if ui.add_sized(size, Button::new("Copy to Pinboard")).clicked() {
+                choice = Some(BreakTo::Pinboard);
+            }
             if ui.add_sized(size, Button::new("Leave in Appt Module")).clicked() {
                 choice = Some(BreakTo::ApptBook);
             }
@@ -258,6 +302,10 @@ impl ApptEditForm {
             Question::ConfirmDelete => (if pt_note { "Delete Patient Note?".to_string() } else { "Delete appointment?".to_string() }, "OK", "Cancel"),
             Question::KeepNote => (Session::delete_note_question(&self.changes.note, self.edit.appt.apt_status).replace("\r\n", "\n"), "Yes", "No"),
             Question::RecallDelete => ("Recall appointments cannot be sent to the Unscheduled List.\nDelete appointment instead?".to_string(), "Yes", "No"),
+            Question::Save(ask) => {
+                let (yes, no) = if ask == cd_core::appt_edit::SaveAsk::PlansChanged { ("OK", "Cancel") } else { ("Yes", "No") };
+                (ask.text().to_string(), yes, no)
+            }
         };
         let mut answer = None;
         egui::Modal::new(egui::Id::unique("ae_question")).show(ctx, |ui| {
@@ -290,6 +338,16 @@ impl ApptEditForm {
             }
             (Question::ConfirmDelete, false) | (Question::RecallDelete, false) => (None, Ok(())),
             (Question::KeepNote, keep) => done(self.delete(session, keep)),
+            // Cancel on the plans question stops Save; the fee answers go on with it.
+            (Question::Save(cd_core::appt_edit::SaveAsk::PlansChanged), false) => (None, Ok(())),
+            (Question::Save(cd_core::appt_edit::SaveAsk::PlansChanged), true) => {
+                self.changes.plans_ok = true;
+                done(self.save(session))
+            }
+            (Question::Save(_), yes) => {
+                self.changes.update_fees = Some(yes);
+                done(self.save(session))
+            }
             // The delete without "Delete appointment?", as 24.3's isSkipDeletePrompt.
             (Question::RecallDelete, true) => match self.ask_delete(session, false) {
                 Ok(()) if self.question.is_none() => done(self.delete(session, false)),
@@ -449,12 +507,26 @@ impl ApptEditForm {
             self.last_status = self.changes.status;
             self.changes.broken_code = 0;
             self.changes.break_to = BreakTo::None;
+            self.changes.break_required = false;
+            // BrokenApptRequiredOnMove: a scheduled appointment sent to the unscheduled list is broken first.
+            if self.changes.status == ApptStatus::UnschedList {
+                match session.break_required_choices(&self.edit.appt) {
+                    Ok(Some((missed_ok, cancelled_ok))) => {
+                        // Answered or not, Save breaks it (AppointmentL.BreakApptHelper); only an answer sends it on.
+                        self.changes.break_required = true;
+                        self.changes.break_to = BreakTo::ApptBook;
+                        self.breaking = Some(BreakDialog { missed_ok, cancelled_ok, missed: None, required: true });
+                    }
+                    Ok(None) => {}
+                    Err(e) => result = Err(e.to_string()),
+                }
+            }
             // comboStatus_SelectionChangeCommitted: Broken opens FormApptBreak when a broken procedure is charted.
             if self.changes.status == ApptStatus::Broken && self.edit.appt.apt_status != ApptStatus::Broken {
                 match session.break_choices(&self.edit.appt) {
                     Ok(Some((missed_ok, cancelled_ok))) => {
                         let missed = if !missed_ok && cancelled_ok { Some(false) } else { None };
-                        self.breaking = Some(BreakDialog { missed_ok, cancelled_ok, missed });
+                        self.breaking = Some(BreakDialog { missed_ok, cancelled_ok, missed, required: false });
                     }
                     Ok(None) => {}
                     Err(e) => result = Err(e.to_string()),

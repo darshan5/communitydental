@@ -104,6 +104,7 @@ pub(super) struct Main {
     pub setup_misc: super::setup_misc::State,
     pub sheets_fill: super::sheets_fill::State,
     pub referrals: super::referrals::State,
+    pub discount_plans: super::discount_plans::State,
     pub medical: super::medical::State,
     pub ortho_chart: super::ortho_chart::State,
     pub user_query: super::user_query::State,
@@ -276,6 +277,7 @@ impl Main {
             setup_misc: Default::default(),
             sheets_fill: Default::default(),
             referrals: Default::default(),
+            discount_plans: Default::default(),
             medical: Default::default(),
             ortho_chart: Default::default(),
             user_query: Default::default(),
@@ -421,6 +423,7 @@ impl Main {
         result = result.and(self.setup_sheets_show(ui.ctx()));
         result = result.and(self.setup_misc_show(ui.ctx()));
         result = result.and(self.referrals_show(ui.ctx()));
+        result = result.and(self.discount_plans_show(ui.ctx()));
         result = result.and(self.medical_show(ui.ctx()));
         result = result.and(self.ortho_chart_show(ui.ctx()));
         result = result.and(self.user_query_show(ui.ctx()));
@@ -468,6 +471,10 @@ impl Main {
                 ui.menu_button("Lists", |ui| {
                     if ui.add_enabled(!busy, Button::new("Recall")).clicked() {
                         open_recall_list = true;
+                        ui.close();
+                    }
+                    if ui.add_enabled(!busy, Button::new("Discount Plans")).clicked() {
+                        self.discount_plans_open();
                         ui.close();
                     }
                     if !busy {

@@ -70,6 +70,34 @@ pub struct ApptChanges {
     /// the appointment goes after.
     pub broken_code: i64,
     pub break_to: crate::appt_break::BreakTo,
+    /// The answer to "The current insurance plans ... Continue?" (OK), for un-completing or un-breaking.
+    pub plans_ok: bool,
+    /// The answer to the fee question after a provider change (ProcFeeUpdatePrompt 2 and 3), when asked.
+    pub update_fees: Option<bool>,
+    /// BrokenApptRequiredOnMove: a scheduled appointment sent to the unscheduled list was broken first
+    /// (FrmApptBreakRequired); its code goes in `broken_code` (0 when the code is missing).
+    pub break_required: bool,
+}
+
+/// A question Save asks before it writes anything; Save again with the answer in ApptChanges.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SaveAsk {
+    /// OK/Cancel: the patient's insurance plans changed since the appointment was completed or broken.
+    PlansChanged,
+    /// Yes/No: the new provider changes the patient portion (ProcFeeUpdatePrompt 2).
+    FeesPatPortion,
+    /// Yes/No: the new provider's fees differ (ProcFeeUpdatePrompt 3).
+    FeesAmount,
+}
+
+impl SaveAsk {
+    pub fn text(self) -> &'static str {
+        match self {
+            SaveAsk::PlansChanged => "The current insurance plans for this patient are different than the plans associated to this appointment.  They will be updated to the patient's current insurance plans.  Continue?",
+            SaveAsk::FeesPatPortion => "The procedure's newly selected provider will change the fee.  Would you like to update the procedure's fee to the newly selected provider's fee?",
+            SaveAsk::FeesAmount => "Would you like to update procedure fee amounts to the newly selected provider's fees?",
+        }
+    }
 }
 
 /// What Save did, for what the window does next.
@@ -78,6 +106,8 @@ pub struct SaveOutcome {
     pub apt_num: i64,
     /// The broken procedure just charted, for FormProcBroken.
     pub broken_proc: Option<i64>,
+    /// A question to answer first; nothing was written.
+    pub ask: Option<SaveAsk>,
 }
 
 impl ApptEdit {
@@ -105,6 +135,9 @@ impl ApptEdit {
             attached: self.attached_start.clone(),
             broken_code: 0,
             break_to: Default::default(),
+            plans_ok: false,
+            update_fees: None,
+            break_required: false,
         }
     }
 }
@@ -642,6 +675,9 @@ impl Session {
     pub fn save_appt_full(&mut self, edit: &ApptEdit, c: &ApptChanges) -> Result<SaveOutcome> {
         let mut run_proc_complete = false;
         let out = self.save_appt_inner(edit, c, &mut run_proc_complete)?;
+        if out.ask.is_some() {
+            return Ok(out);
+        }
         // The automations of Save (ProcedureComplete when it set procedures complete, ApptComplete when it just became
         // complete), then those as the window closes with OK (ProcSchedule for newly attached procedures of a scheduled
         // appointment) and after a new appointment (ApptNewPatCreate, ApptCreate).
@@ -691,8 +727,13 @@ impl Session {
             return fail("You cannot have an appointment that starts and ends on different days.");
         }
         let status_changed = !edit.is_new && c.status != old.apt_status;
+        let mut new_plans = None;
         if status_changed {
-            self.check_status_change(&old, c)?;
+            let (ask, plans) = self.check_status_change(&old, c)?;
+            if ask.is_some() {
+                return Ok(SaveOutcome { apt_num: old.apt_num, broken_proc: None, ask });
+            }
+            new_plans = plans;
         }
         let attached_procs: Vec<Procedure> = edit.procs.iter().filter(|p| c.attached.contains(&p.proc_num)).cloned().collect();
         if c.status == ApptStatus::Complete {
@@ -730,9 +771,20 @@ impl Session {
                 return fail("Moving a procedure from another appointment is not built yet in this program.");
             }
         }
+        // Provider change and fee change check (Procedures.ShouldFeesChange with ProcFeeUpdatePrompt).
         let prov_changed = c.prov_num != old.prov_num || c.prov_hyg != old.prov_hyg;
-        if prov_changed && !c.attached.is_empty() && self.db.pref("ProcFeeUpdatePrompt")?.as_deref().unwrap_or("0") != "0" {
-            return fail("Changing the provider of an appointment with procedures, with fee updates turned on, is not built yet in this program.");
+        let new_status = if status_changed { c.status } else { old.apt_status };
+        let mut update_fees = false;
+        if !edit.is_new && new_status != ApptStatus::Complete && prov_changed && !matches!(new_status, ApptStatus::PtNote | ApptStatus::PtNoteCompleted) {
+            let probe = Appointment { prov_num: c.prov_num, prov_hyg: c.prov_hyg, apt_status: new_status, ..old.clone() };
+            let (change, ask) = self.should_fees_change(&probe, &attached_procs)?;
+            update_fees = change;
+            if let Some(ask) = ask {
+                match c.update_fees {
+                    None => return Ok(SaveOutcome { apt_num: old.apt_num, broken_proc: None, ask: Some(ask) }),
+                    Some(yes) => update_fees = yes,
+                }
+            }
         }
         let mut appt = old.clone();
         appt.pattern = c.pattern.clone();
@@ -756,6 +808,10 @@ impl Session {
         }
         appt.ins_plan1 = edit.appt.ins_plan1;
         appt.ins_plan2 = edit.appt.ins_plan2;
+        if let Some((p1, p2)) = new_plans {
+            appt.ins_plan1 = p1;
+            appt.ins_plan2 = p2;
+        }
         // ProcDescript and ProcsColored from the procedures that will be attached.
         self.set_proc_descript(&mut appt, &attached_procs)?;
         // NextAptNum: the newest planned appointment the attached procedures come from.
@@ -785,6 +841,13 @@ impl Session {
             self.db.insert(&mut appt)?;
             self.history_entry(&appt, HistAppointmentAction::Created)?;
         } else if self.db.update(&appt, &old)? {
+            // Appointments.Update: sent to the unscheduled list, the operatory is cleared (SetAptStatus, with a history
+            // entry of its own before Update's).
+            if appt.apt_status == ApptStatus::UnschedList && old.apt_status != ApptStatus::UnschedList {
+                appt.op = 0;
+                self.db.execute("UPDATE appointment SET AptStatus = ?, Op = 0 WHERE AptNum = ?", (appt.apt_status.0, appt.apt_num))?;
+                self.history_entry(&appt, HistAppointmentAction::Changed)?;
+            }
             self.history_entry(&appt, HistAppointmentAction::Changed)?;
         }
         if appt.next_apt_num != next_apt_num {
@@ -815,25 +878,23 @@ impl Session {
             self.complete_procs_in_appt(&appt, &old)?;
             *run_proc_complete = true;
         }
+        let fee_data = if update_fees && !complete {
+            Some((self.ins_data(appt.pat_num)?, self.db.select_one::<Patient>(appt.pat_num)?.unwrap_or_default()))
+        } else {
+            None
+        };
         for p in self.db.select::<Procedure>("WHERE AptNum = ? AND ProcStatus <> ?", (appt.apt_num, ProcStat::D.0))? {
             if complete {
                 break;
             }
-            if matches!(p.proc_status, ProcStat::C | ProcStat::EO | ProcStat::EC) {
-                continue; // needs ProcCompleteEdit, and the original leaves them as they are without it
+            // Completed (and existing) procedures change only with ProcCompleteEdit (ProcExistingEdit) for their date.
+            if !self.proc_compl_edit_authorized(&p)? {
+                continue;
             }
-            let mut new = p.clone();
-            let code = self.db.select_one::<ProcedureCode>(p.code_num)?.unwrap_or_default();
-            new.prov_num = if code.prov_num_default != 0 {
-                code.prov_num_default
-            } else if appt.prov_hyg == 0 || !code.is_hygiene {
-                appt.prov_num
-            } else {
-                appt.prov_hyg
-            };
-            new.clinic_num = appt.clinic_num;
-            if p.proc_status == ProcStat::TP && appt.apt_date_time.year() > 1 {
-                new.proc_date = appt.apt_date_time.date();
+            let mut new = self.change_proc_in_appt(&appt, p.clone())?;
+            let ortho = !self.db.rows("SELECT ProcNum FROM orthoproclink WHERE ProcNum = ?", (p.proc_num,))?.is_empty();
+            if let (Some((data, pat)), false) = (&fee_data, ortho) {
+                new.proc_fee = self.proc_fee(data, pat, &new)?;
             }
             self.db.update(&new, &p)?;
         }
@@ -841,7 +902,7 @@ impl Session {
         if edit.is_new {
             let text = format!("{}, {}", appt.apt_date_time.format("%-m/%-d/%Y %-I:%M:%S %p"), appt.proc_descript);
             security_log::write_full(&mut self.db, &user, EnumPermType::AppointmentCreate, appt.pat_num, &text, appt.apt_num, previous)?;
-            return Ok(SaveOutcome { apt_num: appt.apt_num, broken_proc: None });
+            return Ok(SaveOutcome { apt_num: appt.apt_num, broken_proc: None, ask: None });
         }
         if c.confirmed != old.confirmed {
             let name = |s: &mut Session, n: i64| -> Result<String> { Ok(s.db.select_one::<Def>(n)?.map(|d| d.item_name).unwrap_or_default()) };
@@ -860,13 +921,23 @@ impl Session {
         // AppointmentL.BreakApptHelper: the status (with its own history entry for a Missed or Cancelled code), the entry,
         // and the broken procedure charted.
         let mut broken_proc = None;
-        if appt.apt_status == ApptStatus::Broken && old.apt_status != ApptStatus::Broken {
+        // With BrokenApptRequiredOnMove, a scheduled appointment sent to the unscheduled list is broken here first (it
+        // goes on to the unscheduled list when FrmApptBreakRequired was answered: finish_break).
+        let required = self.db.pref("BrokenApptRequiredOnMove")?.as_deref() == Some("1") && old.apt_status == ApptStatus::Scheduled && appt.apt_status == ApptStatus::UnschedList;
+        if (appt.apt_status == ApptStatus::Broken && old.apt_status != ApptStatus::Broken) || required {
             let code = if c.broken_code != 0 { self.db.select_one::<ProcedureCode>(c.broken_code)? } else { None };
-            if !code.as_ref().is_some_and(|x| x.proc_code == "D9986" || x.proc_code == "D9987") {
+            let suppress = code.as_ref().is_some_and(|x| x.proc_code == "D9986" || x.proc_code == "D9987");
+            if required {
+                // Appointments.SetAptStatus(Broken).
+                self.db.execute("UPDATE appointment SET AptStatus = ? WHERE AptNum = ?", (ApptStatus::Broken.0, appt.apt_num))?;
+                appt = self.db.select_one::<Appointment>(appt.apt_num)?.unwrap_or(appt);
+            }
+            if !suppress {
                 self.history_entry(&appt, HistAppointmentAction::Changed)?;
             }
+            // The status is Broken by now, so the entry is never the completed one.
             let text = format!("{}, {}, Broken from the Appts module.", appt.proc_descript, appt.apt_date_time.format("%-m/%-d/%Y %-I:%M:%S %p"));
-            security_log::write_full(&mut self.db, &user, perm, appt.pat_num, &text, appt.apt_num, previous)?;
+            security_log::write_full(&mut self.db, &user, EnumPermType::AppointmentEdit, appt.pat_num, &text, appt.apt_num, previous)?;
             if let Some(code) = code {
                 broken_proc = Some(self.chart_broken_proc(&appt, &code)?);
             }
@@ -877,7 +948,7 @@ impl Session {
             let text = format!("{}, {}, Sent to Unscheduled List", appt.proc_descript, appt.apt_date_time.format("%-m/%-d/%Y %-I:%M:%S %p"));
             security_log::write_full(&mut self.db, &user, perm, appt.pat_num, &text, appt.apt_num, previous)?;
         }
-        Ok(SaveOutcome { apt_num: appt.apt_num, broken_proc })
+        Ok(SaveOutcome { apt_num: appt.apt_num, broken_proc, ask: None })
     }
 
     /// Appointments.SetProcDescript: "#12-MOD-Comp, Pro" and the same with each procedure's color.
@@ -951,6 +1022,23 @@ impl Session {
 }
 
 /// Procedure.Quantity: base units plus unit quantity, at least one.
+/// ClaimProcs.GetPatPortion: the fee less insurance (estimates and payments with their write-offs), plus the
+/// procedure's adjustments, rounded to the cent.
+fn pat_portion(p: &Procedure, cps: &[ClaimProc], adjs: &[Adjustment]) -> f64 {
+    let mut port = p.proc_fee * quantity(p);
+    for c in cps.iter().filter(|c| c.proc_num == p.proc_num && c.status != ClaimProcStatus::Preauth) {
+        if matches!(c.status, ClaimProcStatus::NotReceived | ClaimProcStatus::Estimate | ClaimProcStatus::CapEstimate | ClaimProcStatus::InsHist) {
+            let wo = if c.write_off_est_override != -1.0 { c.write_off_est_override } else if c.write_off_est != -1.0 { c.write_off_est } else { 0.0 };
+            port -= c.ins_pay_est + wo;
+        }
+        if matches!(c.status, ClaimProcStatus::Received | ClaimProcStatus::Supplemental | ClaimProcStatus::CapComplete | ClaimProcStatus::CapClaim) {
+            port -= c.ins_pay_amt + c.write_off;
+        }
+    }
+    port += adjs.iter().filter(|a| a.proc_num == p.proc_num).map(|a| a.adj_amt).sum::<f64>();
+    crate::dyn_plans::math_round2(port)
+}
+
 pub fn quantity(p: &Procedure) -> f64 {
     ((p.base_units + p.unit_qty) as f64).max(1.0)
 }
@@ -1066,26 +1154,10 @@ impl Session {
 }
 
 impl Session {
-    /// The status changes Save can make so far, with 24.3's checks; the rest say they are not built. Complete has its own
-    /// checks (check_complete).
-    fn check_status_change(&mut self, old: &Appointment, c: &ApptChanges) -> Result<()> {
+    /// The status checks of Save (UpdateListAndDB), in 24.3's order. Returns a question to ask first, or the patient's
+    /// current plans when un-completing or un-breaking moves the appointment to them.
+    fn check_status_change(&mut self, old: &Appointment, c: &ApptChanges) -> Result<(Option<SaveAsk>, Option<(i64, i64)>)> {
         let not_built = |what: &str| fail(format!("{what} is not built yet in this program. Use the original program for that, or keep the status."));
-        if old.apt_status == ApptStatus::Complete {
-            return not_built("Changing the status of a completed appointment");
-        }
-        if matches!(old.apt_status, ApptStatus::UnschedList | ApptStatus::Broken) && !matches!(c.status, ApptStatus::UnschedList | ApptStatus::Broken) {
-            // Un-breaking asks about changed insurance plans first.
-            let (p1, p2) = self.current_plans(old.pat_num)?;
-            if p1 != old.ins_plan1 || p2 != old.ins_plan2 {
-                return not_built("Un-breaking an appointment whose patient's insurance plans have changed");
-            }
-        }
-        if c.status == ApptStatus::UnschedList {
-            self.require(EnumPermType::AppointmentMove)?;
-            if self.db.select::<PatRestriction>("WHERE PatNum = ? AND PatRestrictType = ?", (old.pat_num, PatRestrict::ApptSchedule.0))?.first().is_some() {
-                return fail("Not allowed to send this appointment to the unscheduled list due to patient restriction Appointment Scheduling.");
-            }
-        }
         if c.status == ApptStatus::Broken && !matches!(old.apt_status, ApptStatus::PtNote | ApptStatus::PtNoteCompleted) {
             if self.break_choices(old)?.is_some() && c.broken_code == 0 {
                 return fail("Please select a broken procedure type.");
@@ -1095,20 +1167,99 @@ impl Session {
             }
             self.check_break(old, c.break_to, c.broken_code != 0)?;
         }
-        if self.db.pref("BrokenApptRequiredOnMove")?.as_deref() == Some("1") && old.apt_status == ApptStatus::Scheduled && c.status == ApptStatus::UnschedList {
-            return not_built("Sending to the unscheduled list when it must be broken first (Setup, Appointments)");
+        let required = self.db.pref("BrokenApptRequiredOnMove")?.as_deref() == Some("1") && old.apt_status == ApptStatus::Scheduled && c.status == ApptStatus::UnschedList;
+        if required {
+            self.check_break(old, crate::appt_break::BreakTo::Unsched, c.broken_code != 0)?;
         }
-        Ok(())
+        if old.apt_status != ApptStatus::UnschedList && c.status == ApptStatus::UnschedList {
+            self.require(EnumPermType::AppointmentMove)?;
+            if self.db.select::<PatRestriction>("WHERE PatNum = ? AND PatRestrictType = ?", (old.pat_num, PatRestrict::ApptSchedule.0))?.first().is_some() {
+                return fail("Not allowed to send this appointment to the unscheduled list due to patient restriction Appointment Scheduling.");
+            }
+        }
+        // Un-completing or un-breaking: the appointment moves to the patient's current plans, after a question.
+        let mut plans = None;
+        if (old.apt_status == ApptStatus::Complete && c.status != ApptStatus::Complete) || (old.apt_status == ApptStatus::Broken && c.status != ApptStatus::Broken) {
+            let (p1, p2) = self.current_plans(old.pat_num)?;
+            if p1 != old.ins_plan1 || p2 != old.ins_plan2 {
+                if !c.plans_ok {
+                    return Ok((Some(SaveAsk::PlansChanged), None));
+                }
+                plans = Some((p1, p2));
+            }
+        }
+        // ApptPreventChangesToCompleted: a completed appointment with completed procedures keeps its status.
+        if old.apt_status == ApptStatus::Complete && c.status != ApptStatus::Complete {
+            if let Some(msg) = self.completed_appt_guard(old, &c.attached, "change the appointment status")? {
+                return fail(msg);
+            }
+        }
+        Ok((None, plans))
     }
 
-    /// The patient's primary and secondary plans now (PatPlans ordinal 1 and 2).
+    /// Procedures.IsProcComplEditAuthorized (silent): ProcCompleteEdit, or ProcExistingEdit for EO and EC, for the date
+    /// 24.3 checks (GetDateForPermCheck).
+    pub(crate) fn proc_compl_edit_authorized(&mut self, p: &Procedure) -> Result<bool> {
+        Ok(match p.proc_status {
+            ProcStat::C => self.require_dated(EnumPermType::ProcCompleteEdit, p.proc_date, 0, -1.0).is_ok(),
+            ProcStat::EO | ProcStat::EC => self.require_for_date(EnumPermType::ProcExistingEdit, p.date_entry_c).is_ok(),
+            _ => true,
+        })
+    }
+
+    /// Procedures.ShouldFeesChange for the appointment's attached procedures with its new provider: whether the fees
+    /// change, and the question to ask first (ProcFeeUpdatePrompt 2 and 3).
+    fn should_fees_change(&mut self, appt: &Appointment, procs: &[Procedure]) -> Result<(bool, Option<SaveAsk>)> {
+        let mode = self.db.pref("ProcFeeUpdatePrompt")?.and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);
+        if mode == 1 {
+            return Ok((true, None));
+        }
+        if mode != 2 && mode != 3 {
+            return Ok((false, None));
+        }
+        let data = self.ins_data(appt.pat_num)?;
+        let pat = self.db.select_one::<Patient>(appt.pat_num)?.unwrap_or_default();
+        let nums = procs.iter().map(|p| p.proc_num.to_string()).collect::<Vec<_>>().join(",");
+        let (mut cps, adjs) = if procs.is_empty() {
+            (vec![], vec![])
+        } else {
+            (
+                self.db.query::<ClaimProc>(&format!("SELECT * FROM claimproc WHERE ProcNum IN ({nums})"), ())?,
+                self.db.query::<Adjustment>(&format!("SELECT * FROM adjustment WHERE ProcNum IN ({nums})"), ())?,
+            )
+        };
+        for old in procs {
+            let mut new = self.change_proc_in_appt(appt, old.clone())?;
+            new.proc_fee = self.proc_fee(&data, &pat, &new)?;
+            if mode == 3 {
+                if new.proc_fee != old.proc_fee {
+                    return Ok((true, Some(SaveAsk::FeesAmount)));
+                }
+                continue;
+            }
+            let before = pat_portion(old, &cps, &adjs);
+            self.compute_estimates(&new, &mut cps, false, &data, None, false)?;
+            let after = pat_portion(&new, &cps, &adjs);
+            if before != after {
+                return Ok((true, Some(SaveAsk::FeesPatPortion)));
+            }
+        }
+        Ok((false, None))
+    }
+
+    /// The patient's primary and secondary dental plans now (PatPlans.GetOrdinal(PriSecMed.Primary/Secondary): medical
+    /// plans are skipped), 0 for none.
     fn current_plans(&mut self, pat_num: i64) -> Result<(i64, i64)> {
         let patplans = self.db.select::<PatPlan>("WHERE PatNum = ? ORDER BY Ordinal", (pat_num,))?;
-        let mut plan = |ordinal: i64| -> Result<i64> {
-            let Some(pp) = patplans.iter().find(|p| p.ordinal as i64 == ordinal) else { return Ok(0) };
-            Ok(self.db.select_one::<InsSub>(pp.ins_sub_num)?.map_or(0, |s| s.plan_num))
-        };
-        Ok((plan(1)?, plan(2)?))
+        let mut dental = vec![];
+        for pp in &patplans {
+            let plan_num = self.db.select_one::<InsSub>(pp.ins_sub_num)?.map_or(0, |s| s.plan_num);
+            let medical = self.db.select_one::<InsPlan>(plan_num)?.is_some_and(|p| p.is_medical);
+            if !medical {
+                dental.push(plan_num);
+            }
+        }
+        Ok((dental.first().copied().unwrap_or(0), dental.get(1).copied().unwrap_or(0)))
     }
 
     /// Save with ApptsRequireProc on: a scheduled or planned appointment needs a procedure. 24.3 saves first, then says
