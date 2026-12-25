@@ -75,7 +75,7 @@ fn dates(ui: &mut egui::Ui, from: &mut String, to: &mut String) {
 }
 
 /// The provider list with its All box (selecting a provider unchecks All; All clears the list).
-fn providers(ui: &mut egui::Ui, all: &mut bool, sel: &mut Vec<usize>, provs: &[cd_model::Provider], enabled: bool) {
+pub(super) fn providers(ui: &mut egui::Ui, all: &mut bool, sel: &mut Vec<usize>, provs: &[cd_model::Provider], enabled: bool) {
     ui.label(RichText::new("Providers").strong());
     if ui.add_enabled(enabled, egui::Checkbox::new(all, "All")).changed() && *all {
         sel.clear();

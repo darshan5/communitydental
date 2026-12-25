@@ -11,6 +11,18 @@ use eframe::egui::{self, vec2, Button, RichText};
 pub(super) trait ReportDialog {
     fn title(&self) -> String;
     fn show(&mut self, ui: &mut egui::Ui, s: &mut Session, close: &mut bool) -> Option<Result<ReportOutput, String>>;
+    /// Somewhere the report window asks to go: a claim to edit, or a module for a patient (GoToModule).
+    fn take_nav(&mut self) -> Option<ReportNav> {
+        None
+    }
+}
+
+/// A report window's request to leave it for another window or module, which stays open behind.
+pub(super) enum ReportNav {
+    Claim(i64),
+    Module(super::shell::Module, i64),
+    /// A referral attachment (patient, attachment) in the patient's referrals.
+    RefAttach(i64, i64),
 }
 
 pub(super) struct ReportsState {
@@ -128,8 +140,18 @@ impl Main {
                 Some(Err(e)) => st.notice = Some(e),
                 None => {}
             }
+            let nav = d.take_nav();
             if !open || close {
                 st.dialog = None;
+            }
+            match nav {
+                Some(ReportNav::Claim(n)) => self.open_claim_window(n, false)?,
+                Some(ReportNav::Module(m, pat)) => {
+                    self.select_patient_num(pat)?;
+                    self.switch_module(m)?;
+                }
+                Some(ReportNav::RefAttach(pat, num)) => self.referral_attach_open(pat, num),
+                None => {}
             }
             return Ok(());
         }
@@ -166,7 +188,7 @@ impl Main {
                 Ok(()) => {
                     let name = r.internal_name.as_str();
                     let d = if name == "ODRoutingSlips" { Some(super::reports_routing::open(s, shown)) } else { None };
-                    let d = d.or_else(|| super::reports_daily::open(name, s)).or_else(|| super::reports_monthly::open(name, s)).or_else(|| super::reports_lists::open(name, s)).or_else(|| super::reports_more::open(name, s));
+                    let d = d.or_else(|| super::reports_daily::open(name, s)).or_else(|| super::reports_monthly::open(name, s)).or_else(|| super::reports_lists::open(name, s)).or_else(|| super::reports_more::open(name, s)).or_else(|| super::reports_more2::open(name, s));
                     match d {
                         Some(Ok(d)) => st.dialog = Some(d),
                         Some(Err(e)) => st.notice = Some(e),

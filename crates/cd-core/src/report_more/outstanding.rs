@@ -371,9 +371,6 @@ impl Session {
                 return fail("Cannot clear preauths with zero dollar payments.");
             }
         }
-        if self.db.pref("ClaimPrimaryReceivedRecalcSecondary")?.as_deref() == Some("1") {
-            return fail("Zeroing claims while secondary claims are recalculated from primaries is not built yet in this program.");
-        }
         Ok(())
     }
 
@@ -383,6 +380,7 @@ impl Session {
         self.out_ins_zero_check(claims)?;
         let today = self.today();
         let user = self.user.clone();
+        let mut primaries = vec![];
         for n in claims {
             let Some(c) = self.db.select_one::<Claim>(*n)? else { continue };
             let cps = self.db.select::<ClaimProc>("WHERE ClaimNum = ?", (*n,))?;
@@ -413,6 +411,13 @@ impl Session {
                 short_date_raw(c.date_service)
             );
             crate::security_log::write_full(&mut self.db, &user, EnumPermType::ClaimSentEdit, c.pat_num, &text, c.claim_num, c.sec_date_t_edit)?;
+            if c.claim_type == "P" {
+                primaries.push(c.claim_num);
+            }
+        }
+        // Then the secondary claims of the primaries, figured again, when that's how the office works.
+        if self.db.pref("ClaimPrimaryReceivedRecalcSecondary")?.as_deref() == Some("1") {
+            self.recalc_secondaries_from(&primaries)?;
         }
         Ok(())
     }

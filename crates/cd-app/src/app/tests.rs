@@ -2929,6 +2929,7 @@ fn images_module() {
 fn report_lists_window() {
     // Reports > Standard > Insurance Plans: its options window, OK, and the report in the viewer.
     let mut h = started("cd-test-reportlists");
+    let max_log = main(&mut h).session.db.rows("SELECT IFNULL(MAX(SecurityLogNum),0) FROM securitylog", ()).unwrap()[0][0].as_i64();
     main(&mut h).open_reports().unwrap();
     {
         let m = main(&mut h);
@@ -2948,6 +2949,8 @@ fn report_lists_window() {
     // A Birthdays range over a year is refused with 24.3's message.
     let e = main(&mut h).session.rpt_birthdays("1/1/2026", "1/1/2027").unwrap_err();
     assert_eq!(e.0, "Date range must not exceed 1 year.");
+    // Its "report run" audit entry, with its hash.
+    main(&mut h).session.db.execute("DELETE l, h FROM securitylog l LEFT JOIN securityloghash h ON h.SecurityLogNum=l.SecurityLogNum WHERE l.SecurityLogNum>? AND l.PermType=22 AND l.LogText='Insurance Plans report run.'", (max_log,)).unwrap();
 }
 
 #[test]
@@ -2994,6 +2997,7 @@ fn reports_daily_windows() {
 fn report_monthly_window() {
     // Reports > Standard > Aging of A/R: its options window, OK, and the report in the viewer.
     let mut h = started("cd-test-reportmonthly");
+    let max_log = main(&mut h).session.db.rows("SELECT IFNULL(MAX(SecurityLogNum),0) FROM securitylog", ()).unwrap()[0][0].as_i64();
     main(&mut h).open_reports().unwrap();
     {
         let m = main(&mut h);
@@ -3017,6 +3021,8 @@ fn report_monthly_window() {
     o.carrier.clear();
     let e = m.session.rpt_capitation(&o).unwrap_err();
     assert_eq!(e.0, "Carrier can not be blank. Please input a value for carrier.");
+    // Its "report run" audit entry, with its hash.
+    main(&mut h).session.db.execute("DELETE l, h FROM securitylog l LEFT JOIN securityloghash h ON h.SecurityLogNum=l.SecurityLogNum WHERE l.SecurityLogNum>? AND l.PermType=22 AND l.LogText='Aging of A/R report run.'", (max_log,)).unwrap();
 }
 
 #[test]

@@ -1098,7 +1098,16 @@ impl Session {
 
     /// Claims.CalculateAndUpdateSecondariesFromPrimaries: the secondary claims not yet received for the same procedures.
     fn recalc_secondaries_of(&mut self, claim_num: i64) -> Result<()> {
-        let cps = self.db.select::<ClaimProc>("WHERE ClaimNum = ?", (claim_num,))?;
+        self.recalc_secondaries_from(&[claim_num])
+    }
+
+    /// Claims.CalculateAndUpdateSecondariesFromPrimaries for several primary claims at once (Zero Claims).
+    pub(crate) fn recalc_secondaries_from(&mut self, claim_nums: &[i64]) -> Result<()> {
+        if claim_nums.is_empty() {
+            return Ok(());
+        }
+        let in_list = claim_nums.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(",");
+        let cps = self.db.select::<ClaimProc>(&format!("WHERE ClaimNum IN ({in_list})"), ())?;
         let procs: Vec<i64> = cps.iter().map(|c| c.proc_num).filter(|n| *n != 0).collect();
         if procs.is_empty() {
             return Ok(());

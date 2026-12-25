@@ -357,7 +357,13 @@ impl Session {
         let pat_plans = self.db.select::<PatPlan>("WHERE PatNum = ? ORDER BY Ordinal", (pat_num,))?;
         let family = self.db.select::<Patient>("WHERE Guarantor = ?", (patient.guarantor,))?;
         let fam: Vec<String> = family.iter().map(|p| p.pat_num.to_string()).collect();
-        let subs = self.db.select::<InsSub>(&format!("WHERE Subscriber IN ({})", fam.join(",")), ())?;
+        // InsSubs.RefreshForFam: the family's own subscriptions and any the family's patient plans use (a subscriber
+        // outside the family).
+        let fam_list = fam.join(",");
+        let subs = self.db.select::<InsSub>(
+            &format!("WHERE Subscriber IN ({fam_list}) OR InsSubNum IN (SELECT InsSubNum FROM patplan WHERE PatNum IN ({fam_list})) ORDER BY DateEffective"),
+            (),
+        )?;
         let plan_nums: Vec<String> = subs.iter().map(|s| s.plan_num.to_string()).collect();
         let plans = if plan_nums.is_empty() { vec![] } else { self.db.select::<InsPlan>(&format!("WHERE PlanNum IN ({})", plan_nums.join(",")), ())? };
         let mut benefits = vec![];

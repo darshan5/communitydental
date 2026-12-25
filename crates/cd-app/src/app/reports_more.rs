@@ -1,6 +1,6 @@
 //! More report windows: Outstanding Insurance Claims (a grid window, not a printed report), and the reports added in
 //! report_more.
-use super::reports::ReportDialog;
+use super::reports::{ReportDialog, ReportNav};
 use cd_core::report::ReportOutput;
 use cd_core::report_more::outstanding::{OutInsGrid, OutInsOpts};
 use cd_core::Session;
@@ -13,7 +13,7 @@ pub(super) fn open(name: &str, s: &mut Session) -> Option<Result<Box<dyn ReportD
             s.report_log("Outstanding Insurance Claims report run.").map_err(|e| e.0)?;
             let mut o = s.out_ins_open().map_err(|e| e.0)?;
             let grid = s.out_ins_fill(&mut o, true).map_err(|e| e.0)?;
-            Ok(Box::new(OutInsDialog { o, grid, selected: vec![], notice: None, confirm_zero: false, assign: 0 }) as Box<dyn ReportDialog>)
+            Ok(Box::new(OutInsDialog { o, grid, selected: vec![], notice: None, confirm_zero: false, assign: 0, nav: None }) as Box<dyn ReportDialog>)
         })(),
         "ODCustomAging" => (|| {
             s.report_log("Custom Aging report run").map_err(|e| e.0)?;
@@ -26,7 +26,7 @@ pub(super) fn open(name: &str, s: &mut Session) -> Option<Result<Box<dyn ReportD
             let rows = s.treat_finder_run(&o).map_err(|e| e.0)?;
             let from = cd_core::report_more::treatment_finder::treat_finder_date(o.date_from);
             let to = cd_core::report_more::treatment_finder::treat_finder_date(o.date_to);
-            Ok(Box::new(TreatFinderDialog { o, rows, from, to, notice: None }) as Box<dyn ReportDialog>)
+            Ok(Box::new(TreatFinderDialog { o, rows, from, to, notice: None, nav: None }) as Box<dyn ReportDialog>)
         })(),
         _ => return None,
     };
@@ -39,11 +39,16 @@ struct TreatFinderDialog {
     from: String,
     to: String,
     notice: Option<String>,
+    nav: Option<ReportNav>,
 }
 
 impl ReportDialog for TreatFinderDialog {
     fn title(&self) -> String {
         "Treatment Finder".into()
+    }
+
+    fn take_nav(&mut self) -> Option<ReportNav> {
+        self.nav.take()
     }
 
     fn show(&mut self, ui: &mut egui::Ui, s: &mut Session, close: &mut bool) -> Option<Result<ReportOutput, String>> {
@@ -150,11 +155,18 @@ impl ReportDialog for TreatFinderDialog {
                     ui.label(RichText::new(h).strong());
                 }
                 ui.end_row();
+                // gridMain_CellClick: a click on a row goes to that patient's Chart.
+                let mut clicked: Option<i64> = None;
                 for r in &self.rows {
                     for c in &r.cells {
-                        ui.label(c);
+                        if ui.add(egui::Label::new(c).sense(egui::Sense::click())).clicked() {
+                            clicked = Some(r.pat_num);
+                        }
                     }
                     ui.end_row();
+                }
+                if let Some(p) = clicked {
+                    self.nav = Some(ReportNav::Module(super::shell::Module::Chart, p));
                 }
             });
         });
@@ -308,6 +320,7 @@ struct OutInsDialog {
     confirm_zero: bool,
     /// The Assign User choice: 0 Unassigned, i users[i-1].
     assign: usize,
+    nav: Option<ReportNav>,
 }
 
 impl OutInsDialog {
@@ -329,6 +342,10 @@ impl OutInsDialog {
 impl ReportDialog for OutInsDialog {
     fn title(&self) -> String {
         "Outstanding Insurance Claims".into()
+    }
+
+    fn take_nav(&mut self) -> Option<ReportNav> {
+        self.nav.take()
     }
 
     fn show(&mut self, ui: &mut egui::Ui, s: &mut Session, close: &mut bool) -> Option<Result<ReportOutput, String>> {
@@ -448,6 +465,7 @@ impl ReportDialog for OutInsDialog {
             self.refill(s);
         }
         ui.separator();
+        let mut refill_after = false;
         egui::ScrollArea::both().max_height(380.0).max_width(1100.0).show(ui, |ui| {
             egui::Grid::new("oi_grid").striped(true).show(ui, |ui| {
                 ui.label("");
@@ -455,19 +473,50 @@ impl ReportDialog for OutInsDialog {
                     ui.label(RichText::new(&c.0).strong());
                 }
                 ui.end_row();
+                let mut dbl: Option<usize> = None;
+                let mut account: Option<usize> = None;
                 for (i, r) in self.grid.rows.iter().enumerate() {
                     ui.checkbox(&mut self.selected[i], "");
                     for (j, cell) in r.iter().enumerate() {
-                        if self.grid.columns[j].2 {
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui.label(cell));
+                        let label = egui::Label::new(cell).sense(egui::Sense::click());
+                        let resp = if self.grid.columns[j].2 {
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui.add(label)).inner
                         } else {
-                            ui.label(cell);
+                            ui.add(label)
+                        };
+                        if resp.double_clicked() {
+                            dbl = Some(i);
                         }
+                        // The right-click menu's Go to Account (shown for one row).
+                        resp.context_menu(|ui| {
+                            if ui.button("Go to Account").clicked() {
+                                account = Some(i);
+                                ui.close();
+                            }
+                        });
                     }
                     ui.end_row();
                 }
+                if let Some(i) = account {
+                    self.nav = Some(ReportNav::Module(super::shell::Module::Account, self.grid.claims[i].pat_num));
+                }
+                // gridMain_CellDoubleClick: the claim's edit window, after ClaimView; a deleted claim refills the grid.
+                if let Some(i) = dbl {
+                    let n = self.grid.claims[i].claim_num;
+                    match s.db.select_one::<cd_model::Claim>(n) {
+                        Ok(Some(_)) => self.nav = Some(ReportNav::Claim(n)),
+                        Ok(None) => {
+                            self.notice = Some("The claim has been deleted.".into());
+                            refill_after = true;
+                        }
+                        Err(e) => self.notice = Some(e.to_string()),
+                    }
+                }
             });
         });
+        if refill_after {
+            self.refill(s);
+        }
         ui.horizontal(|ui| {
             ui.label(&self.grid.count);
             ui.label(format!("Total: {}", self.grid.total));

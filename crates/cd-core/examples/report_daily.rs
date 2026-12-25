@@ -38,6 +38,13 @@ fn main() {
     let user = std::env::var("RPT_USER").unwrap_or("Admin".into());
     let mut s = auth::log_on(open(&settings).unwrap(), &user, "").map_err(|e| e.1).unwrap();
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // Zero Claims (after OK) on the given claims, as RptZeroRef runs 24.3's.
+    if args[0] == "zero" {
+        let claims: Vec<i64> = args[1].split(',').map(|x| x.parse().unwrap()).collect();
+        s.out_ins_zero(&claims).unwrap();
+        println!("done");
+        return;
+    }
     let spec: Vec<(String, String)> = args.get(1).map_or(vec![], |x| {
         x.split(';').filter(|k| !k.is_empty()).map(|kv| {
             let (k, v) = kv.split_once('=').unwrap();
@@ -120,6 +127,75 @@ fn main() {
                 }
             }
             s.pay_sheet_run(&o)
+        }
+        "FormRpNetProdDetail" => {
+            let today_only = std::env::var("RPT_CTOR").ok().as_deref() == Some("true");
+            let mut o = s.net_prod_open(today_only).unwrap();
+            for (k, v) in &spec {
+                match k.as_str() {
+                    "dtPickerFrom" => o.from = cd_core::format::parse_short_date(v).unwrap(),
+                    "dtPickerTo" => o.to = cd_core::format::parse_short_date(v).unwrap(),
+                    "checkAllProv" => o.all_provs = yes(v),
+                    "listProv" => o.prov_sel = sel(v),
+                    "radioTransactionalHistorical" if yes(v) => o.today_only = false,
+                    "radioTransactionalToday" if yes(v) => o.today_only = true,
+                    _ => panic!("{k}"),
+                }
+            }
+            s.net_prod_run(&o)
+        }
+        "FormRpProdGoal" => {
+            let mut o = s.prod_goal_open().unwrap();
+            for (k, v) in &spec {
+                match k.as_str() {
+                    "textDateFrom" => o.from = v.clone(),
+                    "textDateTo" => o.to = v.clone(),
+                    "checkAllProv" => o.all_provs = yes(v),
+                    "listProv" => o.prov_sel = sel(v),
+                    "radioWriteoffPay" if yes(v) => o.writeoff = 0,
+                    "radioWriteoffProc" if yes(v) => o.writeoff = 1,
+                    "radioWriteoffClaim" if yes(v) => o.writeoff = 2,
+                    _ => panic!("{k}"),
+                }
+            }
+            s.prod_goal_run(&o)
+        }
+        "FormReferralProcTrack" => {
+            let mut o = s.referred_open();
+            for (k, v) in &spec {
+                match k.as_str() {
+                    "textDateFrom" => o.from = v.clone(),
+                    "textDateTo" => o.to = v.clone(),
+                    "checkComplete" => o.incomplete = yes(v),
+                    _ => panic!("{k}"),
+                }
+            }
+            let g = s.referred_fill(&o).unwrap();
+            println!("C|{}", g.columns.iter().map(|c| c.0.clone()).collect::<Vec<_>>().join("|"));
+            for r in &g.rows {
+                println!("R|{}", r.iter().map(|c| c.replace("\r\n", "~").replace('\n', "~")).collect::<Vec<_>>().join("|"));
+            }
+            return;
+        }
+        "FormRpProviderPayroll" => {
+            let detailed = std::env::var("RPT_CTOR").ok().as_deref() == Some("true");
+            let mut o = s.payroll_open(detailed).unwrap();
+            for (k, v) in &spec {
+                match k.as_str() {
+                    "dtPickerFrom" => {
+                        o.from = cd_core::format::parse_short_date(v).unwrap();
+                        s.payroll_set_dates(&mut o);
+                    }
+                    "dtPickerTo" => {
+                        o.to = cd_core::format::parse_short_date(v).unwrap();
+                        s.payroll_set_dates(&mut o);
+                    }
+                    "checkAllProv" => o.all_provs = yes(v),
+                    "listProv" => o.prov_sel = sel(v),
+                    _ => panic!("{k}"),
+                }
+            }
+            s.payroll_run(&o)
         }
         "FormRpProdInc" => {
             use cd_core::report_daily::prod_inc::ProdIncMode;

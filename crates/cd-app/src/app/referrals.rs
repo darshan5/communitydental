@@ -119,6 +119,18 @@ impl Main {
         }
     }
 
+    /// A referral attachment's edit window, with the patient's referrals behind it (Referred Proc Tracking).
+    pub(super) fn referral_attach_open(&mut self, pat_num: i64, ref_attach_num: i64) {
+        self.referrals_open(pat_num);
+        if self.referrals.list.is_some() {
+            match self.session.ref_attach_open(ref_attach_num) {
+                Ok(Some(a)) => self.referrals.attach = Some(a),
+                Ok(None) => {}
+                Err(e) => self.referrals.notice = Some(e.0),
+            }
+        }
+    }
+
     pub(super) fn referrals_show(&mut self, ctx: &egui::Context) -> Outcome<()> {
         if self.referrals.list.is_none() && self.referrals.edit.is_none() && self.referrals.select.is_none() {
             return Ok(());

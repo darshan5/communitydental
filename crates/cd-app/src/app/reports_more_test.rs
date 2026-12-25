@@ -123,3 +123,96 @@ fn reports_more_windows() {
         .as_i64();
     assert_eq!(logs, 3, "one audit entry per window");
 }
+
+/// Removes the second test's audit rows (with their hashes).
+struct Guard2(i64);
+impl Drop for Guard2 {
+    fn drop(&mut self) {
+        if let Ok(mut db) = cd_db::Db::connect(&Settings { server: "127.0.0.1".into(), database: "cdtest".into(), user: "root".into(), password: String::new() }) {
+            let _ = db.execute(
+                "DELETE l, h FROM securitylog l LEFT JOIN securityloghash h ON h.SecurityLogNum=l.SecurityLogNum WHERE l.SecurityLogNum>? AND l.PermType=22 \
+                AND l.LogText IN ('Provider Payroll Summary report run.','Provider Payroll Detailed report run.','Daily Net Prod report run.','Monthly Production Goal report run.','ReferredProcTracking report run.')",
+                (self.0,),
+            );
+        }
+    }
+}
+
+fn open2(h: &mut Ui, name: &str) {
+    let m = main(h);
+    let d = super::reports_more2::open(name, &mut m.session).unwrap_or_else(|| panic!("{name} has a window")).unwrap_or_else(|e| panic!("{name}: {e}"));
+    m.reports.as_mut().unwrap().dialog = Some(d);
+    h.run_steps(4);
+}
+
+fn take_output(h: &mut Ui, what: &str) -> cd_core::report::ReportOutput {
+    let st = main(h).reports.as_mut().unwrap();
+    let out = st.output.take().unwrap_or_else(|| panic!("the {what} report: {:?}", st.notice));
+    // The options window shows again once the viewer is gone.
+    h.run_steps(3);
+    out
+}
+
+#[test]
+fn reports_more2_windows() {
+    let mut h = started();
+    let max = main(&mut h).session.db.rows("SELECT IFNULL(MAX(SecurityLogNum),0) FROM securitylog", ()).unwrap()[0][0].as_i64();
+    let _g = Guard2(max);
+    main(&mut h).open_reports().unwrap();
+    // Provider Payroll Summary: All providers, the summary columns.
+    open2(&mut h, "ODProviderPayrollSummary");
+    h.query_all_by_label("All").next().expect("the All box").click();
+    h.run_steps(2);
+    click(&mut h, "OK");
+    let out = take_output(&mut h, "payroll");
+    assert_eq!(out.title, "Provider Payroll Production and Income");
+    assert_eq!(out.subtitles[2], "All Providers");
+    click(&mut h, "Close");
+    // Without a provider, 24.3's message.
+    open2(&mut h, "ODProviderPayrollDetailed");
+    click(&mut h, "OK");
+    let notice = main(&mut h).reports.as_ref().unwrap().notice.clone();
+    assert_eq!(notice.as_deref(), Some("At least one provider must be selected."));
+    main(&mut h).reports.as_mut().unwrap().notice = None;
+    h.run_steps(2);
+    click(&mut h, "Close");
+    // Net Production Detail Daily: Transactional Today.
+    open2(&mut h, "ODNetProdDetailDaily");
+    h.query_all_by_label("All").next().expect("the All box").click();
+    h.run_steps(2);
+    click(&mut h, "OK");
+    let st = main(&mut h).reports.as_mut().unwrap();
+    match st.output.take() {
+        Some(out) => assert_eq!(out.title, "Provider Payroll Transactional Report"),
+        // The pay period may end today, which 24.3 refuses without the snapshot preference.
+        None => assert!(st.notice.as_deref().is_some_and(|n| n.starts_with("Cannot run this report for a date range with today's date.")), "{:?}", st.notice),
+    }
+    st.notice = None;
+    h.run_steps(3);
+    click(&mut h, "Close");
+    // Monthly Production Goal: this month, one row per day and the total.
+    open2(&mut h, "ODMonthlyProductionGoal");
+    click(&mut h, "OK");
+    let out = take_output(&mut h, "production goal");
+    assert_eq!(out.title, "Monthly Production Goal");
+    let today = main(&mut h).session.today();
+    let days = (today.with_day(1).unwrap().checked_add_months(chrono::Months::new(1)).unwrap() - today.with_day(1).unwrap()).num_days() as usize;
+    assert_eq!(out.tables[0].rows.len(), days);
+    click(&mut h, "Close");
+    // Referred Proc Tracking fills on open; the newer layout's reports 24.3 doesn't know give its message.
+    open2(&mut h, "ODReferredProcTracking");
+    h.get_by_label("Referred To");
+    click(&mut h, "Close");
+    let e = super::reports_more2::open("ODProductionByProcedure", &mut main(&mut h).session).unwrap().err();
+    assert_eq!(e.as_deref(), Some("Error finding the report"));
+    let logs = main(&mut h)
+        .session
+        .db
+        .rows(
+            "SELECT COUNT(*) FROM securitylog WHERE SecurityLogNum>? AND PermType=22 AND LogText IN ('Provider Payroll Summary report run.','Provider Payroll Detailed report run.','Daily Net Prod report run.','Monthly Production Goal report run.','ReferredProcTracking report run.')",
+            (max,),
+        )
+        .unwrap()[0][0]
+        .as_i64();
+    assert_eq!(logs, 5, "one audit entry per window");
+}

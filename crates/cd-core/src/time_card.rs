@@ -105,7 +105,7 @@ fn weekday_of(n: i64) -> Weekday {
 
 impl Session {
     /// PayPeriods.GetForDate: the period holding the date, else the latest before it, else the earliest after.
-    fn pay_period_for(periods: &[PayPeriod], d: NaiveDate) -> usize {
+    pub(crate) fn pay_period_for(periods: &[PayPeriod], d: NaiveDate) -> usize {
         if let Some(i) = periods.iter().position(|p| d >= p.date_start && d <= p.date_stop) {
             return i;
         }
