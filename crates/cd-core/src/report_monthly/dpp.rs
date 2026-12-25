@@ -6,14 +6,25 @@ use crate::{fail, Result, Session};
 pub type DppOvercharged = ProcOverpaidOpts;
 
 impl Session {
+    /// FormRpDPPOvercharged's Load: the Procedure Overpaid defaults with the clinic picker on All (IsAllSelected).
+    pub fn rpt_dpp_defaults(&mut self) -> DppOvercharged {
+        let mut o = self.rpt_proc_overpaid_defaults();
+        o.clinics.select_all();
+        o
+    }
+
     pub fn rpt_dpp_overcharged(&mut self, o: &DppOvercharged) -> Result<ReportOutput> {
         if o.date_from > o.date_to {
             return fail("Please fix the dates.");
         }
         let link_amt = "CASE payplanlink.LinkType WHEN 1 THEN adjustment.AdjAmt WHEN 2 THEN procedurelog.ProcFee*GREATEST(1,procedurelog.BaseUnits+procedurelog.UnitQty)\
 +COALESCE(sumprocadj.SumProcAdj,0)-COALESCE(sumins.SumIns,0) ELSE 0 END";
+        let clin_on = o.clinics.enabled;
+        // The clinic column (clinics on) sits after the provider and moves the later columns by one.
+        let c = if clin_on { 1 } else { 0 };
+        let clin_col = if clin_on { "IF(clinic.IsHidden=0,COALESCE(clinic.Abbr,'unassigned'),COALESCE(CONCAT(clinic.Abbr,'(hidden)'),'unassigned')) AS 'clinicAbbr'," } else { "" };
         let mut q = format!(
-            "SELECT payplan.DatePayPlanStart,CONCAT(pat.LName,', ',pat.FName) AS 'patientName',CONCAT(guar.LName,', ',guar.FName) AS 'guarName',provider.Abbr AS 'provAbbr',\
+            "SELECT payplan.DatePayPlanStart,CONCAT(pat.LName,', ',pat.FName) AS 'patientName',CONCAT(guar.LName,', ',guar.FName) AS 'guarName',provider.Abbr AS 'provAbbr',{clin_col}\
 CASE payplanlink.LinkType WHEN 1 THEN 'adjustment' WHEN 2 THEN procedurecode.ProcCode ELSE '' END AS 'description',IF(payplanlink.AmountOverride!=0,'X','') AS 'overridden',\
 CASE payplanlink.LinkType WHEN 1 THEN adjustment.AdjAmt WHEN 2 THEN ROUND(procedurelog.ProcFee*GREATEST(1,procedurelog.BaseUnits+procedurelog.UnitQty)+COALESCE(sumprocadj.SumProcAdj,0)\
 -COALESCE(sumins.SumIns,0),2) ELSE 0 END AS 'patPortion',COALESCE(sumsplitoutside.SumSplitOutside,0) AS 'patPaidOutsidePlan',\
@@ -48,13 +59,18 @@ WHERE payplan.DatePayPlanStart BETWEEN {} AND {}",
             None => self.report_providers()?.iter().map(|p| p.prov_num).collect(),
         };
         // Plans whose debits exceed what the patient owes on them.
-        let plan = |r: &Vec<Raw>| r[14].f() as i64;
+        let user = self.user.clone();
+        let clins = o.clinics.nums(&mut self.db, &user)?;
+        let plan = |r: &Vec<Raw>| r[14 + c].f() as i64;
         let over = |p: i64| {
-            let debits: f64 = all.iter().filter(|r| plan(r) == p).map(|r| r[9].f()).sum();
-            let owed: f64 = all.iter().filter(|r| plan(r) == p).map(|r| r[8].f()).sum();
+            let debits: f64 = all.iter().filter(|r| plan(r) == p).map(|r| r[9 + c].f()).sum();
+            let owed: f64 = all.iter().filter(|r| plan(r) == p).map(|r| r[8 + c].f()).sum();
             debits > owed
         };
-        let mut rows: Vec<&Vec<Raw>> = all.iter().filter(|r| over(plan(r)) && r[10].f() > 0.0000001 && (provs.is_empty() || provs.contains(&(r[15].f() as i64)))).collect();
+        let mut rows: Vec<&Vec<Raw>> = all
+            .iter()
+            .filter(|r| over(plan(r)) && r[10 + c].f() > 0.0000001 && (clins.is_empty() || clins.contains(&(r[16 + c].f() as i64))) && (provs.is_empty() || provs.contains(&(r[15 + c].f() as i64))))
+            .collect();
         let date = |r: &Vec<Raw>| crate::format::parse_db_date(&r[0].text());
         rows.sort_by(|a, b| date(a).cmp(&date(b)).then(plan(a).cmp(&plan(b))));
         let mut rep = Report::new("Overcharged Payment Plans");
@@ -79,12 +95,15 @@ WHERE payplan.DatePayPlanStart BETWEEN {} AND {}",
                 format!("For Providers: {}", names.join(","))
             }
         });
+        if clin_on {
+            rep.sub(o.clinics.selected_string());
+        }
         let mut qo = Query::new(fmt_d(self.today()));
-        qo.col("Start Date", 71.0, Kind::Date)
-            .col("Patient", 115.0, Kind::Str)
-            .col("Guarantor", 115.0, Kind::Str)
-            .col("Provider", 70.0, Kind::Str)
-            .col("Description", 70.0, Kind::Str)
+        qo.col("Start Date", 71.0, Kind::Date).col("Patient", 115.0, Kind::Str).col("Guarantor", 115.0, Kind::Str).col("Provider", 70.0, Kind::Str);
+        if clin_on {
+            qo.col("Clinic", 70.0, Kind::Str);
+        }
+        qo.col("Description", 70.0, Kind::Str)
             .col("Over-ridden", 41.0, Kind::Str)
             .col("Pat\r\nPortion", 70.0, Kind::Num)
             .col("Pat Paid Outside Plan", 78.0, Kind::Num)

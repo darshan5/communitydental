@@ -19,6 +19,9 @@ pub struct ClinicPick {
     pub sel: Vec<usize>,
     /// checkAllClin.
     pub all: bool,
+    /// The windows whose All box clears the list instead of selecting every row (checkAllClinics_Click:
+    /// listClin.ClearSelected), loaded with All checked and nothing selected.
+    pub all_clears: bool,
 }
 
 impl ClinicPick {
@@ -53,10 +56,40 @@ impl ClinicPick {
         Ok(p)
     }
 
-    /// checkAllClin_Click: checking selects every row, unchecking clears the list.
+    /// checkAllClin_Click: checking selects every row, unchecking clears the list (for `all_clears` windows checking
+    /// clears the list).
     pub fn set_all(&mut self, on: bool) {
         self.all = on;
-        self.sel = if on { (0..self.items.len()).collect() } else { vec![] };
+        self.sel = if on && !self.all_clears { (0..self.items.len()).collect() } else { vec![] };
+    }
+
+    /// The Load of the windows with checkAllClinics checked and nothing selected (Presented Treatment, Presented
+    /// Procedure Totals, Treatment Finder...): the same list, "Unassigned" first unless restricted.
+    pub fn load_all_checked(db: &mut Db, user: &Userod) -> Result<ClinicPick> {
+        let mut p = ClinicPick::load(db, user)?;
+        if p.enabled {
+            p.all = true;
+            p.sel.clear();
+            p.all_clears = true;
+        }
+        Ok(p)
+    }
+
+    /// The clinics behind the selected rows, "Unassigned" as clinic 0 with Description "Unassigned"
+    /// (FormRpTreatPlanPresentationStatistics' listSelectedClinics without All).
+    pub fn selected_clinics(&self) -> Vec<Clinic> {
+        self.sel
+            .iter()
+            .filter_map(|r| {
+                if self.restricted {
+                    self.clinics.get(*r).cloned()
+                } else if *r == 0 {
+                    Some(Clinic { clinic_num: 0, description: "Unassigned".into(), ..Default::default() })
+                } else {
+                    self.clinics.get(r - 1).cloned()
+                }
+            })
+            .collect()
     }
 
     /// A row clicked (listClin_Click): any selection unchecks All.

@@ -280,3 +280,111 @@ fn payment_plans_unearned_and_claim_reports_with_clinics() {
     p.clinics.select_all();
     assert!(s.rpt_proc_overpaid(&p).unwrap().subtitles.contains(&"All Clinics".to_string()));
 }
+
+/// Part 4's rows: procedure 998895 (clinic 9885) on plan 8889, dynamic plan 8901 charging 500 on it, insurance
+/// payment plan 8902 with an overdue charge in clinic 9885.
+struct Part4Rows;
+
+impl Part4Rows {
+    fn clean(db: &mut cd_db::Db) {
+        for sql in [
+            "DELETE FROM payplancharge WHERE PayPlanChargeNum IN (8902,8903)",
+            "DELETE FROM payplanlink WHERE PayPlanLinkNum=8899",
+            "DELETE FROM payplan WHERE PayPlanNum IN (8901,8902)",
+            "DELETE FROM proctp WHERE ProcTPNum=8889",
+            "DELETE FROM treatplan WHERE TreatPlanNum=8889",
+            "DELETE FROM procedurelog WHERE ProcNum=998895",
+        ] {
+            let _ = db.execute(sql, ());
+        }
+    }
+}
+
+impl Drop for Part4Rows {
+    fn drop(&mut self) {
+        let mut db = cd_db::Db::connect(&settings()).unwrap();
+        Part4Rows::clean(&mut db);
+    }
+}
+
+/// Part 4: Presented Treatment and its totals (All checked with nothing picked, the clinic subtitle, a clinic filter),
+/// Overcharged Payment Plans (the Clinic column, All at Load) and Insurance Payment Plans Past Due (the first charge's
+/// clinic).
+#[test]
+fn presented_dpp_and_ins_pay_plans_with_clinics() {
+    let _turn = crate::app::setup_prefs::prefs_test::TURN.lock().unwrap_or_else(|e| e.into_inner());
+    let _g = Guard::new();
+    let _p = Part4Rows;
+    let mut h = started();
+    cd_core::clinics::set_current_raw(0);
+    let s = &mut main(&mut h).session;
+    Part4Rows::clean(&mut s.db);
+    for sql in [
+        "INSERT INTO procedurelog (ProcNum,PatNum,ProcDate,ProcFee,ProcStatus,ProvNum,CodeNum,ClinicNum,UnitQty,DateEntryC,ToothNum,Surf) VALUES (998895,9895,'2026-12-21',110,2,1,1,9885,1,'2026-12-21','','')",
+        "CREATE TEMPORARY TABLE kt SELECT * FROM treatplan WHERE TreatPlanNum=1",
+        "UPDATE kt SET TreatPlanNum=8889,PatNum=9895,DateTP='2026-12-15',Heading='Zzrct4',TPStatus=0,SecUserNumEntry=1,UserNumPresenter=1",
+        "INSERT INTO treatplan SELECT * FROM kt",
+        "DROP TEMPORARY TABLE kt",
+        "CREATE TEMPORARY TABLE kc SELECT * FROM proctp WHERE ProcTPNum=1",
+        "UPDATE kc SET ProcTPNum=8889,TreatPlanNum=8889,PatNum=9895,ProcNumOrig=998895",
+        "INSERT INTO proctp SELECT * FROM kc",
+        "DROP TEMPORARY TABLE kc",
+        "INSERT INTO payplan (PayPlanNum,PatNum,Guarantor,PayPlanDate,APR,Note,PlanNum,CompletedAmt,InsSubNum,PaySchedule,NumberOfPayments,PayAmt,DownPayment,IsClosed,Signature,SigIsTopaz,PlanCategory,IsDynamic,ChargeFrequency,DatePayPlanStart,IsLocked,DateInterestStart,DynamicPayPlanTPOption,MobileAppDeviceNum) VALUES \
+         (8901,9895,9895,'2026-12-10',0,'',0,0,0,0,0,100,0,0,'',0,0,1,3,'2026-12-10',1,'2026-12-10',0,0),(8902,9895,0,'2026-10-01',0,'',15,0,7,0,0,0,0,0,'',0,0,0,0,'0001-01-01',0,'0001-01-01',0,0)",
+        "INSERT INTO payplanlink (PayPlanLinkNum,PayPlanNum,LinkType,FKey,AmountOverride,SecDateTEntry) VALUES (8899,8901,2,998895,0,'2026-12-10 10:00:00')",
+        "INSERT INTO payplancharge (PayPlanChargeNum,PayPlanNum,Guarantor,PatNum,ChargeDate,Principal,Interest,Note,ProvNum,ClinicNum,ChargeType,ProcNum,SecDateTEntry,StatementNum,FKey,LinkType,IsOffset) VALUES \
+         (8902,8901,9895,9895,'2026-12-11',500,0,'',1,9885,0,0,'2026-12-11',0,998895,2,0),(8903,8902,0,9895,'2026-11-01',100,0,'',1,9885,0,0,'2026-10-01',0,0,0,0)",
+    ] {
+        s.db.execute(sql, ()).unwrap();
+    }
+    let (from, to) = (chrono::NaiveDate::from_ymd_opt(2026, 12, 1).unwrap(), chrono::NaiveDate::from_ymd_opt(2026, 12, 31).unwrap());
+    // Presented Treatment: All checked with nothing selected; "All Clinics"; the procedure under clinic Zzrct1 only.
+    let mut o = s.rpt_presented_defaults(false);
+    assert!(o.clinics.enabled && o.clinics.all && o.clinics.sel.is_empty(), "All checked, nothing selected");
+    o.date1 = from;
+    o.date2 = to;
+    let out = s.rpt_presented_production(&o).unwrap();
+    assert!(out.subtitles.contains(&"All Clinics".to_string()));
+    let n_all = out.tables[0].rows.len();
+    assert!(n_all >= 1);
+    let row = o.clinics.items.iter().position(|x| x == "Zzrct1").unwrap();
+    o.clinics.toggle(row);
+    assert!(!o.clinics.all, "picking a clinic unchecks All");
+    let out = s.rpt_presented_production(&o).unwrap();
+    assert!(out.subtitles.contains(&"Zzrct1".to_string()));
+    assert_eq!(out.tables[0].rows.len(), 1);
+    o.clinics.sel = vec![0];
+    let out = s.rpt_presented_production(&o).unwrap();
+    assert!(out.tables.is_empty() || out.tables[0].rows.len() < n_all, "Unassigned leaves the clinic's procedure out");
+    o.clinics.sel.clear();
+    assert_eq!(s.rpt_presented_production(&o).unwrap_err().0, "Please select at least one clinic.");
+    o.clinics.set_all(true);
+    assert!(o.clinics.sel.is_empty(), "All clears the list");
+    // Presented Procedure Totals: the clinic's Description as its subtitle.
+    let mut st = s.rpt_presented_defaults(true);
+    st.date1 = from;
+    st.date2 = to;
+    st.clinics.toggle(row);
+    let out = s.rpt_presented_statistics(&st).unwrap();
+    assert!(out.subtitles.contains(&"Zzrct One".to_string()), "{:?}", out.subtitles);
+    // Overcharged Payment Plans: All at Load, the Clinic column after Provider.
+    let mut d = s.rpt_dpp_defaults();
+    d.date_from = from;
+    d.date_to = to;
+    let out = s.rpt_dpp_overcharged(&d).unwrap();
+    assert!(out.subtitles.contains(&"All Clinics".to_string()));
+    assert_eq!(out.tables[0].columns[4].heading, "Clinic");
+    assert!(out.tables[0].rows.iter().any(|r| r[1].starts_with("Zzrctkit") && r[4] == "Zzrct1"), "{:?}", out.tables[0].rows);
+    d.clinics.select_num(0);
+    let out = s.rpt_dpp_overcharged(&d).unwrap();
+    assert!(out.tables.iter().all(|t| !t.rows.iter().any(|r| r[1].starts_with("Zzrctkit"))));
+    // Insurance Payment Plans Past Due: the overdue plan shows for its clinic, not for Unassigned.
+    let mut ip = s.rpt_ins_pay_plans_defaults();
+    ip.clinics.select_num(9885);
+    let out = s.rpt_ins_pay_plans_past_due(&ip).unwrap();
+    assert!(out.tables[0].rows.iter().any(|r| r[0].starts_with("Zzrctkit")));
+    assert!(out.subtitles.contains(&"For Clinics: Zzrct1".to_string()), "{:?}", out.subtitles);
+    ip.clinics.select_num(0);
+    let out = s.rpt_ins_pay_plans_past_due(&ip).unwrap();
+    assert!(out.tables.iter().all(|t| !t.rows.iter().any(|r| r[0].starts_with("Zzrctkit"))));
+}

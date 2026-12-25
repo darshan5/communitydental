@@ -206,16 +206,17 @@ fn main() {
             o.first_presented = !b("last");
             o.presenter = !b("entry");
             o.detailed_or_gross = !b("alt");
+            pick(&mut o.clinics, kv.get("clin"));
             if stats { s.rpt_presented_statistics(&o) } else { s.rpt_presented_production(&o) }
         }
         "procoverpaid" | "dpp" => {
-            let mut o = s.rpt_proc_overpaid_defaults();
+            let mut o = if report == "dpp" { s.rpt_dpp_defaults() } else { s.rpt_proc_overpaid_defaults() };
             if let Some(v) = kv.get("from") { o.date_from = d(v); }
             if let Some(v) = kv.get("to") { o.date_to = d(v); }
             o.provs = nums(&t("prov", "all"));
             o.only_ins_or_wo = b("onlyins");
             if let Some(v) = kv.get("pat") { o.pat_num = v.parse().unwrap(); }
-            if report != "dpp" { combo(&mut o.clinics, kv.get("clin")); }
+            combo(&mut o.clinics, kv.get("clin"));
             if report == "dpp" { s.rpt_dpp_overcharged(&o) } else { s.rpt_proc_overpaid(&o) }
         }
         "receivables" => {
@@ -251,7 +252,10 @@ fn main() {
             s.rpt_unearned(&o)
         }
         "inspayplans" => {
-            let o = InsPayPlansPastDueOpts { days_past_due: t("days", ""), provs: nums(&t("prov", "all")) };
+            let mut o = s.rpt_ins_pay_plans_defaults();
+            o.days_past_due = t("days", "");
+            o.provs = nums(&t("prov", "all"));
+            combo(&mut o.clinics, kv.get("clin"));
             s.rpt_ins_pay_plans_past_due(&o)
         }
         "sql" => {

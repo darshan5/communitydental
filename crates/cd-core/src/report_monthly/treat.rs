@@ -15,6 +15,8 @@ pub struct PresentedOpts {
     pub presenter: bool,
     /// Production: detailed or totals. Statistics: gross or net.
     pub detailed_or_gross: bool,
+    /// listClin with checkAllClinics (clinics on): All checked and nothing selected at Load.
+    pub clinics: crate::clinics_reports::ClinicPick,
 }
 
 struct Entry {
@@ -43,7 +45,10 @@ impl Session {
         let t = self.today();
         let first = t.with_day(1).unwrap();
         let _ = statistics;
+        let user = self.user.clone();
+        let clinics = crate::clinics_reports::ClinicPick::load_all_checked(&mut self.db, &user).unwrap_or_default();
         PresentedOpts {
+            clinics,
             date1: first.checked_sub_months(chrono::Months::new(1)).unwrap(),
             date2: first - chrono::Duration::days(1),
             users: None,
@@ -87,15 +92,24 @@ impl Session {
         if o.users.as_ref().is_some_and(|u| u.is_empty()) {
             return fail("Please select at least one user.");
         }
+        if o.clinics.enabled && !o.clinics.all && o.clinics.sel.is_empty() {
+            return fail("Please select at least one clinic.");
+        }
         let user_nums: Vec<i64> = match &o.users {
             Some(u) => u.clone(),
             None => self.rpt_presented_users()?.into_iter().map(|x| x.0).collect(),
         };
-        let procs = self.rm_rows(&format!(
+        let cu = self.user.clone();
+        let clinic_nums = o.clinics.nums(&mut self.db, &cu)?;
+        let mut cmd = format!(
             "SELECT ProcNum,ProcFee,UnitQty,BaseUnits,ClinicNum,CodeNum,ProcDate FROM procedurelog WHERE ProcStatus=2 AND ProcDate>={} AND ProcDate<={}",
             qd(o.date1),
             qd(o.date2)
-        ))?;
+        );
+        if !clinic_nums.is_empty() {
+            cmd += &format!(" AND ClinicNum IN ({})", super::aging::join(&clinic_nums));
+        }
+        let procs = self.rm_rows(&cmd)?;
         let nums: Vec<i64> = procs.iter().map(|r| r[0].f() as i64).collect();
         let tps = if nums.is_empty() { vec![] } else { self.rm_rows(&format!("SELECT TreatPlanNum,ProcNumOrig FROM proctp WHERE proctp.ProcNumOrig IN ({})", super::aging::join(&nums)))? };
         let tp_procs: Vec<i64> = tps.iter().map(|r| r[1].f() as i64).collect();
@@ -154,6 +168,9 @@ impl Session {
         rep.sub(self.rm_pref("PracticeTitle")?);
         rep.sub(format!("{} - {}", fmt_d(o.date1), fmt_d(o.date2)));
         rep.sub(self.rpt_users_subtitle(o, ", ")?);
+        if o.clinics.enabled {
+            rep.sub(o.clinics.subtitle("All Clinics"));
+        }
         let mut qo = Query::new("");
         if o.detailed_or_gross {
             qo.col("\r\nPresenter", 90.0, Kind::Str)
@@ -193,6 +210,9 @@ impl Session {
         if o.users.as_ref().is_some_and(|u| u.is_empty()) {
             return fail("Please select at least one user.");
         }
+        if o.clinics.enabled && !o.clinics.all && o.clinics.sel.is_empty() {
+            return fail("Please select at least one clinic.");
+        }
         let plans = self.rm_rows(&format!(
             "SELECT TreatPlanNum, PatNum, DateTP, SecUserNumEntry, UserNumPresenter  FROM treatplan WHERE treatplan.TPStatus=0 AND DateTP>={} AND DateTP<={} ",
             qd(o.date1),
@@ -216,7 +236,11 @@ impl Session {
                 super::aging::join(&pn)
             ))?
         };
-        procs.retain(|_| true);
+        // hasClinicsEnabled && !hasAllClinics: only the selected clinics' procedures.
+        if o.clinics.enabled && !o.clinics.all {
+            let keep: Vec<i64> = o.clinics.selected_clinics().iter().map(|c| c.clinic_num).collect();
+            procs.retain(|r| keep.contains(&(r[4].f() as i64)));
+        }
         let pnums: Vec<i64> = procs.iter().map(|r| r[0].f() as i64).collect();
         let (cps, adjs) = self.rpt_proc_extras(&pnums, "7,0,1,4,6")?;
         let users = self.rpt_user_names()?;
@@ -276,6 +300,9 @@ impl Session {
         rep.sub(self.rm_pref("PracticeTitle")?);
         rep.sub(format!("{} - {}", fmt_d(o.date1), fmt_d(o.date2)));
         rep.sub(self.rpt_users_subtitle(o, ",")?);
+        if o.clinics.enabled {
+            rep.sub(if o.clinics.all { "All Clinics".to_string() } else { o.clinics.selected_clinics().iter().map(|c| c.description.clone()).collect::<Vec<_>>().join(",") });
+        }
         let mut qo = Query::new("");
         qo.col("Presenter", 100.0, Kind::Str).col("# of Plans", 85.0, Kind::Int).col("# of Procs", 85.0, Kind::Int).col("# of ProcsSched", 100.0, Kind::Int).col("# of ProcsComp", 100.0, Kind::Int);
         let w = if o.detailed_or_gross { "Gross" } else { "Net" };

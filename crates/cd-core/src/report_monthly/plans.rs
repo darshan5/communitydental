@@ -244,9 +244,18 @@ pub struct InsPayPlansPastDueOpts {
     pub days_past_due: String,
     /// None: "All".
     pub provs: Option<Vec<i64>>,
+    /// comboClinics (All with hidden, Unassigned), clinics on.
+    pub clinics: crate::clinics_reports::ClinicCombo,
 }
 
 impl Session {
+    /// FormRpInsPayPlansPastDue's Load: Days Past Due blank, all providers, the clinic picker as it starts.
+    pub fn rpt_ins_pay_plans_defaults(&mut self) -> InsPayPlansPastDueOpts {
+        let user = self.user.clone();
+        let clinics = crate::clinics_reports::ClinicCombo::load(&mut self.db, &user, true, true, true, "Unassigned").unwrap_or_default();
+        InsPayPlansPastDueOpts { days_past_due: String::new(), provs: None, clinics }
+    }
+
     /// FormRpInsPayPlansPastDue: LoadData, FillGrid, and the grid as its Print button prints it.
     pub fn rpt_ins_pay_plans_past_due(&mut self, o: &InsPayPlansPastDueOpts) -> Result<ReportOutput> {
         let plans = self.rm_rows("SELECT PayPlanNum,PatNum,PlanNum FROM payplan WHERE payplan.PlanNum != 0 AND IsClosed = 0")?;
@@ -256,7 +265,11 @@ impl Session {
         let nums: Vec<i64> = plans.iter().map(|r| r[0].f() as i64).collect();
         let list = super::aging::join(&nums);
         // PayPlanNum, ChargeDate, Principal, Interest, ProvNum: debits only, by date.
-        let charges = self.rm_rows(&format!("SELECT PayPlanNum,ChargeDate,Principal,Interest,ProvNum FROM payplancharge WHERE PayPlanNum IN ({list}) AND ChargeType=0 ORDER BY ChargeDate"))?;
+        let charges = self.rm_rows(&format!("SELECT PayPlanNum,ChargeDate,Principal,Interest,ProvNum,ClinicNum FROM payplancharge WHERE PayPlanNum IN ({list}) AND ChargeType=0 ORDER BY ChargeDate"))?;
+        let user = self.user.clone();
+        // HasClinicsEnabled && !IsAllSelected: the first charge's clinic must be among the picked ones.
+        let all_clinics = !o.clinics.enabled || o.clinics.sel.contains(&0) && o.clinics.include_all;
+        let clin = o.clinics.nums(&mut self.db, &user)?;
         let cps = self.rm_rows(&format!("SELECT PayPlanNum,DateCP,InsPayAmt FROM claimproc WHERE claimproc.PayPlanNum IN ({list}) AND claimproc.Status IN (1,4) ORDER BY claimproc.DateCP"))?;
         let today = self.today();
         let days_filter: i64 = o.days_past_due.trim().parse().unwrap_or(0);
@@ -269,6 +282,7 @@ impl Session {
         for p in &plans {
             let pn = p[0].f() as i64;
             let mut ch: Vec<(NaiveDate, f64, f64, i64)> = charges.iter().filter(|c| c[0].f() as i64 == pn).map(|c| (date(&c[1]), c[2].f(), c[3].f(), c[4].f() as i64)).collect();
+            let first_clinic = charges.iter().find(|c| c[0].f() as i64 == pn).map_or(0, |c| c[5].f() as i64);
             let mut last_pay = NaiveDate::from_ymd_opt(1, 1, 1).unwrap();
             for c in cps.iter().filter(|c| c[0].f() as i64 == pn) {
                 last_pay = last_pay.max(date(&c[1]));
@@ -305,6 +319,9 @@ impl Session {
             if !ch.first().is_some_and(|x| provs.contains(&x.3)) {
                 continue;
             }
+            if !all_clinics && !clin.contains(&first_clinic) {
+                continue;
+            }
             let pat = self.rm_rows(&format!("SELECT LName,FName FROM patient WHERE PatNum={}", p[1].f() as i64))?;
             let name = pat.first().map(|r| format!("{}, {}", r[0].text(), r[1].text())).unwrap_or_else(|| ", ".into());
             let car = self.rm_rows(&format!(
@@ -319,6 +336,9 @@ impl Session {
             None => "For All Providers".to_string(),
             Some(p) => format!("For Providers: {}", self.report_providers()?.iter().filter(|x| p.contains(&x.prov_num)).map(|x| x.abbr.clone()).collect::<Vec<_>>().join(", ")),
         });
+        if o.clinics.enabled {
+            rep.sub(format!("For Clinics: {}", o.clinics.selected_string()));
+        }
         let mut qo = Query::new("");
         qo.col("Patient", 180.0, Kind::Str)
             .col("DateLastPmt", 90.0, Kind::Str)

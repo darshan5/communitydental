@@ -158,11 +158,11 @@ pub(super) fn open(name: &str, s: &mut Session) -> Option<Result<Box<dyn ReportD
             }
             "ODProcOverpaid" | "ODDynamicPayPlanOvercharged" => {
                 let dpp = name == "ODDynamicPayPlanOvercharged";
-                let o = s.rpt_proc_overpaid_defaults();
+                let o = if dpp { s.rpt_dpp_defaults() } else { s.rpt_proc_overpaid_defaults() };
                 let title = if dpp { "Overcharged Payment Plans" } else { "Overpaid Procedures" };
                 (title, Form::Overpaid { from: DateBox::new(o.date_from), to: DateBox::new(o.date_to), o, dpp, prov: prov_long() })
             }
-            "ODInsurancePayPlansPastDue" => ("Insurance Payment Plans Past Due", Form::InsPayPlans { o: InsPayPlansPastDueOpts::default(), prov: Pick::new("Providers", abbr.clone(), prov_keys.clone()) }),
+            "ODInsurancePayPlansPastDue" => ("Insurance Payment Plans Past Due", Form::InsPayPlans { o: s.rpt_ins_pay_plans_defaults(), prov: Pick::new("Providers", abbr.clone(), prov_keys.clone()) }),
             _ => return Err("This report is not built yet.".into()),
         };
         let _ = today;
@@ -367,6 +367,7 @@ impl ReportDialog for MonthlyDialog {
                             ui.radio_value(&mut o.detailed_or_gross, false, "Totals");
                         }
                     });
+                    ui.vertical(|ui| super::reports_daily::clinics(ui, &mut o.clinics));
                 });
             }
             Form::Receivables { o, date, prov } => {
@@ -410,18 +411,22 @@ impl ReportDialog for MonthlyDialog {
                 prov.show(ui);
                 if !*dpp {
                     ui.checkbox(&mut o.only_ins_or_wo, "Only show overpayments with insurance payments or write-offs");
-                    if o.clinics.enabled {
-                        ui.horizontal(|ui| {
-                            ui.label("Clinics");
-                            super::reports_daily::clinic_combo(ui, "rm_po_clin", &mut o.clinics);
-                        });
-                    }
+                }
+                if o.clinics.enabled {
+                    ui.horizontal(|ui| {
+                        ui.label("Clinics");
+                        super::reports_daily::clinic_combo(ui, "rm_po_clin", &mut o.clinics);
+                    });
                 }
             }
             Form::InsPayPlans { o, prov } => {
                 ui.horizontal(|ui| {
                     ui.label("Days Past Due");
                     ui.add(TextEdit::singleline(&mut o.days_past_due).desired_width(60.0));
+                    if o.clinics.enabled {
+                        ui.label("Clinics");
+                        super::reports_daily::clinic_combo(ui, "rm_ipp_clin", &mut o.clinics);
+                    }
                 });
                 prov.show(ui);
             }
