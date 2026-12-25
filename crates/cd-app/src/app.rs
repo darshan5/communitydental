@@ -290,3 +290,5 @@ mod tests;
 mod display_grids_test;
 #[cfg(test)]
 mod patsel_display_test;
+#[cfg(test)]
+mod patsel_search_test;

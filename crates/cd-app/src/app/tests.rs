@@ -30,10 +30,25 @@ fn log_on(h: &mut Ui) {
     h.get_by_role_and_label(Role::Button, "Log on").click();
     h.run_steps(4);
 }
+/// Types a last and first name into Select Patient's boxes (cleared first: the appointment book's double click fills
+/// the last name with the current patient's).
+fn search_patient(h: &mut Ui, last: &str, first: &str) {
+    if let Some(f) = main(h).find.as_mut() {
+        f.l_name.clear();
+        f.f_name.clear();
+    }
+    h.get_by_role_and_label(Role::TextInput, "Last Name").focus();
+    h.run_steps(1);
+    h.get_by_role_and_label(Role::TextInput, "Last Name").type_text(last);
+    h.run_steps(2);
+    h.get_by_role_and_label(Role::TextInput, "First Name").focus();
+    h.run_steps(1);
+    h.get_by_role_and_label(Role::TextInput, "First Name").type_text(first);
+}
 fn open_zarren(h: &mut Ui) {
     assert_eq!(main(h).module, Module::Appointments, "log-on opens the appointments");
     click(h, "Select Patient");
-    h.get_by_role(Role::TextInput).type_text("Zarren, Bob");
+    search_patient(h, "Zarren", "Bob");
     h.run_steps(4);
     click(h, "OK"); // the first found is selected
     assert_eq!(main(h).patient.as_ref().unwrap().pat_num, 21);
@@ -370,7 +385,7 @@ fn double_click_empty_slot_makes_an_appointment() {
     assert_eq!(h.state().message, None);
     let at = NaiveDate::from_ymd_opt(2026, 1, 13).unwrap().and_hms_opt(12, 0, 0).unwrap();
     assert_eq!(main(&mut h).pending_slot, Some((3, at)), "Select Patient, waiting for the patient");
-    h.get_by_role(Role::TextInput).type_text("Zarren, Bob");
+    search_patient(&mut h, "Zarren", "Bob");
     h.run_steps(4);
     click(&mut h, "OK");
     // Bob has outstanding appointments, so the Other Appointments window comes first, as in 24.3.
@@ -436,7 +451,7 @@ fn delete_appointment_keeps_the_note() {
 fn treatment_plan_module_and_set_priority() {
     let mut h = started("cd-test-tp");
     click(&mut h, "Select Patient");
-    h.get_by_role(Role::TextInput).type_text("Zarren, Bob");
+    search_patient(&mut h, "Zarren", "Bob");
     h.run_steps(4);
     click(&mut h, "OK");
     click(&mut h, "Tx Plan");
@@ -472,7 +487,7 @@ fn treatment_plan_module_and_set_priority() {
 fn save_treatment_plan() {
     let mut h = started("cd-test-tp-save");
     click(&mut h, "Select Patient");
-    h.get_by_role(Role::TextInput).type_text("Zarren, Bob");
+    search_patient(&mut h, "Zarren", "Bob");
     h.run_steps(4);
     click(&mut h, "OK");
     click(&mut h, "Tx Plan");
@@ -509,7 +524,7 @@ fn save_treatment_plan() {
 fn new_treatment_plan_with_a_procedure() {
     let mut h = started("cd-test-tp-new");
     click(&mut h, "Select Patient");
-    h.get_by_role(Role::TextInput).type_text("Zarren, Bob");
+    search_patient(&mut h, "Zarren", "Bob");
     h.run_steps(4);
     click(&mut h, "OK");
     click(&mut h, "Tx Plan");

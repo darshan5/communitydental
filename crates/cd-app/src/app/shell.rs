@@ -2,8 +2,7 @@
 use super::appts::Schedule;
 use super::chart::Chart;
 use super::widgets::{self, ACCENT, BORDER};
-use super::{entered, Outcome, FINISH_FIRST};
-use cd_core::chart::MAX_FOUND;
+use super::{Outcome, FINISH_FIRST};
 use cd_core::family::FamilyModule;
 use cd_core::format::{age_string, patient_lf, short_date};
 use cd_core::grid::Grid;
@@ -136,14 +135,53 @@ pub(super) struct Main {
     allowed: Vec<Module>,
 }
 
+/// The Select Patient window (FrmPatientSelect): its search boxes, check boxes and lists, the patients found and
+/// the search-while-typing timer.
 #[derive(Default)]
 pub(super) struct Find {
-    pub text: String,
+    pub setup: Option<cd_core::patient_select::PatSelSetup>,
+    pub l_name: String,
+    pub f_name: String,
+    pub phone: String,
+    pub address: String,
+    pub city: String,
+    pub state: String,
+    pub ssn: String,
+    pub pat_num: String,
+    pub chart: String,
+    pub birthdate: String,
+    pub sub_id: String,
+    pub email: String,
+    pub invoice: String,
+    pub country: String,
+    pub reg_key: String,
+    /// 0 is All; else the list's item.
+    pub billing: usize,
+    pub site: usize,
+    /// None is All.
+    pub clinic: Option<i64>,
+    pub guar_only: bool,
+    pub show_inactive: bool,
+    pub show_archived: bool,
+    pub show_merged: bool,
+    pub refresh: bool,
+    pub page: i32,
+    /// The next search is limited to a page (Get All clears it for one search).
+    pub do_limit: bool,
+    /// The patient chosen before (the appointment book's double click): searched by last name, shown first.
+    pub initial_pat_num: i64,
     pub found: Vec<Patient>,
     pub selected: Option<usize>,
     pub is_new: bool,
     /// The grid for `found`, with the office's Patient Select display fields; made again after each search.
     pub grid: Option<cd_core::patient_select::PatSelGrid>,
+    /// "n Records Displayed", with " Out of Many" for a limited search.
+    pub label: String,
+    pub next_enabled: bool,
+    /// When the typing timer started (the window's time), while it runs.
+    pub timer: Option<f64>,
+    /// Enter picks the selected patient once the grid shows a search's result, else searches.
+    pub is_grid_refreshed: bool,
 }
 
 /// A yes or no question, and what each answer does.
@@ -630,67 +668,280 @@ impl Main {
         }
     }
 
-    /// The Select Patient window.
+    /// The Select Patient window (FrmPatientSelect).
     fn show_find(&mut self, ctx: &egui::Context) -> Outcome<()> {
         let Some(find) = &mut self.find else { return Ok(()) };
-        if find.grid.is_none() {
-            self.session.db.ensure_connected().map_err(|e| e.to_string())?;
-            find.grid = Some(self.session.patient_select_grid(&find.found).map_err(|e| e.to_string())?);
-        }
-        let mut search = find.is_new;
-        // FrmPatientSelect's grid takes the columns' widths; the window grows with them, to the screen's width.
-        let cols_width: f32 = find.grid.as_ref().map_or(0.0, |g| g.columns.iter().map(|c| c.width as f32).sum());
-        let width = (cols_width + 24.0).clamp(720.0, (ctx.content_rect().width() - 60.0).max(720.0));
+        let now = ctx.input(|i| i.time);
+        // What happens this frame: a search (ignoring the refresh box or not), the computer's search mode saved, a patient picked.
+        let mut run: Option<bool> = None;
+        let mut save_mode: Option<bool> = None;
         let mut chosen: Option<usize> = None;
+        let mut ok_clicked = false;
         let mut close = false;
+        if find.setup.is_none() {
+            self.session.db.ensure_connected().map_err(|e| e.to_string())?;
+            let setup = self.session.patient_select_setup().map_err(|e| e.to_string())?;
+            find.show_inactive = setup.show_inactive;
+            find.refresh = setup.refresh_checked;
+            find.page = 1;
+            find.do_limit = true;
+            find.show_merged = false;
+            find.label = "0 Records Displayed".into();
+            find.grid = Some(self.session.patient_select_grid(&[]).map_err(|e| e.to_string())?);
+            if find.initial_pat_num != 0 {
+                if let Some(p) = self.session.db.select_one::<Patient>(find.initial_pat_num).map_err(|e| e.to_string())? {
+                    find.l_name = p.l_name;
+                }
+                run = Some(true);
+            } else if find.refresh && (setup.search_empty || find_char_count(find) > 0) {
+                run = Some(true);
+            }
+            find.setup = Some(setup);
+        }
+        let setup = find.setup.clone().unwrap_or_default();
+        // The typing timer (FilterControlsAndAction): it fires once the pause has passed since the last change.
+        if let Some(t) = find.timer {
+            let wait = setup.pause_ms as f64 / 1000.0;
+            if now - t >= wait {
+                find.timer = None;
+                find.page = 1;
+                run = run.or(Some(false));
+            } else {
+                ctx.request_repaint_after(Duration::from_secs_f64(wait - (now - t)));
+            }
+        }
+        let cols_width: f32 = find.grid.as_ref().map_or(0.0, |g| g.columns.iter().map(|c| c.width as f32).sum());
+        let width = (cols_width + 24.0 + 280.0).clamp(980.0, (ctx.content_rect().width() - 60.0).max(980.0));
+        let height = (ctx.content_rect().height() - 120.0).clamp(420.0, 640.0);
+        let mut text_changed = false;
+        let mut immediate = false;
         let modal = egui::Modal::new(Id::unique("select_patient")).show(ctx, |ui| {
             ui.set_width(width);
             ui.heading("Select Patient");
             ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                let label = ui.label("Last name, first name or patient number");
-                let r = ui.add(TextEdit::singleline(&mut find.text).desired_width(300.0)).labelled_by(label.id);
-                if std::mem::take(&mut find.is_new) {
-                    r.request_focus();
-                }
-                search |= r.changed();
-                if entered(ui, &r) && !find.found.is_empty() {
-                    chosen = Some(find.selected.unwrap_or(0));
-                }
+            ui.horizontal_top(|ui| {
+                ui.vertical(|ui| {
+                    let mut grid = Grid::default();
+                    if let Some(g) = &find.grid {
+                        grid.columns = g.columns.iter().map(|c| cd_core::grid::GridColumn { heading: c.heading.clone(), width: c.width as f32 }).collect();
+                        for r in &g.rows {
+                            grid.add(r.iter().map(|t| t.clone().into()).collect());
+                        }
+                    }
+                    ui.allocate_ui(egui::vec2(width - 280.0, height - 60.0), |ui| {
+                        let r = widgets::grid(ui, "found", &grid, find.selected);
+                        if let Some(i) = r.double_clicked {
+                            find.selected = Some(i);
+                            chosen = Some(i);
+                        } else if let Some(i) = r.clicked {
+                            find.selected = Some(i);
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(&find.label);
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.button("OK").clicked() {
+                                ok_clicked = true;
+                            }
+                            if ui.add_enabled(find.next_enabled, Button::new("Next 40")).clicked() {
+                                find.page += 1;
+                                run = Some(false);
+                            }
+                            if ui.add_enabled(find.page > 1, Button::new("Previous 40")).clicked() {
+                                find.page -= 1;
+                                run = Some(false);
+                            }
+                        });
+                    });
+                });
+                ui.vertical(|ui| {
+                    ui.set_width(262.0);
+                    egui::Frame::group(ui.style()).show(ui, |ui| {
+                        ui.set_width(250.0);
+                        ui.label(RichText::new("Search by:").strong());
+                        ui.weak("Hint: enter values in multiple boxes.");
+                        let field = |ui: &mut egui::Ui, label: &str, text: &mut String| -> bool {
+                            ui.horizontal(|ui| {
+                                let l = ui.add_sized([140.0, 18.0], egui::Label::new(label));
+                                let r = ui.add(TextEdit::singleline(text).desired_width(96.0)).labelled_by(l.id);
+                                r.changed()
+                            })
+                            .inner
+                        };
+                        let first = ui.horizontal(|ui| {
+                            let l = ui.add_sized([140.0, 18.0], egui::Label::new("Last Name"));
+                            ui.add(TextEdit::singleline(&mut find.l_name).desired_width(96.0)).labelled_by(l.id)
+                        });
+                        if std::mem::take(&mut find.is_new) {
+                            first.inner.request_focus();
+                        }
+                        text_changed |= first.inner.changed();
+                        text_changed |= field(ui, "First Name", &mut find.f_name);
+                        if field(ui, "Phone (any)", &mut find.phone) {
+                            // PatientL.ValidPhone_TextChanged: the phone is formatted as it is typed.
+                            find.phone = cd_core::setup_ins::phone_auto_format(&find.phone);
+                            text_changed = true;
+                        }
+                        text_changed |= field(ui, "Address", &mut find.address);
+                        text_changed |= field(ui, "City", &mut find.city);
+                        text_changed |= field(ui, "State", &mut find.state);
+                        text_changed |= field(ui, "SSN", &mut find.ssn);
+                        text_changed |= field(ui, "Patient Number", &mut find.pat_num);
+                        text_changed |= field(ui, "Chart Number", &mut find.chart);
+                        text_changed |= field(ui, "Birthdate", &mut find.birthdate);
+                        text_changed |= field(ui, "Subscriber ID", &mut find.sub_id);
+                        text_changed |= field(ui, "E-mail", &mut find.email);
+                        text_changed |= field(ui, "Invoice Number", &mut find.invoice);
+                        if setup.country_visible {
+                            text_changed |= field(ui, "Country", &mut find.country);
+                        }
+                        if setup.reg_key_visible {
+                            text_changed |= field(ui, "RegKey", &mut find.reg_key);
+                        }
+                        ui.horizontal(|ui| {
+                            ui.add_sized([86.0, 18.0], egui::Label::new("Billing Type"));
+                            let current = if find.billing == 0 { "All".to_string() } else { setup.billing_types.get(find.billing - 1).map(|b| b.1.clone()).unwrap_or_default() };
+                            ComboBox::from_id_salt("ps_billing").width(150.0).selected_text(current).show_ui(ui, |ui| {
+                                immediate |= ui.selectable_value(&mut find.billing, 0, "All").clicked();
+                                for (i, b) in setup.billing_types.iter().enumerate() {
+                                    immediate |= ui.selectable_value(&mut find.billing, i + 1, &b.1).clicked();
+                                }
+                            });
+                        });
+                        if setup.site_visible {
+                            ui.horizontal(|ui| {
+                                ui.add_sized([86.0, 18.0], egui::Label::new("Site"));
+                                let current = if find.site == 0 { "All".to_string() } else { setup.sites.get(find.site - 1).map(|b| b.1.clone()).unwrap_or_default() };
+                                ComboBox::from_id_salt("ps_site").width(150.0).selected_text(current).show_ui(ui, |ui| {
+                                    immediate |= ui.selectable_value(&mut find.site, 0, "All").clicked();
+                                    for (i, b) in setup.sites.iter().enumerate() {
+                                        immediate |= ui.selectable_value(&mut find.site, i + 1, &b.1).clicked();
+                                    }
+                                });
+                            });
+                        }
+                        if setup.clinics_enabled {
+                            ui.horizontal(|ui| {
+                                ui.add_sized([46.0, 18.0], egui::Label::new("Clinic"));
+                                let current = match find.clinic {
+                                    None => "All".to_string(),
+                                    Some(n) => setup.clinics.iter().find(|c| c.0 == n).map(|c| c.1.clone()).unwrap_or_default(),
+                                };
+                                ComboBox::from_id_salt("ps_clinic").width(190.0).selected_text(current).show_ui(ui, |ui| {
+                                    immediate |= ui.selectable_value(&mut find.clinic, None, "All").clicked();
+                                    for c in setup.clinics.iter().filter(|c| !c.2) {
+                                        immediate |= ui.selectable_value(&mut find.clinic, Some(c.0), &c.1).clicked();
+                                    }
+                                });
+                            });
+                        }
+                        immediate |= ui.checkbox(&mut find.guar_only, "Guarantors Only").clicked();
+                        immediate |= ui.checkbox(&mut find.show_inactive, "Show Inactive Patients").clicked();
+                        if ui.checkbox(&mut find.show_archived, "Show Archived/Deceased/Hidden Clinics").clicked() {
+                            // checkShowArchived_Click: Show Merged Patients is offered only with archived patients shown.
+                            find.do_limit = true;
+                            immediate = true;
+                        }
+                        if find.show_archived {
+                            immediate |= ui.checkbox(&mut find.show_merged, "Show Merged Patients").clicked();
+                        }
+                    });
+                    egui::Frame::group(ui.style()).show(ui, |ui| {
+                        ui.set_width(250.0);
+                        ui.label(RichText::new("Search").strong());
+                        ui.horizontal(|ui| {
+                            if ui.button("Search").clicked() {
+                                find.do_limit = true;
+                                find.page = 1;
+                                run = Some(true);
+                            }
+                            if setup.get_all_visible && ui.button("Get All").clicked() {
+                                find.do_limit = false;
+                                find.page = 1;
+                                run = Some(true);
+                            }
+                        });
+                        let r = ui.add_enabled(setup.refresh_enabled, egui::Checkbox::new(&mut find.refresh, "Refresh while typing"));
+                        if r.clicked() {
+                            save_mode = Some(find.refresh);
+                        }
+                    });
+                    if setup.can_add_visible {
+                        egui::Frame::group(ui.style()).show(ui, |ui| {
+                            ui.set_width(250.0);
+                            ui.label(RichText::new("Add New Family:").strong());
+                            ui.horizontal(|ui| {
+                                ui.add_enabled(false, Button::new("Add Pt")).on_disabled_hover_text("Not built yet in this program.");
+                                ui.add_enabled(false, Button::new("Add Many")).on_disabled_hover_text("Not built yet in this program.");
+                            });
+                        });
+                    }
+                    if ui.button("Cancel").clicked() {
+                        close = true;
+                    }
+                });
             });
-            ui.weak(match find.found.len() {
-                0 => "No patients found.".into(),
-                MAX_FOUND => format!("The first {MAX_FOUND} are shown. Type more of the name."),
-                n => format!("{n} found"),
-            });
-            let mut grid = Grid::default();
-            if let Some(g) = &find.grid {
-                grid.columns = g.columns.iter().map(|c| cd_core::grid::GridColumn { heading: c.heading.clone(), width: c.width as f32 }).collect();
-                for r in &g.rows {
-                    grid.add(r.iter().map(|t| t.clone().into()).collect());
+            // FrmPatientSelect_KeyDown: Enter picks the patient once the grid shows a search's result, else searches.
+            if ui.input(|i| i.key_pressed(egui::Key::Enter)) && run.is_none() && chosen.is_none() {
+                if find.is_grid_refreshed {
+                    ok_clicked = true;
+                } else {
+                    find.do_limit = true;
+                    find.page = 1;
+                    run = Some(true);
                 }
             }
-            ui.allocate_ui(egui::vec2(width, 360.0), |ui| {
-                let r = widgets::grid(ui, "found", &grid, find.selected);
-                if let Some(i) = r.double_clicked {
-                    chosen = Some(i);
-                } else if let Some(i) = r.clicked {
+        });
+        if text_changed {
+            // Control_Changed: with a minimum, the timer waits for enough characters in all the boxes.
+            if setup.min_chars == 0 || find_char_count(find) >= setup.min_chars {
+                find.timer = Some(now);
+                ctx.request_repaint_after(Duration::from_millis(setup.pause_ms));
+            }
+        }
+        if immediate {
+            // Control_ChangedImmediate: no waiting, the first page.
+            find.timer = None;
+            find.page = 1;
+            run = run.or(Some(false));
+        }
+        if let Some(refresh) = save_mode {
+            self.session.patient_select_save_mode(refresh).map_err(|e| e.to_string())?;
+            if refresh && (setup.search_empty || find_char_count(find) > 0) {
+                find.do_limit = true;
+                find.page = 1;
+                run = Some(false);
+            }
+        }
+        if let Some(ignore_refresh) = run {
+            // RefreshFromDb: with the refresh box off, only Search and Get All search; the grid stays as it was.
+            find.is_grid_refreshed = false;
+            if find.refresh || ignore_refresh {
+                self.session.db.ensure_connected().map_err(|e| e.to_string())?;
+                let columns = self.session.patient_select_columns().map_err(|e| e.to_string())?;
+                let q = find_params(find, &setup, &columns);
+                let mut found = self.session.patient_search(&q).map_err(|e| e.to_string())?;
+                find.label = format!("{} Records Displayed{}", found.patients.len(), if find.do_limit { " Out of Many" } else { "" });
+                if find.initial_pat_num != 0 && find.do_limit {
+                    // The patient chosen before comes first from the query; the grid is sorted by name again.
+                    found.patients.sort_by(|a, b| a.l_name.cmp(&b.l_name).then(a.f_name.cmp(&b.f_name)));
+                }
+                find.grid = Some(self.session.patient_select_grid_found(&found, find.do_limit).map_err(|e| e.to_string())?);
+                find.found = found.patients;
+                find.selected = (!find.found.is_empty()).then_some(0);
+                if let Some(i) = find.found.iter().position(|p| p.pat_num == find.initial_pat_num) {
                     find.selected = Some(i);
                 }
-            });
-            ui.horizontal(|ui| {
-                if ui.add_enabled(find.selected.is_some(), Button::new("OK")).clicked() {
-                    chosen = find.selected;
-                }
-                close = ui.button("Cancel").clicked();
-            });
-        });
-        if search {
-            self.session.db.ensure_connected().map_err(|e| e.to_string())?;
-            let text = find.text.clone();
-            find.found = self.session.find_patients(&text).map_err(|e| e.to_string())?;
-            find.grid = Some(self.session.patient_select_grid(&find.found).map_err(|e| e.to_string())?);
-            find.selected = (!find.found.is_empty()).then_some(0);
+                find.next_enabled = find.found.len() >= 40 && find.do_limit;
+                find.do_limit = true;
+                find.is_grid_refreshed = true;
+            }
+        }
+        if ok_clicked {
+            if find.selected.is_none() {
+                return Err("Please select a patient first.".into());
+            }
+            chosen = find.selected;
         }
         if close || modal.should_close() {
             self.find = None;
@@ -699,6 +950,9 @@ impl Main {
         }
         let Some(i) = chosen else { return Ok(()) };
         let Some(patient) = find.found.get(i).cloned() else { return Ok(()) };
+        if !self.session.patient_select_allowed(&patient).map_err(|e| e.to_string())? {
+            return Err("This patient is assigned to a clinic that you are not authorized for. Contact an Administrator to grant you access or to create an appointment in your clinic to avoid patient duplication.".into());
+        }
         self.find = None;
         let pat_num = patient.pat_num;
         self.select_patient(patient)?;
@@ -836,8 +1090,8 @@ impl Main {
         self.pending_slot = Some((op_num, at));
         let mut find = Find { is_new: true, ..Default::default() };
         if let Some(p) = &self.patient {
-            find.found = vec![p.clone()];
-            find.selected = Some(0);
+            // ControlAppt: FrmPatientSelect.PatNumInitial.
+            find.initial_pat_num = p.pat_num;
         }
         self.find = Some(find);
         Ok(())
@@ -1080,3 +1334,61 @@ impl Main {
 
 #[allow(dead_code)]
 const _: Color32 = BORDER;
+
+/// FilterControlsAndAction.CountText: the characters in all the search boxes.
+fn find_char_count(f: &Find) -> usize {
+    [&f.l_name, &f.invoice, &f.reg_key, &f.country, &f.email, &f.sub_id, &f.birthdate, &f.chart, &f.ssn, &f.pat_num, &f.state, &f.city, &f.address, &f.phone, &f.f_name]
+        .iter()
+        .map(|t| t.chars().count())
+        .sum()
+}
+
+/// RefreshFromDb's PtTableSearchParams.
+fn find_params(f: &Find, setup: &cd_core::patient_select::PatSelSetup, columns: &[cd_core::patient_select::PatSelColumn]) -> cd_core::patient_select::PatSearch {
+    let clinic_nums = if !setup.clinics_enabled {
+        String::new()
+    } else {
+        match f.clinic {
+            None => String::new(),
+            Some(n) => {
+                let mut s = n.to_string();
+                if f.show_archived {
+                    for c in setup.clinics.iter().filter(|c| c.2) {
+                        s += &format!(",{}", c.0);
+                    }
+                }
+                s
+            }
+        }
+    };
+    cd_core::patient_select::PatSearch {
+        do_limit: f.do_limit,
+        l_name: f.l_name.clone(),
+        f_name: f.f_name.clone(),
+        phone: f.phone.clone(),
+        address: f.address.clone(),
+        hide_inactive: !f.show_inactive,
+        city: f.city.clone(),
+        state: f.state.clone(),
+        ssn: f.ssn.clone(),
+        pat_num: f.pat_num.clone(),
+        chart_number: f.chart.clone(),
+        billing_type: if f.billing == 0 { 0 } else { setup.billing_types.get(f.billing - 1).map_or(0, |b| b.0) },
+        guar_only: f.guar_only,
+        show_archived: f.show_archived,
+        birthdate: f.birthdate.clone(),
+        site_num: if f.site == 0 || !setup.site_visible { 0 } else { setup.sites.get(f.site - 1).map_or(0, |b| b.0) },
+        subscriber_id: f.sub_id.clone(),
+        email: f.email.clone(),
+        country: f.country.clone(),
+        reg_key: f.reg_key.clone(),
+        clinic_nums,
+        invoice_number: f.invoice.clone(),
+        initial_pat_num: f.initial_pat_num,
+        // Merged patients show unless Show Archived is checked and Show Merged is not.
+        show_merged: !f.show_archived || f.show_merged,
+        has_specialty: columns.iter().any(|c| c.internal_name == "Specialty"),
+        has_next_last_visit: columns.iter().any(|c| c.internal_name == "NextVisit" || c.internal_name == "LastVisit"),
+        page_num: f.page,
+    }
+}

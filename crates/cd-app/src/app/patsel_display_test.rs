@@ -66,7 +66,16 @@ fn open_and_search(h: &mut Ui, text: &str) {
     h.run_steps(2);
     h.get_by_role_and_label(Role::Button, "Select Patient").click();
     h.run_steps(3);
-    h.get_by_role(Role::TextInput).type_text(text);
+    let (last, first) = text.split_once(", ").unwrap_or((text, ""));
+    h.get_by_role_and_label(Role::TextInput, "Last Name").focus();
+    h.run_steps(1);
+    h.get_by_role_and_label(Role::TextInput, "Last Name").type_text(last);
+    h.run_steps(2);
+    if !first.is_empty() {
+        h.get_by_role_and_label(Role::TextInput, "First Name").focus();
+    h.run_steps(1);
+    h.get_by_role_and_label(Role::TextInput, "First Name").type_text(first);
+    }
     h.run_steps(4);
 }
 fn headings(h: &mut Ui) -> Vec<(String, i32)> {
