@@ -61,6 +61,7 @@ pub mod statements;
 pub mod sheets_print;
 pub mod referrals;
 pub mod images;
+pub mod mounts;
 pub mod tasks;
 pub mod tasks_edit;
 pub mod tooth_chart;

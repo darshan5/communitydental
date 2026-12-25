@@ -33,6 +33,7 @@ mod rx;
 mod perio;
 mod reports;
 mod images;
+mod mounts;
 mod setup_core;
 mod setup_ins;
 mod setup_provs;

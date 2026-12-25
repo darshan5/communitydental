@@ -104,6 +104,7 @@ pub(super) struct Main {
     pub setup_automation: super::setup_automation::State,
     pub setup_sheets: super::setup_sheets::State,
     pub setup_misc: super::setup_misc::State,
+    pub mounts: super::mounts::State,
     pub sheets_fill: super::sheets_fill::State,
     pub referrals: super::referrals::State,
     pub discount_plans: super::discount_plans::State,
@@ -280,6 +281,7 @@ impl Main {
             setup_automation: Default::default(),
             setup_sheets: Default::default(),
             setup_misc: Default::default(),
+            mounts: Default::default(),
             sheets_fill: Default::default(),
             referrals: Default::default(),
             discount_plans: Default::default(),
@@ -428,6 +430,7 @@ impl Main {
         result = result.and(self.setup_automation_show(ui.ctx()));
         result = result.and(self.setup_sheets_show(ui.ctx()));
         result = result.and(self.setup_misc_show(ui.ctx()));
+        result = result.and(self.mounts_show(ui.ctx()));
         result = result.and(self.referrals_show(ui.ctx()));
         result = result.and(self.discount_plans_show(ui.ctx()));
         result = result.and(self.medical_show(ui.ctx()));
@@ -526,6 +529,7 @@ impl Main {
                         self.setup_automation_menu(ui, false);
                         self.setup_sheets_menu(ui, false);
                         self.setup_misc_menu(ui, false);
+                        self.mounts_menu(ui);
                         ui.separator();
                     }
                     if ui.add_enabled(!busy, Button::new("Prescriptions")).clicked() {

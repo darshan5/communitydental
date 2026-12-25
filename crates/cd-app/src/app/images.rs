@@ -36,7 +36,7 @@ pub(super) struct ImagesState {
     pub(super) sel: Option<Sel>,
     shown: Option<Shown>,
     /// The mount shown: the mount, its items with their documents, and the textures.
-    mount: Option<(Mount, Vec<(MountItem, Option<Document>)>, Vec<Option<TextureHandle>>)>,
+    pub(super) mount: Option<(Mount, Vec<(MountItem, Option<Document>)>, Vec<Option<TextureHandle>>)>,
     pub(super) mount_item: Option<usize>,
     pub(super) info: Option<DocInfo>,
     ask: Option<Ask>,
@@ -45,6 +45,17 @@ pub(super) struct ImagesState {
     crop_start: Option<egui::Pos2>,
     win: (i32, i32),
     last_logged: i64,
+    /// What the mount windows are asked to open (see mounts.rs).
+    pub(super) mount_req: Option<super::mounts::MountReq>,
+    /// The document copied inside this program (24.3 copies its number, so a paste into a mount keeps its settings).
+    copied: Option<i64>,
+    /// The mount item an image is being dragged from.
+    mount_drag: Option<usize>,
+}
+
+/// The category new items go to (for the mount windows).
+pub(super) fn images_category_of(st: &ImagesState) -> i64 {
+    Main::images_category(st)
 }
 
 /// The picture as 24.3 draws it: flipped, then rotated, then cropped around the center (Y up), then the windowing
@@ -153,7 +164,7 @@ impl Main {
             self.session.db.ensure_connected().map_err(|e| e.to_string())?;
             let last = self.images.as_ref().map_or(0, |s| s.last_logged);
             let v = self.session.images_open(patient.pat_num, last != patient.pat_num).map_err(|e| e.0)?;
-            self.images = Some(Box::new(ImagesState { v, sel: None, shown: None, mount: None, mount_item: None, info: None, ask: None, notice: None, crop_mode: false, crop_start: None, win: (0, 255), last_logged: patient.pat_num }));
+            self.images = Some(Box::new(ImagesState { v, sel: None, shown: None, mount: None, mount_item: None, info: None, ask: None, notice: None, crop_mode: false, crop_start: None, win: (0, 255), last_logged: patient.pat_num, mount_req: None, copied: None, mount_drag: None }));
         }
         let mut reload = false;
         let mut result: Outcome<()> = Ok(());
@@ -347,7 +358,14 @@ impl Main {
                     }
                     ui.separator();
                     let off = "Scanners, sensors, cameras and signing pads are not built yet in this program.";
-                    for b in ["Scan Doc", "Scan Multi", "Scan Photo", "Scan Xray", "Video", "Acquire", "Sign"] {
+                    if ui.button("Mount / Acquire").on_hover_text("Create Mount and/or Acquire from device").clicked() {
+                        act = Some("mount");
+                    }
+                    let unmount_ok = matches!((&st.mount, st.mount_item), (Some((_, items, _)), Some(i)) if items.get(i).is_some_and(|x| x.1.is_some()));
+                    if ui.add_enabled(unmount_ok, Button::new("Unmount")).on_hover_text("Move selected image to unmounted area").clicked() {
+                        act = Some("unmount");
+                    }
+                    for b in ["Scan Doc", "Scan Multi", "Scan Photo", "Scan Xray", "Video", "Sign"] {
                         ui.add_enabled(false, Button::new(b)).on_disabled_hover_text(off);
                     }
                     ui.add_enabled(false, Button::new("Print")).on_disabled_hover_text("Printing images is not built yet in this program.");
@@ -443,13 +461,35 @@ impl Main {
                             ui.label("This file is not a picture. Use Open to see it in its own program.");
                         }
                     } else if let Some((m, items, tex)) = &st.mount {
+                        // The mount: its background, the items (pictures fit inside them, text items with the mount's
+                        // fields filled in), then the unmounted images in a strip below.
                         let mw = m.width.max(1) as f32;
                         let mh = m.height.max(1) as f32;
-                        let scale = (avail.x / mw).min((avail.y - 20.0) / mh);
-                        let (rect, _) = ui.allocate_exact_size(vec2(mw, mh) * scale, Sense::hover());
-                        ui.painter().rect_filled(rect, 0.0, Color32::BLACK);
+                        let has_unmounted = items.iter().any(|x| x.0.item_order == -1);
+                        let strip = if has_unmounted { 120.0 } else { 0.0 };
+                        let scale = (avail.x / mw).min((avail.y - 20.0 - strip) / mh);
+                        let (rect, back) = ui.allocate_exact_size(vec2(mw, mh) * scale, Sense::click());
+                        let back_col = |v: i32| { let u = v as u32; Color32::from_rgb((u >> 16) as u8, (u >> 8) as u8, u as u8) };
+                        ui.painter().rect_filled(rect, 0.0, back_col(m.color_back));
+                        let mut hit_text: Option<usize> = None;
+                        let mut on_item = false;
                         for (i, (it, _)) in items.iter().enumerate() {
+                            if it.item_order == -1 {
+                                continue;
+                            }
                             let r = Rect::from_min_size(rect.min + vec2(it.xpos as f32, it.ypos as f32) * scale, vec2(it.width as f32, it.height as f32) * scale);
+                            if !it.text_showing.is_empty() {
+                                let text = s.mount_text(&it.text_showing, m, &st.v.patient).unwrap_or_default().replace("\r\n", "\n");
+                                if (m.color_text_back as u32) >> 24 != 0 {
+                                    ui.painter().rect_filled(r, 0.0, back_col(m.color_text_back));
+                                }
+                                let size = (it.font_size * scale * 1.33).clamp(6.0, 48.0);
+                                ui.painter_at(r).text(r.min, egui::Align2::LEFT_TOP, text, egui::FontId::proportional(size), back_col(m.color_fore));
+                                if ui.rect_contains_pointer(r) && back.double_clicked() {
+                                    hit_text = Some(i);
+                                }
+                                continue;
+                            }
                             if let Some(Some(t)) = tex.get(i) {
                                 let s2 = t.resolution_vec2();
                                 let k = (r.width() / s2.x).min(r.height() / s2.y);
@@ -458,9 +498,73 @@ impl Main {
                             }
                             let on = st.mount_item == Some(i);
                             ui.painter().rect_stroke(r, 0.0, Stroke::new(if on { 2.5 } else { 1.0 }, if on { Color32::YELLOW } else { Color32::GRAY }), egui::StrokeKind::Inside);
-                            if ui.interact(r, ui.scope_id().with(("mi", i)), Sense::click()).clicked() {
+                            let resp = ui.interact(r, ui.scope_id().with(("mi", i)), Sense::click_and_drag());
+                            on_item |= resp.hovered();
+                            if resp.clicked() || resp.drag_started() {
                                 st.mount_item = Some(i);
                             }
+                            if resp.drag_started() && items[i].1.is_some() {
+                                st.mount_drag = Some(i);
+                            }
+                            if resp.double_clicked() && items[i].1.is_some() {
+                                if let Some(d) = &items[i].1 {
+                                    match s.doc_info_open(&st.v, d.doc_num, false, true) {
+                                        Ok(e) => st.info = Some(e),
+                                        Err(e) => st.notice = Some(e.0),
+                                    }
+                                }
+                            }
+                        }
+                        // Dropping a dragged image on another item: they swap, or it moves (Adj).
+                        if let Some(from) = st.mount_drag {
+                            if ui.input(|i| i.pointer.any_released()) {
+                                st.mount_drag = None;
+                                if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
+                                    let to = items.iter().position(|(it, _)| it.item_order > 0 && Rect::from_min_size(rect.min + vec2(it.xpos as f32, it.ypos as f32) * scale, vec2(it.width as f32, it.height as f32) * scale).contains(pos));
+                                    if let Some(to) = to.filter(|&t| t != from) {
+                                        match s.mount_drag_image(m.mount_num, from, to) {
+                                            Ok(()) => {
+                                                st.mount_item = Some(to);
+                                                reload = true;
+                                            }
+                                            Err(e) => st.notice = Some(e.0),
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(i) = hit_text {
+                            st.mount_req = Some(super::mounts::MountReq::ItemEdit(items[i].0.clone()));
+                        } else if back.double_clicked() && !on_item {
+                            st.mount_req = Some(super::mounts::MountReq::Edit(m.mount_num));
+                        } else if back.clicked() && !on_item {
+                            st.mount_item = None;
+                        }
+                        if has_unmounted {
+                            ui.label(RichText::new("Unmounted").strong());
+                            ui.horizontal(|ui| {
+                                for (i, (it, d)) in items.iter().enumerate() {
+                                    if it.item_order != -1 {
+                                        continue;
+                                    }
+                                    ui.vertical(|ui| {
+                                        let (r, _) = ui.allocate_exact_size(vec2(80.0, 60.0), Sense::hover());
+                                        ui.painter().rect_filled(r, 0.0, Color32::from_gray(30));
+                                        if let Some(Some(t)) = tex.get(i) {
+                                            let s2 = t.resolution_vec2();
+                                            let k = (r.width() / s2.x).min(r.height() / s2.y);
+                                            ui.painter().image(t.id(), Rect::from_center_size(r.center(), s2 * k), Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
+                                        }
+                                        if d.is_some() && ui.small_button("Remount").on_hover_text("Into the selected item, or the first empty one").clicked() {
+                                            let sel = st.mount_item.filter(|&x| items[x].0.item_order > 0).map_or(-1, |x| x as i32);
+                                            match s.mount_remount(m.mount_num, it.mount_item_num, sel) {
+                                                Ok(()) => reload = true,
+                                                Err(e) => st.notice = Some(e.0),
+                                            }
+                                        }
+                                    });
+                                }
+                            });
                         }
                     } else {
                         ui.add_space(40.0);
@@ -505,6 +609,25 @@ impl Main {
                             }
                             reload = true;
                         }
+                        "paste" if st.mount.is_some() && st.copied.is_some() => {
+                            // A document copied inside this program, into the selected empty mount item.
+                            let (m, _, _) = st.mount.as_ref().unwrap();
+                            let idx = st.mount_item.map_or(-1, |x| x as i32);
+                            let cat = Self::images_category(st);
+                            let mn = m.mount_num;
+                            s.mount_paste_document(&mut st.v, mn, idx, st.copied.unwrap(), cat)?;
+                            reload = true;
+                        }
+                        "mount" => {
+                            s.require(cd_model::EnumPermType::ImageCreate)?;
+                            st.mount_req = Some(super::mounts::MountReq::Pick);
+                        }
+                        "unmount" => {
+                            let Some((m, _, _)) = &st.mount else { return Err(cd_core::Error("Only for mounts.".into())) };
+                            let mn = m.mount_num;
+                            s.mount_unmount(mn, st.mount_item.map_or(-1, |x| x as i32))?;
+                            reload = true;
+                        }
                         "paste" => {
                             s.require(cd_model::EnumPermType::ImageCreate)?;
                             let img = arboard::Clipboard::new().and_then(|mut c| c.get_image()).map_err(|_| cd_core::Error("No bitmap or file present on clipboard".into()))?;
@@ -519,6 +642,7 @@ impl Main {
                         }
                         "copy" => {
                             let Some(sh) = &st.shown else { return cd_core::Result::Err(cd_core::Error("Please select a document first.".into())) };
+                            st.copied = Some(sh.doc.doc_num);
                             let Some(raw) = &sh.raw else { return cd_core::Result::Err(cd_core::Error("Only pictures can be copied.".into())) };
                             let c = render(raw, &sh.doc);
                             let bytes: Vec<u8> = c.pixels().iter().flat_map(|p| p.to_array()).collect();

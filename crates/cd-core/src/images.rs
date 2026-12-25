@@ -221,7 +221,7 @@ impl Session {
         Ok(v)
     }
 
-    fn image_cats(&mut self, all: bool) -> Result<Vec<Def>> {
+    pub fn image_cats(&mut self, all: bool) -> Result<Vec<Def>> {
         let sql = if all { "WHERE Category = ? ORDER BY ItemOrder" } else { "WHERE Category = ? AND IsHidden = 0 ORDER BY ItemOrder" };
         Ok(self.db.select::<Def>(sql, (DefCat::ImageCats.0,))?)
     }
@@ -286,7 +286,7 @@ impl Session {
         security_log::write_full(&mut self.db, &user, perm, d.pat_num, &msg, d.doc_num, previous)
     }
 
-    fn cat_name(&mut self, def_num: i64) -> Result<String> {
+    pub(crate) fn cat_name(&mut self, def_num: i64) -> Result<String> {
         Ok(self.db.select_one::<Def>(def_num)?.map(|d| d.item_name).unwrap_or_default())
     }
 
