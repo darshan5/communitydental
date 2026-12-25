@@ -22,20 +22,24 @@ fn sqldt(d: NaiveDate, end: bool) -> String {
 
 /// One source table: (date, amount columns).
 struct Src {
-    rows: Vec<(Option<NaiveDate>, Vec<f64>)>,
+    /// (date, clinic, amounts).
+    rows: Vec<(Option<NaiveDate>, i64, Vec<f64>)>,
 }
 
 impl Src {
-    fn load(s: &mut Session, sql: &str, date: usize, amts: &[usize]) -> Result<Src> {
+    fn load(s: &mut Session, sql: &str, date: usize, clinic: usize, amts: &[usize]) -> Result<Src> {
         let rows = text_rows(&mut s.db, sql)?;
-        Ok(Src { rows: rows.iter().map(|r| (cell_date(&r[date]), amts.iter().map(|i| cell_f64(&r[*i])).collect())).collect() })
+        Ok(Src { rows: rows.iter().map(|r| (cell_date(&r[date]), crate::report_daily::cell_text(&r[clinic]).parse().unwrap_or(0), amts.iter().map(|i| cell_f64(&r[*i])).collect())).collect() })
     }
 
-    /// The sums of the amount columns for rows whose date passes the test.
-    fn sum(&self, keep: impl Fn(NaiveDate) -> bool) -> Vec<f64> {
-        let n = self.rows.first().map_or(0, |r| r.1.len());
+    /// The sums of the amount columns for rows whose date passes the test (and of one clinic, for the clinic rows).
+    fn sum(&self, keep: impl Fn(NaiveDate) -> bool, clinic: Option<i64>) -> Vec<f64> {
+        let n = self.rows.first().map_or(0, |r| r.2.len());
         let mut v = vec![0.0; n.max(2)];
-        for (d, a) in &self.rows {
+        for (d, c, a) in &self.rows {
+            if clinic.is_some_and(|x| x != *c) {
+                continue;
+            }
             let d = d.unwrap_or(NaiveDate::from_ymd_opt(1, 1, 1).unwrap());
             if keep(d) {
                 for (i, x) in a.iter().enumerate() {
@@ -66,7 +70,18 @@ impl Session {
         let provs: Vec<i64> = if o.all_provs { o.provs_all.iter().map(|p| p.prov_num).collect() } else { o.prov_sel.iter().map(|i| o.provs[*i].prov_num).collect() };
         let list = provs.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(",");
         let some = !o.all_provs && !provs.is_empty();
-        let w = |col: &str| if some { format!(" AND {col}.ProvNum IN ({list}) ") } else { String::new() };
+        let clinic_nums = o.clinics.nums(&mut self.db, &self.user)?;
+        let all_clinics = o.clinics.has_all(&mut self.db, &self.user)?;
+        let cl = clinic_nums.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(",");
+        let filter_clin = !all_clinics && !clinic_nums.is_empty();
+        // whereProv then whereClin (clinics on, All not covering every clinic).
+        let w = |col: &str| {
+            let mut t = if some { format!(" AND {col}.ProvNum IN ({list}) ") } else { String::new() };
+            if filter_clin {
+                t += &format!(" AND {col}.ClinicNum IN ({cl}) ");
+            }
+            t
+        };
         let (fd, td) = (sqld(from), sqld(to));
         let day = |col: &str| if by_day { format!("YEAR({col}),MONTH({col}),DAY({col})") } else { format!("YEAR({col}),MONTH({col})") };
         let both = o.writeoff == 2;
@@ -80,7 +95,7 @@ impl Session {
             w("procedurelog"),
             day("procedurelog.ProcDate")
         );
-        let prod = Src::load(self, &q, 0, &[2])?;
+        let prod = Src::load(self, &q, 0, 1, &[2])?;
         // Adjustments (the monthly report adds the scheduled procedures' discounts).
         let q = if by_day {
             format!(
@@ -101,7 +116,7 @@ impl Session {
                 w("adjustment")
             )
         };
-        let adj = Src::load(self, &q, 0, &[2])?;
+        let adj = Src::load(self, &q, 0, 1, &[2])?;
         // Insurance write-offs.
         let wcp = w("claimproc");
         let wo = match o.writeoff {
@@ -112,7 +127,7 @@ impl Session {
                     if by_day { "" } else { " " },
                     day("claimproc.DateCP")
                 );
-                Src::load(self, &q, 0, &[2])?
+                Src::load(self, &q, 0, 1, &[2])?
             }
             2 => {
                 let q = format!(
@@ -123,7 +138,7 @@ impl Session {
                     sqldt(to, true),
                     day("claimsnapshot.DateTEntry")
                 );
-                Src::load(self, &q, 0, &[1])?
+                Src::load(self, &q, 0, 2, &[1])?
             }
             _ => {
                 let q = format!(
@@ -131,7 +146,7 @@ impl Session {
                     {wcp}AND claimproc.Status IN (1,4,0) GROUP BY ClinicNum,{} ORDER BY ClinicNum,ProcDate",
                     if by_day { "YEAR(claimproc.ProcDate), MONTH(claimproc.ProcDate),DAY(claimproc.ProcDate)".to_string() } else { "YEAR(claimproc.ProcDate), MONTH(claimproc.ProcDate)".to_string() }
                 );
-                Src::load(self, &q, 0, &[2])?
+                Src::load(self, &q, 0, 1, &[2])?
             }
         };
         // Scheduled production (monthly only).
@@ -152,14 +167,17 @@ impl Session {
                 sqldt(to, true),
                 w("procedurelog")
             );
-            Src::load(self, &q, 0, &[1])?
+            Src::load(self, &q, 0, 2, &[1])?
         } else {
             Src { rows: vec![] }
         };
         // Patient income.
-        let mut wp = w("paysplit");
+        let mut wp = if some { format!(" AND paysplit.ProvNum IN ({list}) ") } else { String::new() };
         if !o.unearned {
             wp += " AND paysplit.UnearnedType=0 ";
+        }
+        if filter_clin {
+            wp += &format!(" AND paysplit.ClinicNum IN ({cl}) ");
         }
         let mut q = format!(
             "SELECT paysplit.DatePay,paysplit.ClinicNum,SUM(IF(paysplit.UnearnedType = 0,paysplit.SplitAmt,0)) Income,SUM(IF(paysplit.UnearnedType != 0,paysplit.SplitAmt,0)) UnearnedIncome \
@@ -169,13 +187,13 @@ impl Session {
             q += &format!("AND paysplit.UnearnedType NOT IN ({}) ", hidden.join(","));
         }
         q += &format!("AND paysplit.DatePay >= {fd} AND paysplit.DatePay <= {td} GROUP BY ClinicNum,{} ORDER BY ClinicNum,DatePay", day("paysplit.DatePay"));
-        let pay = Src::load(self, &q, 0, &[2, 3])?;
+        let pay = Src::load(self, &q, 0, 1, &[2, 3])?;
         // Insurance income.
         let q = format!(
             "SELECT claimpayment.CheckDate,claimproc.ClinicNum,SUM(claimproc.InsPayamt) Ins FROM claimpayment,claimproc WHERE claimproc.ClaimPaymentNum = claimpayment.ClaimPaymentNum \
             AND claimpayment.CheckDate >= {fd} AND claimpayment.CheckDate <= {td} {wcp} GROUP BY claimpayment.CheckDate,ClinicNum ORDER BY ClinicNum,CheckDate"
         );
-        let ins = Src::load(self, &q, 0, &[2])?;
+        let ins = Src::load(self, &q, 0, 1, &[2])?;
         // Write-off adjustments ("both").
         let woadj = if both {
             let q = format!(
@@ -185,7 +203,7 @@ impl Session {
                 if by_day { "" } else { " " },
                 if by_day { "YEAR(claimproc.DateCP), MONTH(claimproc.DateCP),DAY(claimproc.DateCP)".to_string() } else { "YEAR(claimproc.DateCP), MONTH(claimproc.DateCP) ".to_string() }
             );
-            Src::load(self, &q, 0, &[2, 3])?
+            Src::load(self, &q, 0, 1, &[2, 3])?
         } else {
             Src { rows: vec![] }
         };
@@ -224,52 +242,82 @@ impl Session {
             names.push("Unearned Pt Income".into());
         }
         names.extend(["Ins Income".into(), "Total Income".into(), "Total Pt Income".into()]);
-        let mut rows: Vec<Vec<Val>> = vec![];
-        for d in &periods {
-            let d = *d;
-            let same = |x: NaiveDate| if monthly { x == d } else { x.year() == d.year() && x.month() == d.month() };
-            let production = prod.sum(same)[0];
-            let adjust = adj.sum(same)[0];
-            let w = -wo.sum(same)[0];
-            let wa = woadj.sum(same);
-            let wadj = -(wa[0] + wa[1]);
-            let sch = if monthly { sched.sum(|x| x == d)[0] } else { 0.0 };
-            let p = pay.sum(same);
-            let (pt, un) = (p[0], p[1]);
-            let insinc = ins.sum(same)[0];
-            let total_prod = if both { production + adjust + w + wadj + sch } else { production + adjust + w + sch };
-            let total_pt = pt + un;
-            let total_inc = total_pt + insinc;
-            let s = |x: f64| Val::Str(n2(x));
-            let mut r: Vec<Val> = vec![];
-            if monthly {
-                r.push(Val::Str(crate::format::short_date_raw(d)));
-                r.push(Val::Str(d.format("%a").to_string()));
+        // One row per period, over every clinic (the Total table) or one clinic (the Clinic table, with its name before
+        // Total Pt Income).
+        let make_rows = |clinic: Option<(i64, String)>| -> Vec<Vec<Val>> {
+            let mut rows: Vec<Vec<Val>> = vec![];
+            let cf = clinic.as_ref().map(|c| c.0);
+            for d in &periods {
+                let d = *d;
+                let same = |x: NaiveDate| if monthly { x == d } else { x.year() == d.year() && x.month() == d.month() };
+                let production = prod.sum(same, cf)[0];
+                let adjust = adj.sum(same, cf)[0];
+                let w = -wo.sum(same, cf)[0];
+                let wa = woadj.sum(same, cf);
+                let wadj = -(wa[0] + wa[1]);
+                let sch = if monthly { sched.sum(|x| x == d, cf)[0] } else { 0.0 };
+                let p = pay.sum(same, cf);
+                let (pt, un) = (p[0], p[1]);
+                let insinc = ins.sum(same, cf)[0];
+                let total_prod = if both { production + adjust + w + wadj + sch } else { production + adjust + w + sch };
+                let total_pt = pt + un;
+                let total_inc = total_pt + insinc;
+                let s = |x: f64| Val::Str(n2(x));
+                let mut r: Vec<Val> = vec![];
+                if monthly {
+                    r.push(Val::Str(crate::format::short_date_raw(d)));
+                    r.push(Val::Str(d.format("%a").to_string()));
+                } else {
+                    r.push(Val::Str(d.format("%b %Y").to_string()));
+                }
+                r.push(s(production));
+                if monthly {
+                    r.push(s(sch));
+                }
+                r.push(s(adjust));
+                if both {
+                    r.push(s(w));
+                    r.push(s(wadj));
+                } else {
+                    r.push(s(w));
+                }
+                r.push(s(total_prod));
+                r.push(s(pt));
+                if unearned {
+                    r.push(s(un));
+                }
+                r.push(s(insinc));
+                r.push(s(total_inc));
+                if let Some((_, name)) = &clinic {
+                    r.push(Val::Str(name.clone()));
+                    r.push(s(total_pt));
+                } else {
+                    // The annual report keeps this one unformatted (decimal.ToString()).
+                    r.push(if monthly { s(total_pt) } else { Val::Str(dec_text(total_pt)) });
+                }
+                rows.push(r);
+            }
+            rows
+        };
+        let rows = make_rows(None);
+        // The Clinic table: each report clinic's rows, named by its Description (" (hidden)" added; "Unassigned" has
+        // none and shows blank).
+        let list_clinics = o.clinics.report_clinics(&mut self.db, &self.user)?;
+        let mut clinic_rows: Vec<Vec<Val>> = vec![];
+        for c in &list_clinics {
+            let name = if c.clinic_num == 0 {
+                String::new()
             } else {
-                r.push(Val::Str(d.format("%b %Y").to_string()));
-            }
-            r.push(s(production));
-            if monthly {
-                r.push(s(sch));
-            }
-            r.push(s(adjust));
-            if both {
-                r.push(s(w));
-                r.push(s(wadj));
-            } else {
-                r.push(s(w));
-            }
-            r.push(s(total_prod));
-            r.push(s(pt));
-            if unearned {
-                r.push(s(un));
-            }
-            r.push(s(insinc));
-            r.push(s(total_inc));
-            // The annual report keeps this one unformatted (decimal.ToString()).
-            r.push(if monthly { s(total_pt) } else { Val::Str(dec_text(total_pt)) });
-            rows.push(r);
+                let mut d = c.description.clone();
+                if c.is_hidden {
+                    d += " (hidden)";
+                }
+                if d.is_empty() { "Unassigned".into() } else { d }
+            };
+            clinic_rows.extend(make_rows(Some((c.clinic_num, name))));
         }
+        let mut clinic_names = names.clone();
+        clinic_names.insert(clinic_names.len() - 1, "Clinic".into());
         // The columns.
         let mut cols = vec![];
         if monthly {
@@ -308,12 +356,27 @@ impl Session {
             summaries.push(("Total Pt Income (Pt Income + Unearned Pt Income): ".into(), "Total Pt Income".into(), vec![1], String::new()));
         }
         summaries.push(("Total Income (Total Pt Income + Ins Income): ".into(), "Total Income".into(), vec![1], String::new()));
-        let query = Query { title: String::new(), names, rows, cols, group: 1, split: None, summaries, negative_summary: false };
+        let breakdown = o.clinics.enabled && o.clinic_breakdown;
+        let mut queries = vec![];
+        if breakdown && o.clinics.rows().len() > 1 {
+            // A table per clinic, then the totals of all of them with the summaries.
+            queries.push(Query { title: String::new(), names: clinic_names, rows: clinic_rows, cols: cols.clone(), group: 1, split: Some(("Clinic".into(), crate::report_daily::Split::Value)), summaries: vec![], negative_summary: false });
+            let summaries = summaries.into_iter().map(|(a, b, _, d)| (a, b, vec![2], d)).collect();
+            queries.push(Query { title: "Totals".into(), names, rows, cols, group: 2, split: None, summaries, negative_summary: false });
+        } else if breakdown {
+            queries.push(Query { title: String::new(), names: clinic_names, rows: clinic_rows, cols, group: 1, split: Some(("Clinic".into(), crate::report_daily::Split::Value)), summaries, negative_summary: false });
+        } else {
+            queries.push(Query { title: String::new(), names, rows, cols, group: 1, split: None, summaries, negative_summary: false });
+        }
         let provs_sub = if o.all_provs { "All Providers".to_string() } else { o.prov_sel.iter().map(|i| o.provs[*i].abbr.clone()).collect::<Vec<_>>().join(", ") };
         let practice = self.db.pref("PracticeTitle")?.unwrap_or_default();
         let title = if monthly { "Monthly Production and Income" } else { "Annual Production and Income" };
         let date_range = format!("{} - {}", crate::format::short_date_raw(from), crate::format::short_date_raw(to));
-        Ok(Layout { title: title.into(), subtitles: vec![practice, date_range, provs_sub], queries: vec![query] }.render())
+        let mut subtitles = vec![practice, date_range, provs_sub];
+        if o.clinics.enabled {
+            subtitles.push(o.clinics.subtitle("All Clinics (includes hidden)"));
+        }
+        Ok(Layout { title: title.into(), subtitles, queries }.render())
     }
 }
 
@@ -326,12 +389,13 @@ impl Session {
         let unearned = o.unearned;
         let provs: Vec<Provider> = if o.all_provs { o.provs_all.clone() } else { o.prov_sel.iter().map(|i| o.provs[*i].clone()).collect() };
         let pn = |v: &Val| cell_f64(v) as i64;
-        // (rows, provider column, amount columns) for each source.
-        let wo_cols: (usize, Vec<usize>) = if both { (7, vec![2]) } else { (8, vec![5]) };
-        let sum = |rows: &Vec<Vec<Val>>, pcol: usize, cols: &[usize], prov: i64| -> Option<Vec<f64>> {
+        let cn = |v: &Val| crate::report_daily::cell_text(v).parse::<i64>().unwrap_or(0);
+        // (rows, provider column, clinic column, amount columns) for each source.
+        let wo_cols: (usize, usize, Vec<usize>) = if both { (7, 5, vec![2]) } else { (8, 4, vec![5]) };
+        let sum = |rows: &Vec<Vec<Val>>, pcol: usize, ccol: usize, cols: &[usize], prov: i64, clinic: Option<i64>| -> Option<Vec<f64>> {
             let mut found = false;
             let mut v = vec![0.0; cols.len()];
-            for r in rows.iter().filter(|r| pn(&r[pcol]) == prov) {
+            for r in rows.iter().filter(|r| pn(&r[pcol]) == prov && clinic.is_none_or(|c| cn(&r[ccol]) == c)) {
                 found = true;
                 for (k, c) in cols.iter().enumerate() {
                     v[k] += cell_f64(&r[*c]);
@@ -350,43 +414,68 @@ impl Session {
             names.push("Unearned Pt Income".into());
         }
         names.extend(["Ins Income".into(), "Total Income".into(), "Total Pt Income".into()]);
-        let mut rows: Vec<Vec<Val>> = vec![];
-        for p in &provs {
-            let mut has = false;
-            let mut take = |x: Option<Vec<f64>>, n: usize| -> Vec<f64> {
-                match x {
-                    Some(v) => {
-                        has = true;
-                        v
+        // One row per provider with any data, over every clinic or one clinic (then its name before Total Pt Income).
+        let make_rows = |clinic: Option<(i64, String)>| -> Vec<Vec<Val>> {
+            let cf = clinic.as_ref().map(|c| c.0);
+            let mut rows: Vec<Vec<Val>> = vec![];
+            for p in &provs {
+                let mut has = false;
+                let mut take = |x: Option<Vec<f64>>, n: usize| -> Vec<f64> {
+                    match x {
+                        Some(v) => {
+                            has = true;
+                            v
+                        }
+                        None => vec![0.0; n],
                     }
-                    None => vec![0.0; n],
+                };
+                let production = take(sum(&prod, 7, 4, &[5], p.prov_num, cf), 1)[0];
+                let adjust = take(sum(&adj, 7, 4, &[5], p.prov_num, cf), 1)[0];
+                let w = take(sum(&wo, wo_cols.0, wo_cols.1, &wo_cols.2, p.prov_num, cf), 1)[0];
+                let wa = take(sum(&woadj, 9, 4, &[5, 6], p.prov_num, cf), 2);
+                let wadj = wa[0] + wa[1];
+                let pt = take(sum(&pay, 8, 4, &[5, 6], p.prov_num, cf), 2);
+                let insinc = take(sum(&ins, 7, 4, &[5], p.prov_num, cf), 1)[0];
+                if !has {
+                    continue;
                 }
+                let total_prod = if both { production + adjust + w + wadj } else { production + adjust + w };
+                let total_pt = pt[0] + pt[1];
+                let total_inc = total_pt + insinc;
+                let s = |x: f64| Val::Str(n2(x));
+                let mut r = vec![Val::Str(p.abbr.clone()), s(production), s(adjust), s(w)];
+                if both {
+                    r.push(s(wadj));
+                }
+                r.extend([s(total_prod), s(pt[0])]);
+                if unearned {
+                    r.push(s(pt[1]));
+                }
+                r.extend([s(insinc), s(total_inc)]);
+                if let Some((_, name)) = &clinic {
+                    r.push(Val::Str(name.clone()));
+                }
+                r.push(s(total_pt));
+                rows.push(r);
+            }
+            rows
+        };
+        let rows = make_rows(None);
+        // GetProviderDataForClinics' Clinic table: the clinic's Description ("Unassigned" has none and shows blank).
+        let list_clinics = o.clinics.report_clinics(&mut self.db, &self.user)?;
+        let mut clinic_rows: Vec<Vec<Val>> = vec![];
+        for c in &list_clinics {
+            let name = if c.clinic_num == 0 {
+                String::new()
+            } else if c.description.is_empty() {
+                "Unassigned".into()
+            } else {
+                c.description.clone()
             };
-            let production = take(sum(&prod, 7, &[5], p.prov_num), 1)[0];
-            let adjust = take(sum(&adj, 7, &[5], p.prov_num), 1)[0];
-            let w = take(sum(&wo, wo_cols.0, &wo_cols.1, p.prov_num), 1)[0];
-            let wa = take(sum(&woadj, 9, &[5, 6], p.prov_num), 2);
-            let wadj = wa[0] + wa[1];
-            let pt = take(sum(&pay, 8, &[5, 6], p.prov_num), 2);
-            let insinc = take(sum(&ins, 7, &[5], p.prov_num), 1)[0];
-            if !has {
-                continue;
-            }
-            let total_prod = if both { production + adjust + w + wadj } else { production + adjust + w };
-            let total_pt = pt[0] + pt[1];
-            let total_inc = total_pt + insinc;
-            let s = |x: f64| Val::Str(n2(x));
-            let mut r = vec![Val::Str(p.abbr.clone()), s(production), s(adjust), s(w)];
-            if both {
-                r.push(s(wadj));
-            }
-            r.extend([s(total_prod), s(pt[0])]);
-            if unearned {
-                r.push(s(pt[1]));
-            }
-            r.extend([s(insinc), s(total_inc), s(total_pt)]);
-            rows.push(r);
+            clinic_rows.extend(make_rows(Some((c.clinic_num, name))));
         }
+        let mut clinic_names = names.clone();
+        clinic_names.insert(clinic_names.len() - 1, "Clinic".into());
         let mut cols = vec![qc("Provider", 110.0, Kind::Str), qc("Production", 90.0, Kind::Num), qc("Adjustments", 90.0, Kind::Num)];
         if both {
             cols.push(qc("Write-off Est", 90.0, Kind::Num));
@@ -401,11 +490,25 @@ impl Session {
         }
         cols.push(qc("Ins Income", 90.0, Kind::Num));
         cols.push(qc("Total Income", 90.0, Kind::Num));
-        let query = Query { title: String::new(), names, rows, cols, group: 1, split: None, summaries: vec![], negative_summary: false };
+        let breakdown = o.clinics.enabled && o.clinic_breakdown;
+        let split = Some(("Clinic".to_string(), crate::report_daily::Split::Value));
+        let mut queries = vec![];
+        if breakdown {
+            queries.push(Query { title: String::new(), names: clinic_names, rows: clinic_rows, cols: cols.clone(), group: 1, split, summaries: vec![], negative_summary: false });
+            if o.clinics.rows().len() > 1 {
+                queries.push(Query { title: "Totals".into(), names, rows, cols, group: 2, split: None, summaries: vec![], negative_summary: false });
+            }
+        } else {
+            queries.push(Query { title: String::new(), names, rows, cols, group: 1, split: None, summaries: vec![], negative_summary: false });
+        }
         let provs_sub = if o.all_provs { "All Providers".to_string() } else { o.prov_sel.iter().map(|i| o.provs[*i].abbr.clone()).collect::<Vec<_>>().join(", ") };
         let practice = self.db.pref("PracticeTitle")?.unwrap_or_default();
         let date_range = format!("{} - {}", crate::format::short_date_raw(from), crate::format::short_date_raw(to));
-        Ok(Layout { title: "Provider Production and Income".into(), subtitles: vec![practice, date_range, provs_sub], queries: vec![query] }.render())
+        let mut subtitles = vec![practice, date_range, provs_sub];
+        if o.clinics.enabled {
+            subtitles.push(o.clinics.subtitle("All Clinics (includes hidden)"));
+        }
+        Ok(Layout { title: "Provider Production and Income".into(), subtitles, queries }.render())
     }
 }
 
@@ -413,6 +516,10 @@ impl Session {
     /// The radio buttons (SetDates): picking a report sets the dates to today, this month or this year.
     pub fn prod_inc_set_mode(&self, o: &mut ProdIncOpts, mode: ProdIncMode) {
         o.mode = mode;
+        // The daily report unchecks the breakdown while clinic info is unchecked.
+        if mode == ProdIncMode::Daily && o.clinics.enabled && !o.clinic_info {
+            o.clinic_breakdown = false;
+        }
         let today = self.today();
         let (from, to) = match mode {
             ProdIncMode::Daily | ProdIncMode::Provider => (today, today),

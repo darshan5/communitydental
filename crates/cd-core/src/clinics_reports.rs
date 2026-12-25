@@ -80,6 +80,15 @@ impl ClinicPick {
         Ok(())
     }
 
+    /// The rows a report reads: with All checked every row (the windows call listClin.SetAll(true) first).
+    pub fn rows(&self) -> Vec<usize> {
+        if self.all {
+            (0..self.items.len()).collect()
+        } else {
+            self.sel.clone()
+        }
+    }
+
     /// The clinic behind a selected row (0 for "Unassigned").
     fn row_clinic(&self, row: usize) -> i64 {
         if self.restricted {
@@ -108,7 +117,7 @@ impl ClinicPick {
             return Ok(vec![]);
         }
         let mut v: Vec<i64> = vec![];
-        for row in &self.sel {
+        for row in &self.rows() {
             let n = self.row_clinic(*row);
             v.push(n);
         }
@@ -122,6 +131,48 @@ impl ClinicPick {
             return Ok(out);
         }
         Ok(v)
+    }
+
+    /// GetClinicsForReport: the selected rows' clinics ("Unassigned" as clinic 0 with that Abbr and no Description),
+    /// then with All every clinic the user may see that isn't listed yet. Empty when clinics are off.
+    pub fn report_clinics(&self, db: &mut Db, user: &Userod) -> Result<Vec<Clinic>> {
+        if !self.enabled {
+            return Ok(vec![]);
+        }
+        let mut v: Vec<Clinic> = vec![];
+        for row in &self.rows() {
+            if self.restricted {
+                if let Some(c) = self.clinics.get(*row) {
+                    v.push(c.clone());
+                }
+            } else if *row == 0 {
+                v.push(Clinic { clinic_num: 0, abbr: "Unassigned".into(), ..Default::default() });
+            } else if let Some(c) = self.clinics.get(row - 1) {
+                v.push(c.clone());
+            }
+        }
+        if self.all {
+            for c in clinics::all_for_user(db, user)? {
+                if !v.iter().any(|x| x.clinic_num == c.clinic_num) {
+                    v.push(c);
+                }
+            }
+        }
+        Ok(v)
+    }
+
+    /// hasAllClinics (Production and Income): All checked, "Unassigned" among the clinics, and every clinic in the
+    /// database among them.
+    pub fn has_all(&self, db: &mut Db, user: &Userod) -> Result<bool> {
+        if !self.enabled || !self.all {
+            return Ok(false);
+        }
+        let nums = self.nums(db, user)?;
+        if !nums.contains(&0) {
+            return Ok(false);
+        }
+        let every: Vec<i64> = db.rows("SELECT ClinicNum FROM clinic", ())?.iter().map(|r| r[0].as_i64()).collect();
+        Ok(every.iter().all(|n| nums.contains(n)))
     }
 
     /// The clinic subtitle: `all_text` with All checked, else the selected rows' names joined by ", ".
@@ -171,3 +222,157 @@ pub fn is_medical(db: &mut Db, clinic_num: i64) -> Result<bool> {
 
 /// "IF(clinic.IsHidden,CONCAT(clinic.Abbr,'(hidden)'),clinic.Abbr)", the Clinic column of the report queries.
 pub const CLINIC_COL: &str = "IF(clinic.IsHidden,CONCAT(clinic.Abbr,'(hidden)'),clinic.Abbr)";
+
+/// The other clinic list 24.3's report windows use (FormRpAging and its kind): Clinics.GetForUserod with headquarters
+/// named "Unassigned" first, the current clinic added when it is hidden, each shown as Abbr (" (hidden)" added); the
+/// current clinic selected, and All checked at headquarters.
+#[derive(Clone, Debug, Default)]
+pub struct ClinicList {
+    pub enabled: bool,
+    pub restricted: bool,
+    pub clinics: Vec<Clinic>,
+    pub items: Vec<String>,
+    pub sel: Vec<usize>,
+    pub all: bool,
+}
+
+impl ClinicList {
+    pub fn load(db: &mut Db, user: &Userod) -> Result<ClinicList> {
+        if !clinics::enabled(db)? {
+            return Ok(ClinicList::default());
+        }
+        let mut list = clinics::for_user(db, user, true)?;
+        if let Some(h) = list.iter_mut().find(|c| c.clinic_num == 0) {
+            h.abbr = "Unassigned".into();
+            h.description = "Unassigned".into();
+        }
+        let current = clinics::current();
+        if !list.iter().any(|c| c.clinic_num == current) {
+            if let Some(c) = db.select_one::<Clinic>(current)? {
+                list.push(c);
+            }
+        }
+        let items = list.iter().map(|c| if c.is_hidden { format!("{} (hidden)", c.abbr) } else { c.abbr.clone() }).collect();
+        let sel = list.iter().position(|c| c.clinic_num == current).into_iter().collect();
+        Ok(ClinicList { enabled: true, restricted: user.clinic_is_restricted, clinics: list, items, sel, all: current == 0 })
+    }
+
+    /// A row clicked unchecks All (the selection stays).
+    pub fn toggle(&mut self, row: usize) {
+        if let Some(i) = self.sel.iter().position(|x| *x == row) {
+            self.sel.remove(i);
+        } else {
+            self.sel.push(row);
+            self.sel.sort();
+        }
+        self.all = false;
+    }
+
+    pub fn check(&self) -> Result<()> {
+        if self.enabled && !self.all && self.sel.is_empty() {
+            return fail("At least one clinic must be selected.");
+        }
+        Ok(())
+    }
+
+    /// The clinics filtered on: with All (unrestricted) "Unassigned" and every clinic, else the selected ones. Empty
+    /// when clinics are off.
+    pub fn nums(&self, db: &mut Db) -> Result<Vec<i64>> {
+        if !self.enabled {
+            return Ok(vec![]);
+        }
+        if self.all && !self.restricted {
+            let mut v = vec![0];
+            v.extend(clinics::all(db)?.into_iter().map(|c| c.clinic_num));
+            return Ok(v);
+        }
+        Ok(self.sel.iter().filter_map(|i| self.clinics.get(*i)).map(|c| c.clinic_num).collect())
+    }
+
+    /// The Clinics subtitle: "All Clinics (includes hidden)" with All, else the selected Abbrs (blank when clinics are
+    /// off).
+    pub fn subtitle(&self) -> String {
+        if self.all {
+            return "All Clinics (includes hidden)".into();
+        }
+        self.sel.iter().filter_map(|i| self.clinics.get(*i)).map(|c| c.abbr.clone()).collect::<Vec<_>>().join(", ")
+    }
+}
+
+/// ComboBoxClinicPicker (multi-select): "All" first (with " (includes hidden)" when All means hidden ones too), then
+/// "Unassigned" (when included and the user may see it), then the user's clinics. Starts on Unassigned (or All) at
+/// headquarters, else the current clinic. Clinic numbers: none when clinics are off.
+#[derive(Clone, Debug, Default)]
+pub struct ClinicCombo {
+    pub enabled: bool,
+    pub include_all: bool,
+    pub include_hidden_in_all: bool,
+    /// The rows; "All" has clinic number -2.
+    pub clinics: Vec<Clinic>,
+    pub sel: Vec<usize>,
+}
+
+impl ClinicCombo {
+    pub const ALL: i64 = -2;
+
+    pub fn load(db: &mut Db, user: &Userod, include_all: bool, include_unassigned: bool, include_hidden_in_all: bool, hq: &str) -> Result<ClinicCombo> {
+        if !clinics::enabled(db)? {
+            return Ok(ClinicCombo::default());
+        }
+        let mut list = vec![];
+        if include_all {
+            let t = if include_hidden_in_all { "All (includes hidden)" } else { "All" };
+            list.push(Clinic { clinic_num: Self::ALL, abbr: t.into(), description: t.into(), ..Default::default() });
+        }
+        let mut for_user = clinics::for_user(db, user, true)?;
+        if let Some(h) = for_user.iter_mut().find(|c| c.clinic_num == 0) {
+            h.abbr = hq.into();
+            h.description = hq.into();
+        }
+        if include_unassigned {
+            if let Some(h) = for_user.iter().find(|c| c.clinic_num == 0) {
+                list.push(h.clone());
+            }
+        }
+        list.extend(for_user.into_iter().filter(|c| c.clinic_num != 0));
+        let mut c = ClinicCombo { enabled: true, include_all, include_hidden_in_all, clinics: list, sel: vec![] };
+        let current = clinics::current();
+        if current == 0 {
+            if include_unassigned {
+                c.select_num(0);
+            } else if include_all {
+                c.select_num(Self::ALL);
+            }
+        } else {
+            c.select_num(current);
+        }
+        Ok(c)
+    }
+
+    pub fn select_num(&mut self, n: i64) {
+        self.sel = self.clinics.iter().position(|c| c.clinic_num == n).into_iter().collect();
+    }
+
+    /// IsAllSelected = true.
+    pub fn select_all(&mut self) {
+        if self.include_all {
+            self.sel = vec![0];
+        }
+    }
+
+    /// ListClinicNumsSelected.
+    pub fn nums(&self, db: &mut Db, user: &Userod) -> Result<Vec<i64>> {
+        if !self.enabled || self.sel.is_empty() {
+            return Ok(vec![]);
+        }
+        if self.include_all && self.sel.contains(&0) {
+            if self.include_hidden_in_all {
+                let mut v: Vec<i64> = clinics::all_for_user(db, user)?.into_iter().map(|c| c.clinic_num).collect();
+                v.push(0);
+                return Ok(v);
+            }
+            return Ok(self.clinics.iter().filter(|c| c.clinic_num != Self::ALL).map(|c| c.clinic_num).collect());
+        }
+        Ok(self.sel.iter().filter_map(|i| self.clinics.get(*i)).map(|c| c.clinic_num).collect())
+    }
+}

@@ -70,6 +70,15 @@ fn main() {
             o.bill_types = nums(&t("bill", "all"));
             o.provs = nums(&t("prov", "all"));
             o.age = t("age", "0").parse().unwrap();
+            // clin=all, or the list rows picked (as the window's listClin).
+            if let Some(v) = kv.get("clin") {
+                if v == "all" {
+                    o.clinics.all = true;
+                } else {
+                    o.clinics.all = false;
+                    o.clinics.sel = v.split(',').filter(|x| !x.is_empty()).map(|x| x.parse().unwrap()).collect();
+                }
+            }
             s.rpt_aging(&o)
         }
         "insaging" => {
@@ -84,6 +93,14 @@ fn main() {
             o.detailed = b("detail");
             o.carrier = t("carrier", "");
             o.group_name = t("group", "");
+            if let Some(v) = kv.get("clin") {
+                if v == "all" {
+                    o.clinics.all = true;
+                } else {
+                    o.clinics.all = false;
+                    o.clinics.sel = v.split(',').filter(|x| !x.is_empty()).map(|x| x.parse().unwrap()).collect();
+                }
+            }
             s.rpt_ins_aging(&o)
         }
         "capitation" => {

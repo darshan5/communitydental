@@ -26,6 +26,8 @@ pub struct AgingOpts {
     pub provs: Option<Vec<i64>>,
     /// 0 any, 1 over 30, 2 over 60, 3 over 90.
     pub age: u8,
+    /// The clinic list (clinics on).
+    pub clinics: crate::clinics_reports::ClinicList,
 }
 
 impl Default for AgingOpts {
@@ -47,6 +49,7 @@ impl Default for AgingOpts {
             bill_types: None,
             provs: None,
             age: 0,
+            clinics: Default::default(),
         }
     }
 }
@@ -73,6 +76,8 @@ struct Rpo {
     bill_types: Vec<i64>,
     provs: Vec<i64>,
     age: u8,
+    /// Clinics on: patient.ClinicNum IN these.
+    clinic_nums: Option<Vec<i64>>,
 }
 
 const AGE_SUBS: [&str; 4] = ["Any Balance", "Over 30 Days", "Over 60 Days", "Over 90 Days"];
@@ -82,7 +87,8 @@ impl Session {
     pub fn rpt_aging_defaults(&mut self) -> Result<AgingOpts> {
         let last = self.rm_pref("DateLastAging")?;
         let ran = crate::format::parse_db_date(&last).is_some_and(|d| d.year() >= 1880);
-        Ok(AgingOpts { date: if ran { fmt_d(self.today()) } else { String::new() }, ..Default::default() })
+        let clinics = crate::clinics_reports::ClinicList::load(&mut self.db, &self.user)?;
+        Ok(AgingOpts { date: if ran { fmt_d(self.today()) } else { String::new() }, clinics, ..Default::default() })
     }
 
     /// RpAging.GetQueryString.
@@ -150,6 +156,9 @@ guarAging.InsWoEst,guarAging.InsPayEst,guarAging.BalTotal-guarAging.InsPayEst-gu
         if !r.provs.is_empty() {
             ands.push(format!("patient.PriProv IN ({})", join(&r.provs)));
         }
+        if let Some(c) = &r.clinic_nums {
+            ands.push(format!("patient.ClinicNum IN ({})", join(c)));
+        }
         if !ands.is_empty() {
             q += &format!("WHERE {} ", ands.join(" AND "));
         }
@@ -174,7 +183,9 @@ guarAging.InsWoEst,guarAging.InsPayEst,guarAging.BalTotal-guarAging.InsPayEst-gu
         if o.provs.as_ref().is_some_and(|v| v.is_empty()) {
             return fail("At least one provider must be selected.");
         }
+        o.clinics.check()?;
         let (as_of, hist) = self.rpt_as_of(&o.date)?;
+        let clinic_nums = if o.clinics.enabled { Some(o.clinics.nums(&mut self.db)?) } else { None };
         let r = Rpo {
             as_of,
             is_historic: hist,
@@ -193,6 +204,7 @@ guarAging.InsWoEst,guarAging.InsPayEst,guarAging.BalTotal-guarAging.InsPayEst-gu
             bill_types: o.bill_types.clone().unwrap_or_default(),
             provs: o.provs.clone().unwrap_or_default(),
             age: o.age,
+            clinic_nums,
             ..Default::default()
         };
         let sql = self.rpt_aging_query(&r)?;
@@ -215,7 +227,7 @@ guarAging.InsWoEst,guarAging.InsPayEst,guarAging.BalTotal-guarAging.InsPayEst-gu
                 provs.iter().filter(|p| v.contains(&p.prov_num)).map(|p| p.abbr.clone()).collect::<Vec<_>>().join(", ")
             }
         });
-        rep.sub(String::new());
+        rep.sub(o.clinics.subtitle());
         // The write-off column is left out when write-offs are aged and every family's is zero.
         let mut wo_included = true;
         if o.wo_aged && rows.iter().all(|r| r[6].f().abs() <= 0.005) {
@@ -256,18 +268,20 @@ pub struct InsAgingOpts {
     pub detailed: bool,
     pub carrier: String,
     pub group_name: String,
+    /// The clinic list (clinics on).
+    pub clinics: crate::clinics_reports::ClinicList,
 }
 
 impl Default for InsAgingOpts {
     fn default() -> Self {
-        InsAgingOpts { date: String::new(), group_by_fam: true, bill_types: None, provs: None, age: 0, detailed: false, carrier: String::new(), group_name: String::new() }
+        InsAgingOpts { date: String::new(), group_by_fam: true, bill_types: None, provs: None, age: 0, detailed: false, carrier: String::new(), group_name: String::new(), clinics: Default::default() }
     }
 }
 
 impl Session {
     pub fn rpt_ins_aging_defaults(&mut self) -> Result<InsAgingOpts> {
         let a = self.rpt_aging_defaults()?;
-        Ok(InsAgingOpts { date: a.date, ..Default::default() })
+        Ok(InsAgingOpts { date: a.date, clinics: a.clinics, ..Default::default() })
     }
 
     /// FormRpInsAging.butOK_Click with RpInsAging.GetInsAgingTable.
@@ -278,7 +292,9 @@ impl Session {
         if o.provs.as_ref().is_some_and(|v| v.is_empty()) {
             return fail("At least one provider must be selected.");
         }
+        o.clinics.check()?;
         let (as_of, hist) = self.rpt_as_of(&o.date)?;
+        let ins_clinics = if o.clinics.enabled { o.clinics.nums(&mut self.db)? } else { vec![] };
         let r = Rpo {
             as_of,
             is_historic: hist,
@@ -291,6 +307,7 @@ impl Session {
             include_neg: true,
             for_ins_aging: true,
             include_ins_no_bal: true,
+            clinic_nums: if o.clinics.enabled { Some(ins_clinics.clone()) } else { None },
             ..Default::default()
         };
         let detailed = o.detailed;
@@ -341,6 +358,9 @@ SUM(cp.InsPayEst) InsPayEst_Total FROM claimproc cp INNER JOIN patient ON patien
         }
         if !r.provs.is_empty() {
             c += &format!("AND {pg}.PriProv IN ({}) ", join(&r.provs));
+        }
+        if !ins_clinics.is_empty() {
+            c += &format!("AND {pg}.ClinicNum IN ({}) ", join(&ins_clinics));
         }
         c += &format!("GROUP BY {pg}.PatNum");
         if detailed {
@@ -448,7 +468,7 @@ OR ABS(guarAging.InsPayEst_90) > 0.005 OR ABS(guarAging.InsPayEst_Total) > 0.005
             None => "All Providers".to_string(),
             Some(v) => self.report_providers()?.iter().filter(|p| v.contains(&p.prov_num)).map(|p| p.abbr.clone()).collect::<Vec<_>>().join(", "),
         });
-        rep.sub(String::new());
+        rep.sub(o.clinics.subtitle());
         let mut q = Query::new(format!("Date {}", fmt_d(self.today())));
         q.col(if o.group_by_fam { "Guarantor" } else { "Patient" }, 150.0, Kind::Str);
         if detailed {

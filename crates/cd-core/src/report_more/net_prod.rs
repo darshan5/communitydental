@@ -20,6 +20,8 @@ pub struct NetProdOpts {
     pub prov_sel: Vec<usize>,
     pub periods: Vec<PayPeriod>,
     pub period: i64,
+    /// The clinic list (clinics on).
+    pub clinics: crate::clinics_reports::ClinicPick,
 }
 
 impl Session {
@@ -28,7 +30,7 @@ impl Session {
         let provs = self.daily_providers()?;
         let periods = self.db.select::<PayPeriod>("ORDER BY DateStart", ())?;
         let today = self.today();
-        let mut o = NetProdOpts { today_only, from: today, to: today, provs, all_provs: false, prov_sel: vec![], periods, period: -1 };
+        let mut o = NetProdOpts { today_only, from: today, to: today, provs, all_provs: false, prov_sel: vec![], periods, period: -1, clinics: crate::clinics_reports::ClinicPick::load(&mut self.db, &self.user)? };
         self.net_prod_this_period(&mut o);
         Ok(o)
     }
@@ -69,6 +71,7 @@ impl Session {
         if !o.all_provs && o.prov_sel.is_empty() {
             return fail("At least one provider must be selected.");
         }
+        o.clinics.check()?;
         if o.to < o.from {
             return fail("To date cannot be before From date.");
         }
@@ -81,7 +84,16 @@ impl Session {
         let provs: Vec<i64> = if o.all_provs { o.provs.iter().map(|p| p.prov_num).collect() } else { o.prov_sel.iter().map(|i| o.provs[*i].prov_num).collect() };
         let has_provs = !o.all_provs && !provs.is_empty();
         let list = provs.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(",");
-        let wp = |t: &str| if has_provs { format!("AND {t}.ProvNum IN ({list}) ") } else { String::new() };
+        // whereProv then whereClin (any clinics listed: clinics on).
+        let clinic_nums: Vec<i64> = o.clinics.report_clinics(&mut self.db, &self.user)?.iter().map(|c| c.clinic_num).collect();
+        let cl = clinic_nums.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(",");
+        let wp = |t: &str| {
+            let mut w = if has_provs { format!("AND {t}.ProvNum IN ({list}) ") } else { String::new() };
+            if !clinic_nums.is_empty() {
+                w += &format!("AND {t}.ClinicNum IN ({cl}) ");
+            }
+            w
+        };
         let d = |x: NaiveDate| format!("'{}'", x.format("%Y-%m-%d"));
         let (f, t) = (d(from), d(to));
         let c = ProcStat::C.0;
@@ -131,8 +143,8 @@ impl Session {
         let date = if o.today_only { short_date_raw(today) } else { format!("{} - {}", short_date_raw(from), short_date_raw(to)) };
         let provs_sub = if o.all_provs { "All Providers".to_string() } else { o.prov_sel.iter().map(|i| o.provs[*i].abbr.clone()).collect::<Vec<_>>().join(", ") };
         let mut subtitles = vec![practice, date, provs_sub];
-        if self.db.pref("EasyNoClinics")?.as_deref() == Some("0") {
-            subtitles.push("All Clinics (includes hidden)".into());
+        if o.clinics.enabled {
+            subtitles.push(o.clinics.subtitle("All Clinics (includes hidden)"));
         }
         Ok(Layout { title: "Provider Payroll Transactional Report".into(), subtitles, queries: vec![query] }.render())
     }

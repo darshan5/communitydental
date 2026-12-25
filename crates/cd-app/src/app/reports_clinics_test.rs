@@ -70,7 +70,7 @@ impl Guard {
             let _ = db.execute(sql, ());
         }
         let _ = db.execute(
-            "DELETE l, h FROM securitylog l LEFT JOIN securityloghash h ON h.SecurityLogNum=l.SecurityLogNum WHERE l.SecurityLogNum>? AND l.PermType=22 AND l.LogText='Adjustments report run.'",
+            "DELETE l, h FROM securitylog l LEFT JOIN securityloghash h ON h.SecurityLogNum=l.SecurityLogNum WHERE l.SecurityLogNum>? AND l.PermType=22 AND (l.LogText='Adjustments report run.' OR l.LogText LIKE 'Production and Income report%' OR l.LogText LIKE 'Aging%')",
             (self.max_log,),
         );
     }
@@ -131,4 +131,58 @@ fn daily_adjustments_with_clinics() {
     // Nothing picked: 24.3's message.
     o.daily.clinics.set_all(false);
     assert_eq!(s.adj_sheet_run(&o).unwrap_err().0, "At least one clinic must be selected.");
+}
+
+#[test]
+fn production_income_and_aging_with_clinics() {
+    let _turn = crate::app::setup_prefs::prefs_test::TURN.lock().unwrap_or_else(|e| e.into_inner());
+    let _g = Guard::new();
+    let mut h = started();
+    cd_core::clinics::set_current_raw(0);
+    use cd_core::report_daily::prod_inc::ProdIncMode;
+    let s = &mut main(&mut h).session;
+    // Daily with clinic info and the breakdown: one table per clinic, then the clinic totals.
+    let mut o = s.prod_inc_open(ProdIncMode::Daily).unwrap();
+    assert!(o.clinics.enabled && o.clinics.all);
+    o.from = "12/21/2026".into();
+    o.to = "12/21/2026".into();
+    o.all_provs = true;
+    o.clinic_info = true;
+    o.clinic_breakdown = true;
+    let out = s.prod_inc_run(&o).unwrap();
+    assert!(out.subtitles.iter().any(|x| x == "All Clinics (includes hidden)"), "{:?}", out.subtitles);
+    let titles: Vec<String> = out.tables.iter().map(|t| t.title.clone()).collect();
+    assert!(titles.iter().any(|t| t.ends_with("Zzrct One")), "{titles:?}");
+    assert!(titles.iter().any(|t| t.ends_with("Zzrct Two (hidden)")), "{titles:?}");
+    assert!(titles.iter().any(|t| t == "Clinic Totals"), "{titles:?}");
+    // One clinic: only its rows, with its name in the Clinic column.
+    let row = o.clinics.items.iter().position(|x| x == "Zzrct1").unwrap();
+    o.clinics.set_all(false);
+    o.clinics.toggle(row);
+    let out = s.prod_inc_run(&o).unwrap();
+    let mine: Vec<String> = out.tables.iter().flat_map(|t| t.rows.iter()).filter(|r| r.len() > 4 && r[1].starts_with("Zzrctkit")).map(|r| r[4].clone()).collect();
+    assert_eq!(mine, vec!["Zzrct One".to_string()]);
+    // Nothing picked: the message.
+    o.clinics.set_all(false);
+    assert_eq!(s.prod_inc_run(&o).unwrap_err().0, "At least one clinic must be selected.");
+    // Monthly with the breakdown: a table per clinic and the totals.
+    let mut m = s.prod_inc_open(ProdIncMode::Monthly).unwrap();
+    m.from = "12/01/2026".into();
+    m.to = "12/31/2026".into();
+    m.all_provs = true;
+    m.clinic_breakdown = true;
+    let out = s.prod_inc_run(&m).unwrap();
+    let titles: Vec<String> = out.tables.iter().map(|t| t.title.clone()).collect();
+    assert!(titles.iter().any(|t| t.ends_with("Zzrct One")) && titles.iter().any(|t| t == "Totals"), "{titles:?}");
+    // Aging of A/R: "Unassigned" first, All at headquarters; one clinic gives its subtitle.
+    let mut a = s.rpt_aging_defaults().unwrap();
+    assert!(a.clinics.enabled && a.clinics.all);
+    assert_eq!(a.clinics.items[0], "Unassigned");
+    let row = a.clinics.items.iter().position(|x| x == "Zzrct1").unwrap();
+    a.clinics.all = false;
+    a.clinics.sel = vec![row];
+    let out = s.rpt_aging(&a).unwrap();
+    assert!(out.subtitles.iter().any(|x| x == "Zzrct1"), "{:?}", out.subtitles);
+    a.clinics.sel.clear();
+    assert_eq!(s.rpt_aging(&a).unwrap_err().0, "At least one clinic must be selected.");
 }

@@ -277,15 +277,16 @@ impl Layout {
                         last = Some(key);
                     }
                     let n = groups.len();
-                    for (gi, (_key, rows)) in groups.into_iter().enumerate() {
+                    for (gi, (key, rows)) in groups.into_iter().enumerate() {
                         let first = &rows[0][ci];
                         let name = match kind {
                             Split::Definition(d) => d.get(&(cell_f64(first) as i64)).cloned().unwrap_or_else(|| "Undefined".into()),
                             Split::Value => cell_text(first),
                             Split::Date => cell_date(first).map(short_date_raw).unwrap_or_default(),
                         };
-                        // The first part keeps the query's own title above it (AddInitialHeader).
-                        let title = if gi == 0 && !q.title.is_empty() { format!("{}\n{name}", q.title) } else { name };
+                        // The first part keeps the query's own title above it (AddInitialHeader) when there is one, or
+                        // when the first split value is blank (then even an empty title).
+                        let title = if gi == 0 && (!q.title.is_empty() || key.is_empty()) { format!("{}\n{name}", q.title) } else { name };
                         parts.push((qi, title, rows, gi + 1 == n));
                     }
                 }

@@ -419,6 +419,10 @@ impl ReportDialog for OutInsDialog {
                     }
                 }
             });
+            if o.clinics.enabled {
+                ui.label("Clinics");
+                refill |= super::reports_daily::clinic_combo(ui, "oi_clinics", &mut o.clinics);
+            }
             ui.label("User");
             let names: Vec<String> = std::iter::once("Unassigned".to_string()).chain(o.users.iter().map(|u| u.user_name.clone())).collect();
             let user_text = if o.user_all { "All".to_string() } else { o.user_sel.iter().map(|i| names[*i].clone()).collect::<Vec<_>>().join(", ") };

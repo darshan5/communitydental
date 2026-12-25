@@ -450,7 +450,7 @@ impl Session {
     }
 
     /// BillingL.RunAgingEnterprise: aging for every family once a day, with the lock preference and the entries.
-    fn run_aging_enterprise(&mut self, source: &str) -> Result<()> {
+    pub(crate) fn run_aging_enterprise(&mut self, source: &str) -> Result<()> {
         let now = self.db.now()?;
         let today = now.date();
         if parse_short_date(&self.pref_str("DateLastAging")?).or_else(|| crate::format::parse_db_date(&self.pref_str("DateLastAging").unwrap_or_default())) == Some(today) {

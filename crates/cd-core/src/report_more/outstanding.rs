@@ -40,6 +40,8 @@ pub struct OutInsOpts {
     /// 0: none; i: errors[i-1].
     pub error_sel: usize,
     pub ignore_custom: bool,
+    /// comboClinics (All, includes hidden, Unassigned), All selected.
+    pub clinics: crate::clinics_reports::ClinicCombo,
 }
 
 /// One claim found.
@@ -106,7 +108,10 @@ impl Session {
         let errors = self.db.select::<Def>("WHERE Category = ? AND IsHidden = 0 ORDER BY ItemOrder", (DefCat::ClaimErrorCode.0,))?;
         let days_tab = self.db.pref("OutstandingInsReportDateFilterTab")?.as_deref().unwrap_or("0") == "0";
         let today = self.today();
+        let mut clinics = crate::clinics_reports::ClinicCombo::load(&mut self.db, &self.user, true, true, true, "Unassigned")?;
+        clinics.select_all();
         Ok(OutInsOpts {
+            clinics,
             days_tab,
             days_min: "30".into(),
             days_max: String::new(),
@@ -183,6 +188,10 @@ impl Session {
         let provs: Vec<i64> = if o.prov_all { o.provs.iter().map(|p| p.0).collect() } else { o.prov_sel.iter().map(|i| o.provs[*i].0).collect() };
         if !provs.is_empty() {
             q += &format!("AND claim.ProvTreat IN ({}) ", provs.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(","));
+        }
+        let clinic_nums = o.clinics.nums(&mut self.db, &self.user)?;
+        if !clinic_nums.is_empty() {
+            q += &format!("AND claim.ClinicNum IN ({}) ", clinic_nums.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(","));
         }
         match o.preauth {
             1 => q += "AND claim.ClaimType!='Preauth' ",

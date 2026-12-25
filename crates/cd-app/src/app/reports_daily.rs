@@ -127,6 +127,57 @@ pub(super) fn clinics(ui: &mut egui::Ui, c: &mut cd_core::clinics_reports::Clini
     });
 }
 
+/// The FormRpAging kind of clinic list: All hides the list (checkAllClin_Click), a row click unchecks All.
+pub(super) fn clinic_list(ui: &mut egui::Ui, c: &mut cd_core::clinics_reports::ClinicList) {
+    if !c.enabled {
+        return;
+    }
+    ui.label(RichText::new("Clinics").strong());
+    ui.checkbox(&mut c.all, "All (includes hidden)");
+    if !c.all {
+        egui::ScrollArea::vertical().id_salt("rd_clinic_list").max_height(120.0).show(ui, |ui| {
+            for i in 0..c.items.len() {
+                let on = c.sel.contains(&i);
+                if ui.selectable_label(on, c.items[i].clone()).clicked() {
+                    c.toggle(i);
+                }
+            }
+        });
+    }
+}
+
+/// ComboBoxClinicPicker (multi-select): picking All clears the others, picking a clinic drops All. Returns true when
+/// the selection changed.
+pub(super) fn clinic_combo(ui: &mut egui::Ui, id: &str, c: &mut cd_core::clinics_reports::ClinicCombo) -> bool {
+    let all_row = c.include_all;
+    let text = if all_row && c.sel.contains(&0) {
+        c.clinics[0].abbr.clone()
+    } else {
+        c.sel.iter().filter_map(|i| c.clinics.get(*i)).map(|x| x.abbr.clone()).collect::<Vec<_>>().join(",")
+    };
+    let mut changed = false;
+    egui::ComboBox::from_id_salt(id).selected_text(text).show_ui(ui, |ui| {
+        for i in 0..c.clinics.len() {
+            let on = c.sel.contains(&i);
+            if ui.selectable_label(on, c.clinics[i].abbr.clone()).clicked() {
+                changed = true;
+                if all_row && i == 0 {
+                    c.sel = vec![0];
+                } else {
+                    c.sel.retain(|x| !(all_row && *x == 0));
+                    if on {
+                        c.sel.retain(|x| *x != i);
+                    } else {
+                        c.sel.push(i);
+                        c.sel.sort();
+                    }
+                }
+            }
+        }
+    });
+    changed
+}
+
 fn multi(ui: &mut egui::Ui, label: &str, all: &mut bool, sel: &mut Vec<usize>, names: &[String]) {
     ui.horizontal(|ui| {
         ui.label(RichText::new(label).strong());
@@ -193,6 +244,19 @@ impl ReportDialog for ProdIncDialog {
         ui.radio_value(&mut o.writeoff, 1, "Using procedure date");
         ui.radio_value(&mut o.writeoff, 2, "Using claim payment date (write-off estimates and adjustments)");
         ui.checkbox(&mut o.unearned, "Include Unearned");
+        if o.clinics.enabled {
+            clinics(ui, &mut o.clinics);
+            // SetDates / checkClinicInfo_CheckedChanged: clinic info only for the daily report; there the breakdown shows
+            // only with clinic info and is unchecked without it.
+            if o.mode == ProdIncMode::Daily {
+                if ui.checkbox(&mut o.clinic_info, "Show Clinic Info").changed() && !o.clinic_info {
+                    o.clinic_breakdown = false;
+                }
+            }
+            if o.mode != ProdIncMode::Daily || o.clinic_info {
+                ui.checkbox(&mut o.clinic_breakdown, "Show Clinic Breakdown");
+            }
+        }
         if buttons(ui, close) {
             if self.preset.is_none() && !self.ran {
                 self.ran = true;

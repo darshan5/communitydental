@@ -147,6 +147,8 @@ fn main() {
                     "listProv" => o.prov_sel = sel(v),
                     "radioTransactionalHistorical" if yes(v) => o.today_only = false,
                     "radioTransactionalToday" if yes(v) => o.today_only = true,
+                    "listClin" => o.clinics.sel = sel(v),
+                    "checkAllClin" => o.clinics.all = yes(v),
                     _ => panic!("{k}"),
                 }
             }
@@ -226,6 +228,10 @@ fn main() {
                     "radioMonthly" if yes(v) => o.mode = ProdIncMode::Monthly,
                     "radioAnnual" if yes(v) => o.mode = ProdIncMode::Annual,
                     "radioProvider" if yes(v) => o.mode = ProdIncMode::Provider,
+                    "listClin" => o.clinics.sel = sel(v),
+                    "checkAllClin" => o.clinics.all = yes(v),
+                    "checkClinicInfo" => o.clinic_info = yes(v),
+                    "checkClinicBreakdown" => o.clinic_breakdown = yes(v),
                     _ => {}
                 }
             }
@@ -353,6 +359,8 @@ fn main() {
                         "checkIgnoreCustom" => o.ignore_custom = yes(v),
                         "comboPreauthOptions" => o.preauth = idx() as u8,
                         "comboDateFilterBy" => o.filter_by = idx() as u8,
+                        "comboClinics" if v.starts_with("all:") => o.clinics.select_all(),
+                        "comboClinics" => o.clinics.select_num(v.trim_start_matches("clinic:").parse().unwrap()),
                         _ => panic!("{k}"),
                     }
                 }

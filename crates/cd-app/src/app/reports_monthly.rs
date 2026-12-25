@@ -213,6 +213,9 @@ impl ReportDialog for MonthlyDialog {
                 ui.horizontal_top(|ui| {
                     bill.show(ui);
                     prov.show(ui);
+                    if o.clinics.enabled {
+                        ui.vertical(|ui| super::reports_daily::clinic_list(ui, &mut o.clinics));
+                    }
                 });
             }
             Form::InsAging { o, bill, prov } => {
@@ -241,6 +244,9 @@ impl ReportDialog for MonthlyDialog {
                 ui.horizontal_top(|ui| {
                     bill.show(ui);
                     prov.show(ui);
+                    if o.clinics.enabled {
+                        ui.vertical(|ui| super::reports_daily::clinic_list(ui, &mut o.clinics));
+                    }
                 });
             }
             Form::Capitation { o } => {

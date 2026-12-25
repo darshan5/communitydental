@@ -199,6 +199,7 @@ impl ReportDialog for NetProdDialog {
             self.to = short_date_raw(self.o.to);
         }
         providers(ui, &mut self.o.all_provs, &mut self.o.prov_sel, &self.o.provs, true);
+        super::reports_daily::clinics(ui, &mut self.o.clinics);
         notice(ui, &mut self.notice);
         if ok_close(ui, close) {
             return Some(s.net_prod_run(&self.o).map_err(|e| e.0));

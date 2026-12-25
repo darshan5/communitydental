@@ -644,7 +644,14 @@ impl Session {
     /// The statement (already in the database) made into a PDF, imported into the guarantor's images (the first
     /// image category marked for statements, else the first), described and attached, the statement production
     /// rows synced (PrintStatement after the insert; Documents.CreateAndSaveStatementPDF).
-    pub fn statement_save_document(&mut self, mut st: Statement) -> Result<(Statement, Filled, StmtData, Vec<u8>)> {
+    pub fn statement_save_document(&mut self, st: Statement) -> Result<(Statement, Filled, StmtData, Vec<u8>)> {
+        let (st, f, data, pdf, _) = self.statement_save_document_doc(st, true)?;
+        Ok((st, f, data, pdf))
+    }
+
+    /// statement_save_document, also giving the laid-out pages; `sync_prods` false for the billing list's Send, whose
+    /// StatementProds sync (SyncStatementProdsForMultipleStatements with StatementDatas built without their prods) writes none.
+    pub(crate) fn statement_save_document_doc(&mut self, mut st: Statement, sync_prods: bool) -> Result<(Statement, Filled, StmtData, Vec<u8>, sheets_print::Doc)> {
         let (f, data) = self.statement_filled(&st)?;
         let doc = self.statement_layout(&st, &f, &data, Mode::Pdf)?;
         let pdf = sheets_print::pdf::write(&doc, &f.sheet.description);
@@ -669,8 +676,10 @@ impl Session {
         st.doc_num = d.doc_num;
         self.db.update(&d, &old)?;
         self.db.execute("UPDATE statement SET DocNum = ? WHERE StatementNum = ?", (d.doc_num, st.statement_num))?;
-        self.statement_prods_sync(&data, st.statement_num, st.doc_num)?;
-        Ok((st, f, data, pdf))
+        if sync_prods {
+            self.statement_prods_sync(&data, st.statement_num, st.doc_num)?;
+        }
+        Ok((st, f, data, pdf, doc))
     }
 
     /// StatementProds.SyncForStatement: a row for each procedure, adjustment not on a procedure and payment plan

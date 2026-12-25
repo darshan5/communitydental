@@ -3,6 +3,7 @@
 //! statement window.
 use super::shell::Main;
 use super::widgets;
+use super::printing;
 use super::Outcome;
 use cd_core::billing::{mode_name, modes, BillRow, BillingLists, BillingOptions, BillingStart, FilingChoice, StatementEdit};
 use cd_core::grid::{cells, Grid};
@@ -75,6 +76,18 @@ pub(super) struct BillingState {
     pub(super) error: Option<String>,
     pub(crate) notice: Option<String>,
     show_since_zero: bool,
+    /// Send's questions still to answer (the history answer recorded when that one is asked), then the send.
+    send: Option<SendFlow>,
+    /// Send's closing message with skipped patients: Yes shows the list.
+    send_skipped: Option<(String, String)>,
+    /// The Printed= / E-mailed= / SentElect= / Texted= counts of the last Send.
+    pub(super) send_counts: (usize, usize, usize, usize),
+}
+
+struct SendFlow {
+    nums: Vec<i64>,
+    questions: Vec<String>,
+    history_asked: bool,
 }
 
 fn buttons(ui: &mut egui::Ui, save: &str) -> (bool, bool) {
@@ -161,6 +174,85 @@ impl Main {
                     b.notice = None;
                 }
             });
+            return Ok(());
+        }
+        if let Some((msg, list)) = b.send_skipped.clone() {
+            let mut answer = None;
+            egui::Modal::new(egui::Id::unique("billing_send_skipped")).show(ctx, |ui| {
+                ui.set_max_width(460.0);
+                ui.label(&msg);
+                ui.horizontal(|ui| {
+                    if ui.button("Yes").clicked() {
+                        answer = Some(true);
+                    }
+                    if ui.button("No").clicked() {
+                        answer = Some(false);
+                    }
+                });
+            });
+            if let Some(a) = answer {
+                b.send_skipped = None;
+                if a {
+                    b.notice = Some(list);
+                }
+            }
+            return Ok(());
+        }
+        if let Some(f) = &mut b.send {
+            if let Some(q) = f.questions.first().cloned() {
+                let mut answer = None;
+                egui::Modal::new(egui::Id::unique("billing_send_ask")).show(ctx, |ui| {
+                    ui.set_max_width(460.0);
+                    ui.label(&q);
+                    ui.horizontal(|ui| {
+                        if ui.button("Yes").clicked() {
+                            answer = Some(true);
+                        }
+                        if ui.button("No").clicked() {
+                            answer = Some(false);
+                        }
+                    });
+                });
+                match answer {
+                    Some(true) => {
+                        if q == cd_core::billing_send::HISTORY_QUESTION {
+                            f.history_asked = true;
+                        }
+                        f.questions.remove(0);
+                    }
+                    Some(false) => b.send = None,
+                    None => {}
+                }
+                return Ok(());
+            }
+            let f = b.send.take().unwrap();
+            match s.billing_send(&f.nums, f.history_asked) {
+                Ok(r) => {
+                    b.send_counts = (r.printed, r.emailed, r.sent_elect, r.texted);
+                    if let Some(p) = &r.stopped {
+                        b.notice = Some(p.clone());
+                    } else if r.skipped.is_empty() {
+                        b.notice = Some(r.message.clone());
+                    } else {
+                        b.send_skipped = Some((r.message.clone(), r.skipped_list.clone()));
+                    }
+                    // The master document (the mailed and in-person statements) saved to a temporary file and opened
+                    // for printing from the PDF program, as 24.3 does.
+                    if let Some(pdf) = &r.master_pdf {
+                        let path = std::env::temp_dir().join(format!("{}.pdf", cd_core::tasks_edit::client_now().format("%Y%m%d%H%M%S%f")));
+                        let opened = std::fs::write(&path, pdf).map_err(|e| e.to_string()).and_then(|_| printing::open_file(&path.to_string_lossy()));
+                        if let Err(e) = opened {
+                            b.error = Some(format!("Error: Please make sure Adobe Reader is installed.{e}"));
+                        }
+                    }
+                }
+                Err(e) => b.error = Some(e.0),
+            }
+            if let Some(l) = &mut b.list {
+                if let Err(e) = l.fill(s, false) {
+                    b.error = Some(e);
+                }
+            }
             return Ok(());
         }
         if let Some(a) = b.ask {
@@ -553,6 +645,8 @@ impl Main {
         };
         let mut open = true;
         let (mut refill, mut edit, mut close_btn) = (false, false, false);
+        let mut send_btn = false;
+        let send_counts = b.send_counts;
         let mut toggled: Option<(usize, bool)> = None;
         let mut dbl: Option<usize> = None;
         let mut sel_all: Option<bool> = None;
@@ -627,7 +721,7 @@ impl Main {
                     goto_sel = ui.add(Button::new("Go To Account").min_size(vec2(130.0, 26.0))).clicked();
                     ui.add_space(8.0);
                     ui.add_enabled(false, Button::new("Print List").min_size(vec2(130.0, 26.0))).on_disabled_hover_text("Not built yet.");
-                    ui.add_enabled(false, Button::new("Send").min_size(vec2(130.0, 26.0))).on_disabled_hover_text("Printing, e-mailing and sending statements are not built yet.");
+                    send_btn = ui.add(Button::new("Send").min_size(vec2(130.0, 26.0))).clicked();
                     ui.add_space(8.0);
                     close_btn = ui.add(Button::new("Close").min_size(vec2(130.0, 26.0))).clicked();
                 });
@@ -635,7 +729,8 @@ impl Main {
             ui.horizontal(|ui| {
                 ui.label(format!("Total={}", l.rows.len()));
                 ui.label(format!("Selected={}", l.selected.len()));
-                ui.label("Printed=0  E-mailed=0  SentElect=0  Texted=0");
+                let (p, e, el, t) = send_counts;
+                ui.label(format!("Printed={p}  E-mailed={e}  SentElect={el}  Texted={t}"));
             });
         });
         if let Some(all) = sel_all {
@@ -670,6 +765,27 @@ impl Main {
                     }
                 }
             }
+        }
+        if send_btn {
+            // butSend_Click: the selected rows in grid order.
+            let mut idx = l.selected.clone();
+            idx.sort();
+            let nums: Vec<i64> = idx.iter().filter_map(|i| l.rows.get(*i)).map(|r| r.statement_num).collect();
+            match s.billing_send_check(&nums) {
+                Ok(cd_core::billing_send::SendCheck::NothingSelected) => b.notice = Some("Please select items first.".into()),
+                Ok(cd_core::billing_send::SendCheck::NotBuilt(m)) => b.notice = Some(m),
+                Ok(cd_core::billing_send::SendCheck::Ask(mut qs)) => {
+                    b.send_counts = (0, 0, 0, 0);
+                    match s.billing_send_history_question(&nums, false) {
+                        Ok(true) => qs.push(cd_core::billing_send::HISTORY_QUESTION.to_string()),
+                        Ok(false) => {}
+                        Err(e) => b.error = Some(e.0),
+                    }
+                    b.send = Some(SendFlow { nums, questions: qs, history_asked: false });
+                }
+                Err(e) => b.error = Some(e.0),
+            }
+            return Ok(());
         }
         if edit {
             if l.selected.is_empty() {
