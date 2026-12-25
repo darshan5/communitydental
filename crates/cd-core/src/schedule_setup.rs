@@ -211,7 +211,7 @@ pub struct SchedFields {
     pub note: String,
 }
 
-fn parse_clock(t: &str) -> Option<Duration> {
+pub(crate) fn parse_clock(t: &str) -> Option<Duration> {
     let dt = crate::format::parse_date_time(&format!("1/1/2000 {}", t.trim()))?;
     Some(dt - dt.date().and_hms_opt(0, 0, 0).unwrap())
 }

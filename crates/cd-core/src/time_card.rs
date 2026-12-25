@@ -1641,11 +1641,130 @@ impl Session {
     }
 }
 
+/// F2 on a double (.NET Framework: 15 significant digits, then halves away from zero; no thousands separators).
+fn f2(x: f64) -> String {
+    crate::report_daily::num_fmt(x, 2).replace(',', "")
+}
+
+/// FormTimeCardManage.butExportGrid_Click: the table's columns and rows, tab separated, each line ended by CRLF; the
+/// hours in the window's format (decimal, or colon with or without seconds), names and notes without tabs and with
+/// line breaks as ";  ". Error rows' blank hours read as zero.
+pub fn time_manage_export_grid(rows: &[ManageRow], decimal: bool, seconds: bool) -> String {
+    let heads = ["PayrollID", "EmployeeNum", "firstName", "lastName", "totalHours", "rate1Hours", "rate1OTHours", "rate2Hours", "rate2OTHours", "rate3Hours", "rate3OTHours", "PTOHours", "protectedLeaveHours", "Note"];
+    let mut out = heads.join("\t") + "\r\n";
+    let text = |x: &str| x.replace('\t', "").replace("\r\n", ";  ");
+    for r in rows {
+        let mut cells = vec![text(&r.payroll_id), r.employee_num.to_string(), text(&r.first), text(&r.last)];
+        for i in 0..9 {
+            let t = from_hours(r.hours.map_or(0.0, |h| h[i]));
+            cells.push(if decimal { hours_n(t) } else if seconds { hmmss(t) } else { hmm(t) });
+        }
+        cells.push(text(&r.note));
+        out += &cells.join("\t");
+        out += "\r\n";
+    }
+    out
+}
+
+/// FormTimeCardManage.butExportADP_Click: the ADP CSV text, its errors and its warnings. `names` gives each
+/// employee's Employees.GetNameFL; `pto_visible` is true when any time card adjustment type is visible.
+pub fn time_manage_export_adp(rows: &[ManageRow], co_code: &str, date_stop: NaiveDate, include_name: bool, pto_visible: bool, names: &dyn Fn(i64) -> String) -> (String, String, String) {
+    let mut out = format!("Co Code,Batch ID,File #{},Rate Code,Reg Hours,O/T Hours", if include_name { ",Employee Name" } else { "" });
+    if pto_visible {
+        out += ",Hours 3 Code,Hours 3 Amount";
+    }
+    out += "\r\n";
+    let (mut errors, mut warnings) = (String::new(), String::new());
+    let ind = "  ";
+    let batch = date_stop.format("%Y%m%d").to_string();
+    if co_code.chars().count() < 2 || co_code.chars().count() > 3 {
+        errors += &format!("{ind}Company code must be two to three alpha numeric characters long.  Go to Setup>Manage>TimeCards to edit.\r\n");
+    }
+    let co = format!("{co_code:_<3}");
+    for r in rows {
+        let (mut errs, mut warns) = (String::new(), String::new());
+        let mut file_num = r.payroll_id.clone();
+        let n: i64 = file_num.trim().parse::<i32>().map(|v| v as i64).unwrap_or(0);
+        if !(51..=999999).contains(&n) {
+            errs += &format!("{ind}Payroll ID must be between 51 and 999999.\r\n");
+        } else if file_num.chars().count() > 6 {
+            errs += &format!("{ind}Payroll ID must be less than 6 digits long.\r\n");
+        } else {
+            file_num = format!("{file_num:0>6}");
+        }
+        let emp_name = if r.employee_num != 0 { names(r.employee_num) } else { "Error".into() };
+        let h = |i: usize| -> String {
+            let v = f2(total_hours(from_hours(r.hours.map_or(0.0, |x| x[i]))));
+            if v == "0.00" { String::new() } else { v }
+        };
+        let (r1, r1o, r2, r2o, r3, r3o, pto) = (h(1), h(2), h(3), h(4), h(5), h(6), h(7));
+        let name_part = if include_name { format!(",{emp_name}") } else { String::new() };
+        let mut add = String::new();
+        if !r1.is_empty() || !r1o.is_empty() || !pto.is_empty() {
+            add += &format!("{co},{batch},{file_num}{name_part},,{r1},{r1o}");
+            if pto_visible {
+                if pto.is_empty() {
+                    add += ",,";
+                } else {
+                    add += &format!(",PTO,{pto}");
+                }
+            }
+            add += "\r\n";
+        }
+        if !r2.is_empty() || !r2o.is_empty() {
+            add += &format!("{co},{batch},{file_num}{name_part},2,{r2},{r2o}\r\n");
+        }
+        if !r3.is_empty() || !r3o.is_empty() {
+            add += &format!("{co},{batch},{file_num}{name_part},3,{r3},{r3o}\r\n");
+        }
+        if add.is_empty() {
+            warns += &format!("{ind}No clocked hours.\r\n");
+        } else {
+            out += &add;
+        }
+        // ADP's allowed characters: 32 to 122 except 92, plus CR and LF between rows.
+        for ch in add.encode_utf16() {
+            let c = ch as u32;
+            if (32..=122).contains(&c) && c != 92 || c == 10 || c == 13 {
+                continue;
+            }
+            errs += &format!("Invalid character found (ASCII={c}): {}.\r\n", String::from_utf16_lossy(&[ch]));
+        }
+        if !errs.is_empty() {
+            errors += &format!("{}:\r\n{errs}\r\n", names(r.employee_num));
+        }
+        if !warns.is_empty() {
+            warnings += &format!("{}:\r\n{warns}\r\n", names(r.employee_num));
+        }
+    }
+    (out, errors, warnings)
+}
+
+/// GenerateFileSuffix: the first two-character suffix (00, 01 ... ZZ) whose file doesn't exist yet in the folder.
+pub fn adp_file_suffix(folder: &std::path::Path, base: &str) -> String {
+    let digit = |d: usize| if d < 10 { char::from(b'0' + d as u8) } else { char::from(b'A' + (d - 10) as u8) };
+    for i in 0..1297usize {
+        let suffix = format!("{}{}", if i / 36 < 10 { (i / 36).to_string() } else { digit(i / 36).to_string() }, digit(i % 36));
+        if !folder.join(format!("{base}{suffix}.CSV")).exists() {
+            return suffix;
+        }
+    }
+    "NamingError".into()
+}
+
 /// A row of the time card Manage window.
 #[derive(Clone, Debug)]
 pub struct ManageRow {
     pub employee_num: i64,
     pub cells: Vec<String>,
+    /// GetTimeCardManage's own values: PayrollID, first and last name, the nine hour totals (total, rate 1, rate 1
+    /// overtime, rate 2, rate 2 overtime, rate 3, rate 3 overtime, PTO, protected leave; None for a row of clock
+    /// event errors, whose columns are blank) and the note.
+    pub payroll_id: String,
+    pub first: String,
+    pub last: String,
+    pub hours: Option<[f64; 9]>,
+    pub note: String,
 }
 
 impl Session {
@@ -1706,8 +1825,9 @@ impl Session {
             if !errs.is_empty() {
                 let mut cells = vec![name];
                 cells.extend(std::iter::repeat_n(fmt(Duration::zero()), 9));
-                cells.push(format!("Clock event errors :\r\n{errs}").trim().to_string());
-                out.push(ManageRow { employee_num: e.employee_num, cells });
+                let note = format!("Clock event errors :\r\n{errs}").trim().to_string();
+                cells.push(note.clone());
+                out.push(ManageRow { employee_num: e.employee_num, cells, payroll_id: e.payroll_id.clone(), first: e.f_name.clone(), last: e.l_name.clone(), hours: None, note });
                 continue;
             }
             let n = weeks.len();
@@ -1774,8 +1894,10 @@ impl Session {
                 cells.push(fmt(from_hours(*v)));
             }
             let pp_note = notes.iter().find(|x| x.employee_num == e.employee_num).map(|x| x.note.clone()).unwrap_or_default();
-            cells.push(if pp_note.is_empty() { note } else { pp_note });
-            out.push(ManageRow { employee_num: e.employee_num, cells });
+            let note = if pp_note.is_empty() { note } else { pp_note };
+            cells.push(note.clone());
+            let hours = [t[0], t[1], t[2], t[3], t[4], t[5], t[6], pto, upl];
+            out.push(ManageRow { employee_num: e.employee_num, cells, payroll_id: e.payroll_id.clone(), first: e.f_name.clone(), last: e.l_name.clone(), hours: Some(hours), note });
         }
         Ok(out)
     }

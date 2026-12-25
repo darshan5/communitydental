@@ -482,6 +482,9 @@ pub(super) struct TimeManageWindow {
     /// A question and what OK does: 0 daily calcs, 1 weekly calcs (for everyone), 2 clear manual, 3 clear auto.
     pub question: Option<(String, u8)>,
     pub notice: Option<String>,
+    /// The folder Export writes to instead of asking (tests), and the last file written.
+    pub export_dir: Option<std::path::PathBuf>,
+    pub exported: Option<std::path::PathBuf>,
 }
 
 impl Main {
@@ -494,7 +497,7 @@ impl Main {
         match self.session.time_manage_periods() {
             Ok((periods, period)) => {
                 let rows = self.session.time_manage_rows(&periods[period]).map_err(|e| e.0)?;
-                self.time_manage = Some(Box::new(TimeManageWindow { periods, period, rows, selected: vec![], error: None, question: None, notice: None }));
+                self.time_manage = Some(Box::new(TimeManageWindow { periods, period, rows, selected: vec![], error: None, question: None, notice: None, export_dir: None, exported: None }));
             }
             Err(e) => self.manage_ui.message = Some(e.0),
         }
@@ -562,6 +565,7 @@ impl Main {
         }
         let (mut close, mut left, mut right, mut daily, mut weekly, mut clear_manual, mut clear_auto) = (false, false, false, false, false, false, false);
         let (mut print_sel, mut print_all) = (false, false);
+        let mut export: Option<u8> = None;
         let mut open: Option<usize> = None;
         egui::Modal::new(egui::Id::unique("time_manage")).show(ctx, |ui| {
             ui.set_min_width(900.0);
@@ -606,7 +610,17 @@ impl Main {
                 clear_auto = ui.button("Clear Auto").clicked();
                 print_sel = ui.button("Print Selected").clicked();
                 print_all = ui.button("Print All").clicked();
-                ui.add_enabled(false, Button::new("Export")).on_disabled_hover_text("Not built yet in this program.");
+                ui.menu_button("Export", |ui| {
+                    if ui.button("Export Grid").clicked() {
+                        export = Some(0);
+                        ui.close();
+                    }
+                    if ui.button("Export ADP").clicked() {
+                        export = Some(1);
+                        ui.close();
+                    }
+                    ui.add_enabled(false, Button::new("Export ADP Run")).on_disabled_hover_text("Not built yet in this program.");
+                });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     close = ui.add(Button::new("Close").min_size(vec2(75.0, 24.0))).clicked();
                 });
@@ -646,8 +660,50 @@ impl Main {
             let emps: Vec<i64> = if print_all { w.rows.iter().map(|r| r.employee_num).collect() } else { w.selected.iter().filter_map(|i| w.rows.get(*i)).map(|r| r.employee_num).collect() };
             if emps.is_empty() {
                 w.notice = Some(if print_all { "No time cards to print.".into() } else { "No employees selected, please select one or more employees or click 'Print All' to print all employees.".into() });
-            } else if let Err(e) = print_time_cards(&mut self.session, &emps, w.period) {
+            } else if let Err(e) = print_time_cards(s, &emps, w.period) {
                 w.error = Some(e);
+            }
+        }
+        if let Some(kind) = export {
+            // butExportGrid_Click / butExportADP_Click: a folder, then the file and 24.3's messages.
+            let folder = match w.export_dir.clone() {
+                Some(d) => Some(d),
+                None => rfd::FileDialog::new().pick_folder(),
+            };
+            if let Some(dir) = folder {
+                let pref = |s: &mut cd_core::Session, n: &str| s.db.pref(n).ok().flatten().unwrap_or_default();
+                let (name, text, mut msgs) = if kind == 0 {
+                    let decimal = pref(s, "TimeCardsUseDecimalInsteadOfColon") == "1";
+                    let seconds = pref(s, "TimeCardShowSeconds") == "1";
+                    let name = format!("ODPayroll{}.TXT", chrono::Local::now().format("%Y%m%d_%I%M%S"));
+                    (name, cd_core::time_card::time_manage_export_grid(&w.rows, decimal, seconds), vec![])
+                } else {
+                    let pto_visible = s.db.rows("SELECT COUNT(*) FROM definition WHERE Category = ? AND IsHidden = 0", (cd_model::DefCat::TimeCardAdjTypes.0,)).map(|r| r[0][0].as_i64() > 0).unwrap_or(false);
+                    let co = pref(s, "ADPCompanyCode");
+                    let include_name = pref(s, "TimeCardADPExportIncludesName") == "1";
+                    let emps: std::collections::HashMap<i64, cd_model::Employee> = s.db.select::<cd_model::Employee>("", ()).unwrap_or_default().into_iter().map(|e| (e.employee_num, e)).collect();
+                    let names = |n: i64| emps.get(&n).map(|e| format!("{} {} {}", e.f_name, e.middle_i, e.l_name)).unwrap_or_else(|| "  ".into());
+                    let (text, errors, warnings) = cd_core::time_card::time_manage_export_adp(&w.rows, &co, p.date_stop, include_name, pto_visible, &names);
+                    let co3 = format!("{co:_<3}");
+                    let suffix = cd_core::time_card::adp_file_suffix(&dir, &format!("EPI{co3}"));
+                    let mut msgs = vec![];
+                    if !errors.is_empty() {
+                        msgs.push(format!("The following errors will prevent ADP from properly processing this export:\r\n{errors}"));
+                    }
+                    if !warnings.is_empty() {
+                        msgs.push(format!("The following warnings were detected:\r\n{warnings}"));
+                    }
+                    (format!("EPI{co3}{suffix}.CSV"), text, msgs)
+                };
+                let path = dir.join(&name);
+                match std::fs::write(&path, text) {
+                    Ok(()) => {
+                        msgs.push(format!("File created : {}", path.display()));
+                        w.exported = Some(path);
+                    }
+                    Err(e) => msgs = vec![format!("File not created:\r\n{e}")],
+                }
+                w.notice = Some(msgs.join("\r\n\r\n"));
             }
         }
         if clear_manual {

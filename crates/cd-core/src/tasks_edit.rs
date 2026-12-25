@@ -401,7 +401,11 @@ impl Session {
                 if old.object_type == TaskObjectType::Patient {
                     log += &format!("Task object type changed from patient {} ", self.pat_name_fl(old.key_num)?);
                 } else {
-                    return fail("Tasks attached to appointments are not built yet in this program.");
+                    log += "Task object type changed from appointment for ";
+                    match self.appt_obj_parts(old.key_num)? {
+                        None => log += "(appointment deleted) ",
+                        Some((name, dt, proc, _)) => log += &format!("{name}  {dt}  {proc} "),
+                    }
                 }
             } else {
                 log += "Task object type changed from none ";
@@ -410,7 +414,11 @@ impl Session {
                 if t.object_type == TaskObjectType::Patient {
                     log += &format!("to object type patient {}", self.pat_name_fl(t.key_num)?);
                 } else {
-                    return fail("Tasks attached to appointments are not built yet in this program.");
+                    log += "to object type appointment for ";
+                    match self.appt_obj_parts(t.key_num)? {
+                        None => log += "(appointment deleted)",
+                        Some((name, dt, proc, _)) => log += &format!("{name}  {dt}  {proc}"),
+                    }
                 }
             } else {
                 log += "to object type none.";
@@ -667,16 +675,17 @@ impl Session {
             return Ok(format!("{name} - {}", t.key_num));
         }
         if t.object_type == TaskObjectType::Appointment && t.key_num > 0 {
-            return fail("Tasks attached to appointments are not built yet in this program.");
+            // FillObjectDesc: "name  date  proc  note", or "(appointment deleted)".
+            return Ok(match self.appt_obj_parts(t.key_num)? {
+                None => "(appointment deleted)".into(),
+                Some((name, dt, proc, note)) => format!("{name}  {dt}  {proc}  {note}"),
+            });
         }
         Ok(String::new())
     }
 
     /// The object type changed in the window: the linked object is let go (asked first when there was one).
     pub fn task_edit_object_type(&mut self, e: &mut TaskEdit, ot: TaskObjectType) -> Result<()> {
-        if ot == TaskObjectType::Appointment {
-            return fail("Tasks attached to appointments are not built yet in this program.");
-        }
         e.task.key_num = 0;
         e.task.object_type = ot;
         e.object_desc = self.task_object_desc(&mut e.task)?;
@@ -1048,7 +1057,18 @@ impl Session {
                 v.sort_by(|a, b| a.descript.cmp(&b.descript).then(a.date_time_entry.cmp(&b.date_time_entry)));
                 v
             }
-            _ => return fail("Tasks attached to appointments are not built yet in this program."),
+            TaskObjectType::Appointment => {
+                // GetForObjectType(Appointment) plus the user inboxes that aren't appointment lists, sorted by Descript.
+                let boxes: Vec<i64> = self.db.select::<Userod>("WHERE IsHidden = 0", ())?.iter().map(|u| u.task_list_in_box).collect();
+                let mut inboxes: Vec<TaskList> = every.iter().filter(|l| boxes.contains(&l.task_list_num)).cloned().collect();
+                inboxes.sort_by(|a, b| a.descript.cmp(&b.descript).then(a.date_time_entry.cmp(&b.date_time_entry)));
+                let mut v: Vec<TaskList> = all.into_iter().filter(|l| l.object_type == TaskObjectType::Appointment).collect();
+                v.sort_by(|a, b| a.descript.cmp(&b.descript));
+                v.extend(inboxes.into_iter().filter(|l| l.object_type != TaskObjectType::Appointment));
+                crate::dotnet_sort::sort_by(&mut v, |a, b| a.descript.to_lowercase().cmp(&b.descript.to_lowercase()).then_with(|| b.descript.cmp(&a.descript)));
+                v
+            }
+            _ => return fail("Tasks attached to this kind of object are not built yet in this program."),
         };
         if let Some(mut inbox) = every.iter().find(|l| l.task_list_num == self.user.task_list_in_box).cloned() {
             inbox.descript = format!("My Inbox: {}", inbox.descript);
@@ -1058,6 +1078,69 @@ impl Session {
             out.push((l, String::new()));
         }
         Ok(out)
+    }
+
+    /// The appointment's patient (GetNameLF), AptDateTime.ToString(), ProcDescript and Note; None when deleted.
+    fn appt_obj_parts(&mut self, apt_num: i64) -> Result<Option<(String, String, String, String)>> {
+        let Some(a) = self.db.select_one::<Appointment>(apt_num)? else { return Ok(None) };
+        let p = self.db.select_one::<Patient>(a.pat_num)?.unwrap_or_default();
+        let name = crate::format::name_lf(&p.l_name, &p.f_name, &p.preferred, &p.middle_i);
+        Ok(Some((name, crate::format::date_time(a.apt_date_time), a.proc_descript, a.note)))
+    }
+
+    /// Tasks.GetMany(aptNum): the tasks attached to an appointment.
+    pub fn appt_tasks(&mut self, apt_num: i64) -> Result<Vec<Task>> {
+        Ok(self.db.select::<Task>("WHERE ObjectType = ? AND KeyNum = ?", (TaskObjectType::Appointment.0, apt_num))?)
+    }
+
+    /// Edit Appointment's To Task List after FormTaskListSelect: a placeholder task inserted, then attached to the
+    /// appointment on the first list chosen, for the task window (new).
+    pub fn appt_task_new(&mut self, apt_num: i64, first_list: i64) -> Result<TaskEdit> {
+        let mut t = Task { task_list_num: -1, date_task: min_date(), date_time_entry: min_dt(), date_time_finished: min_dt(), ..Default::default() };
+        self.task_insert(&mut t)?;
+        t.date_time_original = self.db.select_one::<Task>(t.task_num)?.map_or(min_dt(), |x| x.date_time_original);
+        let old = t.clone();
+        t.key_num = apt_num;
+        t.object_type = TaskObjectType::Appointment;
+        t.task_list_num = first_list;
+        t.user_num = self.user.user_num;
+        self.task_edit_load(t, old, true)
+    }
+
+    /// FormTaskEdit.SaveCopy: the saved task copied to the other lists chosen (notes and attachments too), with the
+    /// popup and list signals for lists that aren't this user's inbox.
+    pub fn task_save_copies(&mut self, task_num: i64, lists: &[i64]) -> Result<()> {
+        let me = self.user.user_num;
+        let Some(saved) = self.db.select_one::<Task>(task_num)? else { return Ok(()) };
+        let notes = self.db.select::<TaskNote>("WHERE TaskNum = ? ORDER BY DateTimeNote", (saved.task_num,))?;
+        let attachments = self.db.select::<TaskAttachment>("WHERE TaskNum = ?", (saved.task_num,))?;
+        let repeating = self.db.pref("TasksUseRepeating")?.as_deref() == Some("1");
+        for l in lists {
+            let mut c = saved.clone();
+            c.task_list_num = *l;
+            c.reminder_group_id = String::new();
+            if c.reminder_type != TaskReminderType::NoReminder && !repeating {
+                self.set_reminder_group(&mut c)?;
+            }
+            self.task_insert(&mut c)?;
+            for n in &notes {
+                let mut n2 = n.clone();
+                n2.task_num = c.task_num;
+                self.db.insert(&mut n2)?;
+            }
+            for a in &attachments {
+                let mut a2 = a.clone();
+                a2.task_num = c.task_num;
+                self.db.insert(&mut a2)?;
+            }
+            if c.task_list_num == self.user.task_list_in_box {
+                continue;
+            }
+            self.add_unreads(c.task_num, me)?;
+            self.task_signal(InvalidType::TaskPopup, true, c.task_num)?;
+            self.task_signal(InvalidType::TaskList, false, c.task_list_num)?;
+        }
+        Ok(())
     }
 
     /// Send To: the first list chosen takes the task; the others get copies (notes too).

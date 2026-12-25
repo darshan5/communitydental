@@ -414,6 +414,17 @@ impl Session {
         let users: std::collections::HashMap<i64, String> = self.db.select::<Userod>("", ())?.into_iter().map(|u| (u.user_num, u.user_name)).collect();
         let name = |n: i64| users.get(&n).cloned().unwrap_or_default();
         let pri_colors: std::collections::HashMap<i64, i64> = self.db.select::<Def>("WHERE Category = ?", (DefCat::TaskPriorities.0,))?.into_iter().map(|d| (d.def_num, d.item_color as i64)).collect();
+        // Tasks.GetApptObjDescripts: "name date proc note - " for the appointment tasks showing.
+        let apt_nums: Vec<String> = v.tasks.iter().filter(|t| t.task.object_type == TaskObjectType::Appointment && t.task.key_num != 0).map(|t| t.task.key_num.to_string()).collect();
+        let mut apt_desc: std::collections::HashMap<i64, String> = std::collections::HashMap::new();
+        if !apt_nums.is_empty() {
+            let rows = self.db.rows_text(&format!("SELECT patient.LName,patient.FName,patient.Preferred,patient.MiddleI,appointment.AptNum,appointment.AptDateTime,appointment.ProcDescript,appointment.Note,appointment.AptStatus FROM appointment INNER JOIN patient ON patient.PatNum=appointment.PatNum WHERE appointment.AptNum IN ({})", apt_nums.join(",")))?;
+            for r in rows {
+                let pat = crate::format::name_lf(&r[0].as_str(), &r[1].as_str(), &r[2].as_str(), &r[3].as_str());
+                let dt = if r[8].as_i64() == ApptStatus::UnschedList.0 { "Unscheduled".to_string() } else { crate::format::date_time(r[5].as_date_time()) };
+                apt_desc.insert(r[4].as_i64(), format!("{pat} {dt} {} {} - ", r[6].as_str(), r[7].as_str()));
+            }
+        }
         let show_dates_lists = matches!(v.tab, TaskTab::ForUser | TaskTab::Main | TaskTab::Reminders);
         let show_dates_tasks = matches!(v.tab, TaskTab::ForUser | TaskTab::UserNew | TaskTab::OpenTickets | TaskTab::Main | TaskTab::Reminders | TaskTab::PatientTickets);
         let date_prefix = |date: NaiveDate, dt: TaskDateType| -> String {
@@ -469,7 +480,7 @@ impl Session {
             if t.object_type == TaskObjectType::Patient && t.key_num != 0 {
                 text += &format!("{} - ", ti.patient_name);
             } else if t.object_type == TaskObjectType::Appointment && t.key_num != 0 {
-                return fail("Tasks attached to appointments are not built yet in this program.");
+                text += apt_desc.get(&t.key_num).map(|x| x.as_str()).unwrap_or("");
             }
             if !t.descript.starts_with("==") && t.user_num != 0 {
                 text += &format!("{} - ", name(t.user_num));

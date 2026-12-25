@@ -51,6 +51,10 @@ mod setup_clinical;
 mod setup_prefs;
 mod setup_display;
 mod setup_automation;
+mod msg_buttons;
+mod appt_task;
+#[cfg(test)]
+mod msg_print_test;
 mod setup_sheets;
 mod setup_misc;
 mod bluebook;
@@ -71,6 +75,7 @@ mod reports_routing;
 mod reports_monthly;
 mod reports_more;
 mod reports_more2;
+mod blockouts;
 mod reports_raw;
 mod user_query;
 #[cfg(test)]

@@ -102,6 +102,8 @@ pub(super) struct Main {
     pub setup_prefs: super::setup_prefs::State,
     pub setup_display: super::setup_display::State,
     pub setup_automation: super::setup_automation::State,
+    pub msg_buttons: super::msg_buttons::State,
+    pub appt_task: super::appt_task::State,
     pub setup_sheets: super::setup_sheets::State,
     pub setup_misc: super::setup_misc::State,
     pub bluebook: super::bluebook::State,
@@ -296,6 +298,8 @@ impl Main {
             setup_prefs: Default::default(),
             setup_display: Default::default(),
             setup_automation: Default::default(),
+            msg_buttons: Default::default(),
+            appt_task: Default::default(),
             setup_sheets: Default::default(),
             setup_misc: Default::default(),
             bluebook: Default::default(),
@@ -448,6 +452,8 @@ impl Main {
         result = result.and(self.setup_prefs_show(ui.ctx()));
         result = result.and(self.setup_display_show(ui.ctx()));
         result = result.and(self.setup_automation_show(ui.ctx()));
+        result = result.and(self.msg_buttons_windows(ui.ctx()));
+        result = result.and(self.appt_task_show(ui.ctx()));
         result = result.and(self.setup_sheets_show(ui.ctx()));
         result = result.and(self.setup_misc_show(ui.ctx()));
         result = result.and(self.bluebook_show(ui.ctx()));
@@ -549,6 +555,7 @@ impl Main {
                         self.setup_prefs_menu(ui, false);
                         self.setup_display_menu(ui, false);
                         self.setup_automation_menu(ui, false);
+                        self.msg_setup_menu(ui);
                         self.setup_sheets_menu(ui, false);
                         self.setup_misc_menu(ui, false);
                         self.mounts_menu(ui);
@@ -682,6 +689,10 @@ impl Main {
                 if response.clicked() {
                     *result = self.switch_module(module);
                 }
+            }
+            // The message buttons (24.3's light signal grid under the module bar).
+            if let Err(e) = self.light_grid_show(ui) {
+                *result = Err(e);
             }
         });
     }
@@ -1216,11 +1227,15 @@ impl Main {
         let Some(form) = &mut self.appt_edit else { return Ok(()) };
         let (closed, result) = form.show(ctx, &mut self.session);
         let wants_commlog = std::mem::take(&mut form.wants_commlog);
+        let wants_task = std::mem::take(&mut form.wants_task).then_some(form.edit.appt.apt_num);
         let placed = form.edit.is_new || form.schedule_into.is_some();
         let into = form.schedule_into;
         let pin_clicked = form.pin_clicked;
         if wants_commlog && self.patient.is_some() {
             self.open_commlog();
+        }
+        if let Some(apt) = wants_task {
+            self.appt_task_start(apt)?;
         }
         match closed {
             Some(super::appt_edit::Closed::Saved(num)) if self.pin_next_saved || pin_clicked => {
@@ -1560,6 +1575,7 @@ impl Main {
         let Ok(list) = self.session.signals_since(self.last_signal) else { return };
         let Some(last) = list.last() else { return };
         self.last_signal = last.signal_num;
+        self.light_grid_signals(&list);
         use cd_model::InvalidType as T;
         let pat = self.patient.as_ref().map_or(0, |p| p.pat_num);
         let (mut book, mut patient, mut speller) = (false, false, false);

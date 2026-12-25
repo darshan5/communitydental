@@ -674,6 +674,22 @@ impl TaskEditWin {
 }
 
 impl Main {
+    /// A task window opened from elsewhere (Edit Appointment's To Task List): the Tasks window is opened to host it.
+    pub(super) fn tasks_push_edit(&mut self, e: TaskEdit) -> Outcome<()> {
+        if self.tasks.is_none() {
+            self.open_tasks()?;
+        }
+        let t = self.tasks.as_mut().unwrap();
+        t.next_id += 1;
+        t.edits.push(TaskEditWin::new(t.next_id, e));
+        Ok(())
+    }
+
+    /// Whether a task window for this task is still open.
+    pub(super) fn task_edit_open_for(&self, task_num: i64) -> bool {
+        self.tasks.as_ref().is_some_and(|t| t.edits.iter().any(|w| w.e.task.task_num == task_num))
+    }
+
     pub(super) fn open_tasks(&mut self) -> Outcome<()> {
         self.session.db.ensure_connected().map_err(|e| e.to_string())?;
         let s = &mut self.session;

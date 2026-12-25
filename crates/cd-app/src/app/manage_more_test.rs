@@ -143,3 +143,109 @@ fn deposit_slip_time_cards_supply_categories_and_accounting_reports() {
     assert_eq!(pl.title, "Profit & Loss Statement");
     assert_eq!(pl.subtitles.last().unwrap(), "1/1/2026 - 12/31/2026");
 }
+
+/// The second batch: Accounting's General Ledger Detail and Export .txt, the transaction's deposit attach, the
+/// appointment book's Blockout menu (Add through the window, Cut, Paste, Clear for the operatory) and the time card
+/// Manage exports' text. Its own deposit 9881, transaction 98820, blockouts on 1/7/2031 and their Blockouts log
+/// entries are removed afterwards, also when it fails.
+struct Guard2(i64);
+
+impl Guard2 {
+    fn new() -> Guard2 {
+        let mut d = db();
+        Guard2::clean(&mut d, i64::MAX);
+        let max_log = d.rows("SELECT IFNULL(MAX(SecurityLogNum),0) FROM securitylog", ()).unwrap()[0][0].as_i64();
+        d.execute("INSERT INTO deposit (DepositNum,DateDeposit,BankAccountInfo,Amount,Memo,Batch) VALUES (9881,'2026-12-21','Zztest Bank',42.5,'Zztest2','')", ()).unwrap();
+        d.execute("INSERT INTO transaction (TransactionNum,DateTimeEntry,UserNum,DepositNum,PayNum) VALUES (98820,'2026-12-21 10:00:00',1,0,0)", ()).unwrap();
+        Guard2(max_log)
+    }
+
+    fn clean(d: &mut cd_db::Db, max_log: i64) {
+        if max_log != i64::MAX {
+            d.execute("DELETE l,h FROM securitylog l LEFT JOIN securityloghash h ON h.SecurityLogNum=l.SecurityLogNum WHERE l.SecurityLogNum>? AND l.PermType=13 AND l.LogText LIKE '%1/7/2031%'", (max_log,)).unwrap();
+        }
+        let nums: Vec<i64> = d.rows("SELECT ScheduleNum FROM schedule WHERE SchedDate='2031-01-07' AND SchedType=2", ()).unwrap().iter().map(|r| r[0].as_i64()).collect();
+        for n in nums {
+            d.execute("DELETE FROM scheduleop WHERE ScheduleNum=?", (n,)).unwrap();
+            d.execute("DELETE FROM schedule WHERE ScheduleNum=?", (n,)).unwrap();
+        }
+        d.execute("DELETE FROM signalod WHERE IType=85 AND DateViewing='2031-01-07'", ()).unwrap();
+        d.execute("DELETE FROM transaction WHERE TransactionNum=98820", ()).unwrap();
+        d.execute("DELETE FROM deposit WHERE DepositNum=9881 AND Memo='Zztest2'", ()).unwrap();
+    }
+}
+
+impl Drop for Guard2 {
+    fn drop(&mut self) {
+        Guard2::clean(&mut db(), self.0);
+    }
+}
+
+#[test]
+fn general_ledger_export_deposit_attach_blockouts_and_time_exports() {
+    let _g = Guard2::new();
+    let mut h = started();
+    // General Ledger Detail: one table per account description, 24.3's columns.
+    let d = |y, m, day| chrono::NaiveDate::from_ymd_opt(y, m, day).unwrap();
+    let gl = main(&mut h).session.report_general_ledger(d(2026, 1, 1), d(2026, 12, 31)).unwrap();
+    assert_eq!(gl.title, "Detail of General Ledger");
+    assert!(!gl.tables.is_empty());
+    assert_eq!(gl.tables[0].columns.iter().map(|c| c.heading.as_str()).collect::<Vec<_>>(), ["Date", "Memo", "Splits", "Check", "Debit", "Credit", "Balance"]);
+    // Export .txt from the chart of accounts window, to a file the test names.
+    main(&mut h).open_accounting().unwrap();
+    let file = std::env::temp_dir().join("cd-test-chart-of-accounts.txt");
+    let _ = std::fs::remove_file(&file);
+    main(&mut h).accounting.as_mut().unwrap().export_to = Some(file.clone());
+    h.run_steps(3);
+    h.get_by_role_and_label(Role::Button, "Export .txt").click();
+    h.run_steps(3);
+    let text = std::fs::read_to_string(&file).unwrap();
+    let _ = std::fs::remove_file(&file);
+    assert!(text.starts_with("Type\tDescription\tBalance\tBank Number\tInactive\r\n"), "{text}");
+    assert_eq!(text.lines().count(), 1 + main(&mut h).accounting.as_ref().unwrap().rows.len());
+    main(&mut h).accounting = None;
+    // The transaction's deposit: the unattached list offers it; attached, the source line shows date and amount.
+    let s = &mut main(&mut h).session;
+    assert!(s.deposits_unattached().unwrap().iter().any(|x| x.deposit_num == 9881));
+    let checking = s.db.select::<cd_model::Account>("WHERE AcctType=0 ORDER BY AccountNum LIMIT 1", ()).unwrap().remove(0);
+    let mut v = s.transaction_open(98820, &checking).unwrap();
+    cd_core::Session::transaction_attach_deposit(&mut v, 9881);
+    assert_eq!(s.transaction_sources(&v).unwrap().0, "12/21/2026  $42.50");
+    // Blockouts: Add through the menu opens the window; Save writes it with its operatory and log entry.
+    let at = d(2031, 1, 7).and_hms_opt(9, 13, 0).unwrap();
+    main(&mut h).blockout_action(1, at, super::blockouts::BlockAct::Add).unwrap();
+    let e = match &mut main(&mut h).schedule.blockout {
+        Some(super::blockouts::BlockoutUi::Edit { e, .. }) => e,
+        _ => panic!("the blockout window"),
+    };
+    assert_eq!((e.start.as_str(), e.stop.as_str()), ("9:10 AM", "10:10 AM"), "rounded down to the increment");
+    e.note = "Zztest block".into();
+    let mut e = e.clone();
+    let s = &mut main(&mut h).session;
+    assert_eq!(s.blockout_save(&mut e, None).unwrap(), cd_core::blockouts::BlockoutSave::Done);
+    let b = s.blockout_at(at, 1).unwrap().expect("saved");
+    assert_eq!(b.sched.note, "Zztest block");
+    // A second blockout over it is refused; Cut then Paste moves it to another operatory; Clear for that operatory.
+    let mut e2 = s.blockout_new(at, 1, 10).unwrap();
+    assert_eq!(s.blockout_save(&mut e2, None).unwrap_err().0, "Blockouts not allowed to overlap.");
+    let clip = s.blockout_cut(&b).unwrap();
+    assert!(s.blockout_at(at, 1).unwrap().is_none());
+    assert_eq!(s.blockout_paste(&clip, d(2031, 1, 7).and_hms_opt(14, 5, 0).unwrap(), 2, 10, None).unwrap(), cd_core::blockouts::BlockoutSave::Done);
+    let pasted = s.blockout_at(d(2031, 1, 7).and_hms_opt(14, 30, 0).unwrap(), 2).unwrap().expect("pasted");
+    assert_eq!((pasted.sched.start_time, pasted.ops.clone()), (chrono::Duration::hours(14), vec![2]));
+    s.blockout_clear_op(2, d(2031, 1, 7)).unwrap();
+    assert!(s.blockouts_for_day(d(2031, 1, 7)).unwrap().is_empty());
+    let logs: Vec<String> = s.db.rows("SELECT LogText FROM securitylog WHERE PermType=13 AND LogText LIKE '%1/7/2031%' ORDER BY SecurityLogNum", ()).unwrap().iter().map(|r| r[0].as_str().to_string()).collect();
+    assert_eq!(logs.len(), 4, "{logs:?}");
+    assert!(logs[0].starts_with("Blockout of type ") && logs[0].contains("created for operatory "), "{logs:?}");
+    assert_eq!(logs[3], "Blockouts cleared on 1/7/2031 for operatory Dr. Sarah Lexington");
+    // The time card Manage exports' text for the current pay period.
+    let (periods, i) = s.time_manage_periods().unwrap();
+    let rows = s.time_manage_rows(&periods[i]).unwrap();
+    let grid = cd_core::time_card::time_manage_export_grid(&rows, false, false);
+    assert!(grid.starts_with("PayrollID\tEmployeeNum\tfirstName\tlastName\ttotalHours"));
+    assert_eq!(grid.matches("\r\n").count(), rows.len() + 1);
+    let (adp, errors, _) = cd_core::time_card::time_manage_export_adp(&rows, "", periods[i].date_stop, false, false, &|_| "X".into());
+    assert!(adp.starts_with("Co Code,Batch ID,File #,Rate Code,Reg Hours,O/T Hours\r\n"));
+    assert!(errors.starts_with("  Company code must be two to three alpha numeric characters long."));
+}

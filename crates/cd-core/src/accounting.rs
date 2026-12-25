@@ -59,6 +59,36 @@ pub struct TransView {
     pub reconciled: bool,
 }
 
+
+/// FormAccounting.Export_Click: the chart of accounts grid as text, the headings then each row, joined by the
+/// delimiter (a tab for .txt, a comma for .csv), each line ended by CRLF as StreamWriter.WriteLine writes it.
+/// Headings starting with - or = get a leading space; cells lose CR, LF, tabs and quotes, and in .csv a cell with a
+/// comma is quoted.
+pub fn accounting_export_text(rows: &[ChartRow], delimiter: &str) -> String {
+    let headings = ["Type", "Description", "Balance", "Bank Number", "Inactive"];
+    let mut out = String::new();
+    let head: Vec<String> = headings.iter().map(|h| if h.starts_with('-') || h.starts_with('=') { format!(" {h}") } else { h.to_string() }).collect();
+    out += &head.join(delimiter);
+    out += "\r\n";
+    for r in rows {
+        let cells: Vec<String> = r
+            .cells
+            .iter()
+            .map(|c| {
+                let c = c.replace(['\r', '\n', '\t', '"'], "");
+                if delimiter == "," && c.contains(',') {
+                    format!("\"{c}\"")
+                } else {
+                    c
+                }
+            })
+            .collect();
+        out += &cells.join(delimiter);
+        out += "\r\n";
+    }
+    out
+}
+
 impl Session {
     /// Accounts.GetFullList: assets, liabilities and equity with balances as of the date; income and expenses for the
     /// year so far; the retained earnings account with the earlier years' net income.
@@ -597,6 +627,38 @@ impl Session {
     }
 
     /// Delete after "Delete this entire transaction?" (not when on a locked reconcile).
+    /// The transaction window's source lines (FormTransactionEdit_Load): the attached deposit as "date  amount" and the
+    /// attached payment as "patient date amount"; blank when none.
+    pub fn transaction_sources(&mut self, v: &TransView) -> Result<(String, String)> {
+        let dep = match self.db.select_one::<Deposit>(v.transaction.deposit_num)? {
+            Some(d) if v.transaction.deposit_num != 0 => format!("{}  {}", crate::format::short_date_raw(d.date_deposit), crate::format::currency(d.amount)),
+            _ => String::new(),
+        };
+        let pay = match self.db.select_one::<Payment>(v.transaction.pay_num)? {
+            Some(p) if v.transaction.pay_num != 0 => {
+                let pat = self.db.select_one::<Patient>(p.pat_num)?.unwrap_or_default();
+                format!("{} {} {}", crate::format::name_fl(&pat.l_name, &pat.f_name, &pat.preferred, &pat.middle_i), crate::format::short_date_raw(p.pay_date), crate::format::currency(p.pay_amt))
+            }
+            _ => String::new(),
+        };
+        Ok((dep, pay))
+    }
+
+    /// FormDeposits in selection mode (Deposits.GetUnattached): the deposits no transaction is attached to, by date.
+    pub fn deposits_unattached(&mut self) -> Result<Vec<Deposit>> {
+        Ok(self.db.select::<Deposit>("WHERE NOT EXISTS(SELECT * FROM transaction WHERE deposit.DepositNum=transaction.DepositNum) ORDER BY DateDeposit", ())?)
+    }
+
+    /// butAttachDep: attaches the picked deposit (or detaches when one is attached). Saved with the transaction.
+    pub fn transaction_attach_deposit(v: &mut TransView, deposit_num: i64) {
+        v.transaction.deposit_num = deposit_num;
+    }
+
+    /// butAttachPay: the payment can only be detached (24.3 has no way to attach one from here).
+    pub fn transaction_detach_payment(v: &mut TransView) {
+        v.transaction.pay_num = 0;
+    }
+
     pub fn transaction_delete(&mut self, v: &TransView) -> Result<()> {
         let num = v.transaction.transaction_num;
         let mut text = String::new();

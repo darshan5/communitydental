@@ -2,6 +2,8 @@
 //!   deposit <depositNum> [out.pdf]   the deposit slip's fields after the heights (type|name|x|y|w|h|value), and its PDF
 //!   balance <M/d/yyyy>               Accounting > Reports > Balance Sheet, in the report reference's form
 //!   pl <from> <to>                   Accounting > Reports > Profit and Loss
+//!   gl <from> <to>                   Accounting > Reports > General Ledger Detail
+//!   tcgrid|tcadp <payPeriodNum>      time card Manage's Export Grid / Export ADP text (then the ADP errors and warnings)
 use cd_core::Session;
 use cd_db::{Db, Settings};
 use cd_model::*;
@@ -24,6 +26,24 @@ fn main() {
         }
         "balance" => dump(&s.report_balance_sheet(cd_core::format::parse_short_date(&args[1]).unwrap()).unwrap()),
         "pl" => dump(&s.report_profit_loss(cd_core::format::parse_short_date(&args[1]).unwrap(), cd_core::format::parse_short_date(&args[2]).unwrap()).unwrap()),
+        "gl" => dump(&s.report_general_ledger(cd_core::format::parse_short_date(&args[1]).unwrap(), cd_core::format::parse_short_date(&args[2]).unwrap()).unwrap()),
+        "tcgrid" | "tcadp" => {
+            let p = s.db.select_one::<PayPeriod>(args[1].parse().unwrap()).unwrap().unwrap();
+            let rows = s.time_manage_rows(&p).unwrap();
+            let pref = |s: &mut Session, n: &str| s.db.pref(n).unwrap().unwrap_or_default();
+            if args[0] == "tcgrid" {
+                let (d, sec) = (pref(&mut s, "TimeCardsUseDecimalInsteadOfColon") == "1", pref(&mut s, "TimeCardShowSeconds") == "1");
+                print!("{}", cd_core::time_card::time_manage_export_grid(&rows, d, sec));
+            } else {
+                let pto = s.db.rows("SELECT COUNT(*) FROM definition WHERE Category = 50 AND IsHidden = 0", ()).unwrap()[0][0].as_i64() > 0;
+                let co = pref(&mut s, "ADPCompanyCode");
+                let name = pref(&mut s, "TimeCardADPExportIncludesName") == "1";
+                let emps: std::collections::HashMap<i64, Employee> = s.db.select::<Employee>("", ()).unwrap().into_iter().map(|e| (e.employee_num, e)).collect();
+                let names = |n: i64| emps.get(&n).map(|e| format!("{} {} {}", e.f_name, e.middle_i, e.l_name)).unwrap_or_else(|| "  ".into());
+                let (t, e, w) = cd_core::time_card::time_manage_export_adp(&rows, &co, p.date_stop, name, pto, &names);
+                print!("{t}==ERRORS==\r\n{e}==WARNINGS==\r\n{w}");
+            }
+        }
         m => panic!("unknown mode {m}"),
     }
 }

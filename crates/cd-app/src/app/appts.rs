@@ -20,11 +20,16 @@ pub(super) struct Schedule {
     /// The pinboard: appointments waiting to be dragged onto the book (kept in memory, as 24.3 keeps it).
     pub pinboard: Vec<cd_core::appt_move::PinItem>,
     pub pin_selected: Option<usize>,
+    /// The blockout window or question showing, and the blockout Cut or Copy put on the clipboard.
+    pub blockout: Option<super::blockouts::BlockoutUi>,
+    pub blockout_clip: Option<cd_core::blockouts::Blockout>,
+    /// The Blockout menu's items for the last right-clicked slot.
+    pub block_menu: Option<((i64, chrono::NaiveDateTime), cd_core::blockouts::BlockoutMenu)>,
 }
 
 impl Schedule {
     pub fn new() -> Schedule {
-        Schedule { date: Local::now().date_naive(), day: None, view: None, drawn: vec![], selected_apt: 0, scrolled: None, pinboard: vec![], pin_selected: None }
+        Schedule { date: Local::now().date_naive(), day: None, view: None, drawn: vec![], selected_apt: 0, scrolled: None, pinboard: vec![], pin_selected: None, blockout: None, blockout_clip: None, block_menu: None }
     }
 }
 
@@ -43,6 +48,8 @@ pub(super) enum Picked {
     FromPin(i64, i64, chrono::NaiveDateTime),
     /// A choice from an appointment's right-click menu.
     Menu(i64, MenuAction),
+    /// A choice from the Blockout menu (right-click on an empty slot): the operatory, the time clicked.
+    Block(i64, chrono::NaiveDateTime, super::blockouts::BlockAct),
 }
 
 /// The appointment right-click menu (menuApt in 24.3) as far as it is built.
@@ -144,6 +151,18 @@ impl Main {
             }
         }
         let ortho_item = self.appt_ortho_item();
+        self.show_blockout(ui.ctx())?;
+        // The Blockout menu's items for the slot last right-clicked (worked out here, where the database is at hand).
+        let slot: Option<(i64, chrono::NaiveDateTime)> = ui.data(|d| d.get_temp(egui::Id::unique("book_menu_slot"))).flatten();
+        if let Some(k) = slot {
+            if self.schedule.block_menu.as_ref().map(|m| m.0) != Some(k) {
+                let has_clip = self.schedule.blockout_clip.is_some();
+                if let Ok(m) = self.session.blockout_menu(k.1, k.0, has_clip) {
+                    self.schedule.block_menu = Some((k, m));
+                }
+            }
+        }
+        let block_menu = self.schedule.block_menu.clone();
         let Some(day) = &self.schedule.day else { return Ok(()) };
         if day.hidden > 0 {
             ui.colored_label(RED, format!("{} appointment(s) are in operatories this view does not show.", day.hidden));
@@ -157,7 +176,7 @@ impl Main {
         let (picked, drawn) = ui
             .horizontal_top(|ui| {
                 let book_w = (ui.available_width() - 190.0).max(300.0);
-                let out = ui.allocate_ui_with_layout(vec2(book_w, ui.available_height()), egui::Layout::top_down(egui::Align::Min), |ui| draw_day(ui, day, self.schedule.selected_apt, scroll_to, ortho_item.as_deref())).inner;
+                let out = ui.allocate_ui_with_layout(vec2(book_w, ui.available_height()), egui::Layout::top_down(egui::Align::Min), |ui| draw_day(ui, day, self.schedule.selected_apt, scroll_to, ortho_item.as_deref(), &block_menu)).inner;
                 ui.vertical(|ui| {
                     ui.set_width(180.0);
                     ui.label(RichText::new("Pinboard").strong());
@@ -223,6 +242,7 @@ impl Main {
                 self.schedule.selected_apt = apt_num;
                 self.menu_action(apt_num, action)
             }
+            Some(Picked::Block(op, at, act)) => self.blockout_action(op, at, act),
             Some(Picked::Resize(apt_num, minutes)) => {
                 self.session.db.ensure_connected().map_err(|e| e.to_string())?;
                 self.session.appt_resize(apt_num, minutes).map_err(|e| e.to_string())?;
@@ -243,7 +263,7 @@ fn hour_text(hour: u32) -> String {
 }
 
 /// Draws the day. Returns a clicked appointment, and where each was drawn.
-fn draw_day(ui: &mut egui::Ui, day: &Day, selected: i64, scroll_to: Option<f32>, ortho_item: Option<&str>) -> (Option<Picked>, Vec<(Rect, i64)>) {
+fn draw_day(ui: &mut egui::Ui, day: &Day, selected: i64, scroll_to: Option<f32>, ortho_item: Option<&str>, block_menu: &Option<((i64, chrono::NaiveDateTime), cd_core::blockouts::BlockoutMenu)>) -> (Option<Picked>, Vec<(Rect, i64)>) {
     let ops = day.columns.len().max(1) as f32;
     let provs_width = PROV_WIDTH * day.prov_bars.len() as f32;
     let column = ((ui.available_width() - 2.0 * TIME_WIDTH - provs_width - 16.0) / ops).max(120.0);
@@ -442,17 +462,60 @@ fn draw_day(ui: &mut egui::Ui, day: &Day, selected: i64, scroll_to: Option<f32>,
                 }
             }
             let menu_id = egui::Id::unique("book_menu_apt");
+            let slot_id = egui::Id::unique("book_menu_slot");
             if response.secondary_clicked() {
                 let apt = hovered.map(|(b, _)| (b.apt_num, b.pat_num));
                 ui.data_mut(|d| d.insert_temp(menu_id, apt));
+                // The operatory and time under the click, for the Blockout menu (e.DateT is not rounded).
+                let slot = response.interact_pointer_pos().filter(|p| p.x > x_ops && p.x < x_ops + column * ops).and_then(|p| {
+                    let index = (((p.x - x_ops) / column) as usize).min(day.columns.len().saturating_sub(1));
+                    let minute = (((p.y - top) / ROW) * day.increment as f32 / day.rows_per_incr.max(1) as f32).floor() as i64;
+                    day.columns.get(index).map(|c| (c.op_num, day.date.and_time(chrono::NaiveTime::MIN) + chrono::TimeDelta::minutes(minute.clamp(0, 24 * 60 - 1))))
+                });
+                ui.data_mut(|d| d.insert_temp(slot_id, slot));
                 if let Some((apt_num, pat_num)) = apt {
                     picked = Some(Picked::Select(pat_num, apt_num));
                 }
             }
             let menu_apt: Option<(i64, i64)> = ui.data(|d| d.get_temp(menu_id)).flatten();
+            let menu_slot: Option<(i64, chrono::NaiveDateTime)> = ui.data(|d| d.get_temp(slot_id)).flatten();
             response.context_menu(|ui| {
                 let Some((apt_num, _)) = menu_apt else {
-                    ui.label("Right-click an appointment.");
+                    // The Blockout menu, with 24.3's enabled items.
+                    let Some((op, at)) = menu_slot else {
+                        ui.label("Right-click an operatory.");
+                        return;
+                    };
+                    let m = block_menu.as_ref().filter(|m| m.0 == (op, at)).map(|m| m.1.clone()).unwrap_or_default();
+                    use super::blockouts::BlockAct as A;
+                    for (label, on, act) in [
+                        ("Edit Blockout", m.edit, A::Edit),
+                        ("Cut Blockout", m.cut, A::Cut),
+                        ("Copy Blockout", m.copy, A::Copy),
+                        ("Paste Blockout", m.paste, A::Paste),
+                        ("Delete Blockout", m.delete, A::Delete),
+                        ("Add Blockout", true, A::Add),
+                    ] {
+                        if ui.add_enabled(on, egui::Button::new(label)).clicked() {
+                            picked = Some(Picked::Block(op, at, act));
+                            ui.close();
+                        }
+                    }
+                    ui.add_enabled(false, egui::Button::new("Blockout Cut-Copy-Paste")).on_disabled_hover_text("Not built yet in this program.");
+                    for (label, act) in [("Clear All Blockouts for Day, Op only", A::ClearOp), ("Clear All Blockouts for Day", A::ClearDay)] {
+                        if ui.add_enabled(m.clear, egui::Button::new(label)).clicked() {
+                            picked = Some(Picked::Block(op, at, act));
+                            ui.close();
+                        }
+                    }
+                    ui.separator();
+                    if ui.button("Edit Blockout Types").clicked() {
+                        picked = Some(Picked::Block(op, at, A::Types));
+                        ui.close();
+                    }
+                    if m.multiple {
+                        ui.label(RichText::new("There are multiple blockouts in this slot.  You should try to delete or move one of them.").italics());
+                    }
                     return;
                 };
                 for (label, action) in [

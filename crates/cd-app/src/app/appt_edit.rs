@@ -20,6 +20,8 @@ pub(super) struct ApptEditForm {
     audit: Option<Vec<SecurityLog>>,
     /// The Commlog window was asked for.
     pub wants_commlog: bool,
+    /// To Task List was clicked.
+    pub wants_task: bool,
     /// Pinboard (butPin_Click): saved, then onto the pinboard.
     pub pin_clicked: bool,
     /// An unscheduled appointment being scheduled at this operatory and time once saved.
@@ -80,7 +82,7 @@ impl ApptEditForm {
 
     fn with(edit: ApptEdit, changes: ApptChanges) -> ApptEditForm {
         let last_status = changes.status;
-        ApptEditForm { pin_clicked: false, freq_text: String::new(), edit, changes, show_auto_comm: true, audit: None, wants_commlog: false, schedule_into: None, saved_new: None, question: None, info: None, breaking: None, last_status }
+        ApptEditForm { pin_clicked: false, freq_text: String::new(), edit, changes, show_auto_comm: true, audit: None, wants_commlog: false, wants_task: false, schedule_into: None, saved_new: None, question: None, info: None, breaking: None, last_status }
     }
 
     fn is_new(&self) -> bool {
@@ -550,7 +552,9 @@ impl ApptEditForm {
                         Err(e) => result = Err(e.to_string()),
                     }
                 }
-                ui.put(at(1137.0, 556.0, 92.0, 24.0), Button::new("To Task List")).on_hover_text(NOT_BUILT);
+                if ui.put(at(1137.0, 556.0, 92.0, 24.0), Button::new("To Task List")).clicked() {
+                    self.wants_task = true;
+                }
                 if ui.put(at(1137.0, 582.0, 92.0, 24.0), Button::new("Pinboard")).clicked() {
                     let st = self.edit.appt.apt_status;
                     let pat = session.db.select_one::<Patient>(self.edit.appt.pat_num).ok().flatten().unwrap_or_default();

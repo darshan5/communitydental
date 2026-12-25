@@ -21,6 +21,8 @@ pub(super) enum AcctWin {
     /// FormReconciles and FormReconcileEdit.
     Reconciles { account: Account, list: Vec<cd_model::Reconcile>, selected: Option<usize> },
     Rec { view: RecView, ask: bool },
+    /// FormDeposits in selection mode: the unattached deposits.
+    DepPick { list: Vec<cd_model::Deposit>, selected: Option<usize> },
 }
 
 pub(super) struct AcctState {
@@ -32,6 +34,10 @@ pub(super) struct AcctState {
     pub error: Option<String>,
     /// A report opened from the Reports menu is showing (this window waits behind it).
     pub in_report: bool,
+    /// Where Export writes instead of asking (tests).
+    pub export_to: Option<std::path::PathBuf>,
+    /// The last file Export wrote.
+    pub exported: Option<std::path::PathBuf>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -55,7 +61,7 @@ impl Main {
         }
         let today = self.session.today();
         let rows = self.session.accounting_chart(today, false).map_err(|e| e.0)?;
-        self.accounting = Some(Box::new(AcctState { date: cd_core::format::short_date_raw(today), inactive: false, rows, selected: None, stack: vec![], error: None, in_report: false }));
+        self.accounting = Some(Box::new(AcctState { date: cd_core::format::short_date_raw(today), inactive: false, rows, selected: None, stack: vec![], error: None, in_report: false, export_to: None, exported: None }));
         Ok(())
     }
 
@@ -75,6 +81,7 @@ impl Main {
         }
         let (mut close, mut add, mut edit, mut refill, mut setup, mut lock) = (false, false, false, false, false, false);
         let mut report: Option<u8> = None;
+        let mut export: Option<&'static str> = None;
         let mut open: Option<usize> = None;
         egui::Modal::new(egui::Id::unique("accounting")).show(ctx, |ui| {
             ui.set_min_width(620.0);
@@ -85,11 +92,17 @@ impl Main {
                 edit = ui.button("Edit").clicked();
                 setup = ui.button("Setup").clicked();
                 lock = ui.button("Lock").clicked();
-                for b in ["Export .txt", "Export .csv"] {
-                    ui.add_enabled(false, Button::new(b)).on_disabled_hover_text("Not built yet in this program.");
+                if ui.button("Export .txt").clicked() {
+                    export = Some("\t");
+                }
+                if ui.button("Export .csv").clicked() {
+                    export = Some(",");
                 }
                 ui.menu_button("Reports", |ui| {
-                    ui.add_enabled(false, Button::new("General Ledger Detail")).on_disabled_hover_text("Not built yet in this program.");
+                    if ui.button("General Ledger Detail").clicked() {
+                        report = Some(2);
+                        ui.close();
+                    }
                     if ui.button("Balance Sheet").clicked() {
                         report = Some(0);
                         ui.close();
@@ -175,15 +188,45 @@ impl Main {
         if close {
             self.accounting = None;
         }
+        if let Some(delim) = export {
+            // FormAccounting.Export_Click: the grid as shown, to a file the user names (the ExportPath folder first).
+            if let Some(st) = &mut self.accounting {
+                if st.rows.is_empty() {
+                    st.error = Some("Nothing to export".into());
+                } else {
+                    let ext = if delim == "\t" { "txt" } else { "csv" };
+                    let path = match st.export_to.clone() {
+                        Some(p) => Some(p),
+                        None => {
+                            let folder = self.session.db.pref("ExportPath").ok().flatten().unwrap_or_default();
+                            if !folder.is_empty() {
+                                let _ = std::fs::create_dir_all(&folder);
+                            }
+                            let mut dlg = rfd::FileDialog::new().set_file_name(format!("Chart of Accounts.{ext}")).add_filter(if ext == "txt" { "Text files" } else { "CSV files" }, &[ext]);
+                            if std::path::Path::new(&folder).is_dir() {
+                                dlg = dlg.set_directory(&folder);
+                            }
+                            dlg.save_file()
+                        }
+                    };
+                    if let Some(p) = path {
+                        match std::fs::write(&p, cd_core::accounting::accounting_export_text(&st.rows, delim)) {
+                            Ok(()) => st.exported = Some(p),
+                            Err(_) => st.error = Some("File in use by another program.  Close and try again.".into()),
+                        }
+                    }
+                }
+            }
+        }
         if let Some(r) = report {
             // The report windows default to this year's end (after June) or last year's.
             let today = chrono::Local::now().date_naive();
             let year = if chrono::Datelike::month(&today) > 6 { chrono::Datelike::year(&today) } else { chrono::Datelike::year(&today) - 1 };
             let d = |m: u32, day: u32| cd_core::format::short_date_raw(chrono::NaiveDate::from_ymd_opt(year, m, day).unwrap());
-            let dialog: Box<dyn super::reports::ReportDialog> = if r == 0 {
-                Box::new(super::accounting_reports::BalanceSheetDialog { date: d(12, 31) })
-            } else {
-                Box::new(super::accounting_reports::ProfitLossDialog { from: d(1, 1), to: d(12, 31) })
+            let dialog: Box<dyn super::reports::ReportDialog> = match r {
+                0 => Box::new(super::accounting_reports::BalanceSheetDialog { date: d(12, 31) }),
+                1 => Box::new(super::accounting_reports::ProfitLossDialog { from: d(1, 1), to: d(12, 31) }),
+                _ => Box::new(super::accounting_reports::GeneralLedgerDialog { from: d(1, 1), to: d(12, 31) }),
             };
             self.reports = Some(Box::new(super::reports::ReportsState { list: Default::default(), dialog: Some(dialog), output: None, notice: None, standalone: true }));
             if let Some(st) = &mut self.accounting {
@@ -436,6 +479,7 @@ fn show_top(s: &mut cd_core::Session, st: &mut AcctState, ctx: &egui::Context) {
                 }
             } else {
                 let (mut save, mut cancel, mut del, mut pick, mut add_split, mut toggle) = (false, false, false, false, false, false);
+                let (mut attach_dep, mut detach_pay) = (false, false);
                 let mut open_split: Option<usize> = None;
                 let descs: std::collections::HashMap<i64, String> = s.db.select::<Account>("", ()).unwrap_or_default().into_iter().map(|a| (a.account_num, a.description)).collect();
                 egui::Modal::new(egui::Id::unique("trans_edit")).show(ctx, |ui| {
@@ -491,6 +535,24 @@ fn show_top(s: &mut cd_core::Session, st: &mut AcctState, ctx: &egui::Context) {
                             ui.label(format!("Debits {d}   Credits {c}"));
                         });
                     }
+                    // Source documents: the attached deposit (Attach / Detach) and payment (Detach only).
+                    let (dep_text, pay_text) = s.transaction_sources(view).unwrap_or_default();
+                    ui.horizontal(|ui| {
+                        ui.label("Source Deposit");
+                        ui.add_enabled(false, TextEdit::singleline(&mut dep_text.clone()).desired_width(200.0));
+                        if ui.button(if view.transaction.deposit_num == 0 { "Attach" } else { "Detach" }).clicked() {
+                            attach_dep = true;
+                        }
+                    });
+                    if view.transaction.pay_num != 0 {
+                        ui.horizontal(|ui| {
+                            ui.label("Source Payment");
+                            ui.add_enabled(false, TextEdit::singleline(&mut pay_text.clone()).desired_width(200.0));
+                            if ui.button("Detach").clicked() {
+                                detach_pay = true;
+                            }
+                        });
+                    }
                     if let Some(e) = &err {
                         ui.colored_label(Color32::DARK_RED, e);
                     }
@@ -512,6 +574,19 @@ fn show_top(s: &mut cd_core::Session, st: &mut AcctState, ctx: &egui::Context) {
                 }
                 if pick {
                     push = Some(AcctWin::Pick { list: s.account_pick_list().unwrap_or_default(), target: PickTarget::Simple });
+                }
+                if attach_dep {
+                    if view.transaction.deposit_num == 0 {
+                        match s.deposits_unattached() {
+                            Ok(list) => push = Some(AcctWin::DepPick { list, selected: None }),
+                            Err(e) => new_err = Some(e.0),
+                        }
+                    } else {
+                        cd_core::Session::transaction_attach_deposit(view, 0);
+                    }
+                }
+                if detach_pay {
+                    cd_core::Session::transaction_detach_payment(view);
                 }
                 if add_split {
                     let memo = if view.memo_same { view.entries.first().map(|j| j.memo.clone()).unwrap_or_default() } else { String::new() };
@@ -938,6 +1013,47 @@ fn show_top(s: &mut cd_core::Session, st: &mut AcctState, ctx: &egui::Context) {
             }
             if cancel {
                 done = true;
+            }
+        }
+        AcctWin::DepPick { list, selected } => {
+            // FormDeposits in selection mode: double-click (or OK) picks; Cancel leaves the transaction alone.
+            let mut chosen: Option<usize> = None;
+            let mut cancel = false;
+            egui::Modal::new(egui::Id::unique("dep_pick")).show(ctx, |ui| {
+                ui.set_min_width(300.0);
+                ui.label(RichText::new("Deposit Slips").strong().size(15.0));
+                // The Clinic column (clinics on) is not built.
+                let mut g = cd_core::grid::Grid::new("Deposit Slips", &[("Date", 80.0), ("Amount", 90.0)]);
+                for d in list.iter() {
+                    g.add(cd_core::grid::cells([cd_core::format::short_date_raw(d.date_deposit), format!("{:.2}", d.amount)]));
+                }
+                let (rect, _) = ui.allocate_exact_size(vec2(320.0, 260.0), egui::Sense::hover());
+                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::top_down(egui::Align::Min)));
+                let r = widgets::grid(&mut child, "dep_pick_grid", &g, *selected);
+                if let Some(i) = r.clicked {
+                    *selected = Some(i);
+                }
+                if let Some(i) = r.double_clicked {
+                    chosen = Some(i);
+                }
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(selected.is_some(), Button::new("OK")).clicked() {
+                        chosen = *selected;
+                    }
+                    cancel = ui.button("Cancel").clicked();
+                });
+            });
+            if let Some(i) = chosen {
+                let num = list[i].deposit_num;
+                st.stack.pop();
+                if let Some(AcctWin::Trans { view, .. }) = st.stack.last_mut() {
+                    cd_core::Session::transaction_attach_deposit(view, num);
+                }
+                return;
+            }
+            if cancel {
+                st.stack.pop();
+                return;
             }
         }
     }
