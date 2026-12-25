@@ -12,6 +12,9 @@ use chrono::{Datelike, NaiveDate, NaiveDateTime, NaiveTime, Timelike};
 use regex::Regex;
 use std::collections::HashMap;
 
+/// The older query window the Referrals - Raw and Patient Notes reports use.
+pub mod old;
+
 // ---------------------------------------------------------------------------------------------------------------
 // SQL text: UserQueries.SplitQuery, RemoveSQLComments, ParseSetStatements, GetListQuerySetStmtObjs.
 

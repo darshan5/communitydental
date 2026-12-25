@@ -34,6 +34,7 @@ pub mod report_daily;
 pub mod report_monthly;
 pub mod report_lists;
 pub mod report_more;
+pub mod report_raw;
 pub mod user_query;
 pub mod setup_core;
 pub mod setup_ins;

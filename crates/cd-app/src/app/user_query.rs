@@ -141,6 +141,25 @@ impl Main {
         self.user_query_favs_open(FavTarget::Menu)
     }
 
+    /// A report's query in the window (FormUserQuery(query, submitQueryOnLoad: true) with its title): the SQL is checked
+    /// once (Db.IsSqlAllowed), then run.
+    pub(super) fn user_query_open_with(&mut self, sql: String, title: String) -> Outcome<()> {
+        let s = &mut self.session;
+        let admin = s.user_query_admin().map_err(|e| e.0)?;
+        let raw = s.db.pref("UserQueryDefaultRaw").ok().flatten().as_deref() == Some("1");
+        let mut w = Win::new(admin, raw);
+        w.text = sql;
+        w.title = title.clone();
+        w.grid_title = title;
+        let r = match s.user_query_allowed(&w.text) {
+            Err(e) => Err(e.0),
+            Ok(false) => Err("Not authorized.\nA user with the SecurityAdmin permission must grant you access for:\nCommandQuery".into()),
+            Ok(true) => w.submit(s, true),
+        };
+        self.user_query.win = Some(w);
+        r
+    }
+
     /// Reports > Query Favorites.
     pub(super) fn user_query_favorites(&mut self) -> Outcome<()> {
         self.session.user_query_favorites_menu().map_err(|e| e.0)?;

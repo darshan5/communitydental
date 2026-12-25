@@ -55,6 +55,7 @@ mod reports_routing;
 mod reports_monthly;
 mod reports_more;
 mod reports_more2;
+mod reports_raw;
 mod user_query;
 #[cfg(test)]
 mod user_query_test;
@@ -321,3 +322,5 @@ mod statement_test;
 mod tp_print_test;
 #[cfg(test)]
 mod patsel_search_test;
+#[cfg(test)]
+mod reports_raw_test;
