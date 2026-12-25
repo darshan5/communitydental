@@ -415,6 +415,10 @@ impl Main {
     pub fn show(&mut self, ui: &mut egui::Ui, folder: &Path) -> Outcome<bool> {
         let mut result = Ok(());
         self.poll_signals(ui.ctx());
+        // The kiosk window takes the whole screen; nothing else of the program shows or answers while it's up.
+        if self.sheets_fill.kiosk.terminal.is_some() {
+            return self.sheets_fill_show(ui.ctx()).map(|()| false);
+        }
         let log_off = self.show_menu(ui);
         if let Err(e) = self.show_toolbar(ui) {
             result = Err(e);
@@ -588,6 +592,9 @@ impl Main {
                 if !busy {
                     self.clinics_main_menu(ui);
                 }
+                ui.menu_button("Tools", |ui| {
+                    self.kiosk_menu(ui, busy);
+                });
                 ui.menu_button("Help", |ui| {
                     if ui.button("About").clicked() {
                         self.about = true;

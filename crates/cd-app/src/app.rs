@@ -410,3 +410,5 @@ mod era_pay_test;
 mod controls_test;
 #[cfg(test)]
 mod print_more_test;
+#[cfg(test)]
+mod era_print_email_test;

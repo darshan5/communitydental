@@ -940,6 +940,7 @@ impl Main {
             let (mut save, mut details, mut detach, mut find, mut delete, mut raw, mut goto_acct) = (false, false, false, false, false, false, false);
             let mut add_tracking = false;
             let (mut auto, mut batch) = (false, false);
+            let (mut print_era, mut preview_era) = (false, false);
             let mut dbl: Option<usize> = None;
             let mut clicked: Option<(usize, bool)> = None;
             let rows = vs.v.claim_rows();
@@ -1024,8 +1025,8 @@ impl Main {
                 });
                 ui.horizontal(|ui| {
                     raw = ui.button("Raw Message").clicked();
-                    ui.add_enabled(false, Button::new("Print")).on_disabled_hover_text("ERA sheets are not built yet.");
-                    ui.add_enabled(false, Button::new("Preview")).on_disabled_hover_text("ERA sheets are not built yet.");
+                    print_era = ui.button("Print").clicked();
+                    preview_era = ui.button("Preview").clicked();
                     auto = ui.button("Auto Process").on_hover_text("Process every claim of the ERA and finalize the payment").clicked();
                     batch = ui.button("Batch").on_hover_text("Finalize the payment for the claims received").clicked();
                     delete = ui.button("Delete").clicked();
@@ -1059,6 +1060,12 @@ impl Main {
                 }
             }
             let mut close_view = false;
+            if print_era || preview_era {
+                // PrintClickHelper: the ERA sheet filled and printed, or (Preview) opened as a PDF.
+                if let Err(e) = era_print(s, &vs.v.era, print_era) {
+                    st.notice = Some(e);
+                }
+            }
             if auto {
                 match s.era_auto_process_button(&mut vs.v) {
                     Err(e) => st.notice = Some(e.0),
@@ -1313,4 +1320,24 @@ impl Main {
         let Some(w) = &mut vs.claim_select else { return Ok(()) };
         self.session.era_claim_select_patient(&vs.v, &mut w.cs, pat_num).map_err(|e| e.0)
     }
+}
+
+/// FormEtrans835Edit's Print and Preview: the ERA sheet (SheetPrinting.Print, "... sheet from ... printed"), or
+/// for Preview a PDF opened with the computer's PDF program (24.3 shows its print preview there).
+pub(super) fn era_print(s: &mut cd_core::Session, era: &cd_core::x835::Era, print: bool) -> Result<(), String> {
+    let ep = s.era_print(era).map_err(|e| e.0)?;
+    if print {
+        let doc = s.era_layout(&ep, cd_core::sheets_print::Mode::Print);
+        let title = format!("{} sheet from {} printed", ep.sheet.sheet.description, cd_core::format::short_date_raw(ep.sheet.sheet.date_time_sheet.date()));
+        let situation = cd_core::sheets_print::print_situation(cd_model::SheetTypeEnum::ERA, false);
+        return super::printing::print_logged(s, &doc, &title, ep.sheet.sheet.is_landscape, situation);
+    }
+    let doc = s.era_layout(&ep, cd_core::sheets_print::Mode::Pdf);
+    let bytes = cd_core::sheets_print::pdf::write(&doc, &ep.sheet.sheet.description);
+    let dir = std::env::temp_dir().join("communitydental");
+    let _ = std::fs::create_dir_all(&dir);
+    let name = format!("era{:08x}", (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0) as u64) & 0xffff_ffff);
+    let path = dir.join(format!("{name}.pdf"));
+    std::fs::write(&path, bytes).map_err(|e| format!("An error has occurred while trying to create this document\r\n{e}"))?;
+    super::printing::open_file(&path.to_string_lossy())
 }

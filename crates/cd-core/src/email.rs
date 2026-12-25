@@ -712,3 +712,821 @@ impl Session {
 }
 
 use chrono::Datelike;
+
+// ---------------------------------------------------------------------------------------------------------------
+// FormEmailMessageEdit (composing): new, reply, reply all and forward as EmailMessages builds them, templates and
+// autographs, attachments, Save (patient emails and drafts stay unsent: SentOrReceived Neither) and Send's checks.
+
+/// The message being written, with what the window shows beside it.
+#[derive(Clone, Debug, Default)]
+pub struct Compose {
+    pub msg: EmailMessage,
+    pub attachments: Vec<EmailAttach>,
+    /// No row yet (the window's IsNew).
+    pub is_new: bool,
+    /// The account the message goes out from (EmailAddressPreview).
+    pub sender: EmailAddress,
+    pub replying_to_secure: bool,
+    pub patient: Option<Patient>,
+    pub templates: Vec<EmailTemplate>,
+    pub autographs: Vec<EmailAutograph>,
+    /// The body shown as HTML (an HTML template), and whether it is raw HTML.
+    pub is_html: bool,
+    pub is_raw_html: bool,
+    /// Saved at least once (DidEmailChange): the inbox is refreshed and a signal sent on close.
+    pub changed: bool,
+}
+
+impl Compose {
+    /// Composing: the message is not sent or received yet (EmailMessages.IsUnsent).
+    pub fn is_composing(&self) -> bool {
+        self.msg.sent_or_received.0 == NEITHER
+    }
+    /// Save is only offered for a patient's email.
+    pub fn can_save(&self) -> bool {
+        self.msg.pat_num != 0
+    }
+}
+
+/// ProcessInlineEncodedText: "=?charset?B|Q?text?=" words decoded.
+pub fn inline_decoded(text: &str) -> String {
+    let re = regex::Regex::new(r"=\?([^?]+)\?([^?]+)\?([^?]+)\?=").unwrap();
+    re.replace_all(text, |c: &regex::Captures| {
+        let charset = c[1].to_lowercase();
+        let bytes = if c[2].eq_ignore_ascii_case("B") {
+            use base64::Engine;
+            base64::engine::general_purpose::STANDARD.decode(c[3].trim()).unwrap_or_default()
+        } else {
+            decode_qp_bytes(&c[3].replace('_', " "))
+        };
+        decode_charset(&bytes, &charset)
+    })
+    .into_owned()
+}
+
+/// DecodeBodyText with "=": "=XX" (upper-case hexadecimal) becomes the byte; any other "=" stays.
+fn decode_qp_bytes(text: &str) -> Vec<u8> {
+    let mut out = vec![];
+    let mut parts = text.split('=');
+    out.extend_from_slice(parts.next().unwrap_or("").as_bytes());
+    for p in parts {
+        let b = p.as_bytes();
+        if b.len() >= 2 && b[..2].iter().all(|c| c.is_ascii_digit() || (b'A'..=b'F').contains(c)) {
+            out.push(u8::from_str_radix(&p[..2], 16).unwrap_or(0));
+            out.extend_from_slice(&b[2..]);
+        } else {
+            out.push(b'=');
+            out.extend_from_slice(b);
+        }
+    }
+    out
+}
+
+fn decode_charset(bytes: &[u8], charset: &str) -> String {
+    match charset {
+        "iso-8859-1" | "latin1" | "windows-1252" | "cp1252" | "us-ascii" | "ascii" => bytes.iter().map(|&b| b as char).collect(),
+        _ => String::from_utf8_lossy(bytes).into_owned(),
+    }
+}
+
+/// HttpUtility.HtmlDecode for the named entities mail uses and numeric ones.
+fn html_decode(s: &str) -> String {
+    let re = regex::Regex::new(r"&(#[0-9]+|#[xX][0-9a-fA-F]+|[a-zA-Z]+);").unwrap();
+    re.replace_all(s, |c: &regex::Captures| {
+        let e = &c[1];
+        let ch = if let Some(h) = e.strip_prefix("#x").or_else(|| e.strip_prefix("#X")) {
+            u32::from_str_radix(h, 16).ok().and_then(char::from_u32)
+        } else if let Some(d) = e.strip_prefix('#') {
+            d.parse::<u32>().ok().and_then(char::from_u32)
+        } else {
+            match e {
+                "amp" => Some('&'),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                "nbsp" => Some('\u{a0}'),
+                "copy" => Some('©'),
+                "reg" => Some('®'),
+                _ => None,
+            }
+        };
+        ch.map(|x| x.to_string()).unwrap_or_else(|| c[0].to_string())
+    })
+    .into_owned()
+}
+
+/// A MIME leaf part: its content type, transfer encoding and body.
+struct MimePart {
+    content_type: String,
+    encoding: String,
+    body: String,
+}
+
+/// The headers (unfolded) and body of a MIME entity.
+fn mime_split(raw: &str) -> (Vec<(String, String)>, String) {
+    let raw = raw.replace("\r\n", "\n");
+    let (head, body) = match raw.find("\n\n") {
+        Some(i) => (raw[..i].to_string(), raw[i + 2..].to_string()),
+        None => (raw.clone(), String::new()),
+    };
+    let mut headers: Vec<(String, String)> = vec![];
+    for line in head.lines() {
+        if line.starts_with(' ') || line.starts_with('\t') {
+            if let Some(h) = headers.last_mut() {
+                h.1 += " ";
+                h.1 += line.trim();
+            }
+        } else if let Some((n, v)) = line.split_once(':') {
+            headers.push((n.trim().to_lowercase(), v.trim().to_string()));
+        }
+    }
+    (headers, body.replace('\n', "\r\n"))
+}
+
+/// GetMimeLeafNodes: the leaves of a message, multipart bodies followed down by their boundaries.
+fn mime_leaves(raw: &str, out: &mut Vec<MimePart>) {
+    let (headers, body) = mime_split(raw);
+    let get = |n: &str| headers.iter().find(|h| h.0 == n).map(|h| h.1.clone()).unwrap_or_default();
+    let ct = get("content-type");
+    if ct.to_lowercase().starts_with("multipart/") {
+        let low = ct.to_lowercase();
+        if let Some(i) = low.find("boundary=") {
+            let b = ct[i + 9..].split(';').next().unwrap_or("").trim().trim_matches('"').to_string();
+            let delim = format!("--{b}");
+            let parts: Vec<&str> = body.split(delim.as_str()).collect();
+            for p in parts.iter().skip(1) {
+                if p.starts_with("--") {
+                    break;
+                }
+                mime_leaves(p.trim_start_matches(['\r', '\n']), out);
+            }
+            return;
+        }
+    }
+    out.push(MimePart { content_type: ct, encoding: get("content-transfer-encoding"), body });
+}
+
+/// ProcessMimeTextPart: base64 text decoded, soft line breaks joined, "=XX" decoded.
+fn mime_text(p: &MimePart) -> String {
+    let low = p.content_type.to_lowercase();
+    let charset = low.find("charset").and_then(|i| low[i + 7..].split_once('=')).map(|(_, r)| r.split(';').next().unwrap_or("").trim().trim_matches('"').to_string()).unwrap_or_else(|| "utf-8".into());
+    let mut text = p.body.clone();
+    if low.contains("text/") && p.encoding.to_lowercase().contains("base64") {
+        use base64::Engine;
+        let clean: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+        text = decode_charset(&base64::engine::general_purpose::STANDARD.decode(clean).unwrap_or_default(), &charset);
+    }
+    let lines: Vec<&str> = text.split("\r\n").flat_map(|l| l.split('\n')).collect();
+    let mut joined = String::new();
+    for l in &lines {
+        if let Some(x) = l.strip_suffix('=') {
+            joined += x;
+            continue;
+        }
+        joined += l;
+        joined += "\r\n";
+    }
+    decode_charset(&decode_qp_bytes(&joined), &charset)
+}
+
+/// The account's address for matching (EmailMessages.GetAddressSimple of the user name and sender).
+fn lower_contains(hay: &str, needle: &str) -> bool {
+    hay.to_lowercase().contains(&needle.to_lowercase())
+}
+
+/// FillEmailAddressesForReply.
+fn reply_addresses(reply: &mut EmailMessage, received: &EmailMessage, sender: &EmailAddress, reply_all: bool) {
+    reply.to_address = inline_decoded(&received.from_address);
+    if reply_all {
+        for a in received.to_address.split(',') {
+            let a = inline_decoded(a).trim().to_string();
+            if lower_contains(&a, &sender.email_username) {
+                continue;
+            }
+            if !sender.sender_address.is_empty() && lower_contains(&a, &sender.sender_address) {
+                continue;
+            }
+            reply.to_address += &format!(",{a}");
+        }
+    }
+    reply.from_address = inline_decoded(&received.recipient_address);
+}
+
+/// FillCCAddressesForReply (24.3's filter keeps an address unless it holds both the user name and the sender).
+fn reply_cc(reply: &mut EmailMessage, received: &EmailMessage, sender: &EmailAddress) {
+    if received.cc_address.is_empty() {
+        return;
+    }
+    let list: Vec<String> = received
+        .cc_address
+        .split(',')
+        .map(|x| inline_decoded(x).trim().to_string())
+        .filter(|x| !lower_contains(x, &sender.email_username) || (!sender.sender_address.is_empty() && !lower_contains(x, &sender.sender_address)))
+        .collect();
+    reply.cc_address = list.join(",");
+}
+
+/// SetForwardOrReplyBody: the received body quoted with ">" under "On {date} {from} sent:".
+fn quoted_body(received: &EmailMessage) -> String {
+    let header = format!("\r\n\r\n\r\nOn {} {} sent:\r\n", crate::format::date_time(received.msg_date_time), inline_decoded(&received.from_address));
+    // GetMimePartsForMimeTypes: a message that cannot be read (Health.Direct refuses one without a sender address)
+    // has no parts, and the stored body is used.
+    let mut leaves = vec![];
+    if !received.raw_email_in.is_empty() {
+        let (headers, _) = mime_split(&received.raw_email_in);
+        if headers.iter().any(|h| h.0 == "from" && address_simple(&h.1).contains('@')) {
+            mime_leaves(&received.raw_email_in, &mut leaves);
+        }
+    }
+    let html = leaves.iter().find(|p| p.content_type.contains("text/html"));
+    let text = leaves.iter().find(|p| p.content_type.contains("text/plain"));
+    let body = if let Some(h) = html {
+        let re = regex::Regex::new(r"<(.|\n)*?>").unwrap();
+        html_decode(&re.replace_all(&mime_text(h), ""))
+    } else if let Some(t) = text {
+        html_decode(&mime_text(t))
+    } else {
+        received.body_text.clone()
+    };
+    let mark = ".!(-&>";
+    let body = body.trim().replace("\r\n", mark);
+    let body = body.trim().replace('\n', mark);
+    let body = body.trim().replace('\r', mark);
+    let body = body.trim().replace(mark, "\r\n>");
+    format!("{header}>{body}")
+}
+
+/// Patients.GetNameFirstOrPrefML.
+fn name_first_or_pref_ml(p: &Patient) -> String {
+    let mut s = if p.preferred.is_empty() { p.f_name.clone() } else { p.preferred.clone() };
+    if !p.middle_i.trim().is_empty() {
+        if !s.is_empty() {
+            s += " ";
+        }
+        s += &format!("{}.", p.middle_i);
+    }
+    if !s.is_empty() {
+        s += " ";
+    }
+    s + &p.l_name
+}
+
+/// ReplaceTags.ReplaceOneTag: case-insensitive.
+fn replace_tag(text: &mut String, tag: &str, value: &str) {
+    let re = regex::RegexBuilder::new(&regex::escape(tag)).case_insensitive(true).build().unwrap();
+    *text = re.replace_all(text, regex::NoExpand(value)).into_owned();
+}
+
+impl Session {
+    /// Compose (FormEmailInbox): a new message from the chosen account, manual.
+    pub fn compose_new(&mut self, sender: &EmailAddress, pat_num: i64) -> Result<Compose> {
+        self.require(EnumPermType::EmailSend)?;
+        let from = if sender.sender_address.is_empty() { sender.email_username.clone() } else { sender.sender_address.clone() };
+        let msg = EmailMessage { pat_num, from_address: from, msg_type: "Manual".into(), ..Default::default() };
+        self.compose_open(msg, vec![], sender, false)
+    }
+
+    /// Reply / Reply All (EmailMessages.CreateReply); secure mail is always Reply All.
+    pub fn compose_reply(&mut self, received_num: i64, sender: &EmailAddress, reply_all: bool) -> Result<Compose> {
+        self.require(EnumPermType::EmailSend)?;
+        let Some(received) = self.db.select_one::<EmailMessage>(received_num)? else { return fail("Email has been deleted.") };
+        let secure = is_type(received.sent_or_received.0, SECURE);
+        let reply = create_reply(&received, sender, reply_all || secure);
+        self.compose_open(reply, vec![], sender, secure)
+    }
+
+    /// Forward (EmailMessages.CreateForward): from the account's user name.
+    pub fn compose_forward(&mut self, received_num: i64, sender: &EmailAddress) -> Result<Compose> {
+        self.require(EnumPermType::EmailSend)?;
+        let Some(received) = self.db.select_one::<EmailMessage>(received_num)? else { return fail("Email has been deleted.") };
+        let fwd = create_forward(&received, sender);
+        self.compose_open(fwd, vec![], sender, false)
+    }
+}
+
+/// EmailMessages.CreateReply.
+pub fn create_reply(received: &EmailMessage, sender: &EmailAddress, reply_all: bool) -> EmailMessage {
+    {
+        let secure = is_type(received.sent_or_received.0, SECURE);
+        let mut reply = EmailMessage { pat_num: received.pat_num, ..Default::default() };
+        reply_addresses(&mut reply, &received, sender, reply_all);
+        if !secure && reply_all {
+            reply_cc(&mut reply, &received, sender);
+        }
+        let subject = inline_decoded(&received.subject);
+        let t = subject.trim();
+        reply.subject = if t.chars().count() >= 3 && t.chars().take(3).collect::<String>().to_lowercase() == "re:" { subject } else { format!("RE: {subject}") };
+        reply.body_text = quoted_body(&received);
+        reply.msg_type = "Reply".into();
+        reply
+    }
+}
+
+/// EmailMessages.CreateForward.
+pub fn create_forward(received: &EmailMessage, sender: &EmailAddress) -> EmailMessage {
+    {
+        let mut fwd = EmailMessage { pat_num: received.pat_num, from_address: sender.email_username.clone(), ..Default::default() };
+        let subject = inline_decoded(&received.subject);
+        fwd.subject = if subject.trim().to_lowercase().starts_with("fwd:") { subject } else { format!("FWD: {subject}") };
+        fwd.body_text = quoted_body(&received);
+        fwd.msg_type = "Forward".into();
+        fwd
+    }
+}
+
+impl Session {
+
+    /// An existing unsent message (a saved draft) opened again.
+    pub fn compose_existing(&mut self, num: i64, sender: &EmailAddress) -> Result<Compose> {
+        let Some(m) = self.db.select_one::<EmailMessage>(num)? else { return fail("Email has been deleted.") };
+        let att = self.db.select::<EmailAttach>("WHERE EmailMessageNum = ?", (num,))?;
+        let mut c = self.compose_open(m, att, sender, false)?;
+        c.is_new = false;
+        Ok(c)
+    }
+
+    /// FormEmailMessageEdit_Load for a new message: the patient, the templates and autographs, the user, and the
+    /// default autograph (the first whose address matches the sender) added to the body unless it is HTML.
+    fn compose_open(&mut self, mut msg: EmailMessage, attachments: Vec<EmailAttach>, sender: &EmailAddress, replying_to_secure: bool) -> Result<Compose> {
+        let patient = if msg.pat_num == 0 { None } else { self.db.select_one::<Patient>(msg.pat_num)? };
+        let is_new = msg.email_message_num == 0;
+        if msg.sent_or_received.0 == NEITHER {
+            msg.user_num = self.user.user_num;
+        }
+        let templates = self.db.select::<EmailTemplate>("ORDER BY Description", ())?;
+        let autographs = self.db.select::<EmailAutograph>("ORDER BY Description", ())?;
+        let is_raw_html = msg.html_type == EmailType::RawHtml;
+        let is_html = msg.html_type != EmailType::Regular;
+        let mut c = Compose { msg, attachments, is_new, sender: sender.clone(), replying_to_secure, patient, templates, autographs, is_html, is_raw_html, changed: false };
+        if c.is_composing() && c.is_new {
+            if let Some(a) = self.compose_default_autograph(&c)? {
+                if !autograph_is_html(&a.autograph_text) {
+                    c.msg.body_text = insert_autograph(&c.msg.body_text, &a);
+                }
+            }
+        }
+        Ok(c)
+    }
+
+    /// EmailPreviewControl.TryGetFromEmailAddress: the sender account when the From box still shows it, otherwise the
+    /// accounts whose user name or sender address matches the text. Err(()) when none matched.
+    pub fn compose_from_accounts(&mut self, c: &Compose) -> Result<Vec<EmailAddress>> {
+        let all = self.db.select::<EmailAddress>("ORDER BY EmailAddressNum", ())?;
+        let from_preview = if c.sender.sender_address.is_empty() { &c.sender.email_username } else { &c.sender.sender_address };
+        if c.sender.email_address_num != 0 && *from_preview == c.msg.from_address {
+            return Ok(all.into_iter().filter(|a| a.email_address_num == c.sender.email_address_num).collect());
+        }
+        let from = c.msg.from_address.trim().to_lowercase();
+        Ok(all
+            .into_iter()
+            .filter(|a| {
+                let s = a.sender_address.trim().to_lowercase();
+                let u = a.email_username.trim().to_lowercase();
+                (!s.is_empty() && from.contains(&s)) || (!u.is_empty() && from.contains(&u)) || (!from.is_empty() && (u.contains(&from) || s.contains(&from)))
+            })
+            .collect())
+    }
+
+    /// FindDefaultEmailAutograph (EmailAutographs.GetForOutgoing).
+    fn compose_default_autograph(&mut self, c: &Compose) -> Result<Option<EmailAutograph>> {
+        let Some(out) = self.compose_from_accounts(c)?.into_iter().next() else { return Ok(None) };
+        let user = address_simple(&out.email_username);
+        let sender = address_simple(&out.sender_address);
+        Ok(c.autographs
+            .iter()
+            .find(|a| {
+                let e = address_simple(a.email_address.trim());
+                (!user.trim().is_empty() && e.contains(&user)) || (!sender.trim().is_empty() && e.contains(&sender))
+            })
+            .cloned())
+    }
+
+    /// Insert template: subject and body replaced (the fields filled in for the patient), the template's
+    /// attachments copied onto the message. HTML templates switch the view to HTML.
+    pub fn compose_insert_template(&mut self, c: &mut Compose, idx: usize) -> Result<()> {
+        let Some(t) = c.templates.get(idx).cloned() else { return fail("Please select an item first.") };
+        c.is_html = false;
+        let mut att = self.db.select::<EmailAttach>("WHERE EmailTemplateNum = ? AND EmailTemplateNum <> 0", (t.email_template_num,))?;
+        for a in &mut att {
+            a.email_template_num = 0;
+            a.email_attach_num = 0;
+        }
+        c.msg.subject = self.template_fields(&t.subject, c)?;
+        c.msg.body_text = self.template_fields(&t.body_text, c)?;
+        c.attachments.extend(att);
+        if t.template_type != EmailType::Regular {
+            c.is_raw_html = t.template_type == EmailType::RawHtml;
+            c.is_html = true;
+        }
+        Ok(())
+    }
+
+    /// Insert autograph: appended to a plain body; an HTML one (or an HTML body) needs the Edit HTML window. Returns
+    /// 24.3's message in that case.
+    pub fn compose_insert_autograph(c: &mut Compose, idx: usize) -> Result<Option<String>> {
+        let Some(a) = c.autographs.get(idx).cloned() else { return fail("Please select an autograph before inserting.") };
+        if c.is_html || autograph_is_html(&a.autograph_text) {
+            return Ok(Some("Adding an autograph to an email with images or HTML tags must be done from the Edit HTML window.".into()));
+        }
+        c.is_html = false;
+        c.msg.body_text = insert_autograph(&c.msg.body_text, &a);
+        Ok(None)
+    }
+
+    /// EmailPreviewControl.ReplaceTemplateFields: patient, guarantor, family, next appointment, user, office,
+    /// month and recall fields.
+    pub fn template_fields(&mut self, text: &str, c: &Compose) -> Result<String> {
+        let mut t = text.to_string();
+        let pat = c.patient.clone();
+        let clinic_num = pat.as_ref().map(|p| p.clinic_num).unwrap_or(0);
+        if let Some(p) = &pat {
+            let pref = if p.preferred.trim().is_empty() { p.f_name.clone() } else { p.preferred.clone() };
+            let l1 = p.l_name.chars().next().map(|x| x.to_uppercase().to_string()).unwrap_or_default();
+            let fl = crate::format::name_fl(&p.l_name, &p.f_name, &p.preferred, &p.middle_i);
+            let lf = crate::format::name_lf(&p.l_name, &p.f_name, &p.preferred, &p.middle_i);
+            let prov = self.formal_name(p.pri_prov)?;
+            let gender = p.gender.name().to_string();
+            let pairs: Vec<(&str, String)> = vec![
+                ("[FName]", p.f_name.clone()),
+                ("[LName]", p.l_name.clone()),
+                ("[LNameLetter]", l1),
+                ("[NameF]", p.f_name.clone()),
+                ("[NameFL]", fl),
+                ("[NameLF]", lf),
+                ("[NamePreferredOrFirst]", pref),
+                ("[PatNum]", p.pat_num.to_string()),
+                ("[ChartNumber]", p.chart_number.clone()),
+                ("[HmPhone]", p.hm_phone.clone()),
+                ("[WkPhone]", p.wk_phone.clone()),
+                ("[Gender]", gender),
+                ("[Email]", p.email.clone()),
+                ("[ProvNum]", p.pri_prov.to_string()),
+                ("[ClinicNum]", p.clinic_num.to_string()),
+                ("[WirelessPhone]", p.wireless_phone.clone()),
+                ("[Birthdate]", crate::format::short_date_raw(p.birthdate)),
+                ("[Birthdate_yyyyMMdd]", p.birthdate.format("%Y%m%d").to_string()),
+                ("[SSN]", p.ssn.clone()),
+                ("[Address]", p.address.clone()),
+                ("[Address2]", p.address2.clone()),
+                ("[City]", p.city.clone()),
+                ("[State]", p.state.clone()),
+                ("[Zip]", p.zip.clone()),
+            ];
+            for (tag, v) in pairs {
+                replace_tag(&mut t, tag, &v);
+            }
+            replace_tag(&mut t, "[PatientTitle]", &p.title);
+            replace_tag(&mut t, "[PatientMiddleInitial]", &p.middle_i);
+            replace_tag(&mut t, "[PatientPreferredName]", &p.preferred);
+            replace_tag(&mut t, "[PrimaryProviderNameFLSuffix]", &prov);
+            if text.contains("[PatientGenderMF]") {
+                let mf = match p.gender {
+                    PatientGender::Male => "M",
+                    PatientGender::Female => "F",
+                    _ => "",
+                };
+                replace_tag(&mut t, "[PatientGenderMF]", mf);
+            }
+            // Guarantor.
+            if let Some(g) = self.db.select_one::<Patient>(p.guarantor)? {
+                for (tag, v) in [
+                    ("[GuarantorPatNum]", g.pat_num.to_string()),
+                    ("[GuarantorTitle]", g.title.clone()),
+                    ("[GuarantorNameF]", g.f_name.clone()),
+                    ("[GuarantorNameL]", g.l_name.clone()),
+                    ("[GuarantorMiddleInitial]", g.middle_i.clone()),
+                    ("[GuarantorHmPhone]", g.hm_phone.clone()),
+                    ("[GuarantorWkPhone]", g.wk_phone.clone()),
+                    ("[GuarantorAddress]", g.address.clone()),
+                    ("[GuarantorAddress2]", g.address2.clone()),
+                    ("[GuarantorCity]", g.city.clone()),
+                    ("[GuarantorState]", g.state.clone()),
+                    ("[GuarantorZip]", g.zip.clone()),
+                ] {
+                    t = t.replace(tag, &v);
+                }
+            }
+            // Family.
+            let fam = self.db.select::<Patient>("WHERE Guarantor = ? ORDER BY (PatNum <> Guarantor), Birthdate", (p.guarantor,))?;
+            t = t.replace("[FamilyList]", &fam.iter().map(name_first_or_pref_ml).collect::<Vec<_>>().join(","));
+        }
+        // Next scheduled appointment.
+        let now = chrono::Local::now().naive_local();
+        let apt = match &pat {
+            Some(p) => self.db.select::<Appointment>("WHERE PatNum = ? AND AptDateTime > NOW() AND AptStatus = ? ORDER BY AptDateTime", (p.pat_num, ApptStatus::Scheduled.0))?.into_iter().next(),
+            None => None,
+        };
+        match &apt {
+            None => {
+                for tag in ["[ApptDate]", "[date]", "[ApptTime]", "[time]", "[ApptDayOfWeek]", "[ApptProcsList]", "[ProvName]", "[ProvAbbr]", "[ApptTimeAskedArrive]"] {
+                    replace_tag(&mut t, tag, "");
+                }
+            }
+            Some(a) => {
+                let fmt = self.db.pref("PatientCommunicationDateFormat")?.unwrap_or_default();
+                let fmt = if fmt.is_empty() { "d".to_string() } else { fmt };
+                let date = crate::claim_print::netfmt::date(a.apt_date_time.date(), &fmt);
+                let time = crate::format::short_time(a.apt_date_time);
+                replace_tag(&mut t, "[ApptDate]", &date);
+                replace_tag(&mut t, "[date]", &date);
+                replace_tag(&mut t, "[ApptTime]", &time);
+                replace_tag(&mut t, "[time]", &time);
+                replace_tag(&mut t, "[ApptDayOfWeek]", &a.apt_date_time.format("%A").to_string());
+                let prov = self.formal_name(a.prov_num)?;
+                replace_tag(&mut t, "[ProvName]", &prov);
+                let abbr = self.db.select_one::<Provider>(a.prov_num)?.map(|p| p.abbr).unwrap_or_default();
+                replace_tag(&mut t, "[ProvAbbr]", &abbr);
+                let asked = if a.date_time_asked_to_arrive.year() > 1880 { crate::format::short_time(a.date_time_asked_to_arrive) } else { time.clone() };
+                replace_tag(&mut t, "[ApptTimeAskedArrive]", &asked);
+                if text.contains("[ApptProcsList]") {
+                    let procs = if a.apt_status == ApptStatus::Planned {
+                        self.db.select::<Procedure>("WHERE PlannedAptNum = ?", (a.apt_num,))?
+                    } else {
+                        self.db.select::<Procedure>("WHERE AptNum = ?", (a.apt_num,))?
+                    };
+                    let mut lines = vec![];
+                    for p in procs {
+                        let code = self.db.select_one::<ProcedureCode>(p.code_num)?.unwrap_or_default();
+                        let d = if code.layman_term.is_empty() { code.descript.clone() } else { code.layman_term.clone() };
+                        lines.push(format!("{} {} {}", crate::format::short_date_raw(p.proc_date), code.proc_code, d));
+                    }
+                    replace_tag(&mut t, "[ApptProcsList]", &lines.join("\n"));
+                }
+            }
+        }
+        // The user.
+        let (uf, ul) = if self.user.prov_num != 0 {
+            self.db.select_one::<Provider>(self.user.prov_num)?.map(|p| (p.f_name, p.l_name)).unwrap_or_default()
+        } else if self.user.employee_num != 0 {
+            self.db.select_one::<Employee>(self.user.employee_num)?.map(|e| (e.f_name, e.l_name)).unwrap_or_default()
+        } else {
+            Default::default()
+        };
+        t = t.replace("[UserNameF]", &uf).replace("[UserNameL]", &ul).replace("[UserNameFL]", &crate::format::name_fl(&ul, &uf, "", ""));
+        // The office.
+        let clinic = if clinic_num == 0 { None } else { self.db.select_one::<Clinic>(clinic_num)? };
+        let pref = |s: &mut Session, n: &str| -> Result<String> { Ok(s.db.pref(n)?.unwrap_or_default()) };
+        let phone = match clinic.as_ref().map(|c| c.phone.clone()).filter(|x| !x.is_empty()) { Some(x) => x, None => pref(self, "PracticePhone")? };
+        let fax = match clinic.as_ref().map(|c| c.fax.clone()).filter(|x| !x.is_empty()) { Some(x) => x, None => pref(self, "PracticeFax")? };
+        let name = match clinic.as_ref().map(|c| c.description.clone()).filter(|x| !x.is_empty()) { Some(x) => x, None => pref(self, "PracticeTitle")? };
+        let addr = match clinic.as_ref().filter(|c| c.clinic_num != 0 && !c.address.trim().is_empty()) {
+            Some(c) => address_full(&c.address, &c.address2, &c.city, &c.state, &c.zip),
+            None => address_full(&pref(self, "PracticeAddress")?, &pref(self, "PracticeAddress2")?, &pref(self, "PracticeCity")?, &pref(self, "PracticeST")?, &pref(self, "PracticeZip")?),
+        };
+        replace_tag(&mut t, "[OfficePhone]", &crate::setup_provs::phone_reformat(&phone));
+        replace_tag(&mut t, "[OfficeFax]", &crate::setup_provs::phone_reformat(&fax));
+        replace_tag(&mut t, "[OfficeName]", &name);
+        replace_tag(&mut t, "[OfficeAddress]", &addr);
+        t = t.replace("[CurrentMonth]", &now.format("%B").to_string());
+        // Recall.
+        if let Some(p) = &pat {
+            let due = self.db.select::<Recall>("WHERE PatNum = ?", (p.pat_num,))?.into_iter().map(|r| r.date_due).max();
+            if let Some(d) = due {
+                t = t.replace("[DueDate]", &crate::format::short_date_raw(d));
+            }
+            t = t.replace("[URL]", &pref(self, "PatientPortalURL")?);
+        }
+        Ok(t)
+    }
+
+    /// EmailAttaches.GetAttachPath: the A to Z folder's EmailAttachments, or the temporary folder when images are
+    /// kept in the database.
+    pub fn email_attach_path(&mut self) -> Result<String> {
+        match self.image_storage()? {
+            crate::images::Storage::InDatabase => Ok(std::env::temp_dir().join("opendental").to_string_lossy().into_owned()),
+            crate::images::Storage::LocalAtoZ(Some(p)) => {
+                let dir = std::path::Path::new(&p).join("EmailAttachments");
+                let _ = std::fs::create_dir_all(&dir);
+                Ok(dir.to_string_lossy().into_owned())
+            }
+            crate::images::Storage::LocalAtoZ(None) => fail("Could not find the path for the AtoZ folder."),
+        }
+    }
+
+    /// Add file (EmailAttaches.CreateAttach): the file copied into the attachments' "Out" folder under a unique name
+    /// ending in its own name.
+    pub fn compose_add_file(&mut self, c: &mut Compose, path: &str) -> Result<()> {
+        if !c.is_composing() {
+            return fail("Attachments cannot be modified on historical email.");
+        }
+        let bytes = std::fs::read(path).map_err(|e| crate::Error(e.to_string()))?;
+        let display = std::path::Path::new(path).file_name().map(|x| x.to_string_lossy().into_owned()).unwrap_or_default();
+        let a = self.create_attach(&display, &bytes)?;
+        c.attachments.push(a);
+        Ok(())
+    }
+
+    /// EmailAttaches.CreateAttach(displayedFileName, bytes): outbound.
+    pub fn create_attach(&mut self, display: &str, bytes: &[u8]) -> Result<EmailAttach> {
+        let display = if display.is_empty() { "attach".to_string() } else { display.to_string() };
+        let dir = self.email_attach_path()?;
+        let out = std::path::Path::new(&dir).join("Out");
+        let _ = std::fs::create_dir_all(&out);
+        let actual = loop {
+            let now = chrono::Local::now().naive_local();
+            let ticks = (now.time().num_seconds_from_midnight() as i64) * 10_000_000 + (now.time().nanosecond() as i64 / 100);
+            let name = format!("Out\\{}_{}_{}_{}", now.format("%Y%m%d"), ticks, random_alnum(4), clean_file_name(&display));
+            if !std::path::Path::new(&dir).join(&name).exists() {
+                break name;
+            }
+        };
+        let full = std::path::Path::new(&dir).join(&actual);
+        std::fs::write(&full, bytes).map_err(|e| crate::Error(e.to_string()))?;
+        Ok(EmailAttach { displayed_file_name: display, actual_file_name: actual, ..Default::default() })
+    }
+
+    /// The full path of an attachment's file (to open it).
+    pub fn attach_file_path(&mut self, a: &EmailAttach) -> Result<String> {
+        Ok(std::path::Path::new(&self.email_attach_path()?).join(&a.actual_file_name).to_string_lossy().into_owned())
+    }
+
+    /// SaveMsg: the date set, inserted the first time (with its attachments) and updated after, the attachments
+    /// synced with the rows already saved.
+    pub fn compose_save(&mut self, c: &mut Compose) -> Result<()> {
+        c.msg.msg_date_time = chrono::Local::now().naive_local().with_nanosecond(0).unwrap_or_default();
+        if c.is_composing() {
+            if c.is_html {
+                c.msg.html_type = EmailType::Html;
+            }
+            if c.is_raw_html {
+                c.msg.html_type = EmailType::RawHtml;
+            }
+        }
+        if c.is_new {
+            self.db.insert(&mut c.msg)?;
+            for a in &mut c.attachments {
+                a.email_message_num = c.msg.email_message_num;
+                a.email_attach_num = 0;
+                self.db.insert(a)?;
+            }
+            c.is_new = false;
+        } else {
+            let old = self.db.select_one::<EmailMessage>(c.msg.email_message_num)?.unwrap_or_default();
+            self.db.update(&c.msg, &old)?;
+            let old_att = self.db.select::<EmailAttach>("WHERE EmailMessageNum = ?", (c.msg.email_message_num,))?;
+            for a in &mut c.attachments {
+                a.email_message_num = c.msg.email_message_num;
+                match old_att.iter().find(|o| o.email_attach_num == a.email_attach_num && a.email_attach_num != 0) {
+                    Some(o) => {
+                        self.db.update(a, o)?;
+                    }
+                    None => {
+                        a.email_attach_num = 0;
+                        self.db.insert(a)?;
+                    }
+                }
+            }
+            for o in old_att.iter().filter(|o| !c.attachments.iter().any(|a| a.email_attach_num == o.email_attach_num)) {
+                self.db.execute("DELETE FROM emailattach WHERE EmailAttachNum=?", (o.email_attach_num,))?;
+            }
+        }
+        c.changed = true;
+        Ok(())
+    }
+
+    /// The window closed: a signal for the other workstations when the message was saved.
+    pub fn compose_close(&mut self, c: &Compose) -> Result<()> {
+        if c.changed {
+            let mut sig = Signalod { i_type: InvalidType::EmailMessages, f_key_type: "Undefined".into(), ..Default::default() };
+            self.db.insert(&mut sig)?;
+        }
+        Ok(())
+    }
+
+    /// Send: 24.3's checks (a sender, a recipient, the account in Email Setup, its SMTP server). Sending itself is not
+    /// built, so every path ends in a message.
+    pub fn compose_send(&mut self, c: &Compose) -> Result<()> {
+        let mut err = String::new();
+        if c.msg.from_address.is_empty() {
+            err += "Sender address is required.\r\n";
+        }
+        if c.msg.to_address.is_empty() && c.msg.cc_address.is_empty() && c.msg.bcc_address.is_empty() {
+            err += "At least one recipient is required.\r\n";
+        }
+        if !err.is_empty() {
+            return fail(format!("The following error(s) need to be addressed before you can send your email:\n{err}"));
+        }
+        let accounts = self.compose_from_accounts(c)?;
+        let Some(a) = accounts.first() else { return fail(format!("No email account found in Email Setup for: {}", c.msg.from_address)) };
+        if a.smt_pserver.is_empty() {
+            return fail("The email address in email setup must have an SMTP server.");
+        }
+        fail("Sending email is not built yet in this program. Save the message, or send it from the other program.")
+    }
+
+    /// Template list: add or edit (FormEmailTemplateEdit's Save).
+    pub fn email_template_save(&mut self, t: &mut EmailTemplate) -> Result<()> {
+        if t.subject.is_empty() && t.body_text.is_empty() {
+            return fail("Both the subject and body of the template cannot be left blank.");
+        }
+        if t.description.is_empty() {
+            return fail("Please enter a description.");
+        }
+        if t.email_template_num == 0 {
+            self.db.insert(t)?;
+        } else {
+            let old = self.db.select_one::<EmailTemplate>(t.email_template_num)?.unwrap_or_default();
+            self.db.update(t, &old)?;
+        }
+        let mut sig = Signalod { i_type: InvalidType::Email, f_key_type: "Undefined".into(), ..Default::default() };
+        self.db.insert(&mut sig)?;
+        Ok(())
+    }
+
+    /// Template list: Delete (after "Delete e-mail template?").
+    pub fn email_template_delete(&mut self, num: i64) -> Result<()> {
+        self.require(EnumPermType::Setup)?;
+        self.db.execute("DELETE from emailtemplate WHERE EmailTemplateNum = ?", (num,))?;
+        let mut sig = Signalod { i_type: InvalidType::Email, f_key_type: "Undefined".into(), ..Default::default() };
+        self.db.insert(&mut sig)?;
+        Ok(())
+    }
+
+    /// Autograph list: add or edit (FormEmailAutographEdit's Save).
+    pub fn email_autograph_save(&mut self, a: &mut EmailAutograph) -> Result<()> {
+        if a.autograph_text.is_empty() {
+            return fail("Autograph Text cannot be blank.");
+        }
+        if a.description.is_empty() {
+            return fail("Description cannot be blank.");
+        }
+        if a.email_autograph_num == 0 {
+            self.db.insert(a)?;
+        } else {
+            let old = self.db.select_one::<EmailAutograph>(a.email_autograph_num)?.unwrap_or_default();
+            self.db.update(a, &old)?;
+        }
+        let mut sig = Signalod { i_type: InvalidType::Email, f_key_type: "Undefined".into(), ..Default::default() };
+        self.db.insert(&mut sig)?;
+        Ok(())
+    }
+
+    /// Autograph list: Delete (after "Delete autograph?").
+    pub fn email_autograph_delete(&mut self, num: i64) -> Result<()> {
+        self.db.execute("DELETE FROM emailautograph WHERE EmailAutographNum = ?", (num,))?;
+        let mut sig = Signalod { i_type: InvalidType::Email, f_key_type: "Undefined".into(), ..Default::default() };
+        self.db.insert(&mut sig)?;
+        Ok(())
+    }
+
+    /// The lists refreshed after an edit.
+    pub fn compose_refresh_lists(&mut self, c: &mut Compose) -> Result<()> {
+        c.templates = self.db.select::<EmailTemplate>("ORDER BY Description", ())?;
+        c.autographs = self.db.select::<EmailAutograph>("ORDER BY Description", ())?;
+        Ok(())
+    }
+}
+
+/// EmailMessages.InsertAutograph.
+pub fn insert_autograph(body: &str, a: &EmailAutograph) -> String {
+    if a.autograph_text.is_empty() {
+        return body.to_string();
+    }
+    if body.trim_end().to_lowercase().ends_with(&a.autograph_text.to_lowercase().trim().to_string()) {
+        return body.to_string();
+    }
+    format!("{body}\r\n\r\n{}", a.autograph_text)
+}
+
+/// EmailAutographs.IsAutographHTML: a paired HTML tag or an image link.
+pub fn autograph_is_html(text: &str) -> bool {
+    // MarkupEdit.GetHtmlTagRegex: <tag ...>...</tag> (the regex crate has no back-references, so the names are compared).
+    let open = regex::Regex::new(r"<\s*([^ >/]+)[^>]*>").unwrap();
+    for c in open.captures_iter(text) {
+        let name = regex::escape(&c[1]);
+        let close = regex::Regex::new(&format!(r"<\s*/\s*{name}\s*>")).unwrap();
+        let rest = &text[c.get(0).unwrap().end()..];
+        let line_end = rest.find('\n').unwrap_or(rest.len());
+        if close.is_match(&rest[..line_end]) {
+            return true;
+        }
+    }
+    regex::RegexBuilder::new(r"\[\[img:.*(bmp|gif|jpeg|jpg|png|svg)\]\]").case_insensitive(true).build().unwrap().is_match(text)
+}
+
+/// Patients.GetAddressFull: address 2 after a space when it starts with "#", otherwise on its own line.
+fn address_full(a: &str, a2: &str, city: &str, st: &str, zip: &str) -> String {
+    let mut s = a.to_string();
+    if !a2.is_empty() {
+        s += if a2.starts_with('#') { " " } else { "\r\n" };
+        s += a2;
+    }
+    format!("{s}\r\n{city}, {st} {zip}")
+}
+
+/// ODFileUtils.CleanFileName.
+fn clean_file_name(s: &str) -> String {
+    s.chars().map(|c| if matches!(c, '"' | '<' | '>' | '|' | ':' | '*' | '?' | '\\' | '/') || (c as u32) < 32 { '_' } else { c }).collect()
+}
+
+fn random_alnum(n: usize) -> String {
+    use std::hash::{BuildHasher, Hasher};
+    const C: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+    (0..n)
+        .map(|_| {
+            let r = std::collections::hash_map::RandomState::new().build_hasher().finish();
+            C[(r % (C.len() as u64 - 1)) as usize] as char
+        })
+        .collect()
+}

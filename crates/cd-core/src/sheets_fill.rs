@@ -8,6 +8,7 @@ pub mod sig;
 pub mod static_text;
 pub mod import;
 pub mod grids;
+pub mod kiosk;
 
 use crate::format::{date_time, name_first, name_fl, short_date_raw, short_time};
 use crate::setup_sheets::{self, internal_sheet};

@@ -131,6 +131,7 @@ pub mod x277;
 mod x277_codes;
 pub mod etrans_view;
 pub mod era_pay;
+pub mod era_print;
 
 use cd_db::{Db, DbError, Settings};
 use cd_model::Userod;

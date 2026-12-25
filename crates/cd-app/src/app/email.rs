@@ -1,12 +1,13 @@
 //! Manage > Emails: the email client for mail in the database (address, Inbox and Sent Messages, the preview, Mark
-//! Read/Unread, Change Patient, Show In, Delete, Refresh, the source filters, Show Hidden/Failed, search). Composing
-//! and sending need a live mail connection and are greyed out.
+//! Read/Unread, Change Patient, Show In, Delete, Refresh, the source filters, Show Hidden/Failed, search), and the
+//! compose window (FormEmailMessageEdit: Compose, Reply, Reply All, Forward, templates, autographs, attachments, Save).
+//! Sending needs a live mail connection, which is not built: Send stops at 24.3's checks.
 use super::shell::Main;
 use super::widgets;
 use super::Outcome;
-use cd_core::email::{InboxView, SHOW_IN};
+use cd_core::email::{Compose, InboxView, SHOW_IN};
 use cd_core::grid::{cells, Grid};
-use cd_model::{EmailMessage, Patient};
+use cd_model::{EmailAutograph, EmailMessage, EmailTemplate, Patient};
 use eframe::egui::{self, vec2, Button, ComboBox, RichText, TextEdit};
 
 #[derive(Default)]
@@ -26,6 +27,37 @@ pub(super) struct EmailState {
     search_pat_name: String,
     ask_delete: bool,
     pub(super) notice: Option<String>,
+    pub(super) compose: Option<Box<ComposeState>>,
+}
+
+/// A question the compose window is asking.
+#[derive(Clone, Copy, PartialEq)]
+enum Ask {
+    ReplaceWithTemplate,
+    DeleteTemplate,
+    DeleteAutograph,
+}
+
+/// The compose window (FormEmailMessageEdit for a new message).
+pub(super) struct ComposeState {
+    pub(super) c: Compose,
+    pub(super) template: Option<usize>,
+    pub(super) autograph: Option<usize>,
+    attach: Option<usize>,
+    ask: Option<Ask>,
+    pub(super) notice: Option<String>,
+    template_edit: Option<EmailTemplate>,
+    autograph_edit: Option<EmailAutograph>,
+}
+
+impl ComposeState {
+    #[cfg(test)]
+    pub(super) fn new_for_test(c: Compose) -> Self {
+        Self::new(c)
+    }
+    fn new(c: Compose) -> Self {
+        Self { c, template: None, autograph: None, attach: None, ask: None, notice: None, template_edit: None, autograph_edit: None }
+    }
 }
 
 impl Main {
@@ -35,13 +67,25 @@ impl Main {
         }
         self.session.db.ensure_connected().map_err(|e| e.to_string())?;
         let v = self.session.inbox_open().map_err(|e| e.0)?;
-        self.email = Some(Box::new(EmailState { v, selected: vec![], preview: None, pick: None, search_pat_name: String::new(), ask_delete: false, notice: None }));
+        self.email = Some(Box::new(EmailState { v, selected: vec![], preview: None, pick: None, search_pat_name: String::new(), ask_delete: false, notice: None, compose: None }));
         Ok(())
     }
 
     pub(super) fn show_email(&mut self, ctx: &egui::Context) -> Outcome<()> {
         let Some(st) = &mut self.email else { return Ok(()) };
         let s = &mut self.session;
+        if st.compose.is_some() {
+            let refresh = show_compose(ctx, s, st.compose.as_mut().unwrap());
+            if refresh.is_some() {
+                let changed = refresh == Some(true);
+                st.compose = None;
+                if changed {
+                    if let Err(e) = s.inbox_refresh(&mut st.v) {
+                        st.notice = Some(e.0);
+                    }
+                }
+            }
+        }
         if let Some(msg) = st.notice.clone() {
             egui::Modal::new(egui::Id::unique("email_notice")).show(ctx, |ui| {
                 ui.set_max_width(420.0);
@@ -133,6 +177,7 @@ impl Main {
         let mut open = true;
         let (mut refresh, mut read, mut unread, mut change, mut delete, mut do_search, mut clear, mut pick_pat, mut close) = (false, false, false, false, false, false, false, false, false);
         let mut setup = false;
+        let mut compose: Option<usize> = None;
         let mut address: Option<usize> = None;
         let mut clicked: Option<(i64, bool)> = None;
         let mut show_in_click: Option<usize> = None;
@@ -149,9 +194,10 @@ impl Main {
                     }
                 });
                 ui.separator();
-                let live = "Sending email needs a live mail server connection, which is not built in this program.";
-                for b in ["Compose", "Reply", "Reply All", "Forward"] {
-                    ui.add_enabled(false, Button::new(b)).on_disabled_hover_text(live);
+                for (i, b) in ["Compose", "Reply", "Reply All", "Forward"].into_iter().enumerate() {
+                    if ui.add_enabled(st.compose.is_none(), Button::new(b)).clicked() {
+                        compose = Some(i);
+                    }
                 }
                 ui.separator();
                 read = ui.add_enabled(!st.v.sent_tab, Button::new("Mark Read")).clicked();
@@ -357,6 +403,30 @@ impl Main {
             s.inbox_search_clear(&mut st.v);
             st.search_pat_name.clear();
         }
+        if let Some(k) = compose {
+            let sender = st.v.address().address.clone();
+            if st.v.address().is_webmail() {
+                st.notice = Some("Composing web mail (the patient portal's secure messages) is not built yet in this program.".into());
+            } else if k == 0 {
+                match s.compose_new(&sender, 0) {
+                    Ok(c) => st.compose = Some(Box::new(ComposeState::new(c))),
+                    Err(e) => st.notice = Some(e.0),
+                }
+            } else {
+                let inbox: Vec<i64> = if st.v.sent_tab { vec![] } else { shown.clone() };
+                match inbox.first() {
+                    None if k == 3 => st.notice = Some("You must select an email to forward.".into()),
+                    None => st.notice = Some("You must select an email before replying.".into()),
+                    Some(&n) => {
+                        let r = if k == 3 { s.compose_forward(n, &sender) } else { s.compose_reply(n, &sender, k == 2) };
+                        match r {
+                            Ok(c) => st.compose = Some(Box::new(ComposeState::new(c))),
+                            Err(e) => st.notice = Some(e.0),
+                        }
+                    }
+                }
+            }
+        }
         if !open || close {
             self.email = None;
             return Ok(());
@@ -371,4 +441,313 @@ impl Main {
         }
         Ok(())
     }
+}
+
+/// The compose window. Returns Some(saved) when it closed.
+pub(super) fn show_compose(ctx: &egui::Context, s: &mut cd_core::Session, cs: &mut ComposeState) -> Option<bool> {
+    if let Some(msg) = cs.notice.clone() {
+        egui::Modal::new(egui::Id::unique("compose_notice")).show(ctx, |ui| {
+            ui.set_max_width(460.0);
+            ui.label(&msg);
+            if ui.add(Button::new("OK").min_size(vec2(75.0, 24.0))).clicked() {
+                cs.notice = None;
+            }
+        });
+        return None;
+    }
+    if let Some(ask) = cs.ask {
+        let text = match ask {
+            Ask::ReplaceWithTemplate => "Replace existing e-mail text with text from the template?  Existing attachments will not be deleted.",
+            Ask::DeleteTemplate => "Delete e-mail template?",
+            Ask::DeleteAutograph => "Delete autograph?",
+        };
+        let mut answer = None;
+        egui::Modal::new(egui::Id::unique("compose_ask")).show(ctx, |ui| {
+            ui.label(text);
+            ui.horizontal(|ui| {
+                if ui.button("OK").clicked() {
+                    answer = Some(true);
+                }
+                if ui.button("Cancel").clicked() {
+                    answer = Some(false);
+                }
+            });
+        });
+        if let Some(a) = answer {
+            cs.ask = None;
+            if a {
+                let r = match ask {
+                    Ask::ReplaceWithTemplate => s.compose_insert_template(&mut cs.c, cs.template.unwrap_or(usize::MAX)),
+                    Ask::DeleteTemplate => {
+                        let n = cs.template.and_then(|i| cs.c.templates.get(i)).map(|t| t.email_template_num).unwrap_or(0);
+                        cs.template = None;
+                        s.email_template_delete(n).and_then(|_| s.compose_refresh_lists(&mut cs.c))
+                    }
+                    Ask::DeleteAutograph => {
+                        let n = cs.autograph.and_then(|i| cs.c.autographs.get(i)).map(|t| t.email_autograph_num).unwrap_or(0);
+                        cs.autograph = None;
+                        s.email_autograph_delete(n).and_then(|_| s.compose_refresh_lists(&mut cs.c))
+                    }
+                };
+                if let Err(e) = r {
+                    cs.notice = Some(e.0);
+                }
+            }
+        }
+        return None;
+    }
+    if let Some(t) = &mut cs.template_edit {
+        let (mut save, mut cancel) = (false, false);
+        egui::Modal::new(egui::Id::unique("compose_tpl")).show(ctx, |ui| {
+            ui.label(RichText::new("Edit Email Template").strong());
+            egui::Grid::new("tpl_grid").num_columns(2).show(ui, |ui| {
+                ui.label("Description");
+                ui.add(TextEdit::singleline(&mut t.description).desired_width(400.0));
+                ui.end_row();
+                ui.label("Subject");
+                ui.add(TextEdit::singleline(&mut t.subject).desired_width(400.0));
+                ui.end_row();
+            });
+            ui.add(TextEdit::multiline(&mut t.body_text).desired_width(480.0).desired_rows(10));
+            ui.horizontal(|ui| {
+                save = ui.button("Save").clicked();
+                cancel = ui.button("Cancel").clicked();
+            });
+        });
+        if save {
+            let mut t = t.clone();
+            t.body_text = t.body_text.replace("\r\n", "\n").replace('\n', "\r\n");
+            match s.email_template_save(&mut t).and_then(|_| s.compose_refresh_lists(&mut cs.c)) {
+                Ok(()) => cs.template_edit = None,
+                Err(e) => cs.notice = Some(e.0),
+            }
+        } else if cancel {
+            cs.template_edit = None;
+        }
+        return None;
+    }
+    if let Some(a) = &mut cs.autograph_edit {
+        let (mut save, mut cancel) = (false, false);
+        egui::Modal::new(egui::Id::unique("compose_ag")).show(ctx, |ui| {
+            ui.label(RichText::new("Edit Email Autograph").strong());
+            egui::Grid::new("ag_grid").num_columns(2).show(ui, |ui| {
+                ui.label("Description");
+                ui.add(TextEdit::singleline(&mut a.description).desired_width(360.0));
+                ui.end_row();
+                ui.label("Email Address");
+                ui.add(TextEdit::singleline(&mut a.email_address).desired_width(360.0));
+                ui.end_row();
+            });
+            ui.add(TextEdit::multiline(&mut a.autograph_text).desired_width(440.0).desired_rows(6));
+            ui.horizontal(|ui| {
+                save = ui.button("Save").clicked();
+                cancel = ui.button("Cancel").clicked();
+            });
+        });
+        if save {
+            let mut a = a.clone();
+            a.autograph_text = a.autograph_text.replace("\r\n", "\n").replace('\n', "\r\n");
+            match s.email_autograph_save(&mut a).and_then(|_| s.compose_refresh_lists(&mut cs.c)) {
+                Ok(()) => cs.autograph_edit = None,
+                Err(e) => cs.notice = Some(e.0),
+            }
+        } else if cancel {
+            cs.autograph_edit = None;
+        }
+        return None;
+    }
+    let mut open = true;
+    let (mut send, mut save, mut cancel) = (false, false, false);
+    let (mut tpl_insert, mut tpl_add, mut tpl_edit, mut tpl_delete) = (false, false, false, false);
+    let (mut ag_insert, mut ag_add, mut ag_edit, mut ag_delete) = (false, false, false, false);
+    let (mut add_file, mut open_att, mut remove_att) = (false, false, false);
+    let title = if cs.c.is_composing() { "Email Message" } else { "Email Message (read only)" };
+    egui::Window::new(title).id(egui::Id::unique("email_compose")).default_size([980.0, 640.0]).open(&mut open).show(ctx, |ui| {
+        ui.horizontal_top(|ui| {
+            ui.vertical(|ui| {
+                ui.set_width(200.0);
+                ui.label(RichText::new("E-mail Template").strong());
+                egui::ScrollArea::vertical().id_salt("tpl_list").max_height(180.0).show(ui, |ui| {
+                    for (i, t) in cs.c.templates.iter().enumerate() {
+                        let r = ui.selectable_label(cs.template == Some(i), &t.description);
+                        if r.clicked() {
+                            cs.template = Some(i);
+                        }
+                        if r.double_clicked() {
+                            tpl_edit = true;
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    tpl_insert = ui.button("Insert").clicked();
+                    tpl_add = ui.button("Add").clicked();
+                    tpl_edit |= ui.button("Edit").clicked();
+                    tpl_delete = ui.button("Delete").clicked();
+                });
+                ui.add_space(10.0);
+                ui.label(RichText::new("Autograph").strong());
+                egui::ScrollArea::vertical().id_salt("ag_list").max_height(160.0).show(ui, |ui| {
+                    for (i, a) in cs.c.autographs.iter().enumerate() {
+                        let r = ui.selectable_label(cs.autograph == Some(i), &a.description);
+                        if r.clicked() {
+                            cs.autograph = Some(i);
+                        }
+                        if r.double_clicked() {
+                            ag_edit = true;
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ag_insert = ui.button("Insert").clicked();
+                    ag_add = ui.button("Add").clicked();
+                    ag_edit |= ui.button("Edit").clicked();
+                    ag_delete = ui.button("Delete").clicked();
+                });
+            });
+            ui.separator();
+            ui.vertical(|ui| {
+                let composing = cs.c.is_composing();
+                let secure = cs.c.replying_to_secure;
+                egui::Grid::new("compose_head").num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
+                    for (k, val) in [("From:", &mut cs.c.msg.from_address), ("To:", &mut cs.c.msg.to_address), ("Cc:", &mut cs.c.msg.cc_address), ("Bcc:", &mut cs.c.msg.bcc_address)] {
+                        ui.label(k);
+                        ui.add_enabled(composing && !secure, TextEdit::singleline(val).desired_width(560.0));
+                        ui.end_row();
+                    }
+                    ui.label("Subject:");
+                    ui.add_enabled(composing, TextEdit::singleline(&mut cs.c.msg.subject).desired_width(560.0));
+                    ui.end_row();
+                    if let Some(p) = &cs.c.patient {
+                        ui.label("Patient:");
+                        ui.label(cd_core::format::name_lf(&p.l_name, &p.f_name, &p.preferred, &p.middle_i));
+                        ui.end_row();
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Attachments").strong());
+                    add_file = ui.add_enabled(composing, Button::new("Add File")).clicked();
+                    open_att = ui.add_enabled(cs.attach.is_some(), Button::new("Open")).clicked();
+                    remove_att = ui.add_enabled(composing && cs.attach.is_some(), Button::new("Remove")).clicked();
+                    for (i, a) in cs.c.attachments.iter().enumerate().filter(|(_, a)| a.displayed_file_name.to_lowercase() != "smime.p7s") {
+                        let r = ui.selectable_label(cs.attach == Some(i), &a.displayed_file_name);
+                        if r.clicked() {
+                            cs.attach = Some(i);
+                        }
+                        if r.double_clicked() {
+                            open_att = true;
+                        }
+                    }
+                });
+                if cs.c.is_html {
+                    ui.label(RichText::new(if cs.c.is_raw_html { "Raw HTML (the HTML view and the Edit HTML window are not built yet; the markup is shown)" } else { "HTML (the HTML view and the Edit HTML window are not built yet; the markup is shown)" }).italics());
+                }
+                let h = ui.available_height() - 34.0;
+                egui::ScrollArea::vertical().id_salt("compose_body").max_height(h.max(120.0)).show(ui, |ui| {
+                    let mut body = cs.c.msg.body_text.replace("\r\n", "\n");
+                    if ui.add_enabled(composing, TextEdit::multiline(&mut body).desired_width(f32::INFINITY).desired_rows(18)).changed() {
+                        cs.c.msg.body_text = body.replace('\n', "\r\n");
+                    }
+                });
+                ui.horizontal(|ui| {
+                    send = ui.add_enabled(composing, Button::new("Send").min_size(vec2(75.0, 24.0))).clicked();
+                    save = ui.add_enabled(composing && cs.c.can_save(), Button::new("Save").min_size(vec2(75.0, 24.0))).clicked();
+                    cancel = ui.add(Button::new("Cancel").min_size(vec2(75.0, 24.0))).clicked();
+                });
+            });
+        });
+    });
+    let pick = |n: Option<usize>| -> Result<usize, String> { n.ok_or_else(|| "Please select an item first.".to_string()) };
+    if tpl_insert {
+        match pick(cs.template) {
+            Err(e) => cs.notice = Some(e),
+            Ok(i) => {
+                if !cs.c.msg.body_text.is_empty() || !cs.c.msg.subject.is_empty() || !cs.c.attachments.is_empty() {
+                    cs.ask = Some(Ask::ReplaceWithTemplate);
+                } else if let Err(e) = s.compose_insert_template(&mut cs.c, i) {
+                    cs.notice = Some(e.0);
+                }
+            }
+        }
+    }
+    if tpl_add || tpl_edit || tpl_delete {
+        if let Err(e) = s.require(cd_model::EnumPermType::Setup) {
+            cs.notice = Some(e.0);
+        } else if tpl_add {
+            cs.template_edit = Some(EmailTemplate::default());
+        } else {
+            match pick(cs.template) {
+                Err(e) => cs.notice = Some(e),
+                Ok(i) if tpl_edit => cs.template_edit = cs.c.templates.get(i).cloned(),
+                Ok(_) => cs.ask = Some(Ask::DeleteTemplate),
+            }
+        }
+    }
+    if ag_insert {
+        match cs.autograph {
+            None => cs.notice = Some("Please select an autograph before inserting.".into()),
+            Some(i) => match cd_core::Session::compose_insert_autograph(&mut cs.c, i) {
+                Ok(Some(m)) => cs.notice = Some(format!("{m}\r\n\r\nThe Edit HTML window is not built yet in this program.")),
+                Ok(None) => {}
+                Err(e) => cs.notice = Some(e.0),
+            },
+        }
+    }
+    if ag_add {
+        cs.autograph_edit = Some(EmailAutograph::default());
+    }
+    if ag_edit || ag_delete {
+        match pick(cs.autograph) {
+            Err(e) => cs.notice = Some(e),
+            Ok(i) if ag_edit => cs.autograph_edit = cs.c.autographs.get(i).cloned(),
+            Ok(_) => cs.ask = Some(Ask::DeleteAutograph),
+        }
+    }
+    if add_file {
+        if let Some(files) = rfd::FileDialog::new().pick_files() {
+            for f in files {
+                if let Err(e) = s.compose_add_file(&mut cs.c, &f.to_string_lossy()) {
+                    cs.notice = Some(e.0);
+                    break;
+                }
+            }
+        }
+    }
+    if open_att {
+        if let Some(a) = cs.attach.and_then(|i| cs.c.attachments.get(i)).cloned() {
+            match s.attach_file_path(&a) {
+                Ok(p) => {
+                    if let Err(e) = super::printing::open_file(&p) {
+                        cs.notice = Some(e);
+                    }
+                }
+                Err(e) => cs.notice = Some(e.0),
+            }
+        }
+    }
+    if remove_att {
+        if let Some(i) = cs.attach.take() {
+            if i < cs.c.attachments.len() {
+                cs.c.attachments.remove(i);
+            }
+        }
+    }
+    if send {
+        if let Err(e) = s.compose_send(&cs.c) {
+            cs.notice = Some(e.0);
+        }
+    }
+    if save {
+        match s.compose_save(&mut cs.c) {
+            Ok(()) => cancel = true,
+            Err(e) => cs.notice = Some(e.0),
+        }
+    }
+    if cancel || !open {
+        if let Err(e) = s.compose_close(&cs.c) {
+            cs.notice = Some(e.0);
+            return None;
+        }
+        return Some(cs.c.changed);
+    }
+    None
 }

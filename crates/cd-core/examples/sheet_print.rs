@@ -5,6 +5,7 @@
 //!   heights <sheetNum>           the fields after the printing heights, in drawing order (type|name|x|y|w|h|value)
 //!   rx|rxi <rxNum> <out.pdf>     the Rx sheet FormRxEdit's Print makes (rxi: the patient instructions)
 //!   routing <aptNum> <out.pdf>   the appointment's routing slip
+//!   era <etransNum> <out.pdf>    the ERA window's Print/Preview
 use cd_core::sheets_print::{self, Mode};
 use cd_core::Session;
 use cd_db::{Db, Settings};
@@ -53,6 +54,14 @@ fn main() {
             }
             let doc = s.sheet_layout(&f, Mode::Pdf);
             std::fs::write(&args[2], sheets_print::pdf::write(&doc, &f.sheet.description)).unwrap();
+        }
+        "era" => {
+            let era = s.era_view_open(args[1].parse().unwrap()).unwrap().era;
+            let ep = s.era_print(&era).unwrap();
+            for x in &ep.sheet.fields {
+                println!("{}|{}|{}|{}|{}|{}|{}", x.field_type.name(), x.field_name, x.x_pos, x.y_pos, x.width, x.height, x.field_value.replace('\r', "\\r").replace('\n', "\\n"));
+            }
+            std::fs::write(&args[2], s.era_pdf(&era).unwrap()).unwrap();
         }
         "lines" => {
             // The cases file SheetPrintRef's lines mode reads: our line lengths, height and line spacing.

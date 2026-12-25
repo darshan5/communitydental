@@ -64,7 +64,11 @@ fn dump(f: &Filled, label: &str) {
     }
 }
 
-fn window(s: &mut Session, mut f: Filled, steps: &[String], copy_of: Option<Sheet>) {
+fn window(s: &mut Session, f: Filled, steps: &[String], copy_of: Option<Sheet>) {
+    window_f(s, f, steps, copy_of);
+}
+
+fn window_f(s: &mut Session, mut f: Filled, steps: &[String], copy_of: Option<Sheet>) -> Filled {
     dump(&f, "loaded");
     for step in steps {
         let p: Vec<&str> = step.split('|').collect();
@@ -114,6 +118,15 @@ fn window(s: &mut Session, mut f: Filled, steps: &[String], copy_of: Option<Shee
         }
     }
     dump(&f, "final");
+    f
+}
+
+fn def_for(s: &mut Session, spec: &str) -> sheets_fill::PickDef {
+    if let Some(name) = spec.strip_prefix("int:") {
+        sheets_fill::PickDef { sheet: cd_core::setup_sheets::internal_sheet(name, false).unwrap() }
+    } else {
+        sheets_fill::PickDef { sheet: s.sheet_load(spec.parse().unwrap()).unwrap().unwrap() }
+    }
 }
 
 fn main() {
@@ -161,6 +174,64 @@ fn main() {
                 Ok(f) => window(&mut s, f, &args[3..], None),
                 Err(e) => println!("MSG|{}", e.0),
             }
+        }
+        "kiosk" => {
+            let pat: i64 = args[1].parse().unwrap();
+            for spec in args[2].split(',') {
+                let pick = def_for(&mut s, spec);
+                let mut f = s.sheet_create(&pick, pat).unwrap();
+                s.kiosk_save_new(&mut f).unwrap();
+                println!("saved|{}|{}", f.sheet.show_in_terminal, esc(&f.sheet.description));
+            }
+            s.kiosk_signal(None).unwrap();
+        }
+        "prefill" => {
+            let n: i64 = args[1].parse().unwrap();
+            let (prev, def) = if args[2] == "-" {
+                match s.prefill_def(n).unwrap() {
+                    Ok(x) => x,
+                    Err(_) => {
+                        println!("nodef");
+                        return;
+                    }
+                }
+            } else {
+                let mut prev = s.db.select_one::<Sheet>(n).unwrap().unwrap();
+                let def = s.sheet_load(args[2].parse().unwrap()).unwrap().unwrap();
+                prev.sheet_def_num = def.def.sheet_def_num;
+                (prev, def)
+            };
+            match s.prefill(&prev, &def) {
+                Ok(f) => {
+                    let f = window_f(&mut s, f, &args[3..], None);
+                    if !f.is_new && args[3..].iter().any(|x| x == "save") {
+                        s.prefill_log(&prev).unwrap();
+                    }
+                }
+                Err(e) => println!("MSG|{}", e.0),
+            }
+        }
+        "term" => {
+            let id = cd_core::sheets_fill::kiosk::KioskId { computer: args[1].clone(), session: args[2].parse().unwrap(), process: args[3].parse().unwrap() };
+            match s.kiosk_start(&id, &args[4]).unwrap() {
+                Err(()) => println!("inuse"),
+                Ok(t) => {
+                    s.kiosk_set_pat(t.terminal_active_num, args[5].parse().unwrap(), id.process).unwrap();
+                    let t = s.db.select_one::<cd_model::TerminalActive>(t.terminal_active_num).unwrap().unwrap();
+                    println!("row|{}|{}|{}|{}|{}", t.computer_name, t.session_id, t.process_id, t.session_name, t.pat_num);
+                    if args.len() < 7 {
+                        s.kiosk_close(&id, 0).unwrap();
+                    }
+                }
+            }
+        }
+        "forterm" => {
+            let pat: i64 = args[1].parse().unwrap();
+            for x in s.kiosk_sheets(pat).unwrap() {
+                println!("term|{}|{}|{}", x.sheet_num, x.show_in_terminal, esc(&x.description));
+            }
+            let max = s.kiosk_next_number(pat).unwrap() - 1;
+            println!("biggest|{}|max|{}", s.kiosk_biggest(pat).unwrap(), max);
         }
         "createp" => {
             let list = s.sheet_picker().unwrap();

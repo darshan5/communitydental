@@ -27,6 +27,12 @@ mod rx_routing_test;
 #[path = "sheets_fill/import.rs"]
 pub mod import;
 
+#[path = "sheets_fill/kiosk.rs"]
+pub mod kiosk;
+#[cfg(test)]
+#[path = "sheets_fill/kiosk_test.rs"]
+mod kiosk_test;
+
 #[cfg(test)]
 #[path = "sheets_fill/sheets_grid_test.rs"]
 mod sheets_grid_test;
@@ -56,6 +62,8 @@ pub struct State {
     /// The fill window closed with OK (saved, printed, made a PDF or deleted the sheet): its DialogResult, for the
     /// window that opened it (the Rx window's View).
     pub closed_ok: bool,
+    /// The kiosk window, the Kiosk Manager and Pre-Fill.
+    pub kiosk: kiosk::KioskUi,
 }
 
 pub struct FormsWin {
@@ -75,6 +83,8 @@ pub struct ProcSelectWin {
     pub pending: Vec<PickDef>,
     /// The last sheet made so far.
     pub last: Option<Filled>,
+    /// To Kiosk: each sheet is saved for the kiosk instead of opening in the fill window.
+    pub kiosk: bool,
 }
 
 pub struct PickerWin {
@@ -92,6 +102,8 @@ pub enum PickKind {
     Forms,
     Letter(i64),
     Exam(i64),
+    /// Pre-Fill when the sheet's definition isn't found: the sheet to pre-fill from.
+    PreFill(i64),
 }
 
 pub struct FillWin {
@@ -121,11 +133,25 @@ pub enum Ask {
     DeleteKiosk,
     /// OkToSaveBecauseNoOtherEdits: OK continues the save (`true` closes after).
     OtherEdits(bool),
+    /// Pre-Fill when the sheet's definition isn't found: pick one by hand? (the sheet to pre-fill from)
+    PreFillPick(i64),
+    /// To Kiosk for a patient on an eClipboard: the next waiting sheet has no mobile layout; add it anyway?
+    KioskNoMobile,
 }
 
 impl Ask {
-    fn text(self) -> &'static str {
+    fn text(self, st: &State) -> String {
+        if let Ask::KioskNoMobile = self {
+            let d = st.kiosk.to_kiosk.as_ref().and_then(|(_, p)| p.first()).map(|p| p.sheet.def.description.clone()).unwrap_or_default();
+            return format!("The patient is currently using an eClipboard to fill out forms, but the {d} sheet does not have a mobile layout and cannot be used with eClipboard. If you add this form to the patient's list it will not be shown in eClipboard. Do you still want to add this form?");
+        }
+        self.text_fixed().to_string()
+    }
+
+    fn text_fixed(self) -> &'static str {
         match self {
+            Ask::PreFillPick(_) => "Sheet Def not found. Unable to pre-fill. Would you like to select the correct Sheet Def manually?",
+            Ask::KioskNoMobile => "",
             Ask::Delete => "Delete?",
             Ask::DeleteKiosk => "This form has been sent to be filled on a kiosk.  If you continue, the patient will lose any information that is on their screen.\r\nContinue anyway?",
             Ask::OtherEdits(_) => "There have been changes to this sheet since it was loaded.  If you continue those changes will be overwritten.  Continue anyway?",
@@ -152,15 +178,35 @@ fn refresh_forms(st: &mut State, s: &mut Session) {
     }
 }
 
+/// FormPatientForms for the patient.
+pub(super) fn open_forms_for(st: &mut State, s: &mut Session, pat_num: i64) {
+    let title = match s.db.select_one::<cd_model::Patient>(pat_num) {
+        Ok(Some(p)) => format!("Patient Forms for {}", cd_core::format::patient_fl(&p)),
+        _ => "Patient Forms".into(),
+    };
+    st.forms = Some(FormsWin { pat_num, title, rows: vec![], sel: None, by_description: false });
+    refresh_forms(st, s);
+}
+
 impl Main {
     /// The main toolbar's Forms button (toolButForm_Click).
     pub(super) fn sheets_fill_open(&mut self, pat_num: i64) {
-        let title = match self.session.db.select_one::<cd_model::Patient>(pat_num) {
-            Ok(Some(p)) => format!("Patient Forms for {}", cd_core::format::patient_fl(&p)),
-            _ => "Patient Forms".into(),
-        };
-        self.sheets_fill.forms = Some(FormsWin { pat_num, title, rows: vec![], sel: None, by_description: false });
-        refresh_forms(&mut self.sheets_fill, &mut self.session);
+        open_forms_for(&mut self.sheets_fill, &mut self.session, pat_num);
+    }
+
+    /// Tools > Kiosk and Tools > Kiosk Manager. Returns true when the kiosk window closed in full mode (the program
+    /// exits, as 24.3 does after kiosk mode).
+    pub(super) fn kiosk_menu(&mut self, ui: &mut egui::Ui, busy: bool) {
+        if ui.add_enabled(!busy, egui::Button::new("Kiosk")).clicked() {
+            kiosk::open_full(&mut self.sheets_fill, &mut self.session);
+            ui.close();
+        }
+        if ui.add_enabled(!busy, egui::Button::new("Kiosk Manager")).clicked() {
+            if self.sheets_fill.kiosk.manager.is_none() {
+                kiosk::open_manager(&mut self.sheets_fill, &mut self.session);
+            }
+            ui.close();
+        }
     }
 
     /// FormRxEdit.butView_Click (after SaveRx): the prescription's saved sheet in the fill window, non-modal.
@@ -198,6 +244,42 @@ impl Main {
     }
 
     pub(super) fn sheets_fill_show(&mut self, ctx: &egui::Context) -> Outcome<()> {
+        self.sheets_fill.kiosk.main_pat = self.patient.as_ref().map(|p| p.pat_num).unwrap_or(0);
+        let st = &mut self.sheets_fill;
+        let s = &mut self.session;
+        if kiosk::show_terminal(ctx, st, s) {
+            // Kiosk mode always closes the program afterwards (menuItemTerminal_Click).
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return Ok(());
+        }
+        if st.kiosk.terminal.is_none() {
+            kiosk::show_manager(ctx, st, s);
+        }
+        let fill_was_open = st.fill.is_some();
+        let r = self.sheets_fill_show_inner(ctx);
+        let st = &mut self.sheets_fill;
+        let s = &mut self.session;
+        if fill_was_open && st.fill.is_none() {
+            if st.kiosk.filling.is_some() {
+                kiosk::fill_closed(st, s);
+            } else if let Some(prev) = st.kiosk.prefill_of.take() {
+                if st.closed_ok {
+                    if let Err(e) = s.prefill_log(&prev) {
+                        st.notice = Some(e.0);
+                    }
+                    refresh_forms(st, s);
+                    // Select the newly added sheet.
+                    if let Some(w) = st.forms.as_mut() {
+                        let newest = w.rows.iter().enumerate().filter(|(_, r)| r.sheet_num != 0).max_by_key(|(_, r)| r.sheet_num).map(|(i, _)| i);
+                        w.sel = newest;
+                    }
+                }
+            }
+        }
+        r
+    }
+
+    fn sheets_fill_show_inner(&mut self, ctx: &egui::Context) -> Outcome<()> {
         let st = &mut self.sheets_fill;
         let s = &mut self.session;
         if let Some(m) = st.notice.clone() {
@@ -214,7 +296,7 @@ impl Main {
             let mut answer = None;
             egui::Modal::new(egui::Id::unique("sf_ask")).show(ctx, |ui| {
                 ui.set_max_width(460.0);
-                ui.label(a.text().replace("\r\n", "\n"));
+                ui.label(a.text(st).replace("\r\n", "\n"));
                 ui.horizontal(|ui| {
                     let (yes, no) = if matches!(a, Ask::OtherEdits(_)) { ("OK", "Cancel") } else { ("Yes", "No") };
                     if ui.button(yes).clicked() {
@@ -238,6 +320,9 @@ impl Main {
         if st.fill.is_some() {
             show_fill(ctx, st, s);
             show_compose(ctx, st, s);
+            return Ok(());
+        }
+        if st.kiosk.terminal.is_some() {
             return Ok(());
         }
         if st.appt_choice.is_some() {
@@ -304,11 +389,15 @@ fn show_forms(ctx: &egui::Context, st: &mut State, s: &mut Session) {
             if ui.button("Copy").clicked() {
                 act = Some("copy");
             }
-            ui.add_enabled(false, egui::Button::new("Pre-Fill")).on_disabled_hover_text("Pre-Fill is not built yet in this program.");
+            if ui.button("Pre-Fill").clicked() {
+                act = Some("prefill");
+            }
             if ui.button("Import").clicked() {
                 act = Some("import");
             }
-            ui.add_enabled(false, egui::Button::new("Kiosk")).on_disabled_hover_text("The kiosk is not built yet in this program.");
+            if ui.button("Kiosk").clicked() {
+                act = Some("kiosk");
+            }
         });
     });
     if !open {
@@ -361,9 +450,36 @@ fn show_forms(ctx: &egui::Context, st: &mut State, s: &mut Session) {
                 Err(e) => st.notice = Some(e.0),
             }
         }
+        Some("kiosk") => kiosk::open_simple(st, s, pat_num),
+        Some("prefill") => {
+            let Some(r) = sel_row else {
+                st.notice = Some("Please select one completed sheet from the list above first.".into());
+                return;
+            };
+            if r.sheet_num == 0 {
+                st.notice = Some("Must select a sheet.".into());
+                return;
+            }
+            match s.prefill_def(r.sheet_num) {
+                Ok(Ok((prev, def))) => prefill_open(st, s, prev, def),
+                Ok(Err(prev)) => st.ask = Some(Ask::PreFillPick(prev.sheet_num)),
+                Err(e) => st.notice = Some(e.0),
+            }
+        }
         _ => {}
     }
-    let _ = pat_num;
+}
+
+/// Pre-Fill: the new sheet from the definition and the previous sheet, in the fill window.
+fn prefill_open(st: &mut State, s: &mut Session, prev: Sheet, def: cd_core::setup_sheets::Sheet) {
+    match s.prefill(&prev, &def) {
+        Ok(f) => {
+            st.closed_ok = false;
+            st.kiosk.prefill_of = Some(prev);
+            st.fill = Some(FillWin { f, editing: None, drawing: None, copy_of: None, saved_label: false, pen: None, erase: false, compose: None, compose_signal: None });
+        }
+        Err(e) => st.notice = Some(e.0),
+    }
 }
 
 fn show_picker(ctx: &egui::Context, st: &mut State, s: &mut Session) {
@@ -371,12 +487,14 @@ fn show_picker(ctx: &egui::Context, st: &mut State, s: &mut Session) {
     let consent = s.db.pref("PatientFormsShowConsent").ok().flatten().as_deref() == Some("1");
     let mut open = true;
     let mut ok = false;
+    let mut to_kiosk = false;
     win("Select Sheet", "sf_picker").open(&mut open).default_width(320.0).show(ctx, |ui| {
         ui.label(match p.kind {
             PickKind::Forms if consent => "Patient, Consent, and Medical History Forms",
             PickKind::Forms => "Patient Forms and Medical Histories",
             PickKind::Letter(_) => "PatientLetter",
             PickKind::Exam(_) => "ExamSheet",
+            PickKind::PreFill(_) => p.list.first().map(|d| d.sheet.def.sheet_type.name()).unwrap_or("PatientForm"),
         });
         ui.horizontal(|ui| {
             ui.label("Search");
@@ -392,7 +510,7 @@ fn show_picker(ctx: &egui::Context, st: &mut State, s: &mut Session) {
                 let r = ui.selectable_label(on, &d.sheet.def.description);
                 if r.clicked() {
                     // AllowMultiSelect: patient forms and exam sheets; a letter is one.
-                    if ui.input(|x| x.modifiers.ctrl) && !matches!(p.kind, PickKind::Letter(_)) {
+                    if ui.input(|x| x.modifiers.ctrl) && !matches!(p.kind, PickKind::Letter(_) | PickKind::PreFill(_)) {
                         if on {
                             p.sel.retain(|x| *x != i);
                         } else {
@@ -412,14 +530,28 @@ fn show_picker(ctx: &egui::Context, st: &mut State, s: &mut Session) {
             if ui.button("OK").clicked() {
                 ok = true;
             }
-            if p.kind == PickKind::Forms {
-                ui.add_enabled(false, egui::Button::new("To Kiosk")).on_disabled_hover_text("The kiosk is not built yet in this program.");
+            if p.kind == PickKind::Forms && ui.button("To Kiosk").clicked() {
+                to_kiosk = true;
             }
         });
     });
     if !open {
         st.picker = None;
         return;
+    }
+    if to_kiosk {
+        // butKiosk_Click: the selected sheets in list order, each made, filled and saved for the kiosk.
+        if p.sel.is_empty() {
+            st.notice = Some("Please select at least one item first.".into());
+            return;
+        }
+        let mut sel = p.sel.clone();
+        sel.sort();
+        sel.dedup();
+        let picks: Vec<PickDef> = sel.iter().map(|i| p.list[*i].clone()).collect();
+        st.picker = None;
+        let Some(pat) = st.forms.as_ref().map(|w| w.pat_num) else { return };
+        return make_kiosk(st, s, pat, picks, false);
     }
     if !ok {
         return;
@@ -436,19 +568,66 @@ fn show_picker(ctx: &egui::Context, st: &mut State, s: &mut Session) {
     match kind {
         PickKind::Letter(pat) => return letters::letter_picked(st, s, picks[0].clone(), pat),
         PickKind::Exam(pat) => return letters::exams_picked(st, s, &picks, pat),
+        PickKind::PreFill(sheet_num) => {
+            let Some(prev) = s.db.select_one::<Sheet>(sheet_num).ok().flatten() else { return };
+            let mut prev = prev;
+            prev.sheet_def_num = picks[0].sheet.def.sheet_def_num;
+            return prefill_open(st, s, prev, picks[0].sheet.clone());
+        }
         PickKind::Forms => {}
     }
     let Some(pat) = st.forms.as_ref().map(|w| w.pat_num) else { return };
-    make_sheets(st, s, pat, picks, None);
+    make_sheets(st, s, pat, picks, None, false);
+}
+
+/// To Kiosk's loop: for a patient on an eClipboard, a sheet without a mobile layout asks first (`asked` skips that
+/// for the first one); sheets with procedure grids go through FormSheetProcSelect; each is saved for the kiosk. At
+/// the end the list refreshes and the Kiosk signal goes out.
+fn make_kiosk(st: &mut State, s: &mut Session, pat: i64, mut pending: Vec<PickDef>, mut asked: bool) {
+    let on_eclipboard = s.kiosk_pat_on_eclipboard(pat).unwrap_or(false);
+    while !pending.is_empty() {
+        if on_eclipboard && !asked && !pending[0].sheet.def.has_mobile_layout {
+            st.kiosk.to_kiosk = Some((pat, pending));
+            st.ask = Some(Ask::KioskNoMobile);
+            return;
+        }
+        asked = false;
+        if cd_core::sheets_fill::grids::has_proc_grids(&pending[0].sheet.fields) {
+            match s.sheet_proc_picks(pat) {
+                Ok(rows) => st.proc_select = Some(ProcSelectWin { pat_num: pat, rows, sel: vec![], pending, last: None, kiosk: true }),
+                Err(e) => st.notice = Some(e.0),
+            }
+            return;
+        }
+        let pick = pending.remove(0);
+        let made = s.sheet_create(&pick, pat).and_then(|mut f| s.kiosk_save_new(&mut f));
+        if let Err(e) = made {
+            st.notice = Some(e.0);
+            return;
+        }
+    }
+    refresh_forms(st, s);
+    if let Err(e) = s.kiosk_signal(None) {
+        st.notice = Some(e.0);
+    }
 }
 
 /// FormPatientForms' loop over the picked sheets: each is made and filled, the ones with procedure grids after
 /// FormSheetProcSelect; the fill window shows the last one.
-fn make_sheets(st: &mut State, s: &mut Session, pat: i64, mut pending: Vec<PickDef>, mut last: Option<Filled>) {
+fn make_sheets(st: &mut State, s: &mut Session, pat: i64, mut pending: Vec<PickDef>, mut last: Option<Filled>, kiosk: bool) {
+    if kiosk {
+        if let Some(mut f) = last.take() {
+            if let Err(e) = s.kiosk_save_new(&mut f) {
+                st.notice = Some(e.0);
+                return;
+            }
+        }
+        return make_kiosk(st, s, pat, pending, false);
+    }
     while !pending.is_empty() {
         if cd_core::sheets_fill::grids::has_proc_grids(&pending[0].sheet.fields) {
             match s.sheet_proc_picks(pat) {
-                Ok(rows) => st.proc_select = Some(ProcSelectWin { pat_num: pat, rows, sel: vec![], pending, last }),
+                Ok(rows) => st.proc_select = Some(ProcSelectWin { pat_num: pat, rows, sel: vec![], pending, last, kiosk: false }),
                 Err(e) => st.notice = Some(e.0),
             }
             return;
@@ -523,12 +702,25 @@ fn show_proc_select(ctx: &egui::Context, st: &mut State, s: &mut Session) {
     let pick = w.pending.remove(0);
     let made = if ok { s.sheet_create_with_procs(&pick, w.pat_num, Some(&procs)) } else { s.sheet_create(&pick, w.pat_num) };
     match made {
-        Ok(f) => make_sheets(st, s, w.pat_num, w.pending, Some(f)),
+        Ok(f) => make_sheets(st, s, w.pat_num, w.pending, Some(f), w.kiosk),
         Err(e) => st.notice = Some(e.0),
     }
 }
 
 fn answer_ask(st: &mut State, s: &mut Session, a: Ask, yes: bool) {
+    if let Ask::KioskNoMobile = a {
+        // No skips the sheet; either way the rest carry on.
+        if let Some((pat, mut picks)) = st.kiosk.to_kiosk.take() {
+            let first = picks.remove(0);
+            let mut todo = picks;
+            if yes {
+                todo.insert(0, first);
+                return make_kiosk(st, s, pat, todo, true);
+            }
+            return make_kiosk(st, s, pat, todo, false);
+        }
+        return;
+    }
     if !yes {
         return;
     }
@@ -543,6 +735,14 @@ fn answer_ask(st: &mut State, s: &mut Session, a: Ask, yes: bool) {
         }
         Ask::DeleteKiosk => delete(st, s),
         Ask::OtherEdits(close) => save(st, s, close, true),
+        Ask::PreFillPick(sheet_num) => {
+            let ty = s.db.select_one::<Sheet>(sheet_num).ok().flatten().map(|x| x.sheet_type).unwrap_or_default();
+            match s.prefill_choices(ty) {
+                Ok(list) => st.picker = Some(PickerWin { list, sel: vec![], search: String::new(), kind: PickKind::PreFill(sheet_num) }),
+                Err(e) => st.notice = Some(e.0),
+            }
+        }
+        Ask::KioskNoMobile => {}
     }
 }
 
@@ -741,6 +941,8 @@ fn show_compose(ctx: &egui::Context, st: &mut State, s: &mut Session) {
 }
 
 fn show_fill(ctx: &egui::Context, st: &mut State, s: &mut Session) {
+    // IsInTerminal: the kiosk hides the boxes and the buttons a patient shouldn't use.
+    let terminal = st.kiosk.filling.is_some();
     let Some(w) = st.fill.as_mut() else { return };
     let mut open = true;
     let mut act: Option<&str> = None;
@@ -748,6 +950,7 @@ fn show_fill(ctx: &egui::Context, st: &mut State, s: &mut Session) {
     let title = if w.f.is_new { "Fill Sheet (new)" } else { "Fill Sheet" };
     let screen = ctx.content_rect();
     win(title, "sf_fill").open(&mut open).default_pos(pos2(20.0, 20.0)).max_height(screen.height() - 40.0).show(ctx, |ui| {
+        if !terminal {
         ui.horizontal(|ui| {
             ui.label("Date time");
             ui.add_enabled(!w.f.read_only, egui::TextEdit::singleline(&mut w.f.date_text).desired_width(130.0));
@@ -760,6 +963,7 @@ fn show_fill(ctx: &egui::Context, st: &mut State, s: &mut Session) {
             ui.label("Note");
             ui.add_enabled(!w.f.read_only, egui::TextEdit::singleline(&mut w.f.note).desired_width(520.0));
         });
+        }
         // A fixed size for the sheet area, so the window keeps its size from frame to frame.
         let (pw, ph) = if w.f.sheet.is_landscape { (w.f.sheet.height, w.f.sheet.width) } else { (w.f.sheet.width, w.f.sheet.height) };
         let cw = (pw as f32 + 16.0).min((screen.width() - 80.0).max(400.0));
@@ -796,8 +1000,13 @@ fn show_fill(ctx: &egui::Context, st: &mut State, s: &mut Session) {
             if w.f.locked && !w.f.read_only && ui.button("Unlock").clicked() {
                 w.f.locked = false;
             }
+            if !terminal {
             if ui.add_enabled(w.f.can_delete && !w.f.read_only, egui::Button::new("Delete")).clicked() {
                 act = Some("delete");
+            }
+            // To Kiosk (butToKiosk): not for statements or payment plans.
+            if !matches!(w.f.sheet.sheet_type, SheetTypeEnum::Statement | SheetTypeEnum::PaymentPlan) && ui.add_enabled(!w.f.read_only, egui::Button::new("To Kiosk")).clicked() {
+                act = Some("to_kiosk");
             }
             let out = !w.f.read_only;
             ui.add_enabled(false, egui::Button::new("Print/Email")).on_disabled_hover_text("E-mailing sheets is not built yet in this program.");
@@ -808,6 +1017,7 @@ fn show_fill(ctx: &egui::Context, st: &mut State, s: &mut Session) {
                 act = Some("print");
             }
             ui.add_enabled(false, egui::Button::new("Email")).on_disabled_hover_text("E-mailing sheets is not built yet in this program.");
+            }
             if w.f.sheet.sheet_type == SheetTypeEnum::ExamSheet && !w.f.read_only {
                 if ui.button(if w.saved_label { "Saved" } else { "Save" }).clicked() {
                     act = Some("save");
@@ -835,6 +1045,16 @@ fn show_fill(ctx: &egui::Context, st: &mut State, s: &mut Session) {
     }
     match act {
         Some("ok") => save(st, s, true, false),
+        Some("to_kiosk") => {
+            // butToKiosk_Click: the next kiosk number (at most 255), saved, logged and closed.
+            match s.kiosk_next_number(w.f.sheet.pat_num) {
+                Ok(n) => {
+                    w.f.kiosk_text = n.to_string();
+                    save(st, s, true, false);
+                }
+                Err(e) => st.notice = Some(e.0),
+            }
+        }
         Some("save") => save(st, s, false, false),
         Some("pdf") => output(st, s, true),
         Some("print") => output(st, s, false),
