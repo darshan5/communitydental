@@ -12,6 +12,8 @@ use eframe::egui::{self, vec2, Button, ComboBox, RichText, TextEdit};
 enum Ask {
     Undo,
     ValidateAll,
+    /// Print with no claims chosen: the paper claims were chosen; print them?
+    PrintAll,
 }
 
 /// A Send E-Claims under way: from the window (with the clearinghouse chosen, 0 for the button) or the secondary
@@ -35,6 +37,8 @@ pub(super) struct SendState {
     sending: Option<(Sending, SendAnswers, SendAsk)>,
     /// PromptForPrimaryOrSecondaryClaim after claims were received at no payment.
     secondaries: Vec<cd_model::Claim>,
+    /// The claim preview (Preview or a double-click on a claim).
+    preview: Option<super::claim_print::Preview>,
 }
 
 impl SendState {
@@ -67,7 +71,7 @@ impl Main {
         }
         self.session.db.ensure_connected().map_err(|e| e.to_string())?;
         let v = self.session.claims_send_open().map_err(|e| e.0)?;
-        self.claims_send = Some(Box::new(SendState { v, selected: vec![], hist_selected: vec![], ask: None, notice: None, queued: vec![], sending: None, secondaries: vec![] }));
+        self.claims_send = Some(Box::new(SendState { v, selected: vec![], hist_selected: vec![], ask: None, notice: None, queued: vec![], sending: None, secondaries: vec![], preview: None }));
         Ok(())
     }
 
@@ -147,6 +151,25 @@ impl Main {
             }
             return Ok(());
         }
+        // The claim preview, with its Print.
+        if let Some(pv) = st.preview.as_mut() {
+            if super::claim_print::show_preview(ctx, s, pv) == super::claim_print::PreviewDone::Closed {
+                let pv = st.preview.take().unwrap();
+                if pv.was_sent {
+                    match s.claim_print_receive_if_needed(pv.claim_num) {
+                        Ok(true) => match s.claims_send_secondaries(&[pv.claim_num]) {
+                            Ok(list) => st.secondaries = list,
+                            Err(e) => st.tell(vec![e.0]),
+                        },
+                        Ok(false) => {}
+                        Err(e) => st.tell(vec![e.0]),
+                    }
+                }
+                let _ = s.claims_send_refresh(&mut st.v);
+                let _ = s.claims_send_history(&mut st.v);
+            }
+            return Ok(());
+        }
         if let Some(a) = st.ask {
             let mut answer: Option<bool> = None;
             egui::Modal::new(egui::Id::unique("send_ask")).show(ctx, |ui| {
@@ -154,6 +177,7 @@ impl Main {
                 ui.label(match a {
                     Ask::Undo => "Remove the selected claims from the history list, and change the claim status from 'Sent' back to 'Waiting to Send'?",
                     Ask::ValidateAll => "Validate all claims?",
+                    Ask::PrintAll => "No claims were selected.  Print all selected paper claims?",
                 });
                 let (yes, no) = if a == Ask::Undo { ("Yes", "No") } else { ("OK", "Cancel") };
                 ui.horizontal(|ui| {
@@ -174,6 +198,9 @@ impl Main {
                     Err(e) => st.notice = Some(e.0),
                 }
             }
+            if yes && a == Ask::PrintAll {
+                print_selected(s, st);
+            }
             if yes && a == Ask::ValidateAll {
                 st.selected = st.v.filtered().iter().map(|q| q.claim_num).collect();
                 validate(s, st);
@@ -183,6 +210,8 @@ impl Main {
         let mut open = true;
         let (mut refresh, mut close, mut hist_refresh, mut undo, mut goto_queue, mut goto_hist) = (false, false, false, false, false, false);
         let (mut validate_btn, mut send_to): (bool, Option<i64>) = (false, None);
+        let (mut preview_btn, mut blank_btn, mut print_btn) = (false, false, false);
+        let mut double: Option<i64> = None;
         let mut clicked: Option<(i64, bool)> = None;
         let mut hist_clicked: Option<(usize, bool)> = None;
         let rows = st.v.rows();
@@ -192,9 +221,9 @@ impl Main {
                 let off = |ui: &mut egui::Ui, label: &str, why: &str| {
                     ui.add_enabled(false, Button::new(label)).on_disabled_hover_text(why);
                 };
-                off(ui, "Preview", "Claim forms are not built yet.");
-                off(ui, "Blank", "Claim forms are not built yet.");
-                off(ui, "Print", "Claim forms are not built yet.");
+                preview_btn = ui.button("Preview").on_hover_text("Preview the Selected Claim").clicked();
+                blank_btn = ui.button("Blank").on_hover_text("Print a Blank Claim Form").clicked();
+                print_btn = ui.button("Print").on_hover_text("Print Selected Claims").clicked();
                 off(ui, "Labels", "Label printing is not built yet.");
                 ui.separator();
                 if ui.button("Send E-Claims").on_hover_text("Send claims Electronically").clicked() {
@@ -262,6 +291,9 @@ impl Main {
             if let Some(i) = r.clicked {
                 clicked = rows.get(i).map(|(n, _)| (*n, ctrl));
             }
+            if let Some(i) = r.double_clicked {
+                double = rows.get(i).map(|(n, _)| *n);
+            }
             ui.add_space(6.0);
             // History.
             ui.horizontal(|ui| {
@@ -320,6 +352,44 @@ impl Main {
                 st.hist_selected.clear();
             }
         }
+        // gridMain_CellDoubleClick and Preview: the claim's preview.
+        let shown: Vec<i64> = rows.iter().map(|(n, _)| *n).filter(|n| st.selected.contains(n)).collect();
+        let preview_of = if preview_btn {
+            match shown.len() {
+                0 => {
+                    st.notice = Some("Please select a claim first.".into());
+                    None
+                }
+                1 => Some(shown[0]),
+                _ => {
+                    st.notice = Some("Please select only one claim.".into());
+                    None
+                }
+            }
+        } else {
+            double
+        };
+        if let Some(n) = preview_of {
+            match super::claim_print::open_preview(s, n) {
+                Ok(pv) => st.preview = Some(pv),
+                Err(e) => st.notice = Some(e),
+            }
+        }
+        if blank_btn {
+            let r = s.claim_print_blank().map_err(|e| e.0).and_then(|p| super::claim_print::print_claim(s, &p, "Blank claim printed", 0));
+            if let Err(e) = r {
+                st.notice = Some(e);
+            }
+        }
+        if print_btn {
+            if shown.is_empty() {
+                st.selected = st.v.filtered().iter().filter(|q| (q.claim_status == "W" || q.claim_status == "P") && !q.can_send_elect()).map(|q| q.claim_num).collect();
+                st.ask = Some(Ask::PrintAll);
+            } else {
+                st.selected = shown.clone();
+                print_selected(s, st);
+            }
+        }
         if validate_btn && !rows.is_empty() {
             if rows.iter().any(|(n, _)| st.selected.contains(n)) {
                 validate(s, st);
@@ -362,6 +432,43 @@ impl Main {
         }
         Ok(())
     }
+}
+
+/// Send Claims' Print (toolBarButPrint_Click): each claim chosen printed as "Multiple claims printed", then marked
+/// sent or printed and received at no payment when it needs that; stops at the first that doesn't print.
+fn print_selected(s: &mut cd_core::Session, st: &mut SendState) {
+    let shown: Vec<cd_core::claims_send::QueueItem> = st.v.filtered().into_iter().filter(|q| st.selected.contains(&q.claim_num)).cloned().collect();
+    let mut received = vec![];
+    for q in &shown {
+        let r = (|| -> Result<bool, String> {
+            let p = s.claim_print_prepare(q.claim_num, None).map_err(|e| e.0)?;
+            if !super::claim_print::print_claim(s, &p, "Multiple claims printed", 0)? {
+                return Ok(false);
+            }
+            if s.claim_printed_from_queue(q.claim_num, &q.claim_status, q.pat_num).map_err(|e| e.0)? {
+                received.push(q.claim_num);
+            }
+            Ok(true)
+        })();
+        match r {
+            Ok(true) => {}
+            Ok(false) => break,
+            Err(e) => {
+                st.tell(vec![e]);
+                break;
+            }
+        }
+    }
+    if !received.is_empty() {
+        match s.claims_send_secondaries(&received) {
+            Ok(list) => st.secondaries = list,
+            Err(e) => st.tell(vec![e.0]),
+        }
+    }
+    let _ = s.claims_send_refresh(&mut st.v);
+    let _ = s.claims_send_history(&mut st.v);
+    let all: Vec<i64> = st.v.all.iter().map(|q| q.claim_num).collect();
+    st.selected.retain(|n| all.contains(n));
 }
 
 /// Refresh and validate the claims chosen.

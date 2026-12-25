@@ -34,6 +34,8 @@ pub(super) struct ClaimWindow {
     pub pay_supp: bool,
     /// The procedure rows selected (Ctrl+click adds), as 24.3's gridProc selection.
     pub picked: Vec<usize>,
+    /// The claim preview (Preview).
+    pub preview: Option<super::claim_print::Preview>,
 }
 
 impl Main {
@@ -44,7 +46,7 @@ impl Main {
         self.account = None;
         let view = self.session.claim_open(made[0], true).map_err(|e| e.0)?;
         let fields = self.session.claim_fields(&view);
-        self.claim = Some(Box::new(ClaimWindow { view, fields, question: None, answered: vec![], confirm: None, error: None, chosen, pay: None, pay_question: None, mark_all_question: false, payment_entered: false, secondary_prompt: false, check: None, check_question: None, batch_cancel_question: false, stamp: Default::default(), total_input: None, pay_total: false, pay_supp: false, picked: vec![] }));
+        self.claim = Some(Box::new(ClaimWindow { view, fields, question: None, answered: vec![], confirm: None, error: None, chosen, pay: None, pay_question: None, mark_all_question: false, payment_entered: false, secondary_prompt: false, check: None, check_question: None, batch_cancel_question: false, stamp: Default::default(), total_input: None, pay_total: false, pay_supp: false, picked: vec![], preview: None }));
         Ok(())
     }
 
@@ -57,7 +59,7 @@ impl Main {
         self.session.db.ensure_connected().map_err(|e| e.to_string())?;
         let view = self.session.claim_open(claim_num, is_new).map_err(|e| e.0)?;
         let fields = self.session.claim_fields(&view);
-        self.claim = Some(Box::new(ClaimWindow { view, fields, question: None, answered: vec![], confirm: None, error: None, chosen: vec![], pay: None, pay_question: None, mark_all_question: false, payment_entered: false, secondary_prompt: false, check: None, check_question: None, batch_cancel_question: false, stamp: Default::default(), total_input: None, pay_total: false, pay_supp: false, picked: vec![] }));
+        self.claim = Some(Box::new(ClaimWindow { view, fields, question: None, answered: vec![], confirm: None, error: None, chosen: vec![], pay: None, pay_question: None, mark_all_question: false, payment_entered: false, secondary_prompt: false, check: None, check_question: None, batch_cancel_question: false, stamp: Default::default(), total_input: None, pay_total: false, pay_supp: false, picked: vec![], preview: None }));
         Ok(())
     }
 
@@ -89,6 +91,23 @@ impl Main {
                 }
                 self.claim = None;
                 self.account = None;
+            }
+            return Ok(());
+        }
+        // The claim preview: after it closes the claim is read again (its status will have changed to sent).
+        if let Some(pv) = w.preview.as_mut() {
+            if super::claim_print::show_preview(ctx, s, pv) == super::claim_print::PreviewDone::Closed {
+                w.preview = None;
+                match s.claim_open(w.view.claim.claim_num, w.view.is_new) {
+                    Ok(v) => {
+                        w.fields = s.claim_fields(&v);
+                        w.view = v;
+                    }
+                    Err(_) => {
+                        self.info = Some("Claim has been deleted by another user.".into());
+                        self.claim = None;
+                    }
+                }
             }
             return Ok(());
         }
@@ -331,6 +350,7 @@ impl Main {
             }
         } else {
             let (mut save, mut delete, mut cancel, mut by_proc, mut finalize, mut by_total, mut supp, mut split, mut batch) = (false, false, false, false, false, false, false, false, false);
+            let (mut print, mut preview) = (false, false);
             let mut status_refused = false;
             let v = &w.view;
             let f = &mut w.fields;
@@ -456,12 +476,15 @@ impl Main {
                         batch = ui.add(Button::new("Batch")).on_hover_text("Finalize every received claim's unattached payments on one check").clicked();
                     }
                 });
-                ui.weak("Sending, printing, attachments and the other tabs are not built yet. Electronic claim data checks are not run.");
+                ui.weak("Sending, attachments and the other tabs are not built yet. Electronic claim data checks are not run.");
                 if let Some(e) = &w.error {
                     ui.colored_label(Color32::DARK_RED, e);
                 }
                 ui.horizontal(|ui| {
                     delete = ui.add(Button::new("Delete").min_size(vec2(75.0, 24.0))).clicked();
+                    ui.separator();
+                    preview = ui.add(Button::new("Preview").min_size(vec2(75.0, 24.0))).on_hover_text("Preview the claim on its claim form").clicked();
+                    print = ui.add(Button::new("Print").min_size(vec2(75.0, 24.0))).on_hover_text("Print the claim on its claim form, and mark it sent").clicked();
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         cancel = ui.add(Button::new("Cancel").min_size(vec2(75.0, 24.0))).clicked();
                         save = ui.add(Button::new(RichText::new("Save").strong()).min_size(vec2(75.0, 24.0))).clicked();
@@ -520,6 +543,40 @@ impl Main {
                         w.pay = Some((lines, false));
                     }
                     Err(e) => w.error = Some(e.0),
+                }
+            }
+            if print || preview {
+                w.error = None;
+                s.db.ensure_connected().map_err(|e| e.to_string())?;
+                let r = (|| -> Result<bool, String> {
+                    s.require(cd_model::EnumPermType::ClaimSend).map_err(|e| e.0)?;
+                    if preview {
+                        // butPreview_Click: the log entry, UpdateClaim, then the preview.
+                        s.claim_preview_log(w.view.claim.claim_num, &w.view.old.claim_status).map_err(|e| e.0)?;
+                        s.claim_print_save(&mut w.view, &mut w.fields, false).map_err(|e| e.0)?;
+                        w.preview = Some(super::claim_print::open_preview(s, w.view.claim.claim_num)?);
+                        return Ok(false);
+                    }
+                    // ButPrint_Click: the date sent today when blank, UpdateClaim, print, sent or printed unless the
+                    // user may not change this sent claim, the log entry, SaveCleanup.
+                    let refused = s.claim_sent_edit_refused(&w.view);
+                    let stamp = s.claim_print_save(&mut w.view, &mut w.fields, true).map_err(|e| e.0)?;
+                    let p = s.claim_print_prepare(w.view.claim.claim_num, None).map_err(|e| e.0)?;
+                    let title = cd_core::Session::claim_print_text(&p);
+                    if !super::claim_print::print_claim(s, &p, &title, w.view.patient.pat_num)? {
+                        return Ok(false);
+                    }
+                    s.claim_printed_from_edit(w.view.claim.claim_num, !refused, stamp).map_err(|e| e.0)?;
+                    s.claim_print_cleanup(&mut w.view, stamp).map_err(|e| e.0)?;
+                    Ok(true)
+                })();
+                match r {
+                    Ok(true) => {
+                        closed = true;
+                        saved_new = w.view.is_new;
+                    }
+                    Ok(false) => {}
+                    Err(e) => w.error = Some(e),
                 }
             }
             if delete {

@@ -721,6 +721,29 @@ impl Session {
         }
         // UpdateClaim.
         let stamp = v.claim.sec_date_t_edit;
+        let c = self.claim_update_from_fields(v, f, ds, dsent, drec)?;
+        let user = self.user.clone();
+        let pat = v.patient.clone();
+        // SaveCleanup.
+        let text = if v.is_new { format!("New claim created for {},{}", pat.l_name, pat.f_name) } else { format!("Claim saved for {},{}", pat.l_name, pat.f_name) };
+        // PermissionClaimEdit: the claim's status when the window opened.
+        let perm = if v.old.claim_status == "S" || v.old.claim_status == "R" { EnumPermType::ClaimSentEdit } else { EnumPermType::ClaimEdit };
+        security_log::write_full(&mut self.db, &user, perm, pat.pat_num, &text, c.claim_num, stamp)?;
+        // Claims.ReceiveAsNoPaymentIfNeeded, when the claim just became Sent.
+        let _ = payment_entered;
+        if v.old.claim_status != "S" && c.claim_status == "S" {
+            if self.receive_as_no_payment_if_needed(c.claim_num)? {
+                v.claim_procs = self.db.select::<ClaimProc>("WHERE ClaimNum = ? ORDER BY LineNumber", (c.claim_num,))?;
+            }
+        }
+        v.claim = self.db.select_one::<Claim>(c.claim_num)?.unwrap_or(c);
+        Ok(ClaimSave::Done)
+    }
+
+    /// UpdateClaim: the window's boxes into the claim (status, dates, providers, note, identifiers), its attachments
+    /// cleared, the sent-or-received log entry, the claim's clinic on its lines.
+    fn claim_update_from_fields(&mut self, v: &mut ClaimView, f: &ClaimFields, ds: Option<chrono::NaiveDate>, dsent: Option<chrono::NaiveDate>, drec: Option<chrono::NaiveDate>) -> Result<Claim> {
+        let sent_or_rec = f.status == "S" || f.status == "R";
         let mut c = self.db.select_one::<Claim>(v.claim.claim_num)?.unwrap_or_else(|| v.claim.clone());
         let before = c.clone();
         c.date_service = ds.unwrap_or(cd_model::table::MIN_DATE);
@@ -763,18 +786,71 @@ impl Session {
         if v.claim_procs.iter().any(|x| x.clinic_num != c.clinic_num) {
             self.db.execute("UPDATE claimproc SET ClinicNum = ? WHERE ClaimNum = ?", (c.clinic_num, c.claim_num))?;
         }
-        // SaveCleanup.
-        let text = if v.is_new { format!("New claim created for {},{}", pat.l_name, pat.f_name) } else { format!("Claim saved for {},{}", pat.l_name, pat.f_name) };
-        security_log::write_full(&mut self.db, &user, EnumPermType::ClaimEdit, pat.pat_num, &text, c.claim_num, stamp)?;
-        // Claims.ReceiveAsNoPaymentIfNeeded, when the claim just became Sent.
-        let _ = payment_entered;
-        if v.old.claim_status != "S" && c.claim_status == "S" {
-            if self.receive_as_no_payment_if_needed(c.claim_num)? {
-                v.claim_procs = self.db.select::<ClaimProc>("WHERE ClaimNum = ? ORDER BY LineNumber", (c.claim_num,))?;
+        Ok(c)
+    }
+
+    /// The Claim Edit window's Print up to printing (ButPrint_Click): ClaimIsValid, then UpdateClaim with the date sent
+    /// (today when blank). Gives the claim's SecDateTEdit before the update, for the log entries after printing.
+    pub fn claim_print_save(&mut self, v: &mut ClaimView, f: &mut ClaimFields, fill_date_sent: bool) -> Result<chrono::NaiveDateTime> {
+        let parse = |t: &str| -> Result<Option<chrono::NaiveDate>> {
+            if t.trim().is_empty() {
+                return Ok(None);
             }
+            crate::format::parse_short_date(t).map(Some).ok_or_else(|| crate::Error("Please fix data entry errors first.".into()))
+        };
+        parse(&f.date_service)?;
+        parse(&f.date_sent)?;
+        parse(&f.date_received)?;
+        if fill_date_sent && f.date_sent.trim().is_empty() {
+            f.date_sent = crate::format::short_date_raw(self.today());
+        }
+        let ds = parse(&f.date_service)?;
+        if (f.status == "S" || f.status == "R") && f.date_sent.trim().is_empty() {
+            return fail("Please enter date sent.");
+        }
+        let dsent = parse(&f.date_sent)?;
+        let drec = parse(&f.date_received)?;
+        let preauth = v.claim.claim_type == "PreAuth";
+        if ds.is_none() && !preauth {
+            return fail("Please enter a date of service");
+        }
+        if preauth {
+            self.preauth_lines_back(v)?;
+        }
+        if self.db.pref("ClaimsValidateACN")?.as_deref() == Some("1") {
+            return not_built("Checking ADDP claims for an ACN number");
+        }
+        let stamp = v.claim.sec_date_t_edit;
+        v.claim_procs = self.db.select::<ClaimProc>("WHERE ClaimNum = ? ORDER BY LineNumber", (v.claim.claim_num,))?;
+        let c = self.claim_update_from_fields(v, f, ds, dsent, drec)?;
+        v.claim = c;
+        Ok(stamp)
+    }
+
+    /// Whether the Claim Edit window opened read-only for this sent or received claim (24.3's _isNotAuthorized): the
+    /// user may not edit sent claims (preauthorizations) dated as this one was sent.
+    pub fn claim_sent_edit_refused(&mut self, v: &ClaimView) -> bool {
+        if v.is_new || !(v.old.claim_status == "S" || v.old.claim_status == "R") {
+            return false;
+        }
+        let perm = if v.old.claim_type == "PreAuth" { EnumPermType::PreAuthSentEdit } else { EnumPermType::ClaimSentEdit };
+        self.require_for_date(perm, v.old.date_sent).is_err()
+    }
+
+    /// SaveCleanup after the Claim Edit window printed: "Claim saved for" (or "New claim created for") with the claim's
+    /// SecDateTEdit from before the window saved it, and the claim received as no payment when it now needs that.
+    pub fn claim_print_cleanup(&mut self, v: &mut ClaimView, stamp: chrono::NaiveDateTime) -> Result<()> {
+        let user = self.user.clone();
+        let pat = v.patient.clone();
+        let text = if v.is_new { format!("New claim created for {},{}", pat.l_name, pat.f_name) } else { format!("Claim saved for {},{}", pat.l_name, pat.f_name) };
+        let c = self.db.select_one::<Claim>(v.claim.claim_num)?.unwrap_or_else(|| v.claim.clone());
+        let perm = if v.old.claim_status == "S" || v.old.claim_status == "R" { EnumPermType::ClaimSentEdit } else { EnumPermType::ClaimEdit };
+        security_log::write_full(&mut self.db, &user, perm, pat.pat_num, &text, c.claim_num, stamp)?;
+        if v.old.claim_status != "S" && c.claim_status == "S" {
+            self.receive_as_no_payment_if_needed(c.claim_num)?;
         }
         v.claim = self.db.select_one::<Claim>(c.claim_num)?.unwrap_or(c);
-        Ok(ClaimSave::Done)
+        Ok(())
     }
 
     /// Delete (butDelete_Click), for a claim that is not new.
@@ -2305,7 +2381,8 @@ impl Session {
         let pat = v.patient.clone();
         let user = self.user.clone();
         let text = if v.is_new { format!("New claim created for {},{}", pat.l_name, pat.f_name) } else { format!("Claim saved for {},{}", pat.l_name, pat.f_name) };
-        security_log::write_full(&mut self.db, &user, EnumPermType::ClaimEdit, pat.pat_num, &text, v.claim.claim_num, stamp)?;
+        let perm = if v.old.claim_status == "S" || v.old.claim_status == "R" { EnumPermType::ClaimSentEdit } else { EnumPermType::ClaimEdit };
+        security_log::write_full(&mut self.db, &user, perm, pat.pat_num, &text, v.claim.claim_num, stamp)?;
         if v.old.claim_status != "S" && v.claim.claim_status == "S" {
             self.receive_as_no_payment_if_needed(v.claim.claim_num)?;
         }

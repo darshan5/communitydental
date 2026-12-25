@@ -507,7 +507,7 @@ fn drug_unit_code(u: EnumProcDrugUnit) -> &'static str {
 }
 
 /// Tooth.SurfTidyForClaims (US).
-fn surf_tidy_for_claims(surf: &str, tooth: &str) -> String {
+pub(crate) fn surf_tidy_for_claims(surf: &str, tooth: &str) -> String {
     use crate::chart_entry::{is_anterior, is_posterior};
     let l: Vec<String> = surf.chars().map(|c| upper(&c.to_string())).collect();
     let has = |x: &str| l.iter().any(|c| c == x);
@@ -576,7 +576,7 @@ pub(crate) fn referral_name_fl(r: &Referral) -> String {
 }
 
 /// The unique diagnosis codes of the procedures (principal first) and their ICD versions.
-fn unique_diagnoses(procs: &[Procedure], padded: bool) -> (Vec<String>, Vec<u8>) {
+pub(crate) fn unique_diagnoses(procs: &[Procedure], padded: bool) -> (Vec<String>, Vec<u8>) {
     let mut codes: Vec<String> = Vec::new();
     let mut vers: Vec<u8> = Vec::new();
     for p in procs {

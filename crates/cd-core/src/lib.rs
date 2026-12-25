@@ -21,6 +21,7 @@ pub mod accounting;
 pub mod backup;
 pub mod billing;
 pub mod claims_send;
+pub mod claim_print;
 pub mod email;
 pub mod spell;
 pub mod perio;

@@ -22,6 +22,9 @@ mod supplies;
 mod tasks;
 mod billing;
 mod claims_send;
+mod claim_print;
+#[cfg(test)]
+mod claim_print_test;
 mod email;
 mod eras;
 mod rx;
