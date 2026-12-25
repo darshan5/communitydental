@@ -61,6 +61,25 @@ fn main() {
     }
 }
 
+/// The deposit account box: ACCTCLICK=Y clicks the payment type (the combo replaces the text box), ACCTIDX picks
+/// the combo's row, ACCTNONE=Y leaves no account (neither box).
+fn acct_env(s: &mut cd_core::Session, form: &mut cd_core::payment::PaymentForm) -> cd_core::Result<()> {
+    if std::env::var("ACCTCLICK").as_deref() == Ok("Y") {
+        let t = form.pay_type;
+        s.payment_deposit_accounts(form, t)?;
+    }
+    if let Ok(i) = std::env::var("ACCTIDX") {
+        form.deposit_sel = Some(i.parse().unwrap());
+    }
+    if std::env::var("ACCTNONE").as_deref() == Ok("Y") {
+        form.deposit_text = None;
+        form.deposit_accounts = None;
+        form.deposit_sel = None;
+    }
+    println!("A|{}|{}", form.deposit_text.clone().unwrap_or_else(|| "-".into()), form.deposit_accounts.as_ref().map_or("-".into(), |l| l.iter().map(|x| format!("{}={}", x.0, x.1)).collect::<Vec<_>>().join(",")));
+    Ok(())
+}
+
 fn write_mode(s: &mut cd_core::Session, mode: &str, f: &[&str]) -> cd_core::Result<()> {
     use cd_core::payment::{PayInput, PaySave};
     let answer_all = |s: &mut cd_core::Session, form: &mut cd_core::payment::PaymentForm, inp: &PayInput| -> cd_core::Result<()> {
@@ -103,6 +122,7 @@ fn write_mode(s: &mut cd_core::Session, mode: &str, f: &[&str]) -> cd_core::Resu
                 s.payment_pay(&mut form, &sel, f[1])?;
             }
             let inp = PayInput { date: cd_core::format::short_date(s.today()), amount: f[1].into(), check_num: String::new(), bank_branch: String::new(), note: f[2].into(), pay_type: Some(0) };
+            acct_env(s, &mut form)?;
             answer_all(s, &mut form, &inp)
         }
         "payedit" => {
@@ -117,6 +137,7 @@ fn write_mode(s: &mut cd_core::Session, mode: &str, f: &[&str]) -> cd_core::Resu
                 note: form.payment.pay_note.clone(),
                 pay_type: form.pay_type,
             };
+            acct_env(s, &mut form)?;
             answer_all(s, &mut form, &inp)
         }
         "paydel" => {

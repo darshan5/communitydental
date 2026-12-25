@@ -394,11 +394,9 @@ impl Session {
 
     /// What the payment window can't handle yet, checked before it opens.
     pub fn payment_refusals(&mut self, pat_num: i64, pats: &[i64]) -> Result<()> {
-        let list = pats.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(",");
-        let plans = self.db.query::<PayPlan>(&format!("SELECT * FROM payplan WHERE Guarantor={pat_num} OR PatNum IN({list})"), ())?;
-        if plans.iter().any(|p| p.plan_num > 0) {
-            return not_built("Payments for a family with insurance payment plans");
-        }
+        // Insurance payment plans need nothing more here: the charges take their debits (distribute_ins_pay_plans) and
+        // the plan pickers leave them out, as 24.3's do.
+        let _ = (pat_num, pats);
         if self.db.pref("PrePayAllowedForTpProcs")?.as_deref() == Some("1") {
             return not_built("Prepayments on treatment-planned procedures (PrePayAllowedForTpProcs)");
         }
@@ -1816,6 +1814,12 @@ pub struct PaymentForm {
     pub transfer_enabled: bool,
     /// The charges as the transfer mode builds them (ConstructAndLinkChargeCredits with isIncomeTxfr).
     pub transfer_entries: Vec<crate::income_transfer::Ae>,
+    /// textDepositAccount: an existing payment's linked accounting entry ("date amount"), until the payment type is
+    /// clicked. None hides it.
+    pub deposit_text: Option<String>,
+    /// comboDepositAccount (Automatic Payment Entries for the payment type): (account, description). None hides it.
+    pub deposit_accounts: Option<Vec<(i64, String)>>,
+    pub deposit_sel: Option<usize>,
 }
 
 /// The questions Save and Delete can ask.
@@ -1882,13 +1886,6 @@ impl Session {
         Ok(self.db.select::<Def>("WHERE Category = ? AND IsHidden = 0 ORDER BY ItemOrder", (DefCat::PaymentTypes.0,))?)
     }
 
-    fn accounting_refusal(&mut self) -> Result<()> {
-        if !self.db.select::<AccountingAutoPay>("", ())?.is_empty() {
-            return not_built("Payments with accounting links (Setup, Accounting, Automatic Payment Entries)");
-        }
-        Ok(())
-    }
-
     fn paid_by(&mut self, pat_num: i64) -> Result<String> {
         let p = self.db.select_one::<Patient>(pat_num)?.unwrap_or_default();
         Ok(crate::format::name_fl(&p.l_name, &p.f_name, &p.preferred, &p.middle_i))
@@ -1899,7 +1896,6 @@ impl Session {
     pub fn new_payment(&mut self, pat_num: i64, amount: f64, pay_first: Vec<PayFirst>) -> Result<PaymentForm> {
         let family = self.family_of(pat_num)?;
         self.payment_refusals(pat_num, &family)?;
-        self.accounting_refusal()?;
         if self.db.select::<Program>("WHERE ProgName = 'Transworld' AND Enabled = 1", ())?.first().is_some() {
             return not_built("Payments with Transworld collections turned on");
         }
@@ -1921,12 +1917,10 @@ impl Session {
     /// A double click on a payment in the ledger.
     pub fn open_payment(&mut self, pay_num: i64, current_pat: i64) -> Result<PaymentForm> {
         let Some(p) = self.db.select_one::<Payment>(pay_num)? else { return fail("No payment exists.") };
-        if p.payment_source != CreditCardSource::None || p.is_cc_completed || !p.receipt.is_empty() {
-            return not_built("Credit card payments");
-        }
+        // A card payment processed elsewhere opens like any other: 24.3 only disables its merchant buttons (which this
+        // window doesn't have) and the None box (transfer_enabled), and Save keeps its surcharge.
         let family = self.family_of(current_pat)?;
         self.payment_refusals(current_pat, &family)?;
-        self.accounting_refusal()?;
         let patient = self.db.select_one::<Patient>(current_pat)?.unwrap_or_default();
         let pay_types = self.pay_types()?;
         self.payment_form(patient, family, p, false, pay_types, vec![])
@@ -1963,9 +1957,18 @@ impl Session {
             transfer,
             transfer_enabled,
             transfer_entries: vec![],
+            deposit_text: None,
+            deposit_accounts: None,
+            deposit_sel: None,
         };
         if f.transfer {
             self.payment_reinit(&mut f, false)?;
+        }
+        if f.is_new {
+            let pt = f.pay_type;
+            self.payment_deposit_accounts(&mut f, pt)?;
+        } else {
+            f.deposit_text = self.payment_deposit_text(f.payment.pay_num)?;
         }
         Ok(f)
     }
@@ -2349,6 +2352,18 @@ impl Session {
         } else if !self.has_permission(EnumPermType::SplitCreatePastLockDate)? || f.old.pay_date != date {
             self.require_dated(EnumPermType::PaymentEdit, date, 0, -1.0)?;
         }
+        // The linked accounting entries (Payments.ValidateLinkedEntries): -1 is no change (the text box shows), 0 is
+        // no deposit account.
+        let accounting_old_amt = f.old.pay_amt;
+        let accounting_new_acct = if f.deposit_text.is_some() {
+            -1
+        } else {
+            match (&f.deposit_accounts, f.deposit_sel) {
+                (Some(list), Some(i)) if !list.is_empty() && i < list.len() => list[i].0,
+                _ => 0,
+            }
+        };
+        let accounting_synch = self.validate_linked_entries(accounting_old_amt, amt, f.payment.pay_num, accounting_new_acct)?;
         f.payment.pay_amt = amt;
         f.payment.pay_date = date;
         f.payment.check_num = inp.check_num.clone();
@@ -2423,6 +2438,12 @@ impl Session {
         for s in f.deleted.clone() {
             let text = format!("Paysplit deleted for: {}, {}, with payment type '{}'", self.name_lf_of(s.pat_num)?, crate::format::currency(s.split_amt), self.pay_type_desc(&f.payment)?);
             security_log::write_full(&mut self.db, &user, EnumPermType::PaymentEdit, s.pat_num, &text, 0, s.sec_date_t_edit)?;
+        }
+        // Accounting synch (all validated above).
+        if accounting_synch && !f.transfer {
+            let p = self.db.select_one::<Patient>(f.payment.pat_num)?.unwrap_or_default();
+            let name = crate::format::name_fl(&p.l_name, &p.f_name, &p.preferred, &p.middle_i);
+            self.alter_linked_entries(accounting_old_amt, f.payment.pay_amt, f.payment.pay_num, accounting_new_acct, f.payment.pay_date, &name)?;
         }
         let text = self.payment_log_text(f)?;
         if f.is_new {
@@ -2516,8 +2537,17 @@ impl Session {
         if f.deposit.is_some() {
             return fail("This payment is attached to a deposit.  Not allowed to delete.");
         }
-        if !self.db.select::<Transaction>("WHERE PayNum = ?", (f.payment.pay_num,))?.is_empty() {
-            return not_built("Deleting a payment attached to an accounting transaction");
+        // A payment attached to a transaction more than 48 hours old, or reconciled, is detached from Accounting
+        // instead; otherwise the transaction goes with it.
+        if let Some(t) = self.db.select::<Transaction>("WHERE PayNum = ?", (f.payment.pay_num,))?.into_iter().next() {
+            let now = self.db.now()?;
+            if t.date_time_entry < now - chrono::Duration::days(2) {
+                return fail("Not allowed to delete.  This payment is already attached to an accounting transaction.  You will need to detach it from within the accounting section of the program.");
+            }
+            if self.transaction_reconciled(t.transaction_num)? {
+                return fail("Not allowed to delete.  This payment is attached to an accounting transaction that has been reconciled.  You will need to detach it from within the accounting section of the program.");
+            }
+            self.transaction_delete_linked(&t)?;
         }
         self.delete_payment_rows(f.payment.pay_num)?;
         if !f.is_new {
@@ -2604,5 +2634,258 @@ impl DateExt for NaiveDate {
     }
     fn year_ce_lt_1880(&self) -> bool {
         chrono::Datelike::year(self) < 1880
+    }
+}
+
+// ---- Accounting links (Setup > Accounting > Automatic Payment Entries) --------------------------------------------
+
+impl Session {
+    /// Accounts.PaymentsLinked.
+    fn payments_linked(&mut self) -> Result<bool> {
+        if self.db.select::<AccountingAutoPay>("", ())?.is_empty() {
+            return Ok(false);
+        }
+        Ok(self.db.pref("AccountingCashIncomeAccount")?.and_then(|v| v.parse::<i64>().ok()).unwrap_or(0) != 0)
+    }
+
+    fn account_descript(&mut self, account_num: i64) -> Result<String> {
+        Ok(self.db.select_one::<Account>(account_num)?.map(|a| a.description).unwrap_or_default())
+    }
+
+    /// SetComboDepositAccounts, when the payment type changes (and for a new payment): the deposit accounts of the
+    /// type's Automatic Payment Entry, the first chosen. Clicking a payment type also hides the old text box.
+    pub fn payment_deposit_accounts(&mut self, f: &mut PaymentForm, pay_type: Option<usize>) -> Result<()> {
+        f.deposit_text = None;
+        let Some(i) = pay_type.filter(|_| !f.transfer) else {
+            let setting = self.db.pref("PaymentClinicSetting")?.and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);
+            if f.is_new && setting == 1 {
+                f.deposit_accounts = None;
+                f.deposit_sel = None;
+            }
+            return Ok(());
+        };
+        let def = f.pay_types.get(i).map_or(0, |d| d.def_num);
+        // AccountingAutoPays.GetForPayType: the first with this type.
+        let Some(auto) = self.db.select::<AccountingAutoPay>("", ())?.into_iter().find(|a| a.pay_type == def) else {
+            f.deposit_accounts = None;
+            f.deposit_sel = None;
+            return Ok(());
+        };
+        let mut list = vec![];
+        for n in auto.pick_list.split(',').filter(|x| !x.is_empty()) {
+            let n: i64 = n.trim().parse().unwrap_or(0);
+            list.push((n, self.account_descript(n)?));
+        }
+        f.deposit_sel = if list.is_empty() { None } else { Some(0) };
+        f.deposit_accounts = Some(list);
+        Ok(())
+    }
+
+    /// textDepositAccount for an existing payment: the asset entry of its linked transaction, "date amount".
+    fn payment_deposit_text(&mut self, pay_num: i64) -> Result<Option<String>> {
+        let Some(t) = self.db.select::<Transaction>("WHERE PayNum = ?", (pay_num,))?.into_iter().next() else { return Ok(None) };
+        let entries = self.journal_for_trans(t.transaction_num)?;
+        let mut text = String::new();
+        for j in entries {
+            let Some(a) = self.db.select_one::<Account>(j.account_num)? else { continue };
+            if a.acct_type == AccountType::Asset {
+                text = crate::format::short_date(j.date_displayed);
+                if j.debit_amt > 0.0 {
+                    text += &format!(" {}", crate::format::currency(j.debit_amt));
+                } else {
+                    text += &format!(" {}", crate::format::currency(-j.credit_amt));
+                }
+                break;
+            }
+        }
+        Ok(Some(text))
+    }
+
+    /// Transactions.IsTransactionLocked: the first reconcile row's IsLocked.
+    fn transaction_locked(&mut self, transaction_num: i64) -> Result<bool> {
+        let rows = self.db.rows_text(&format!("SELECT IsLocked FROM journalentry j, reconcile r WHERE j.TransactionNum={transaction_num} AND j.ReconcileNum = r.ReconcileNum"))?;
+        Ok(rows.first().is_some_and(|r| r[0].as_i64() == 1))
+    }
+
+    /// Transactions.IsReconciled.
+    fn transaction_reconciled(&mut self, transaction_num: i64) -> Result<bool> {
+        Ok(self.db.rows("SELECT COUNT(*) FROM journalentry WHERE ReconcileNum !=0 AND TransactionNum=?", (transaction_num,))?[0][0].as_i64() != 0)
+    }
+
+    /// Transactions.Delete.
+    fn transaction_delete_linked(&mut self, t: &Transaction) -> Result<()> {
+        if self.transaction_locked(t.transaction_num)? {
+            return fail("Not allowed to delete transactions because it is attached to a reconcile that is locked.");
+        }
+        self.db.execute("DELETE FROM journalentry WHERE TransactionNum=?", (t.transaction_num,))?;
+        if t.transaction_invoice_num != 0 {
+            self.db.execute("DELETE FROM transactioninvoice WHERE TransactionInvoiceNum=?", (t.transaction_invoice_num,))?;
+        }
+        self.db.execute("DELETE FROM transaction WHERE TransactionNum=?", (t.transaction_num,))?;
+        Ok(())
+    }
+
+    /// The journal entries (debit, credit) matching the old amount, and the old asset account.
+    fn linked_pair(&mut self, entries: &[JournalEntry], old_amt: f64, count: usize) -> Result<(i64, Option<usize>, Option<usize>)> {
+        let abs_old = old_amt.abs();
+        let (mut old_acct, mut debit, mut credit) = (0, None, None);
+        for (i, j) in entries.iter().enumerate().take(count) {
+            if self.db.select_one::<Account>(j.account_num)?.is_some_and(|a| a.acct_type == AccountType::Asset) {
+                old_acct = j.account_num;
+            }
+            if j.debit_amt == abs_old {
+                debit = Some(i);
+            }
+            if j.credit_amt == abs_old {
+                credit = Some(i);
+            }
+        }
+        Ok((old_acct, debit, credit))
+    }
+
+    /// Payments.ValidateLinkedEntries: whether the accounting entries must be changed, or why they can't be.
+    fn validate_linked_entries(&mut self, old_amt: f64, new_amt: f64, pay_num: i64, new_acct: i64) -> Result<bool> {
+        if !self.payments_linked()? {
+            return Ok(false);
+        }
+        let amt_changed = old_amt != new_amt;
+        let trans = self.db.select::<Transaction>("WHERE PayNum = ?", (pay_num,))?.into_iter().next();
+        let Some(t) = trans else {
+            return Ok(!(new_acct == 0 || new_acct == -1));
+        };
+        if new_acct == 0 && self.transaction_locked(t.transaction_num)? {
+            return fail("Not allowed to change a transaction that is attached to a locked accounting reconcile.");
+        }
+        let now = self.db.now()?;
+        if amt_changed && t.date_time_entry < now - chrono::Duration::days(2) {
+            return fail("Not allowed to change amount that is more than 48 hours old.  This payment is already attached to an accounting transaction.  You will need to detach it from within the accounting section of the program.");
+        }
+        if amt_changed && self.transaction_reconciled(t.transaction_num)? {
+            return fail("Not allowed to change amount.  This payment is attached to an accounting transaction that has been reconciled.  You will need to detach it from within the accounting section of the program.");
+        }
+        let entries = self.journal_for_trans(t.transaction_num)?;
+        let (old_acct, debit, credit) = self.linked_pair(&entries, old_amt, entries.len())?;
+        if credit.is_none() || debit.is_none() {
+            return fail("Not able to automatically make changes in the accounting section to match the change made here.  You will need to detach it from within the accounting section.");
+        }
+        if old_acct == 0 {
+            return fail("Could not locate linked transaction.  You will need to detach it manually from within the accounting section of the program.");
+        }
+        if new_acct == 0 {
+            return Ok(true);
+        }
+        let acct_changed = new_acct != -1 && old_acct != new_acct;
+        if !amt_changed && !acct_changed {
+            return Ok(false);
+        }
+        if entries.len() != 2 {
+            return fail("Not able to automatically change the amount in the accounting section to match the change made here.  You will need to detach it from within the accounting section.");
+        }
+        Ok(true)
+    }
+
+    /// Payments.AlterLinkedEntries: a new transaction with its deposit and income entries, the existing one deleted
+    /// (no deposit account), or its two entries changed.
+    fn alter_linked_entries(&mut self, old_amt: f64, new_amt: f64, pay_num: i64, new_acct: i64, pay_date: chrono::NaiveDate, pat_name: &str) -> Result<()> {
+        if !self.payments_linked()? {
+            return Ok(());
+        }
+        let amt_changed = old_amt != new_amt;
+        let abs_new = new_amt.abs();
+        let user = self.user.user_num;
+        let income: i64 = self.db.pref("AccountingCashIncomeAccount")?.and_then(|v| v.parse().ok()).unwrap_or(0);
+        let trans = self.db.select::<Transaction>("WHERE PayNum = ?", (pay_num,))?.into_iter().next();
+        let Some(t) = trans else {
+            let mut t = Transaction { pay_num, user_num: user, sec_user_num_edit: user, ..Default::default() };
+            self.db.insert(&mut t)?;
+            let positive = abs_new == new_amt;
+            let memo = format!("Payment - {pat_name}");
+            let mut dep = JournalEntry {
+                account_num: new_acct,
+                check_number: "DEP".into(),
+                date_displayed: pay_date,
+                memo: memo.clone(),
+                splits: self.account_descript(income)?,
+                transaction_num: t.transaction_num,
+                sec_user_num_entry: user,
+                sec_user_num_edit: user,
+                ..Default::default()
+            };
+            if positive {
+                dep.debit_amt = new_amt;
+            } else {
+                dep.credit_amt = abs_new;
+            }
+            self.insert_journal_entry(&mut dep)?;
+            let mut inc = JournalEntry {
+                account_num: income,
+                check_number: "DEP".into(),
+                date_displayed: pay_date,
+                memo,
+                splits: self.account_descript(new_acct)?,
+                transaction_num: t.transaction_num,
+                sec_user_num_entry: user,
+                sec_user_num_edit: user,
+                ..Default::default()
+            };
+            if positive {
+                inc.credit_amt = new_amt;
+            } else {
+                inc.debit_amt = abs_new;
+            }
+            self.insert_journal_entry(&mut inc)?;
+            return Ok(());
+        };
+        let entries = self.journal_for_trans(t.transaction_num)?;
+        let sign_changed = (old_amt < 0.0 && new_amt > 0.0) || (old_amt > 0.0 && new_amt < 0.0);
+        let (old_acct, debit, credit) = self.linked_pair(&entries, old_amt, 2)?;
+        if new_acct == 0 {
+            return self.transaction_delete_linked(&t);
+        }
+        let (Some(di), Some(ci)) = (debit, credit) else { return Ok(()) };
+        let acct_changed = new_acct != -1 && old_acct != new_acct;
+        let (mut jd, mut jc) = (entries[di].clone(), entries[ci].clone());
+        if amt_changed {
+            if sign_changed {
+                jd.debit_amt = 0.0;
+                jd.credit_amt = abs_new;
+                jc.debit_amt = abs_new;
+                jc.credit_amt = 0.0;
+            } else {
+                jd.debit_amt = abs_new;
+                jc.credit_amt = abs_new;
+            }
+        }
+        if acct_changed {
+            if jd.account_num == old_acct {
+                jd.account_num = new_acct;
+            }
+            if jc.account_num == old_acct {
+                jc.account_num = new_acct;
+            }
+        }
+        for (new, old) in [(jd, &entries[di]), (jc, &entries[ci])] {
+            if new.debit_amt < 0.0 || new.credit_amt < 0.0 {
+                return fail("Error. Credit and debit must both be positive.");
+            }
+            let mut n = new.clone();
+            n.sec_user_num_edit = user;
+            self.db.update(&n, old)?;
+        }
+        Ok(())
+    }
+
+    /// JournalEntries.GetForTrans (no ORDER BY: read as 24.3 reads it).
+    fn journal_for_trans(&mut self, transaction_num: i64) -> Result<Vec<JournalEntry>> {
+        Ok(self.db.query_text::<JournalEntry>(&format!("SELECT * FROM journalentry WHERE TransactionNum={transaction_num}"))?)
+    }
+
+    /// JournalEntries.Insert.
+    fn insert_journal_entry(&mut self, j: &mut JournalEntry) -> Result<()> {
+        if j.debit_amt < 0.0 || j.credit_amt < 0.0 {
+            return fail("Error. Credit and debit must both be positive.");
+        }
+        self.db.insert(j)?;
+        Ok(())
     }
 }

@@ -312,6 +312,7 @@ impl PaymentWindow {
         let mut refill = false;
         let mut open_split: Option<Option<usize>> = None;
         let mut toggle_transfer: Option<bool> = None;
+        let mut type_clicked = false;
         let editable = self.form.can_edit;
         egui::Modal::new(egui::Id::unique("payment")).show(ctx, |ui| {
             ui.set_width(1100.0);
@@ -343,6 +344,23 @@ impl PaymentWindow {
                             ui.label(d);
                             ui.end_row();
                         }
+                        // The linked accounting entry (Setup > Accounting > Automatic Payment Entries).
+                        if let Some(t) = &self.form.deposit_text {
+                            ui.label("Pay into Account");
+                            ui.label(t);
+                            ui.end_row();
+                        } else if let Some(list) = &self.form.deposit_accounts {
+                            ui.label("Pay into Account");
+                            let cur = self.form.deposit_sel.and_then(|i| list.get(i)).map(|x| x.1.clone()).unwrap_or_default();
+                            let mut sel = self.form.deposit_sel;
+                            egui::ComboBox::from_id_salt("pay_deposit_acct").selected_text(cur).show_ui(ui, |ui| {
+                                for (i, (_, d)) in list.iter().enumerate() {
+                                    ui.selectable_value(&mut sel, Some(i), d);
+                                }
+                            });
+                            self.form.deposit_sel = sel;
+                            ui.end_row();
+                        }
                     });
                     let mut none = self.form.transfer;
                     if ui.add_enabled(editable && self.form.transfer_enabled, egui::Checkbox::new(&mut none, "None")).on_hover_text("An income transfer: no payment type").changed() {
@@ -354,6 +372,7 @@ impl PaymentWindow {
                             for (i, d) in self.form.pay_types.iter().enumerate() {
                                 if ui.add_enabled(editable, egui::Button::selectable(self.input.pay_type == Some(i), &d.item_name)).clicked() {
                                     self.input.pay_type = Some(i);
+                                    type_clicked = true;
                                 }
                             }
                         });
@@ -517,6 +536,11 @@ impl PaymentWindow {
         }
         if refill {
             self.fill(s).map_err(|e| e.to_string())?;
+        }
+        if type_clicked {
+            // listPayType_Click: the deposit accounts follow the payment type.
+            let t = self.input.pay_type;
+            s.payment_deposit_accounts(&mut self.form, t).map_err(|e| e.to_string())?;
         }
         if let Some(on) = toggle_transfer {
             s.payment_set_transfer(&mut self.form, on).map_err(|e| e.to_string())?;

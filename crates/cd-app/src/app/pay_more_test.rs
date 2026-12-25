@@ -187,3 +187,97 @@ fn split_plan_choice_other_family_and_plan_question() {
     let splits = main(&mut h).session.db.select::<cd_model::PaySplit>("WHERE PayNum = ?", (pay_num,)).unwrap();
     assert_eq!(splits.iter().map(|s| (s.pat_num, s.split_amt, s.pay_plan_num)).collect::<Vec<_>>(), vec![(9926, 25.0, 0)]);
 }
+
+/// Patient 9929 and an Automatic Payment Entry (Check into Checking Account or Cash Box, income to account 9), put
+/// back afterwards with every payment, transaction and entry the test made.
+struct AcctGuard {
+    income: String,
+}
+impl AcctGuard {
+    fn new() -> AcctGuard {
+        let mut d = Db::connect(&settings()).unwrap();
+        let income = d.pref("AccountingCashIncomeAccount").unwrap().unwrap_or_default();
+        let g = AcctGuard { income };
+        g.clean();
+        for sql in [
+            "INSERT INTO patient (PatNum,LName,FName,Guarantor,PatStatus,PriProv,BillingType,Birthdate) VALUES (9929,'Zzpayacct','Joe',9929,0,1,39,'1980-01-01')",
+            "INSERT INTO accountingautopay (AccountingAutoPayNum,PayType,PickList) VALUES (9929,69,'1,2')",
+            "UPDATE preference SET ValueString='9' WHERE PrefName='AccountingCashIncomeAccount'",
+        ] {
+            d.execute(sql, ()).unwrap();
+        }
+        g
+    }
+    fn clean(&self) {
+        let mut d = Db::connect(&settings()).unwrap();
+        for sql in [
+            "DELETE j FROM journalentry j JOIN transaction t ON t.TransactionNum = j.TransactionNum JOIN payment p ON p.PayNum = t.PayNum WHERE p.PatNum = 9929",
+            "DELETE t FROM transaction t JOIN payment p ON p.PayNum = t.PayNum WHERE p.PatNum = 9929",
+            "DELETE l, h FROM securitylog l LEFT JOIN securityloghash h ON h.SecurityLogNum = l.SecurityLogNum WHERE l.PatNum = 9929",
+            "DELETE FROM paysplit WHERE PatNum = 9929",
+            "DELETE FROM payment WHERE PatNum = 9929",
+            "DELETE FROM accountingautopay WHERE AccountingAutoPayNum = 9929",
+            "DELETE FROM patientnote WHERE PatNum = 9929",
+            "DELETE FROM patient WHERE PatNum = 9929",
+        ] {
+            let _ = d.execute(sql, ());
+        }
+        let _ = d.execute("UPDATE preference SET ValueString = ? WHERE PrefName = 'AccountingCashIncomeAccount'", (self.income.clone(),));
+    }
+}
+impl Drop for AcctGuard {
+    fn drop(&mut self) {
+        self.clean();
+    }
+}
+
+#[test]
+fn payment_with_accounting_link_saved_edited_and_deleted() {
+    // Changes AccountingCashIncomeAccount: take turns with the Preferences tests, which compare the whole table.
+    let _prefs_turn = crate::app::setup_prefs::prefs_test::TURN.lock().unwrap_or_else(|e| e.into_inner());
+    let _g = AcctGuard::new();
+    let mut h = started();
+    main(&mut h).select_patient_num(9929).unwrap();
+    press(&mut h, "Account");
+    main(&mut h).account.as_mut().unwrap().selected.clear();
+    press(&mut h, "Payment");
+    main(&mut h).pay_amount.as_mut().unwrap().amount = "25".into();
+    press(&mut h, "OK");
+    // A new Check payment: the deposit accounts of its Automatic Payment Entry, the first chosen.
+    {
+        let f = &main(&mut h).payment.as_ref().unwrap().form;
+        assert_eq!(f.deposit_accounts.as_ref().unwrap().iter().map(|x| x.1.as_str()).collect::<Vec<_>>(), vec!["Checking Account", "Cash Box"]);
+        assert_eq!(f.deposit_sel, Some(0));
+    }
+    assert!(h.query_by_label("Pay into Account").is_some());
+    main(&mut h).payment.as_mut().unwrap().form.deposit_sel = Some(1);
+    let pay_num = main(&mut h).payment.as_ref().unwrap().form.payment.pay_num;
+    h.query_all_by_label("Save").last().unwrap().click();
+    h.run_steps(4);
+    assert!(main(&mut h).payment.is_none(), "payment saved: {:?}", main(&mut h).payment.as_ref().and_then(|w| w.error.clone()));
+    let db = &mut main(&mut h).session.db;
+    let trans = db.select::<cd_model::Transaction>("WHERE PayNum = ?", (pay_num,)).unwrap();
+    assert_eq!(trans.len(), 1);
+    let je = db.select::<cd_model::JournalEntry>("WHERE TransactionNum = ? ORDER BY JournalEntryNum", (trans[0].transaction_num,)).unwrap();
+    assert_eq!(
+        je.iter().map(|j| (j.account_num, j.debit_amt, j.credit_amt, j.memo.as_str(), j.splits.as_str(), j.check_number.as_str())).collect::<Vec<_>>(),
+        vec![(2, 25.0, 0.0, "Payment - Joe Zzpayacct", "Patient Fee Income", "DEP"), (9, 0.0, 25.0, "Payment - Joe Zzpayacct", "Cash Box", "DEP")]
+    );
+    // Reopened: the linked entry shows as text; a new amount changes both entries.
+    let mut f = main(&mut h).session.open_payment(pay_num, 9929).unwrap();
+    assert!(f.deposit_text.as_deref().unwrap().ends_with("$25.00"), "{:?}", f.deposit_text);
+    let all: Vec<usize> = (0..f.splits.len()).collect();
+    main(&mut h).session.payment_delete_splits(&mut f, &all).unwrap();
+    let inp = cd_core::payment::PayInput { date: cd_core::format::short_date(f.payment.pay_date), amount: "40".into(), check_num: String::new(), bank_branch: String::new(), note: String::new(), pay_type: f.pay_type };
+    let mut answered = vec![];
+    while let cd_core::payment::PaySave::Ask(q) = main(&mut h).session.payment_save(&mut f, &inp, &answered).unwrap() {
+        answered.push(q);
+    }
+    let amounts: Vec<(f64, f64)> = main(&mut h).session.db.select::<cd_model::JournalEntry>("WHERE TransactionNum = ? ORDER BY JournalEntryNum", (trans[0].transaction_num,)).unwrap().iter().map(|j| (j.debit_amt, j.credit_amt)).collect();
+    assert_eq!(amounts, vec![(40.0, 0.0), (0.0, 40.0)]);
+    // Delete: the transaction (less than two days old, not reconciled) goes with the payment.
+    let f = main(&mut h).session.open_payment(pay_num, 9929).unwrap();
+    main(&mut h).session.payment_delete(&f).unwrap();
+    let left = main(&mut h).session.db.rows("SELECT COUNT(*) FROM transaction WHERE TransactionNum = ?", (trans[0].transaction_num,)).unwrap()[0][0].as_i64();
+    assert_eq!(left, 0);
+}
