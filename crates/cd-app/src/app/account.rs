@@ -138,6 +138,7 @@ impl Main {
         let mut edit_pay: Option<i64> = None;
         let mut edit_adj: Option<i64> = None;
         let mut new_claim = false;
+        let mut statement = false;
         let mut edit_claim: Option<i64> = None;
         let mut new_ins_plan = false;
         let mut new_dyn_plan = false;
@@ -157,9 +158,12 @@ impl Main {
                     ui.close();
                 }
             });
-            for name in ["Installment Plan", "Repeating Charge", "Statement", "Quick Procs"] {
+            for name in ["Installment Plan", "Repeating Charge"] {
                 ui.add(Button::new(name).small()).on_hover_text(NOT_BUILT);
             }
+            // The Statement button prints a statement for the family; its drop-down's other kinds are not built.
+            statement = ui.add(Button::new("Statement").small()).on_hover_text("Print a statement for this family").clicked();
+            ui.add(Button::new("Quick Procs").small()).on_hover_text(NOT_BUILT);
         });
         ui.add_space(2.0);
         // The aging panel.
@@ -309,6 +313,16 @@ impl Main {
             let procs: Vec<i64> = v.selected.iter().map(|&i| v.data.rows[i].proc_num).collect();
             return self.new_claim(patient.pat_num, procs);
         }
+        if statement {
+            // toolBarButStatement_Click: the date boxes when they hold valid dates, then ModuleSelected.
+            let date = |t: &str| if t.trim().is_empty() { None } else { parse_short_date(t) };
+            let (start, end) = (date(&v.date_start), date(&v.date_end));
+            if let Err(e) = print_statement_from_account(session, patient.pat_num, start, end) {
+                v.error = Some(e);
+            }
+            v.fill(session).map_err(|e| e.to_string())?;
+            return Ok(());
+        }
         if let Some(claim_num) = edit_claim {
             return self.edit_claim(claim_num);
         }
@@ -352,4 +366,21 @@ impl Main {
         }
         Ok(())
     }
+}
+
+/// ControlAccount.PrintStatement after GenerateStatement: the statement saved with its PDF in the patient's images,
+/// then printed on the statement printer ("Statement sheet from ... printed" in the audit trail).
+pub(super) fn print_statement_from_account(s: &mut Session, pat_num: i64, start: Option<chrono::NaiveDate>, end: Option<chrono::NaiveDate>) -> Result<(), String> {
+    use cd_core::sheets_print::{self, Mode};
+    let (st, f, data, _pdf) = s.statement_from_account(pat_num, start, end).map_err(|e| e.0)?;
+    super::printing::check()?;
+    let doc = s.statement_layout(&st, &f, &data, Mode::Print).map_err(|e| e.0)?;
+    let target = s.print_target(sheets_print::print_situation(f.sheet.sheet_type, false), &super::printing::installed()).map_err(|e| e.0)?;
+    let paper = super::printing::Paper { size: sheets_print::paper_size(&f.sheet), landscape: f.sheet.is_landscape };
+    let title = format!("{} sheet from {} printed", f.sheet.description, cd_core::format::short_date_raw(f.sheet.date_time_sheet.date()));
+    let audit_pat = f.sheet.pat_num;
+    let text = title.clone();
+    let mut log = || s.print_log(audit_pat, &text).map_err(|e| e.0);
+    super::printing::print(&doc, &title, 1, &target, paper, &mut log)?;
+    Ok(())
 }

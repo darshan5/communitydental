@@ -86,11 +86,27 @@ fn midnight(d: NaiveDate) -> NaiveDateTime {
 }
 
 /// The account date format (Lans.GetShortDateTimeFormat for en-US): MM/dd/yyyy.
-fn date_text(d: NaiveDateTime) -> String {
+pub(crate) fn date_text(d: NaiveDateTime) -> String {
     d.format("%m/%d/%Y").to_string()
 }
 
-struct Ctx<'a> {
+/// What differs between the module's ledger and a statement's (GetAccount's flags).
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Opts {
+    /// isForStatementPrinting / isStatement.
+    pub statement: bool,
+    /// showProcBreakdown: the procedure's insurance and patient portion lines.
+    pub proc_breakdown: bool,
+    /// An adjustment's "Pat Paid" line (the module's detail box; StatementShowProcBreakdown for statements).
+    pub adj_pat_paid: bool,
+    pub adj_notes: bool,
+    pub pay_notes: bool,
+    /// The statement being made, left out of the ledger's statement rows.
+    pub exclude_statement: i64,
+}
+
+pub(crate) struct Ctx<'a> {
+    opts: Opts,
     family: &'a [Patient],
     providers: HashMap<i64, String>,
     clinics: HashMap<i64, String>,
@@ -129,7 +145,7 @@ impl Ctx<'_> {
 
 /// AccountLineComparer: by date, then procedures, adjustments, payments, claims (before their payments), payment plans,
 /// statements.
-fn compare_rows(x: &AccountRow, y: &AccountRow) -> Ordering {
+pub(crate) fn compare_rows(x: &AccountRow, y: &AccountRow) -> Ordering {
     if x.date_time.date() != y.date_time.date() {
         return x.date_time.date().cmp(&y.date_time.date());
     }
@@ -210,6 +226,34 @@ impl Session {
         if self.db.pref("UseInternationalToothNumbers")?.and_then(|v| v.parse::<i64>().ok()).unwrap_or(0) != 0 {
             return fail("The Account module with international tooth numbers is not built yet in this program.");
         }
+        let opts = Opts { statement: false, proc_breakdown: show_detail, adj_pat_paid: show_detail, adj_notes: true, pay_notes: true, exclude_statement: 0 };
+        let notes_pat = if intermingled { family[0].pat_num } else { p0.pat_num };
+        let (family, mut rows, labs) = self.account_rows(&p0, family, opts, true, notes_pat)?;
+        crate::dotnet_sort::sort_by(&mut rows, compare_rows);
+        for lab in labs {
+            if let Some(i) = rows.iter().position(|r| r.proc_num == lab.proc_num_lab) {
+                rows.insert(i + 1, lab);
+            }
+        }
+        let patients = self.patient_balances(&family, &rows, true)?;
+        // One patient's rows, or the whole family's.
+        let single = !intermingled;
+        if single {
+            let has_super_billing = family[0].has_super_billing;
+            rows.retain(|r| !(r.super_family != 0 && !has_super_billing));
+            rows.retain(|r| !(r.super_family == 0 && r.pat_num != pat_num));
+        }
+        running_balances(&mut rows);
+        // The date range, with a balance forward.
+        let from_dt = from.map_or(NaiveDateTime::MIN, midnight);
+        let to_dt = to.map_or(NaiveDateTime::MAX, midnight);
+        range_with_forward(&mut rows, from_dt, to_dt, p0.guarantor);
+        Ok(AccountData { family, rows, patients })
+    }
+
+    /// The family's ledger rows, unsorted, and Canadian lab rows to place after their procedures (GetAccount up to the
+    /// sorting). Runs aging first when asked; the module also makes the patient note rows.
+    pub(crate) fn account_rows(&mut self, p0: &Patient, family: Vec<Patient>, opts: Opts, compute_aging: bool, pat_for_notes: i64) -> Result<(Vec<Patient>, Vec<AccountRow>, Vec<AccountRow>)> {
         let fam_nums: Vec<String> = family.iter().map(|p| p.pat_num.to_string()).collect();
         let fam = fam_nums.join(",");
         let pay_plan_version: i64 = self.db.pref("PayPlansVersion")?.and_then(|v| v.parse().ok()).unwrap_or(1);
@@ -219,9 +263,12 @@ impl Session {
                 return fail("The Account module for a family with dynamic payment plans, when payment plans age by credits or not at all (Setup, PayPlansVersion), is not built yet in this program.");
             }
         }
-        self.compute_aging(p0.guarantor)?;
-        let pat_for_notes = if intermingled { family[0].pat_num } else { p0.pat_num };
-        self.patient_note_rows(pat_for_notes, p0.guarantor)?;
+        if compute_aging {
+            self.compute_aging(p0.guarantor)?;
+        }
+        if !opts.statement {
+            self.patient_note_rows(pat_for_notes, p0.guarantor)?;
+        }
         // Aging changed the family's rows.
         let family = {
             let mut f = self.db.select::<Patient>(&format!("WHERE PatNum IN ({fam})"), ())?;
@@ -234,6 +281,7 @@ impl Session {
             defs.insert(d.def_num, d.item_name);
         }
         let ctx = Ctx {
+            opts,
             family: &family,
             providers: self.db.select::<Provider>("", ())?.into_iter().map(|p| (p.prov_num, p.abbr)).collect(),
             clinics: self.db.select::<Clinic>("", ())?.into_iter().map(|c| (c.clinic_num, c.description)).collect(),
@@ -244,72 +292,25 @@ impl Session {
         let wo_descript = self.db.pref("InsWriteoffDescript")?.filter(|v| !v.is_empty()).unwrap_or_else(|| "Writeoff".into());
         let mut rows: Vec<AccountRow> = vec![];
         self.claim_pay_rows(&ctx, &fam, &wo_descript, &mut rows)?;
-        let labs = self.proc_rows(&ctx, &fam, show_detail, &wo_descript, &mut rows)?;
-        self.adj_rows(&ctx, &fam, show_detail, &mut rows)?;
+        let labs = self.proc_rows(&ctx, &fam, opts.proc_breakdown, &wo_descript, &mut rows)?;
+        self.adj_rows(&ctx, &fam, opts.adj_pat_paid, &mut rows)?;
         self.pay_rows(&ctx, &fam, &family, p0.pat_num, pay_plan_version, &mut rows)?;
         self.claim_rows(&ctx, &fam, &wo_descript, &mut rows)?;
         self.statement_rows(&ctx, &family, &mut rows)?;
         self.pay_plan_rows(&ctx, &fam, &family, pay_plan_version, &mut rows)?;
-        crate::dotnet_sort::sort_by(&mut rows, compare_rows);
-        for lab in labs {
-            if let Some(i) = rows.iter().position(|r| r.proc_num == lab.proc_num_lab) {
-                rows.insert(i + 1, lab);
-            }
-        }
-        let patients = self.patient_balances(&family, &rows)?;
-        // One patient's rows, or the whole family's.
-        let single = !intermingled;
-        if single {
-            let has_super_billing = family[0].has_super_billing;
-            rows.retain(|r| !(r.super_family != 0 && !has_super_billing));
-            rows.retain(|r| !(r.super_family == 0 && r.pat_num != pat_num));
-        }
-        let mut bal = 0.0;
-        for r in rows.iter_mut() {
-            bal = round_money(bal + r.charges_d - r.credits_d);
-            r.balance_d = bal;
-            if !r.claim_payment && r.claim_num != 0 {
-                r.balance = String::new();
-            } else if r.statement_num == 0 {
-                r.balance = n2(bal);
-            }
-        }
-        // The date range, with a balance forward.
-        let from_dt = from.map_or(NaiveDateTime::MIN, midnight);
-        let to_dt = to.map_or(NaiveDateTime::MAX, midnight);
-        let mut forward: Option<f64> = None;
-        let mut i = rows.len();
-        while i > 0 {
-            i -= 1;
-            if rows[i].date_time > to_dt {
-                rows.remove(i);
-            } else if rows[i].date_time < from_dt {
-                if forward.is_none() {
-                    forward = Some(rows[i].balance_d);
-                }
-                rows.remove(i);
-            }
-        }
-        if let Some(f) = forward {
-            if !rows.is_empty() || round_money(f) != 0.0 {
-                rows.insert(
-                    0,
-                    AccountRow { balance: n2(f), balance_d: f, color: -16777216, description: "Balance Forward".into(), pat_num: p0.guarantor, date_time: cd_model::table::MIN_DATETIME, ..Default::default() },
-                );
-            }
-        }
-        Ok(AccountData { family, rows, patients })
+        Ok((family, rows, labs))
     }
 
-    /// GetPatientTable: each patient's balance from all the family's rows, then the family's; EstBalance kept up to date.
-    fn patient_balances(&mut self, family: &[Patient], rows: &[AccountRow]) -> Result<Vec<PatientBalance>> {
+    /// GetPatientTable: each patient's balance from all the family's rows, then the family's; EstBalance kept up to date
+    /// (not for invoices and limited statements, which don't have all the rows).
+    pub(crate) fn patient_balances(&mut self, family: &[Patient], rows: &[AccountRow], update_est: bool) -> Result<Vec<PatientBalance>> {
         let mut out = vec![];
         let mut fam_bal = 0.0;
         for p in family {
             let bal = round_money(rows.iter().filter(|r| r.pat_num == p.pat_num).map(|r| r.charges_d - r.credits_d).sum::<f64>());
             fam_bal += bal;
             out.push(PatientBalance { name: crate::format::patient_lf(p), balance: bal, pat_num: p.pat_num });
-            if bal != p.est_balance {
+            if update_est && bal != p.est_balance {
                 let mut new = p.clone();
                 new.est_balance = bal;
                 self.db.update(&new, p)?;
@@ -361,7 +362,7 @@ impl Session {
                     descript += &format!("\r\n{wo}: {}", currency(wo_amt));
                 }
             }
-            if amt != 0.0 && r[1].as_i64() == 0 {
+            if !ctx.opts.statement && amt != 0.0 && r[1].as_i64() == 0 {
                 descript += "\r\nPAYMENT NEEDS TO BE FINALIZED";
             }
             let pat = r[6].as_i64();
@@ -410,7 +411,7 @@ impl Session {
         );
         let raw = self.db.rows(&sql, ())?;
         let in_process: Vec<i64> = self.db.select::<ProcMultiVisit>(&format!("WHERE IsInProcess = 1 AND PatNum IN ({fam})"), ())?.into_iter().map(|m| m.proc_num).collect();
-        let show_signed = !self.db.select::<DisplayField>("WHERE Category = ? AND InternalName = 'Signed'", (DisplayFieldCategory::AccountModule.0,))?.is_empty()
+        let show_signed = (!ctx.opts.statement && !self.db.select::<DisplayField>("WHERE Category = ? AND InternalName = 'Signed'", (DisplayFieldCategory::AccountModule.0,))?.is_empty())
             || !self.db.select::<DisplayField>("WHERE Category = ? AND InternalName = 'Signed'", (DisplayFieldCategory::LimitedCustomStatement.0,))?.is_empty();
         let mut labs = vec![];
         for r in &raw {
@@ -558,7 +559,7 @@ impl Session {
                 descript += &format!("\r\nPat Paid: {}", currency(sum));
             }
             let note = s(&r[8]);
-            if !note.is_empty() {
+            if !note.is_empty() && ctx.opts.adj_notes {
                 descript += &format!("\r\n{note}");
             }
             let pat = r[5].as_i64();
@@ -687,7 +688,7 @@ impl Session {
                 descript.clear();
             }
             let note = s(&r[12]);
-            if !note.is_empty() {
+            if !note.is_empty() && ctx.opts.pay_notes {
                 if pay_type != 0 {
                     descript += "\r\n";
                 }
@@ -850,6 +851,9 @@ impl Session {
             sql += &format!("OR SuperFamily ={}", family[0].super_family);
         }
         sql += ") ";
+        if ctx.opts.exclude_statement > 0 {
+            sql += &format!("AND StatementNum != {}", ctx.opts.exclude_statement);
+        }
         for r in self.db.rows(&sql, ())? {
             let date = r[0].as_date_time();
             let mut descript = if r[7].as_i64() == 0 { "Statement".to_string() } else { format!("Invoice #{}", r[3].as_i64()) };
@@ -1117,4 +1121,43 @@ pub fn family_grid(patients: &[PatientBalance]) -> crate::grid::Grid {
         row.key = p.pat_num;
     }
     g
+}
+
+/// The running balance down the rows (claims show none, statements keep their blank).
+pub(crate) fn running_balances(rows: &mut [AccountRow]) {
+    let mut bal = 0.0;
+    for r in rows.iter_mut() {
+        bal = round_money(bal + r.charges_d - r.credits_d);
+        r.balance_d = bal;
+        if !r.claim_payment && r.claim_num != 0 {
+            r.balance = String::new();
+        } else if r.statement_num == 0 {
+            r.balance = n2(bal);
+        }
+    }
+}
+
+/// Removes the rows outside the dates, going backwards; the last balance before the range becomes a Balance Forward
+/// row (not when it would be the only row and is zero). Returns that balance (0 when none).
+pub(crate) fn range_with_forward(rows: &mut Vec<AccountRow>, from_dt: NaiveDateTime, to_dt: NaiveDateTime, pat_num: i64) -> f64 {
+    let mut forward: Option<(f64, i64)> = None;
+    let mut i = rows.len();
+    while i > 0 {
+        i -= 1;
+        if rows[i].date_time > to_dt {
+            rows.remove(i);
+        } else if rows[i].date_time < from_dt {
+            if forward.is_none() {
+                forward = Some((rows[i].balance_d, rows[i].pat_num));
+            }
+            rows.remove(i);
+        }
+    }
+    if let Some((f, _)) = forward {
+        if !rows.is_empty() || round_money(f) != 0.0 {
+            rows.insert(0, AccountRow { balance: n2(f), balance_d: f, color: -16777216, description: "Balance Forward".into(), pat_num, date_time: cd_model::table::MIN_DATETIME, ..Default::default() });
+        }
+        return f;
+    }
+    0.0
 }

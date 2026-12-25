@@ -466,6 +466,35 @@ impl Session {
         Ok(d)
     }
 
+    /// The folder and storage for a patient's documents without opening the Images module (ImageStore's
+    /// GetPatientFolder, as an import from another window does).
+    pub fn images_view_for(&mut self, p: &Patient) -> Result<ImagesView> {
+        let mut patient = p.clone();
+        let storage = self.image_storage()?;
+        let pat_folder = self.image_patient_folder(&mut patient, &storage)?;
+        Ok(ImagesView { patient, storage: Some(storage), pat_folder, ..Default::default() })
+    }
+
+    /// ImageStore.Import of a file this program just wrote (a statement's PDF): `name` gives the extension, the date
+    /// created is now, no permission is asked.
+    pub fn image_import_named(&mut self, v: &mut ImagesView, bytes: &[u8], name: &str, category: i64) -> Result<Document> {
+        let ext = extension(name);
+        let mut d = Document { pat_num: v.patient.pat_num, doc_category: category, file_name: ext.clone(), date_created: crate::tasks_edit::client_now(), ..Default::default() };
+        d.img_type = if has_image_extension(&ext) { ImageType::Photo } else { ImageType::Document };
+        let p = v.patient.clone();
+        self.document_insert(&mut d, &p)?;
+        if let Err(e) = self.save_document(v, &mut d, bytes) {
+            self.db.execute("UPDATE securitylog SET FKey=0 WHERE FKey=? AND PermType IN (44,89)", (d.doc_num,))?;
+            self.db.execute("DELETE FROM document WHERE DocNum=?", (d.doc_num,))?;
+            return Err(e);
+        }
+        if matches!(v.storage, Some(Storage::InDatabase)) {
+            let old = self.db.select_one::<Document>(d.doc_num)?.unwrap_or_default();
+            self.db.update(&d, &old)?;
+        }
+        Ok(d)
+    }
+
     /// Paste of a picture (ImageStore.Import of a bitmap): a JPEG made by the caller, saved as a new Photo dated now.
     pub fn image_import_bytes(&mut self, v: &mut ImagesView, bytes: &[u8], ext: &str, img_type: ImageType, category: i64) -> Result<Document> {
         self.require(EnumPermType::ImageCreate)?;

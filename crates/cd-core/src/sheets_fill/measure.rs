@@ -147,15 +147,21 @@ fn segments(para: &str) -> Vec<String> {
 }
 
 fn wrap(face: &ttf_parser::Face, em: f32, width: f32, text: &str, simulated_bold: bool) -> Vec<usize> {
+    wrap_with(face, em, width, text, simulated_bold, false)
+}
+
+/// `typographic`: StringFormat.GenericTypographic's measuring, with the font's own advances and no padding.
+fn wrap_with(face: &ttf_parser::Face, em: f32, width: f32, text: &str, simulated_bold: bool, typographic: bool) -> Vec<usize> {
     let upem = face.units_per_em() as f32;
     let extra = if simulated_bold { em / 48.0 } else { 0.0 };
+    let track = if typographic { 1.0 } else { 1.03 };
     let adv = |c: char| {
         if c == '\r' {
             return 0.0;
         }
-        face.glyph_index(c).and_then(|g| face.glyph_hor_advance(g)).unwrap_or(0) as f32 * em / upem * 1.03 + extra
+        face.glyph_index(c).and_then(|g| face.glyph_hor_advance(g)).unwrap_or(0) as f32 * em / upem * track + extra
     };
-    let avail = (width - em / 3.0).max(1.0);
+    let avail = if typographic { width.max(1.0) } else { (width - em / 3.0).max(1.0) };
     let mut out = vec![];
     let paras: Vec<&str> = text.split('\n').collect();
     for (pi, para) in paras.iter().enumerate() {
@@ -229,7 +235,39 @@ pub fn fit_chars(text: &str, font_name: &str, size: f32, bold: bool, width: f32)
 
 /// The height MeasureString gives for `text` in this font wrapped to `width` pixels (96 dpi), cut to a whole pixel.
 pub fn height(text: &str, font_name: &str, size: f32, bold: bool, width: i32) -> i32 {
+    // GDI+ measures no text as no height.
+    if text.is_empty() {
+        return 0;
+    }
     let em = size * 96.0 / 72.0;
     let lines = line_lengths(text, font_name, size, bold, width as f32).len().max(1);
     (lines as f32 * line_height(font_name, size, bold) + em / 8.0) as i32
+}
+
+/// The lines MeasureString with StringFormat.GenericTypographic breaks `text` into at `width` pixels (96 dpi), as
+/// the grids' text is drawn (GridOD.DrawStringX); lengths as for line_lengths.
+pub fn typographic_line_lengths(text: &str, font_name: &str, size: f32, bold: bool, width: f32) -> Vec<usize> {
+    let em = size * 96.0 / 72.0;
+    match face_for(font_name, bold) {
+        Some((d, i, sim)) => match ttf_parser::Face::parse(d, i) {
+            Ok(face) => wrap_with(&face, em, width, text, sim, true),
+            Err(_) => by_paragraph(text),
+        },
+        None => by_paragraph(text),
+    }
+}
+
+/// MeasureString's height (not cut to a pixel) for `text` wrapped to `width` pixels: 0 for no text.
+pub fn height_f(text: &str, font_name: &str, size: f32, bold: bool, width: i32) -> f32 {
+    if text.is_empty() {
+        return 0.0;
+    }
+    let em = size * 96.0 / 72.0;
+    let lines = line_lengths(text, font_name, size, bold, width as f32).len().max(1);
+    lines as f32 * line_height(font_name, size, bold) + em / 8.0
+}
+
+/// Font.Height at 96 dpi: the line spacing rounded up to a whole pixel.
+pub fn font_height(font_name: &str, size: f32, bold: bool) -> i32 {
+    line_height(font_name, size, bold).ceil() as i32
 }

@@ -303,4 +303,6 @@ mod add_patient_test;
 #[cfg(test)]
 mod patient_edit_test;
 #[cfg(test)]
+mod statement_test;
+#[cfg(test)]
 mod patsel_search_test;

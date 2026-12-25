@@ -9,6 +9,7 @@
 //! GraphicsHelper.DrawString: text boxes 4% bigger, line spacing at the printer's 100 dpi, GDI+'s padding, clipped
 //! to the box.
 pub mod forms;
+pub mod grid;
 pub mod pdf;
 
 use crate::sheets_fill::{self, measure, Filled};
@@ -190,6 +191,52 @@ fn char_slice(s: &str, from: usize, to: Option<usize>) -> String {
 /// SheetUtil.CalculateHeights for printing or a PDF (`printing_only` for the printer: growth by 4% more), then the
 /// page breaks between lines of text. Leaves the fields in drawing order.
 pub fn calculate_heights(sheet: &Sheet, fields: &mut Vec<PField>, printing_only: bool, image_exists: &dyn Fn(&SheetField) -> bool) {
+    calculate_heights_with(sheet, fields, printing_only, image_exists, &|_| None)
+}
+
+/// A sheet's grids, built from its data (statements): the grid for a grid field, none for one this program
+/// doesn't fill.
+pub type GridsFn<'a> = &'a dyn Fn(&SheetField) -> Option<grid::Grid>;
+
+/// The grids that may shrink away (CalculateHeights lets these get smaller, other fields only grow).
+fn may_shrink(name: &str) -> bool {
+    ["StatementPayPlanOld", "StatementPayPlan", "StatementDynamicPayPlan", "StatementPayPlanGrid", "TreatPlanBenefitsFamily", "TreatPlanBenefitsIndividual"].contains(&name)
+}
+
+/// SheetUtil.MoveAllUpBelowThis: the fields below a field that shrank move up only as far as nothing on its rows
+/// stops them.
+fn move_up_below(fields: &mut [SheetField], i: usize, height_old: i32) {
+    let me = fields[i].clone();
+    let mut shrink = height_old - me.height;
+    let others: Vec<(i32, i32)> = fields.iter().enumerate().filter(|(j, f)| *j != i && f.height > 0).map(|(_, f)| (f.y_pos, f.height)).collect();
+    if others.iter().any(|(y, _)| *y == me.y_pos) {
+        return;
+    }
+    let mut top = me.y_pos;
+    let bottom = me.y_pos + height_old;
+    let danglers: Vec<i32> = others.iter().filter(|(y, h)| top > *y && y + h > top && y + h < bottom).map(|(y, h)| y + h).collect();
+    if let Some(deepest) = danglers.iter().copied().max() {
+        let dangle = bottom - deepest;
+        if shrink > dangle {
+            top = deepest;
+            shrink = dangle;
+        }
+    }
+    if let Some(topmost) = others.iter().filter(|(y, _)| *y > top && *y < bottom).map(|(y, _)| *y).min() {
+        let peek = topmost - top;
+        if shrink > peek {
+            shrink = peek;
+        }
+    }
+    for f in fields.iter_mut() {
+        if f.y_pos > top {
+            f.y_pos -= shrink;
+        }
+    }
+}
+
+/// calculate_heights with the sheet's grids measured (CalculateGridHeightHelper).
+pub fn calculate_heights_with(sheet: &Sheet, fields: &mut Vec<PField>, printing_only: bool, image_exists: &dyn Fn(&SheetField) -> bool, grids: GridsFn) {
     let (top, bottom) = margins(sheet.sheet_type);
     // OrderBy(YPos).ThenBy(XPos): stable.
     fields.sort_by(|a, b| a.f.y_pos.cmp(&b.f.y_pos).then(a.f.x_pos.cmp(&b.f.x_pos)));
@@ -218,21 +265,30 @@ pub fn calculate_heights(sheet: &Sheet, fields: &mut Vec<PField>, printing_only:
         }
         let f = &plain[i];
         let calc = match t {
-            // Grids and special fields keep their height here (not drawn by this program).
-            SheetFieldType::Special | SheetFieldType::Grid => f.height,
+            SheetFieldType::Special => f.height,
+            // Grids the caller fills are measured; others keep their height (not drawn by this program).
+            SheetFieldType::Grid => match grids(f) {
+                Some(g) => {
+                    let heights = g.row_heights();
+                    g.sheet_rows(&heights, f.y_pos, height_page(sheet), top, bottom).1
+                }
+                None => f.height,
+            },
             _ => measure::height(&f.field_value, &f.font_name, f.font_size, f.font_is_bold, f.width),
         };
         let mut for_growth = calc;
         if printing_only && matches!(f.growth_behavior, GrowthBehaviorEnum::DownLocal | GrowthBehaviorEnum::DownGlobal) {
             for_growth = (calc as f64 * 1.04).ceil() as i32;
         }
-        if for_growth <= f.height {
+        if for_growth <= f.height && !may_shrink(&f.field_name) {
             continue;
         }
         let amount = for_growth - f.height;
+        let height_old = f.height;
         plain[i].height = calc;
         match plain[i].growth_behavior {
             GrowthBehaviorEnum::DownLocal => sheets_fill::move_down_intersect(&mut plain, i, amount),
+            GrowthBehaviorEnum::DownGlobal if amount < 0 => move_up_below(&mut plain, i, height_old),
             GrowthBehaviorEnum::DownGlobal => sheets_fill::move_down_below(&mut plain, i, amount),
             _ => {}
         }
@@ -428,9 +484,14 @@ fn draw_text(ops: &mut Vec<Op>, mode: Mode, text: &str, font: &str, size: f32, b
 /// The pages of a sheet as 24.3 draws them (CreatePdf / pd_PrintPage). `fields` as loaded (signatures' strokes
 /// read); `image` loads a static image field's picture.
 pub fn layout(sheet: &Sheet, fields: Vec<PField>, mode: Mode, image: &dyn Fn(&SheetField) -> Option<Arc<image::RgbaImage>>) -> Doc {
+    layout_with(sheet, fields, mode, image, &|_| None)
+}
+
+/// layout with the sheet's grids (statements).
+pub fn layout_with(sheet: &Sheet, fields: Vec<PField>, mode: Mode, image: &dyn Fn(&SheetField) -> Option<Arc<image::RgbaImage>>, grids: GridsFn) -> Doc {
     let mut fields = fields;
     let exists = |f: &SheetField| image(f).is_some();
-    calculate_heights(sheet, &mut fields, mode == Mode::Print, &exists);
+    calculate_heights_with(sheet, &mut fields, mode == Mode::Print, &exists, grids);
     let plain: Vec<SheetField> = fields.iter().map(|x| x.f.clone()).collect();
     let count = page_count(sheet, &plain);
     let (top, bottom) = margins(sheet.sheet_type);
@@ -480,6 +541,11 @@ pub fn layout(sheet: &Sheet, fields: Vec<PField>, mode: Mode, image: &dyn Fn(&Sh
                         .collect();
                     if pts.len() > 1 {
                         ops.push(Op::Strokes { strokes: vec![pts], width: p(2.0), color: [0, 0, 0], clip: [0.0, 0.0, pw.max(ph) * 2.0, pw.max(ph) * 2.0] });
+                    }
+                }
+                SheetFieldType::Grid => {
+                    if let Some(g) = grids(f) {
+                        g.draw_page(&mut ops, (f.x_pos, f.y_pos, f.width), sheet.width, hp, top, bottom, y_pos);
                     }
                 }
                 SheetFieldType::Rectangle => ops.push(Op::Rect { x: p(x), y: p(y), w: p(w), h: p(h), width: unit(1.0), color: color(f.item_color) }),

@@ -147,7 +147,7 @@ pub fn unsupported(def: &setup_sheets::Sheet, in_db_images: bool) -> Option<Stri
 }
 
 /// CreateFieldList's copy of one field definition.
-fn field_from_def(d: &SheetFieldDef) -> SheetField {
+pub(crate) fn field_from_def(d: &SheetFieldDef) -> SheetField {
     SheetField {
         field_name: d.field_name.clone(),
         field_type: d.field_type,
