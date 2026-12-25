@@ -73,6 +73,9 @@ pub struct TaskView {
     /// The clinic or region filter (and FrmTaskFilter's dates and patient), and the filter type in use.
     pub filter: crate::clinics_billing::TaskFilter,
     pub filter_type: EnumTaskFilterType,
+    /// Task Options' "Sort appointment tasks by AptDateTime" (TaskSortApptDateTime by default): in an appointment task
+    /// list, appointment tasks come first, by their appointment's date (unscheduled and dateless ones last).
+    pub sort_appt: bool,
 }
 
 impl TaskTab {
@@ -150,7 +153,9 @@ impl Session {
             rows: vec![],
             filter: Default::default(),
             filter_type: EnumTaskFilterType::None,
+            sort_appt: false,
         };
+        v.sort_appt = self.db.pref("TaskSortApptDateTime")?.as_deref() == Some("1");
         self.tasks_filter_default(&mut v)?;
         self.tasks_refresh(&mut v, true)?;
         Ok(v)
@@ -469,7 +474,33 @@ impl Session {
                 let n = if n == 0 { default_pri } else { n };
                 defs.iter().find(|d| d.def_num == n).map_or(0, |d| d.item_order)
             };
+            // _isSortApptDateTime: the option on and the parent list an appointment list.
+            let appt_sort = v.sort_appt && v.tree.last().is_some_and(|l| l.object_type == TaskObjectType::Appointment);
+            let mut apts: std::collections::HashMap<i64, (chrono::NaiveDateTime, ApptStatus)> = std::collections::HashMap::new();
+            if appt_sort {
+                let nums: Vec<String> = v.tasks.iter().filter(|t| t.task.object_type == TaskObjectType::Appointment).map(|t| t.task.key_num.to_string()).collect();
+                if !nums.is_empty() {
+                    for a in self.db.select::<Appointment>(&format!("WHERE AptNum IN ({})", nums.join(",")), ())? {
+                        apts.insert(a.apt_num, (a.apt_date_time, a.apt_status));
+                    }
+                }
+            }
+            let apt_key = |t: &Task| -> chrono::NaiveDateTime {
+                match apts.get(&t.key_num) {
+                    Some((d, st)) if *d != cd_model::table::MIN_DATETIME && *st != ApptStatus::UnschedList => *d,
+                    _ => chrono::NaiveDateTime::MAX,
+                }
+            };
             crate::dotnet_sort::sort_by(&mut v.tasks, |a, b| {
+                if appt_sort {
+                    let (xa, xb) = (a.task.object_type == TaskObjectType::Appointment, b.task.object_type == TaskObjectType::Appointment);
+                    if xa != xb {
+                        return xb.cmp(&xa);
+                    }
+                    if xa && xb {
+                        return apt_key(&a.task).cmp(&apt_key(&b.task));
+                    }
+                }
                 if tracked && a.is_unread != b.is_unread {
                     return b.is_unread.cmp(&a.is_unread);
                 }

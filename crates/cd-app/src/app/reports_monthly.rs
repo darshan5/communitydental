@@ -95,6 +95,12 @@ struct MonthlyDialog {
 
 /// The options window for the Monthly report with this internal name, if it belongs to this group and is built.
 pub(super) fn open(name: &str, s: &mut Session) -> Option<Result<Box<dyn ReportDialog>, String>> {
+    open_with(name, s, true)
+}
+
+/// The same window opened from elsewhere (Send Claims' Procs Not Billed): 24.3 logs the report run only when it is
+/// chosen in the Standard Reports list.
+pub(super) fn open_with(name: &str, s: &mut Session, log_run: bool) -> Option<Result<Box<dyn ReportDialog>, String>> {
     let log = monthly_log_text(name)?;
     if matches!(name, "ODCustomAging" | "ODOutstandingInsClaims") {
         // Built in reports_more.
@@ -166,7 +172,9 @@ pub(super) fn open(name: &str, s: &mut Session) -> Option<Result<Box<dyn ReportD
             _ => return Err("This report is not built yet.".into()),
         };
         let _ = today;
-        s.report_log(log).map_err(e)?;
+        if log_run {
+            s.report_log(log).map_err(e)?;
+        }
         Ok(Box::new(MonthlyDialog { title: title.into(), form }))
     })();
     Some(r)

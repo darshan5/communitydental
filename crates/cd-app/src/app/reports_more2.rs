@@ -15,6 +15,12 @@ use eframe::egui::{self, Button, RichText, TextEdit};
 
 /// The window for the report with this internal name, if it belongs to this group.
 pub(super) fn open(name: &str, s: &mut Session) -> Option<Result<Box<dyn ReportDialog>, String>> {
+    open_with(name, s, true)
+}
+
+/// The same window opened from elsewhere (the ERA list's Auto Processed ERAs button), without the report-run entry
+/// the Standard Reports list writes.
+pub(super) fn open_with(name: &str, s: &mut Session, log_run: bool) -> Option<Result<Box<dyn ReportDialog>, String>> {
     let r: Result<Box<dyn ReportDialog>, String> = match name {
         "ODProviderPayrollSummary" | "ODProviderPayrollDetailed" => (|| {
             let detailed = name == "ODProviderPayrollDetailed";
@@ -44,7 +50,9 @@ pub(super) fn open(name: &str, s: &mut Session) -> Option<Result<Box<dyn ReportD
         "ODProductionByProcedure" | "ODPendingSupplementals" => Err("Error finding the report".into()),
         "ODEraAutoProcessed" => (|| {
             // FormReportsMore logs the run, then FormRpEraAutoProcessed's Shown its own entry.
-            s.report_log("ERAs Automatically Processed report run.").map_err(|e| e.0)?;
+            if log_run {
+                s.report_log("ERAs Automatically Processed report run.").map_err(|e| e.0)?;
+            }
             let o = s.era_auto_open().map_err(|e| e.0)?;
             let rows = s.era_auto_fill(&o).map_err(|e| e.0)?;
             Ok(Box::new(EraAutoDialog { o, rows, sel: vec![], claims: None, claim_sel: None, notice: None, nav: None }) as Box<dyn ReportDialog>)

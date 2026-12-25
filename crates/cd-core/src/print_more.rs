@@ -150,3 +150,25 @@ mod tests {
         assert!(register_doc("Checking", "Asset", d, &wide, vec![]).pages[0].width > register_doc("Checking", "Asset", d, &[("A", 100)], vec![]).pages[0].width);
     }
 }
+
+/// FormClaimsSend.pd2_PrintPage (the history's Print List): "Claim History", the date range, 20 pixels, then the
+/// history grid widened to 1035 (its dynamic Note column takes the rest), landscape in a 50, 40, 1035 x 800 box.
+/// Logged "Claim history list printed".
+pub fn claim_history_doc(from: &str, to: &str, rows: Vec<Vec<String>>) -> Doc {
+    let fixed = [("Patient Name", 130), ("Carrier Name", 170), ("Clearinghouse", 90), ("Date", 70), ("Type", 100), ("AckCode", 100), ("User", 130)];
+    let used: i32 = fixed.iter().map(|c| c.1).sum();
+    let mut columns: Vec<(String, i32, ColAlign)> =
+        fixed.iter().map(|(h, w)| (h.to_string(), *w, if matches!(*h, "Date" | "AckCode") { ColAlign::Center } else { ColAlign::Left })).collect();
+    columns.push(("Note".into(), 1035 - used, ColAlign::Left));
+    let date = |t: &str| if t.trim().is_empty() { "1/1/0001".to_string() } else { t.trim().to_string() };
+    GridPrint {
+        headings: vec![("Claim History".into(), 13.0, true), (format!("{} to {}", date(from), date(to)), 10.0, true)],
+        gap: sub_gap(20),
+        columns,
+        rows,
+        landscape: true,
+        margins: Some((50, 40, 1100 - 50 - 1035, 850 - 40 - 800)),
+        ..Default::default()
+    }
+    .doc()
+}

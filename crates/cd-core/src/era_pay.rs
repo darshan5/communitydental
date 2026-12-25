@@ -279,7 +279,7 @@ impl EraPay {
 /// What double-clicking a claim of the ERA leads to.
 #[derive(Clone, Debug)]
 pub enum EraClaimOpen {
-    /// The claim is not found and the claim picker (FormEtrans835ClaimSelect) is not built.
+    /// The claim is not found: the claim picker (FormEtrans835ClaimSelect) opens.
     NoClaim,
     /// Already processed: the claim window opens (when the user may view claims).
     Claim(i64),
@@ -288,6 +288,55 @@ pub enum EraClaimOpen {
     Pay { claim_num: i64, supplemental: bool, pay_plans: Vec<crate::claims::InsPayPlanRow>, single_pay_plan: i64 },
     /// The EOB only (no permission to create insurance payments).
     Eob,
+}
+
+/// FormEtrans835ClaimSelect.
+#[derive(Clone, Debug, Default)]
+pub struct ClaimSelect {
+    pub era_index: usize,
+    pub pat_num: i64,
+    /// The patient box (blank with a "Patient not found" error when none was found).
+    pub patient: String,
+    /// The title's " - Pick Original Claim for this Claim Reversal" / "...Split Claim" and the split claims label.
+    pub reversal: bool,
+    pub split: bool,
+    pub fee: String,
+    pub from: String,
+    pub to: String,
+    pub clinics_on: bool,
+    pub claims: Vec<Claim>,
+    /// Date Service, Carrier, Status, [Clinic], ClaimFee.
+    pub rows: Vec<Vec<String>>,
+    /// Red and bold.
+    pub highlighted: Vec<bool>,
+    pub selected: Option<usize>,
+    /// ProcCode, ProcFee, ProcStatus, IsMatch, EraCode, EraFee; colour 0 black, 1 red (bold), 2 green (bold).
+    pub details: Vec<(Vec<String>, u8)>,
+    matched: Vec<f64>,
+    unmatched_era: usize,
+}
+
+/// butOK_Click's outcome.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ClaimSelectOk {
+    /// "Claim fee on claim does not match ERA. Continue anyway?" (OK/Cancel).
+    AskFee,
+    /// "Date of service on claim does not match service date range on ERA. Continue anyway?" (OK/Cancel).
+    AskDate,
+    Picked(i64),
+}
+
+/// ClaimStatus's description (Claims.GetClaimStatusEnumFromCurClaim; anything else is Unsent).
+pub fn claim_status_description(status: &str) -> &'static str {
+    match status {
+        "H" => "Hold Until Pri Received",
+        "W" => "Waiting to Send",
+        "P" => "Probably Sent",
+        "S" => "Sent - Verified",
+        "R" => "Received",
+        "I" => "Hold for In Process",
+        _ => "Unsent",
+    }
 }
 
 /// The payment window's Save.
@@ -723,6 +772,13 @@ impl Session {
         let claim = if cl.claim_num == 0 { None } else { self.db.select_one::<Claim>(cl.claim_num)? };
         let Some(claim) = claim else { return Ok((EraClaimOpen::NoClaim, None)) };
         let attach_needed = !cl.is_attached_to_claim;
+        self.era_claim_open_claim(v, i, claim, attach_needed)
+    }
+
+    /// The rest of gridClaimDetails_CellDoubleClick once a claim is known (found, or picked by hand with
+    /// `attach_needed`).
+    fn era_claim_open_claim(&mut self, v: &mut EraView, i: usize, claim: Claim, attach_needed: bool) -> Result<(EraClaimOpen, Option<String>)> {
+        let cl = v.era.claims[i].clone();
         let pat = self.db.select_one::<Patient>(claim.pat_num)?.unwrap_or_default();
         let notice = if cl.does_patient_name_match(&pat.f_name, &pat.l_name) {
             None
@@ -759,6 +815,206 @@ impl Session {
             }
         }
         Ok((EraClaimOpen::Pay { claim_num: claim.claim_num, supplemental, pay_plans, single_pay_plan: single }, notice))
+    }
+
+    /// The ERA list's Auto Processed ERAs button (butAutoProcessedEras_Click): the report must exist and the user
+    /// may run it (Security.IsAuthorized with its message), then the report window opens without the report-run entry.
+    pub fn era_auto_processed_button(&mut self) -> Result<()> {
+        let r = self.db.select::<DisplayReport>("WHERE InternalName = 'ODEraAutoProcessed'", ())?;
+        let Some(r) = r.first() else { return fail("The ODEraAutoProcessed report could not be found.") };
+        if !self.has_report_permission(r.display_report_num)? {
+            return Err(crate::perm::not_authorized(EnumPermType::Reports));
+        }
+        Ok(())
+    }
+
+    // ===================================== Picking the claim by hand =====================================
+
+    /// ClaimSelectionHelper and FormEtrans835ClaimSelect's load: the patient found when the carrier's name gives
+    /// exactly one (GetPtDataTable without a limit), the claim fee, the service dates, the patient's claims and the
+    /// matches highlighted (one match is chosen with its details).
+    pub fn era_claim_select_open(&mut self, v: &EraView, i: usize) -> Result<ClaimSelect> {
+        let c = &v.era.claims[i];
+        let search = crate::patient_select::PatSearch { do_limit: false, l_name: c.patient_name.lname.clone(), f_name: c.patient_name.fname.clone(), hide_inactive: false, ..Default::default() };
+        let found = self.patient_search(&search)?;
+        let pat_num = if found.patients.len() == 1 { found.patients[0].pat_num } else { 0 };
+        let fee = if c.is_reversal { c.claim_fee.abs() } else { c.claim_fee };
+        let mut cs = ClaimSelect {
+            era_index: i,
+            pat_num: 0,
+            patient: String::new(),
+            reversal: c.is_reversal,
+            split: c.is_split_claim,
+            fee: String::new(),
+            from: crate::format::short_date_raw(c.date_service_start),
+            to: crate::format::short_date_raw(c.date_service_end),
+            ..Default::default()
+        };
+        // Decimal.ToString keeps the 835's scale.
+        cs.fee = fee.to_string();
+        self.era_claim_select_patient(v, &mut cs, pat_num)?;
+        Ok(cs)
+    }
+
+    /// A patient picked (butPatFind) or found: the claims refilled and highlighted.
+    pub fn era_claim_select_patient(&mut self, v: &EraView, cs: &mut ClaimSelect, pat_num: i64) -> Result<()> {
+        cs.pat_num = pat_num;
+        cs.patient = match self.db.select_one::<Patient>(pat_num)? {
+            Some(p) if pat_num != 0 => crate::format::name_lf(&p.l_name, &p.f_name, &p.preferred, &p.middle_i),
+            _ => String::new(),
+        };
+        cs.clinics_on = self.clinics_on()?;
+        let mut claims = if pat_num == 0 { vec![] } else { self.db.select::<Claim>("WHERE PatNum = ? ORDER BY DateService", (pat_num,))? };
+        // SortForced on Date Service, descending (DateParse; List.Sort).
+        crate::dotnet_sort::sort_by(&mut claims, |a, b| b.date_service.cmp(&a.date_service));
+        cs.rows.clear();
+        for cl in &claims {
+            let carrier = self.db.rows("SELECT carrier.CarrierName FROM insplan JOIN carrier ON carrier.CarrierNum=insplan.CarrierNum WHERE insplan.PlanNum=?", (cl.plan_num,))?.first().map_or(String::new(), |r| r[0].as_str());
+            let mut row = vec![crate::format::short_date_raw(cl.date_service), carrier, claim_status_description(&cl.claim_status).to_string()];
+            if cs.clinics_on {
+                let clinic = self.db.rows("SELECT Description FROM clinic WHERE ClinicNum=?", (cl.clinic_num,))?.first().map_or(String::new(), |r| r[0].as_str());
+                row.push(clinic);
+            }
+            row.push(format!("{:.2}", cl.claim_fee));
+            cs.rows.push(row);
+        }
+        cs.claims = claims;
+        cs.selected = None;
+        cs.details.clear();
+        self.era_claim_select_highlight(v, cs)
+    }
+
+    /// HighlightRows (also the Refresh button): a claim matches when its fee text contains the fee box's text or its
+    /// date of service is within the date boxes (a blank box matches anything; a box that doesn't match rules the
+    /// claim out), and its plan and ordinal match the 835's first procedure when it carries them. One match is chosen.
+    pub fn era_claim_select_highlight(&mut self, v: &EraView, cs: &mut ClaimSelect) -> Result<()> {
+        let from = crate::format::parse_short_date(&cs.from);
+        let to = crate::format::parse_short_date(&cs.to);
+        let first = v.era.claims[cs.era_index].procs.first().cloned();
+        let pat_plans = self.db.select::<PatPlan>("WHERE PatNum = ?", (cs.pat_num,))?;
+        cs.highlighted = vec![false; cs.claims.len()];
+        let mut count = 0;
+        let mut last = 0;
+        for (k, claim) in cs.claims.iter().enumerate() {
+            // YN: Yes 1, No 2, Unknown 0.
+            let fee_match = if cs.fee.is_empty() { 0 } else if format!("{:.2}", claim.claim_fee).contains(&cs.fee) { 1 } else { 2 };
+            let date_match = if from.is_none() && to.is_none() {
+                0
+            } else if from.is_none_or(|f| f <= claim.date_service) && to.is_none_or(|t| t >= claim.date_service) {
+                1
+            } else {
+                2
+            };
+            let basic = (fee_match == 1 || date_match == 1) && fee_match != 2 && date_match != 2;
+            let mut plan_match = true;
+            if let Some(p) = &first {
+                if basic && p.plan_num != 0 {
+                    let ordinal = pat_plans.iter().find(|pp| pp.ins_sub_num == claim.ins_sub_num).map_or(0, |pp| pp.ordinal);
+                    if p.plan_num != claim.plan_num || ordinal as i64 != p.plan_ordinal {
+                        plan_match = false;
+                    }
+                }
+            }
+            if basic && plan_match {
+                cs.highlighted[k] = true;
+                count += 1;
+                last = k;
+            }
+        }
+        if count == 1 {
+            self.era_claim_select_row(v, cs, last)?;
+        }
+        Ok(())
+    }
+
+    /// FillClaimDetails for the chosen claim: the 835's procedures not matched (red), the ones matched with their
+    /// claim procedure (green), then the claim's procedures not matched.
+    pub fn era_claim_select_row(&mut self, v: &EraView, cs: &mut ClaimSelect, k: usize) -> Result<()> {
+        cs.selected = Some(k);
+        let claim = &cs.claims[k];
+        let supplemental = claim.claim_status == "R";
+        let mut cps: Vec<ClaimProc> = self
+            .db
+            .select::<ClaimProc>("WHERE ClaimNum = ?", (claim.claim_num,))?
+            .into_iter()
+            .filter(|c| c.proc_num != 0 && matches!(c.status, ClaimProcStatus::Received | ClaimProcStatus::NotReceived | ClaimProcStatus::Preauth))
+            .collect();
+        let mut used = vec![false; cps.len()];
+        let mut unmatched: Vec<EraProc> = vec![];
+        let mut matched: Vec<(EraProc, usize)> = vec![];
+        for p in &v.era.claims[cs.era_index].procs {
+            let fee = crate::x835::dec_from_f64;
+            let hit = cps.iter().enumerate().position(|(j, c)| {
+                c.proc_num != 0
+                    && (c.proc_num == p.proc_num
+                        || (c.code_sent == p.proc_code_billed
+                            && fee(c.fee_billed) == p.proc_fee
+                            && (supplemental && c.status == ClaimProcStatus::Received || !supplemental && c.status == ClaimProcStatus::NotReceived)
+                            && !used[j]))
+            });
+            match hit {
+                None => unmatched.push(p.clone()),
+                Some(j) => {
+                    used[j] = true;
+                    matched.push((p.clone(), j));
+                }
+            }
+        }
+        let status = |c: &ClaimProc| match c.status {
+            ClaimProcStatus::Received => "Recd".to_string(),
+            _ => String::new(),
+        };
+        cs.details.clear();
+        for p in &unmatched {
+            cs.details.push((vec![String::new(), String::new(), String::new(), "N".into(), p.proc_code_billed.clone(), crate::x835::f2(p.proc_fee)], 1));
+        }
+        for (p, j) in &matched {
+            let c = &cps[*j];
+            cs.details.push((vec![c.code_sent.clone(), crate::x835::f2_double(c.fee_billed), status(c), "Y".into(), p.proc_code_billed.clone(), crate::x835::f2(p.proc_fee)], 2));
+        }
+        for (j, c) in cps.iter_mut().enumerate() {
+            if used[j] {
+                continue;
+            }
+            cs.details.push((vec![c.code_sent.clone(), crate::x835::f2_double(c.fee_billed), status(c), "N".into(), String::new(), String::new()], 0));
+        }
+        cs.matched = matched.iter().map(|(_, j)| cps[*j].fee_billed).collect();
+        cs.unmatched_era = unmatched.len();
+        Ok(())
+    }
+
+    /// butOK_Click's checks: a claim chosen, then "Claim fee on claim does not match ERA. Continue anyway?" (split
+    /// claims: the matched procedures' fees must add up to the 835's claim fee), then the date of service within the
+    /// 835's range (a preauthorization with no 835 date passes). Answers come back in `fee_ok` / `date_ok`.
+    pub fn era_claim_select_ok(&mut self, v: &EraView, cs: &ClaimSelect, fee_ok: bool, date_ok: bool) -> Result<ClaimSelectOk> {
+        let Some(k) = cs.selected else { return fail("You must select a claim.") };
+        let claim = &cs.claims[k];
+        let c = &v.era.claims[cs.era_index];
+        let fee = if c.is_reversal { c.claim_fee.abs() } else { c.claim_fee };
+        let valid_fee = if c.is_split_claim {
+            cs.unmatched_era == 0 && cs.matched.iter().map(|f| crate::x835::dec_from_f64(*f)).sum::<Decimal>() == c.claim_fee
+        } else {
+            (claim.claim_fee - fee.to_f64().unwrap_or(0.0)).abs() < 0.0000001
+        };
+        if !valid_fee && !fee_ok {
+            return Ok(ClaimSelectOk::AskFee);
+        }
+        let preauth_no_date = claim.claim_type == "PreAuth" && chrono::Datelike::year(&c.date_service_start) <= 1900;
+        if !preauth_no_date && (claim.date_service < c.date_service_start || claim.date_service > c.date_service_end) && !date_ok {
+            return Ok(ClaimSelectOk::AskDate);
+        }
+        Ok(ClaimSelectOk::Picked(claim.claim_num))
+    }
+
+    /// The picked claim: its claim identifier set to the 835's tracking number (an e-claim), then hard attached and
+    /// opened as a found claim would be.
+    pub fn era_claim_picked(&mut self, v: &mut EraView, i: usize, claim_num: i64) -> Result<(EraClaimOpen, Option<String>)> {
+        let tracking = v.era.claims[i].claim_tracking_number.clone();
+        if !tracking.is_empty() && tracking != "0" {
+            self.db.execute("UPDATE claim SET ClaimIdentifier=? WHERE ClaimNum=?", (tracking, claim_num))?;
+        }
+        let Some(claim) = self.db.select_one::<Claim>(claim_num)? else { return Ok((EraClaimOpen::NoClaim, None)) };
+        self.era_claim_open_claim(v, i, claim, true)
     }
 
     /// The rest of ImportEraClaimData: the payment lines made (supplemental lines inserted) and the window's data.

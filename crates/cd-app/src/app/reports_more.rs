@@ -8,9 +8,17 @@ use eframe::egui::{self, Button, RichText, TextEdit};
 
 /// The window for the report with this internal name, if it belongs to this group.
 pub(super) fn open(name: &str, s: &mut Session) -> Option<Result<Box<dyn ReportDialog>, String>> {
+    open_with(name, s, true)
+}
+
+/// The same window opened from elsewhere (Send Claims' Outstanding Claims): 24.3 logs the report run only when it
+/// is chosen in the Standard Reports list.
+pub(super) fn open_with(name: &str, s: &mut Session, log_run: bool) -> Option<Result<Box<dyn ReportDialog>, String>> {
     let r: Result<Box<dyn ReportDialog>, String> = match name {
         "ODOutstandingInsClaims" => (|| {
-            s.report_log("Outstanding Insurance Claims report run.").map_err(|e| e.0)?;
+            if log_run {
+                s.report_log("Outstanding Insurance Claims report run.").map_err(|e| e.0)?;
+            }
             let mut o = s.out_ins_open().map_err(|e| e.0)?;
             let grid = s.out_ins_fill(&mut o, true).map_err(|e| e.0)?;
             Ok(Box::new(OutInsDialog { o, grid, selected: vec![], notice: None, confirm_zero: false, assign: 0, nav: None }) as Box<dyn ReportDialog>)

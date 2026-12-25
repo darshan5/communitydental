@@ -60,6 +60,8 @@ mod appt_task;
 mod msg_print_test;
 #[cfg(test)]
 mod tasks_more_test;
+#[cfg(test)]
+mod leftovers3_test;
 mod setup_sheets;
 mod setup_misc;
 mod clinics;

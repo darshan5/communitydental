@@ -211,6 +211,9 @@ impl Main {
         let (mut refresh, mut close, mut hist_refresh, mut undo, mut goto_queue, mut goto_hist) = (false, false, false, false, false, false);
         let (mut validate_btn, mut send_to): (bool, Option<i64>) = (false, None);
         let (mut preview_btn, mut blank_btn, mut print_btn) = (false, false, false);
+        let (mut procs_not_billed, mut outstanding, mut print_list, mut next_unsent, mut delete_claim) = (false, false, false, false, false);
+        let mut hist_double: Option<usize> = None;
+        let can_delete = s.has_permission(cd_model::EnumPermType::ClaimDelete).unwrap_or(false);
         let mut double: Option<i64> = None;
         let mut clicked: Option<(i64, bool)> = None;
         let mut hist_clicked: Option<(usize, bool)> = None;
@@ -242,7 +245,7 @@ impl Main {
                 ui.separator();
                 refresh = ui.button("Refresh").on_hover_text("Refresh the Grid").clicked();
                 ui.separator();
-                off(ui, "Procs Not Billed", "Not built yet.");
+                procs_not_billed = ui.button("Procs Not Billed").clicked();
                 close = ui.button("Close").clicked();
             });
             ui.horizontal(|ui| {
@@ -267,6 +270,8 @@ impl Main {
                             }
                         }
                     });
+                    // butNextUnsent: the next clinic with unsent claims.
+                    next_unsent = ui.button("Next Unsent").clicked();
                     ui.separator();
                 }
                 if !st.v.custom_defs.is_empty() {
@@ -288,6 +293,12 @@ impl Main {
                 ui.add(TextEdit::singleline(&mut st.v.proc_filter).desired_width(90.0));
                 ui.separator();
                 goto_queue = ui.button("Go to Account").clicked();
+                // The right-click menu's Delete Claim (shown for one claim whose missing data says it has no
+                // procedures; enabled with the ClaimDelete permission).
+                let chosen: Vec<i64> = rows.iter().map(|(n, _)| *n).filter(|n| st.selected.contains(n)).collect();
+                if st.v.delete_claim_offered(&chosen) {
+                    delete_claim = ui.add_enabled(can_delete, Button::new("Delete Claim")).clicked();
+                }
             });
             let mut cols: Vec<(&str, f32)> = vec![
                 ("DateService", 75.0),
@@ -326,8 +337,8 @@ impl Main {
                 ui.label(RichText::new("History").strong());
                 hist_refresh = ui.button("Refresh").on_hover_text("Refresh this list.").clicked();
                 undo = ui.button("Undo").on_hover_text("Change the status of claims back to 'Waiting'.").clicked();
-                ui.add_enabled(false, Button::new("Print List")).on_disabled_hover_text("Not built yet.");
-                ui.add_enabled(false, Button::new("Outstanding Claims")).on_disabled_hover_text("Not built yet.");
+                print_list = ui.button("Print List").on_hover_text("Print history list.").clicked();
+                outstanding = ui.button("Outstanding Claims").clicked();
                 goto_hist = ui.button("Go to Account").clicked();
                 ui.separator();
                 ui.label("From");
@@ -354,6 +365,9 @@ impl Main {
             let r = widgets::grid_with(ui, "send_hist", &g, |i| hs.contains(&i));
             if let Some(i) = r.clicked {
                 hist_clicked = Some((i, ctrl));
+            }
+            if let Some(i) = r.double_clicked {
+                hist_double = Some(i);
             }
         });
         if let Some((n, add)) = clicked {
@@ -449,8 +463,54 @@ impl Main {
                 Err(e) => st.notice = Some(e.0),
             }
         }
+        if next_unsent && st.v.next_unsent() {
+            st.selected.clear();
+        }
+        if delete_claim {
+            let chosen: Vec<i64> = rows.iter().map(|(n, _)| *n).filter(|n| st.selected.contains(n)).collect();
+            if let Some(&n) = chosen.first() {
+                if let Err(e) = s.claims_send_delete_claim(&mut st.v, n) {
+                    st.notice = Some(e.0);
+                }
+                st.selected.retain(|x| *x != n);
+            }
+        }
+        if print_list {
+            let doc = cd_core::print_more::claim_history_doc(&st.v.hist_from, &st.v.hist_to, st.v.history.iter().map(|h| h.cells.clone()).collect());
+            if let Err(e) = super::printing::print_logged(s, &doc, "Claim history list printed", true, 0) {
+                st.notice = Some(e);
+            }
+        }
+        // gridHistory_CellDoubleClick: an ERA opens its window; the others open FormEtransEdit / FormEtrans277Edit.
+        let mut era: Option<i64> = None;
+        if let Some(i) = hist_double {
+            if let Some(h) = st.v.history.get(i) {
+                if h.etype == cd_model::EtransType::ERA_835 {
+                    era = Some(h.etrans_num);
+                } else {
+                    st.notice = Some("Viewing this kind of transaction (FormEtransEdit, FormEtrans277Edit) is not built yet in this program.".into());
+                }
+            }
+        }
         if !open || close {
             self.claims_send = None;
+        }
+        if procs_not_billed {
+            if let Err(e) = self.open_report_standalone("ODProcsNotBilled") {
+                if let Some(st) = &mut self.claims_send {
+                    st.notice = Some(e);
+                }
+            }
+        }
+        if outstanding {
+            if let Err(e) = self.open_report_standalone("ODOutstandingInsClaims") {
+                if let Some(st) = &mut self.claims_send {
+                    st.notice = Some(e);
+                }
+            }
+        }
+        if let Some(n) = era {
+            self.era_view_from(n)?;
         }
         if let Some(p) = goto {
             self.select_patient_num(p)?;

@@ -201,7 +201,7 @@ impl Session {
     }
 
     /// Tasks.TaskEditCreateLog: the patient comes from the task (or its appointment).
-    fn task_log(&mut self, perm: EnumPermType, text: &str, task: Option<&Task>) -> Result<()> {
+    pub(crate) fn task_log(&mut self, perm: EnumPermType, text: &str, task: Option<&Task>) -> Result<()> {
         let Some(t) = task else { return Ok(()) };
         let mut pat = 0;
         if t.key_num != 0 {

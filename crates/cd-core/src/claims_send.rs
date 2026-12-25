@@ -103,6 +103,48 @@ impl SendView {
             .collect()
     }
 
+    /// Whether Delete Claim shows on the right-click menu: one claim chosen, with the no-procedures message.
+    pub fn delete_claim_offered(&self, chosen: &[i64]) -> bool {
+        chosen.len() == 1 && self.all.iter().any(|q| q.claim_num == chosen[0] && q.missing_data.contains(NO_PROCS_MESSAGE))
+    }
+
+    /// Next Unsent (butNextUnsent_Click, clinics on): the next clinic after the last chosen one that has unsent
+    /// claims, or else the first such clinic that isn't chosen; it becomes the only one chosen. Unassigned is skipped.
+    /// Returns whether the choice changed.
+    pub fn next_unsent(&mut self) -> bool {
+        let Some(list) = &self.clinics else { return false };
+        let custom = if self.custom_index == 0 { 0 } else { self.custom_defs.get(self.custom_index - 1).map_or(0, |d| d.def_num) };
+        let offset = usize::from(list.iter().any(|(n, _)| *n == 0));
+        let clinics: Vec<i64> = list.iter().map(|(n, _)| *n).filter(|n| *n != 0).collect();
+        let selected: Vec<usize> = list.iter().enumerate().filter(|(_, (n, _))| self.clinic_sel.contains(n)).map(|(i, _)| i).collect();
+        let max = selected.iter().copied().max().map_or(-1, |m| m as i64);
+        let mut next: Option<usize> = None;
+        for (i, c) in clinics.iter().enumerate() {
+            let index = i + offset;
+            if selected.contains(&index) {
+                continue;
+            }
+            let count = self.all.iter().filter(|q| q.clinic_num == *c && (custom == 0 || q.custom_tracking == custom)).count();
+            if count > 0 && next.is_none() {
+                next = Some(index);
+            }
+            if (index as i64) <= max {
+                continue;
+            }
+            if count > 0 {
+                next = Some(index);
+                break;
+            }
+        }
+        match next {
+            Some(i) => {
+                self.clinic_sel = vec![list[i].0];
+                true
+            }
+            None => false,
+        }
+    }
+
     pub fn clearinghouse_descript(&self, num: i64) -> String {
         if num == 0 {
             return String::new();
@@ -459,6 +501,31 @@ impl Session {
         }
         self.claims_send_refresh(v)?;
         self.claims_send_history(v)
+    }
+
+    /// The queue's right-click Delete Claim (menuItemDeleteClaim_Click), offered when exactly one claim is chosen and
+    /// its missing data says it has no procedures. A claim with procedure codes, or with paid claim procedures,
+    /// refuses; otherwise its claim procedures, its ERA attachments and the claim are deleted, with the log entry.
+    pub fn claims_send_delete_claim(&mut self, v: &mut SendView, claim_num: i64) -> Result<()> {
+        let Some(q) = v.all.iter().find(|q| q.claim_num == claim_num).cloned() else { return Ok(()) };
+        if !q.proc_code_string.is_empty() {
+            return fail("Cannot delete, there are procedures attached to this claim.");
+        }
+        let Some(claim) = self.db.select_one::<Claim>(claim_num)? else { return Ok(()) };
+        let cps = self.db.select::<ClaimProc>("WHERE ClaimNum = ?", (claim_num,))?;
+        let paid = [ClaimProcStatus::Received, ClaimProcStatus::Supplemental, ClaimProcStatus::CapComplete, ClaimProcStatus::CapClaim];
+        if cps.iter().any(|c| paid.contains(&c.status)) {
+            return fail("Cannot delete, there are claim procedures attached to this claim.");
+        }
+        for c in &cps {
+            self.db.execute("DELETE FROM claimproc WHERE ClaimProcNum = ?", (c.claim_proc_num,))?;
+        }
+        self.db.execute("DELETE FROM etrans835attach WHERE ClaimNum = ?", (claim_num,))?;
+        self.db.execute("DELETE FROM claim WHERE ClaimNum = ?", (claim_num,))?;
+        let text = format!("{}, Date Entry: {}, Date of Service: {}", q.pat_name, short_date_raw(claim.sec_date_entry), short_date_raw(claim.date_service));
+        let user = self.user.clone();
+        crate::security_log::write_full(&mut self.db, &user, EnumPermType::ClaimDelete, claim.pat_num, &text, claim_num, claim.sec_date_t_edit)?;
+        self.claims_send_refresh(v)
     }
 
     /// Go to Account from the queue or the history: exactly one, with a patient.

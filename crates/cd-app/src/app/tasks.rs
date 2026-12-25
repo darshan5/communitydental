@@ -54,6 +54,12 @@ pub(super) struct TaskEditWin {
     reply_note: bool,
     /// FormTaskHist's rows, while it is open.
     hist: Option<Vec<[String; 4]>>,
+    /// The attachment box (text, label), loaded when the window first shows and after the attachments change.
+    attach_label: Option<(String, String)>,
+    /// FormTaskAttachments, while open.
+    attach: Option<AttachWin>,
+    /// FrmAutoNoteCompose, while open: for the description (appended, or Edit Auto Note replacing it) or the note.
+    compose: Option<(ComposeFor, super::auto_note_compose::ComposeWin)>,
     /// Change User: the simple switch log on (user name, password).
     change_user: Option<(String, String)>,
     pub(super) note: Option<NoteForm>,
@@ -63,7 +69,30 @@ pub(super) struct TaskEditWin {
     error: Option<String>,
 }
 
+/// What the auto note being composed is for.
+#[derive(Clone, Copy, PartialEq)]
+enum ComposeFor {
+    /// butAutoNote: appended to the description.
+    Append,
+    /// ButEditAutoNote: the description's prompts answered, the description replaced.
+    Edit,
+    /// The note window's Auto Note: appended to the note.
+    Note,
+}
+
+/// FormTaskAttachments: the grid, whether anything changed, and FormTaskAttachmentEdit over it.
+struct AttachWin {
+    list: Vec<cd_model::TaskAttachment>,
+    changed: bool,
+    read_only: bool,
+    edit: Option<cd_core::task_attach::AttachEdit>,
+    /// The delete question showing (its text).
+    ask_delete: Option<String>,
+    msg: Option<String>,
+}
+
 struct OptionsForm {
+    sort_appt: bool,
     show_done: bool,
     since: String,
     show_archived: bool,
@@ -113,6 +142,8 @@ pub(super) struct SearchForm {
 pub(super) struct TasksState {
     /// Search, while open.
     search: Option<SearchForm>,
+    /// Manage Blocks (FormTaskListBlocks), while open.
+    pub(super) blocks: Option<cd_core::task_blocks::TaskBlocks>,
     /// The date box's text while being typed (the dated tabs).
     date_text: Option<String>,
     filter_form: Option<FilterForm>,
@@ -364,7 +395,7 @@ impl TaskEditWin {
     }
 
     fn new(id: u64, e: TaskEdit) -> Self {
-        TaskEditWin { id, e, reply_to: None, reply_note: false, hist: None, change_user: None, note: None, send: None, pick: None, ask: None, error: None }
+        TaskEditWin { id, e, reply_to: None, reply_note: false, hist: None, attach_label: None, attach: None, compose: None, change_user: None, note: None, send: None, pick: None, ask: None, error: None }
     }
 }
 
@@ -389,8 +420,205 @@ enum EditAct {
     NowFinished,
     Reply,
     History,
+    Attachments,
     ChangeUserOpen,
     ChangeUser(String, String),
+}
+
+/// FrmAutoNoteCompose over a Task window (or its note window): Auto Note appends the completed note; Edit Auto Note
+/// opens with the description and replaces it.
+fn show_task_compose(ctx: &egui::Context, s: &mut cd_core::Session, w: &mut TaskEditWin) {
+    let Some((target, cw)) = w.compose.as_mut() else { return };
+    let target = *target;
+    if !cw.started {
+        cw.started = true;
+        let start = if target == ComposeFor::Edit { w.e.descript.clone() } else { String::new() };
+        match s.auto_note_compose_open(&start) {
+            Ok(c) => cw.c = c,
+            Err(e) => {
+                w.error = Some(e.0);
+                w.compose = None;
+                return;
+            }
+        }
+    }
+    let done = match super::auto_note_compose::show(ctx, cw) {
+        super::auto_note_compose::Closed::Open => return,
+        super::auto_note_compose::Closed::Saved(t) => Some(t),
+        super::auto_note_compose::Closed::Cancelled => None,
+    };
+    if let Err(e) = s.auto_note_compose_close(&cw.c) {
+        w.error = Some(e.0);
+    }
+    w.compose = None;
+    if let Some(t) = done {
+        match target {
+            ComposeFor::Append => w.e.descript.push_str(&t),
+            ComposeFor::Edit => w.e.descript = t,
+            ComposeFor::Note => {
+                if let Some(n) = &mut w.note {
+                    n.text.push_str(&t);
+                }
+            }
+        }
+    }
+}
+
+/// FormTaskAttachments over a Task window (the Task window waits beneath it).
+fn show_attachments(ctx: &egui::Context, s: &mut cd_core::Session, w: &mut TaskEditWin) {
+    let task = w.e.task.clone();
+    let task_is_new = w.e.is_new;
+    let Some(a) = &mut w.attach else { return };
+    let (mut add, mut open_row, mut close) = (false, None, false);
+    if a.edit.is_none() {
+        egui::Modal::new(egui::Id::unique(("task_att", w.id))).show(ctx, |ui| {
+            ui.set_min_width(600.0);
+            ui.label(RichText::new("Task Attachments").strong().size(15.0));
+            egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+                egui::Grid::new(("task_att_g", w.id)).num_columns(2).striped(true).min_col_width(50.0).show(ui, |ui| {
+                    ui.strong("Doc");
+                    ui.strong("Description");
+                    ui.end_row();
+                    for (i, r) in cd_core::task_attach::attachment_rows(&a.list).iter().enumerate() {
+                        ui.vertical_centered(|ui| ui.label(&r[0]));
+                        if ui.add(egui::Label::new(&r[1]).sense(Sense::click())).double_clicked() {
+                            open_row = Some(i);
+                        }
+                        ui.end_row();
+                    }
+                });
+            });
+            if let Some(m) = &a.msg {
+                ui.colored_label(Color32::DARK_RED, m);
+            }
+            ui.horizontal(|ui| {
+                add = ui.add_enabled(!a.read_only, Button::new("Add")).clicked();
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    close = ui.add(Button::new("Close").min_size(vec2(75.0, 24.0))).clicked();
+                });
+            });
+        });
+    }
+    if add {
+        a.msg = None;
+        match s.task_attach_can_add(&task) {
+            Ok(Some(m)) => a.msg = Some(m.trim_end().to_string()),
+            Ok(None) => match s.task_attach_edit_open(&task, task_is_new, None, false) {
+                Ok((e, _)) => a.edit = Some(e),
+                Err(e) => a.msg = Some(e.0),
+            },
+            Err(e) => a.msg = Some(e.0),
+        }
+    }
+    if let Some(i) = open_row {
+        a.msg = None;
+        match s.task_attach_edit_open(&task, task_is_new, a.list.get(i).cloned(), a.read_only) {
+            Ok((e, m)) => {
+                a.edit = Some(e);
+                a.msg = m;
+            }
+            Err(e) => a.msg = Some(e.0),
+        }
+    }
+    let mut done = false;
+    if let Some(e) = &mut a.edit {
+        let (mut save, mut delete, mut cancel) = (false, false, false);
+        egui::Modal::new(egui::Id::unique(("task_att_e", w.id))).show(ctx, |ui| {
+            ui.set_min_width(460.0);
+            ui.label(RichText::new("Task Attachment").strong().size(15.0));
+            let editable = e.can_edit && !e.read_only;
+            egui::Grid::new(("task_att_eg", w.id)).num_columns(2).show(ui, |ui| {
+                ui.label("Task Num");
+                ui.label(task.task_num.to_string());
+                ui.end_row();
+                ui.label("Doc Num");
+                ui.horizontal(|ui| {
+                    ui.label(&e.doc_text);
+                    ui.add_enabled(false, Button::new("Attach")).on_disabled_hover_text("Picking a patient image is not built yet in this program.");
+                    ui.add_enabled(false, Button::new("Import")).on_disabled_hover_text("Importing a document is not built yet in this program.");
+                    ui.add_enabled(false, Button::new("View Doc")).on_disabled_hover_text("Not built yet.");
+                });
+                ui.end_row();
+                ui.label("Description");
+                ui.add_enabled(editable, TextEdit::singleline(&mut e.description).desired_width(320.0));
+                ui.end_row();
+                ui.label("Text");
+                if editable {
+                    ui.add(TextEdit::multiline(&mut e.text_value).desired_width(320.0).desired_rows(5));
+                } else {
+                    ui.add(TextEdit::multiline(&mut e.text_value.as_str()).desired_width(320.0).desired_rows(5));
+                }
+                ui.end_row();
+            });
+            if let Some(m) = &a.msg {
+                ui.colored_label(Color32::DARK_RED, m);
+            }
+            ui.horizontal(|ui| {
+                delete = ui.add_enabled(editable, Button::new("Delete")).clicked();
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    cancel = ui.add(Button::new("Cancel").min_size(vec2(75.0, 24.0))).clicked();
+                    save = ui.add_enabled(editable, Button::new(RichText::new("Save").strong()).min_size(vec2(75.0, 24.0))).clicked();
+                });
+            });
+        });
+        if save {
+            match s.task_attach_save(&task, e) {
+                Ok(()) => {
+                    a.changed = true;
+                    done = true;
+                }
+                Err(err) => a.msg = Some(err.0),
+            }
+        } else if delete {
+            match s.task_attach_delete_question(&task, e) {
+                Ok(None) => done = true,
+                Ok(Some(q)) => a.ask_delete = Some(q),
+                Err(err) => a.msg = Some(err.0),
+            }
+        } else if cancel {
+            done = true;
+            a.msg = None;
+        }
+        if let Some(q) = a.ask_delete.clone() {
+            let (mut yes, mut no) = (false, false);
+            egui::Modal::new(egui::Id::unique(("task_att_q", w.id))).show(ctx, |ui| {
+                ui.label(q.trim_end());
+                ui.horizontal(|ui| {
+                    yes = ui.button("Yes").clicked();
+                    no = ui.button("No").clicked();
+                });
+            });
+            if yes {
+                a.ask_delete = None;
+                match s.task_attach_delete(e) {
+                    Ok(()) => {
+                        a.changed = true;
+                        done = true;
+                    }
+                    Err(err) => a.msg = Some(err.0),
+                }
+            } else if no {
+                a.ask_delete = None;
+            }
+        }
+    }
+    if done {
+        a.edit = None;
+        if let Ok(list) = s.task_attachments(task.task_num) {
+            a.list = list;
+        }
+    }
+    if close {
+        let changed = a.changed;
+        w.attach = None;
+        if changed {
+            let list = s.task_attachments(task.task_num).unwrap_or_default();
+            w.attach_label = Some(cd_core::task_attach::attachments_text(&list));
+            if let Err(e) = s.task_attach_changed(task.task_num) {
+                w.error = Some(e.0);
+            }
+        }
+    }
 }
 
 /// Reply's last step: the task moved to the inbox and saved; the window closes.
@@ -469,6 +697,16 @@ fn show_edit(ctx: &egui::Context, w: &mut TaskEditWin) -> EditAct {
                             }
                         });
                         ui.end_row();
+                        if let Some((text, label)) = &w.attach_label {
+                            ui.label(label);
+                            ui.horizontal(|ui| {
+                                ui.add(TextEdit::singleline(&mut text.as_str()).desired_width(260.0));
+                                if ui.button("...").on_hover_text("Attachments").clicked() {
+                                    act = EditAct::Attachments;
+                                }
+                            });
+                            ui.end_row();
+                        }
                         if e.task.object_type == TaskObjectType::Patient {
                             ui.label("Patient Name");
                             ui.horizontal(|ui| {
@@ -550,6 +788,16 @@ fn show_edit(ctx: &egui::Context, w: &mut TaskEditWin) -> EditAct {
                 ui.vertical(|ui| {
                     ui.label("Description");
                     super::spell::note_enabled(ui, e.can_edit_text && !e.deleted, &mut e.descript, |t| t.desired_width(f32::INFINITY).desired_rows(7));
+                    ui.horizontal(|ui| {
+                        if ui.add_enabled(e.can_edit_text && !e.deleted && !e.is_read_only, Button::new("Auto Note")).clicked() {
+                            w.compose = Some((ComposeFor::Append, super::auto_note_compose::ComposeWin::new(Default::default())));
+                        }
+                        if cd_core::auto_note_compose::has_prompt(&e.descript)
+                            && ui.add_enabled(e.can_edit_text && !e.deleted && !e.is_read_only, Button::new("Edit Auto Note")).clicked()
+                        {
+                            w.compose = Some((ComposeFor::Edit, super::auto_note_compose::ComposeWin::new(Default::default())));
+                        }
+                    });
                     ui.horizontal(|ui| {
                         ui.label("Override");
                         ui.add_enabled(e.can_edit_text && !e.deleted, TextEdit::singleline(&mut e.descript_override).desired_width(f32::INFINITY));
@@ -674,7 +922,7 @@ fn show_edit(ctx: &egui::Context, w: &mut TaskEditWin) -> EditAct {
             w.change_user = None;
         }
     }
-    let (mut close_note, mut note_ask) = (false, None);
+    let (mut close_note, mut note_ask, mut open_compose) = (false, None, false);
     if let Some(n) = &mut w.note {
         egui::Modal::new(egui::Id::unique(("task_note", w.id))).show(ctx, |ui| {
             ui.set_min_width(460.0);
@@ -689,6 +937,9 @@ fn show_edit(ctx: &egui::Context, w: &mut TaskEditWin) -> EditAct {
             });
             super::spell::note(ui, &mut n.text, |t| t.desired_width(440.0).desired_rows(6));
             ui.horizontal(|ui| {
+                if ui.button("Auto Note").clicked() {
+                    open_compose = true;
+                }
                 if ui.button("Delete").clicked() {
                     match n.num {
                         Some(num) => note_ask = Some(EditAsk::NoteDelete(num)),
@@ -705,6 +956,9 @@ fn show_edit(ctx: &egui::Context, w: &mut TaskEditWin) -> EditAct {
                 });
             });
         });
+    }
+    if open_compose {
+        w.compose = Some((ComposeFor::Note, super::auto_note_compose::ComposeWin::new(Default::default())));
     }
     if close_note {
         w.note = None;
@@ -828,6 +1082,7 @@ impl Main {
         let filter_shown = s.tasks_filter_shown().map_err(|e| e.0)?;
         self.tasks = Some(Box::new(TasksState {
             search: None,
+            blocks: None,
             date_text: None,
             filter_form: None,
             filter_shown,
@@ -897,6 +1152,18 @@ impl Main {
                 let name = s.db.select_one::<cd_model::Userod>(n).ok().flatten().map_or(String::new(), |u| u.user_name);
                 w.reply_to = Some((n, name));
             }
+            if w.attach_label.is_none() {
+                let list = s.task_attachments(w.e.task.task_num).unwrap_or_default();
+                w.attach_label = Some(cd_core::task_attach::attachments_text(&list));
+            }
+            if w.attach.is_some() {
+                show_attachments(ctx, s, w);
+                continue;
+            }
+            if w.compose.is_some() {
+                show_task_compose(ctx, s, w);
+                continue;
+            }
             let act = show_edit(ctx, w);
             let r: Result<(), cd_core::Error> = match act {
                 EditAct::None => Ok(()),
@@ -948,6 +1215,9 @@ impl Main {
                         Err(e) => Err(e),
                     }
                 }
+                EditAct::Attachments => s.task_attachments(w.e.task.task_num).map(|list| {
+                    w.attach = Some(AttachWin { list, changed: false, read_only: w.e.is_read_only, edit: None, ask_delete: None, msg: None });
+                }),
                 EditAct::History => s.task_history(w.e.task.task_num).map(|rows| w.hist = Some(rows)),
                 EditAct::ChangeUserOpen => {
                     if w.e.is_new {
@@ -1232,6 +1502,7 @@ impl Main {
                 ui.checkbox(&mut o.collapsed, "Tasks Collapsed by Default");
                 ui.checkbox(&mut o.show_archived, "Show Archived Task Lists");
                 ui.checkbox(&mut o.sound, "Play sound for blocked tasks");
+                ui.checkbox(&mut o.sort_appt, "Sort appointment type tasks by AptDateTime");
                 ui.horizontal(|ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         cancel = ui.add(Button::new("Cancel").min_size(vec2(75.0, 24.0))).clicked();
@@ -1241,6 +1512,7 @@ impl Main {
             });
             if save {
                 let (a, b, c, d, e2) = (o.show_done, o.since.clone(), o.show_archived, o.collapsed, o.sound);
+                t.view.sort_appt = o.sort_appt;
                 match s.tasks_options_save(&mut t.view, a, &b, c, d, e2) {
                     Ok(()) => t.options = None,
                     Err(e) => t.error = Some(e.0),
@@ -1256,6 +1528,8 @@ impl Main {
         let mut tree_to: Option<usize> = None;
         let mut date_pick: Option<chrono::NaiveDate> = None;
         let mut search_btn = false;
+        let mut blocks_btn = false;
+        let mut search_goto: Option<i64> = None;
         let (mut add_list, mut add_task, mut add_reminder, mut options, mut refilter) = (false, false, false, false, false);
         let mut filter_btn = false;
         let filter_text = if t.view.tree.is_empty() { String::new() } else { s.tasks_filter_text(&t.view).unwrap_or_default() };
@@ -1272,7 +1546,7 @@ impl Main {
                     }
                 });
                 search_btn = ui.button("Search").clicked();
-                ui.add_enabled(false, Button::new("Manage Blocks")).on_disabled_hover_text("Not built yet.");
+                blocks_btn = ui.button("Manage Blocks").clicked();
                 if t.filter_shown {
                     filter_btn = ui.button("Task Filter").on_hover_text("Select filter.").clicked();
                 }
@@ -1365,6 +1639,65 @@ impl Main {
                     t.filter_form = Some(FilterForm { clinics, regions, pick_clinics, pick_regions, start: sd(t.view.filter.date_start), end: sd(t.view.filter.date_end), pat_mode, main_pat, task_pat });
                 }
                 Err(e) => err = Some(e.0),
+            }
+        }
+        if blocks_btn {
+            match s.task_blocks_open() {
+                Ok(b) => t.blocks = Some(b),
+                Err(e) => err = Some(e.0),
+            }
+        }
+        if let Some(b) = &mut t.blocks {
+            let (mut save, mut cancel, mut all, mut none) = (false, false, false, false);
+            let mut toggled: Option<Vec<usize>> = None;
+            fn tree(ui: &mut egui::Ui, nodes: &[cd_core::task_blocks::BlockNode], path: &mut Vec<usize>, toggled: &mut Option<Vec<usize>>) {
+                for (i, n) in nodes.iter().enumerate() {
+                    path.push(i);
+                    let mut on = n.checked;
+                    if n.children.is_empty() {
+                        if ui.checkbox(&mut on, &n.descript).changed() {
+                            *toggled = Some(path.clone());
+                        }
+                    } else {
+                        egui::CollapsingHeader::new(&n.descript).id_salt(("blk", n.task_list_num)).default_open(true).show(ui, |ui| {
+                            if ui.checkbox(&mut on, "(this list and all below)").changed() {
+                                *toggled = Some(path.clone());
+                            }
+                            tree(ui, &n.children, path, toggled);
+                        });
+                    }
+                    path.pop();
+                }
+            }
+            egui::Window::new("Task List Blocks").id(egui::Id::unique("task_blocks")).default_size([380.0, 480.0]).collapsible(false).show(ctx, |ui| {
+                ui.label("Checked task lists won't pop up their tasks.");
+                egui::ScrollArea::vertical().max_height(ui.available_height() - 40.0).show(ui, |ui| {
+                    tree(ui, &b.roots, &mut vec![], &mut toggled);
+                });
+                ui.horizontal(|ui| {
+                    all = ui.button("Set All").clicked();
+                    none = ui.button("Set None").clicked();
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        cancel = ui.button("Cancel").clicked();
+                        save = ui.button("Save").clicked();
+                    });
+                });
+            });
+            if let Some(p) = toggled {
+                cd_core::task_blocks::toggle(&mut b.roots, &p);
+            }
+            if all || none {
+                for r in &mut b.roots {
+                    r.set_all(all);
+                }
+            }
+            if save {
+                match s.task_blocks_save(b) {
+                    Ok(()) => t.blocks = None,
+                    Err(e) => err = Some(e.0),
+                }
+            } else if cancel {
+                t.blocks = None;
             }
         }
         if search_btn && t.search.is_none() {
@@ -1479,6 +1812,15 @@ impl Main {
                             if resp.double_clicked() {
                                 search_open = Some(r.task_num);
                             }
+                            // The grid's right-click Go To (enabled for a task attached to a patient or appointment).
+                            let num = r.task_num;
+                            resp.context_menu(|ui| {
+                                let attached = s.db.select_one::<cd_model::Task>(num).ok().flatten().is_some_and(|tk| tk.object_type != cd_model::TaskObjectType::None && tk.key_num > 0);
+                                if ui.add_enabled(attached, Button::new("Go To")).clicked() {
+                                    search_goto = Some(num);
+                                    ui.close();
+                                }
+                            });
                             ui.end_row();
                         }
                     });
@@ -1550,7 +1892,7 @@ impl Main {
         if options {
             match s.tasks_options_load() {
                 Ok((collapsed, sound)) => {
-                    t.options = Some(OptionsForm { show_done: t.view.show_done, since: cd_core::format::short_date_raw(t.view.done_since), show_archived: t.view.show_archived, collapsed, sound })
+                    t.options = Some(OptionsForm { sort_appt: t.view.sort_appt, show_done: t.view.show_done, since: cd_core::format::short_date_raw(t.view.done_since), show_archived: t.view.show_archived, collapsed, sound })
                 }
                 Err(e) => err = Some(e.0),
             }
@@ -1731,6 +2073,35 @@ impl Main {
         }
         if let Some(p) = goto {
             self.select_patient_num(p)?;
+        }
+        if let Some(num) = search_goto {
+            self.task_go_to(num)?;
+        }
+        Ok(())
+    }
+
+    /// FormOpenDental.TaskGoTo for a task: a patient is selected; an appointment's day opens in the book with it
+    /// selected (a planned or unscheduled one says so and stays on the shown day).
+    pub(super) fn task_go_to(&mut self, task_num: i64) -> Outcome<()> {
+        let Some(tk) = self.session.db.select_one::<cd_model::Task>(task_num).map_err(|e| e.to_string())? else { return Ok(()) };
+        if tk.object_type == cd_model::TaskObjectType::None || tk.key_num == 0 {
+            return Ok(());
+        }
+        if tk.object_type == cd_model::TaskObjectType::Patient {
+            return self.select_patient_num(tk.key_num);
+        }
+        if tk.object_type == cd_model::TaskObjectType::Appointment {
+            let Some(a) = self.session.db.select_one::<cd_model::Appointment>(tk.key_num).map_err(|e| e.to_string())? else {
+                return Err("Appointment has been deleted, so it's not available.".into());
+            };
+            self.select_patient_num(a.pat_num)?;
+            if a.apt_status == cd_model::ApptStatus::Planned || a.apt_status == cd_model::ApptStatus::UnschedList {
+                self.module = super::shell::Module::Appointments;
+                return Err("Cannot navigate to appointment.  Use the Other Appointments button.".into());
+            }
+            self.schedule.date = a.apt_date_time.date();
+            self.schedule.selected_apt = a.apt_num;
+            self.switch_module(super::shell::Module::Appointments)?;
         }
         Ok(())
     }

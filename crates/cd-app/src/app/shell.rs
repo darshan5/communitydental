@@ -155,6 +155,9 @@ pub(super) struct Main {
     /// The newest signal from other workstations already acted on, and when they were last read.
     pub last_signal: i64,
     pub signals_read: Instant,
+    /// Reminder popups when due: the reminders tracked, and when the last signal interval ran.
+    pub reminders: cd_core::task_reminders::ReminderTracker,
+    pub reminders_read: Option<Instant>,
     title: String,
     allowed: Vec<Module>,
 }
@@ -338,6 +341,8 @@ impl Main {
             last_input: Instant::now(),
             last_signal: 0,
             signals_read: Instant::now(),
+            reminders: Default::default(),
+            reminders_read: None,
             title: String::new(),
             allowed,
         }
@@ -1588,6 +1593,24 @@ impl Main {
         }
     }
 
+    /// The signal interval (ProcessSigsIntervalInSecs; 0 turns signal processing off in 24.3): reminders that fell
+    /// due pop up, each in a task window (the Tasks window opens to hold them).
+    pub(super) fn reminder_tick(&mut self) {
+        let secs = self.session.db.pref("ProcessSigsIntervalInSecs").ok().flatten().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0);
+        if secs == 0 || self.reminders_read.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(secs)) {
+            return;
+        }
+        self.reminders_read = Some(Instant::now());
+        let open_tasks: Vec<i64> = self.tasks.as_ref().map_or(vec![], |t| t.edits.iter().map(|w| w.e.task.task_num).collect());
+        if let Ok(pops) = self.session.task_reminders_tick(&mut self.reminders, &open_tasks) {
+            if !pops.is_empty() && (self.tasks.is_some() || self.open_tasks().is_ok()) {
+                for e in pops {
+                    let _ = self.tasks_push_edit(e);
+                }
+            }
+        }
+    }
+
     /// Every two seconds: the signals other workstations wrote, acted on as 24.3's ProcessSignals does for what this
     /// program shows (the appointment book, the selected patient's modules, the spell checker).
     fn poll_signals(&mut self, ctx: &egui::Context) {
@@ -1602,6 +1625,8 @@ impl Main {
             return;
         }
         let Ok(list) = self.session.signals_since(self.last_signal) else { return };
+        let _ = self.session.task_reminders_update(&mut self.reminders, &list);
+        self.reminder_tick();
         let Some(last) = list.last() else { return };
         self.last_signal = last.signal_num;
         self.light_grid_signals(&list);
@@ -1752,6 +1777,8 @@ pub enum PickFor {
     SplitOtherFam,
     /// A patient payment plan's new guarantor (FormPayPlan's Change).
     PayPlanGuarantor,
+    /// The ERA claim picker's patient (FormEtrans835ClaimSelect's butPatFind).
+    EraClaimPatient,
 }
 
 impl Main {
@@ -1760,6 +1787,7 @@ impl Main {
             PickFor::DynGuarantor => self.dyn_guarantor_picked(pat_num),
             PickFor::SplitOtherFam => self.split_other_fam_picked(pat_num),
             PickFor::PayPlanGuarantor => self.pay_plan_guarantor_picked(pat_num),
+            PickFor::EraClaimPatient => self.era_claim_patient_picked(pat_num),
         }
     }
 }

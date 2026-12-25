@@ -48,6 +48,21 @@ impl Main {
         Ok(())
     }
 
+    /// One report window opened on its own from another window (Send Claims' Outstanding Claims and Procs Not
+    /// Billed, the ERA list's Auto Processed ERAs), without the Standard Reports list and without the report-run log entry the list writes.
+    pub(super) fn open_report_standalone(&mut self, name: &str) -> Result<(), String> {
+        let s = &mut self.session;
+        let d = super::reports_monthly::open_with(name, s, false).or_else(|| super::reports_more::open_with(name, s, false)).or_else(|| super::reports_more2::open_with(name, s, false));
+        match d {
+            Some(Ok(d)) => {
+                self.reports = Some(Box::new(ReportsState { list: Default::default(), dialog: Some(d), output: None, notice: None, standalone: true }));
+                Ok(())
+            }
+            Some(Err(e)) => Err(e),
+            None => Err("This report is not built yet in this program.".into()),
+        }
+    }
+
     pub(super) fn show_reports(&mut self, ctx: &egui::Context) -> Outcome<()> {
         let shown = self.schedule.date;
         let Some(st) = &mut self.reports else { return Ok(()) };

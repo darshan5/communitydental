@@ -89,7 +89,7 @@ impl Session {
     }
 }
 
-fn not_authorized(perm: EnumPermType) -> Error {
+pub(crate) fn not_authorized(perm: EnumPermType) -> Error {
     Error(format!("Not authorized.\nA user with the SecurityAdmin permission must grant you access for:\n{}", perm.name()))
 }
 
