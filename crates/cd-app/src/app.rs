@@ -295,4 +295,6 @@ mod patsel_display_test;
 #[cfg(test)]
 mod add_patient_test;
 #[cfg(test)]
+mod patient_edit_test;
+#[cfg(test)]
 mod patsel_search_test;

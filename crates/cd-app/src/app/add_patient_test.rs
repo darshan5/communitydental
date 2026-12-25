@@ -86,6 +86,8 @@ fn message(h: &mut Ui) -> Option<String> {
 
 #[test]
 fn add_pt_and_add_many() {
+    // Save asks about required fields first; the Required Fields test adds some while it runs, so these take turns.
+    let _turn = crate::app::setup_prefs::prefs_test::TURN.lock().unwrap_or_else(|e| e.into_inner());
     let mut db = Db::connect(&settings()).unwrap();
     let max1 = |db: &mut Db, t: &str, k: &str| db.rows(&format!("SELECT IFNULL(MAX({k}),0) FROM {t}"), ()).unwrap()[0][0].as_i64();
     let restore = Restore {

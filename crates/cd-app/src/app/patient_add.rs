@@ -2,6 +2,7 @@
 use super::shell::Main;
 use super::Outcome;
 use cd_core::patient_add::family::{AddFamily, FamSave};
+use cd_core::patient_add::existing::{relationship_names, GuardianEdit};
 use cd_core::patient_add::{status_name, EditAsk, EditSave, PatientEdit};
 use cd_core::setup_ins::{PlanFilter, PlanRow};
 use cd_model::*;
@@ -19,6 +20,17 @@ pub struct State {
     /// The plan picker for insurance box 0 or 1, with its rows.
     pub pick_plan: Option<(usize, Vec<PlanRow>, Option<usize>)>,
     pub pick_referral: Option<(Vec<Referral>, Option<usize>)>,
+    /// The edit window's guardian window, and whether its family member list is open.
+    pub guardian: Option<GuardianEdit>,
+    pub guardian_pick: bool,
+    /// "Replace existing relationships with default relationships for entire family?"
+    pub defaults_ask: bool,
+    /// "Is the referral source an existing patient?"
+    pub referral_ask: bool,
+    /// The referral list the edit window's Referred From picks from.
+    pub edit_referrals: Option<(Vec<Referral>, Option<usize>)>,
+    /// A message shown over the edit window.
+    pub edit_msg: Option<String>,
 }
 
 fn text(ui: &mut egui::Ui, label: &str, v: &mut String, w: f32) -> bool {
@@ -66,6 +78,16 @@ impl Main {
         Ok(())
     }
 
+    /// A double-click in the Family module (the family list, or a patient information row that isn't a referral or
+    /// other link): the edit window for the current patient.
+    pub(super) fn patient_edit_existing(&mut self, pat_num: i64, check_terminal: bool) -> Outcome<()> {
+        self.session.db.ensure_connected().map_err(|e| e.to_string())?;
+        let e = self.session.patient_edit_open_existing(pat_num, check_terminal).map_err(|e| e.0)?;
+        self.patient_add.edit = Some(e);
+        self.patient_add.yes.clear();
+        Ok(())
+    }
+
     /// The windows, each frame. Gives the patient to select when one was added.
     pub(super) fn patient_add_show(&mut self, ctx: &egui::Context) -> Outcome<Option<i64>> {
         if self.patient_add.edit.is_some() {
@@ -78,11 +100,26 @@ impl Main {
     }
 
     fn patient_edit_window(&mut self, ctx: &egui::Context) -> Outcome<Option<i64>> {
+        if self.patient_add.guardian.is_some() {
+            return self.guardian_window(ctx).map(|_| None);
+        }
+        if self.patient_add.edit_referrals.is_some() {
+            return self.edit_referral_window(ctx).map(|_| None);
+        }
         let st = &mut self.patient_add;
         let Some(e) = st.edit.as_mut() else { return Ok(None) };
         let mut save = false;
         let mut cancel = false;
         let mut answer: Option<bool> = None;
+        let mut view_ssn = false;
+        let mut view_birth = false;
+        let mut add_guardian = false;
+        let mut edit_guardian: Option<usize> = None;
+        let mut defaults = false;
+        let mut defaults_answer: Option<bool> = None;
+        let mut referred_from = false;
+        let mut referral_answer: Option<bool> = None;
+        let mut msg_ok = false;
         let height = (ctx.content_rect().height() - 240.0).clamp(300.0, 640.0);
         egui::Modal::new(Id::unique("patient_edit")).show(ctx, |ui| {
             ui.set_width(940.0);
@@ -107,8 +144,32 @@ impl Main {
                         ui.label("Position");
                         combo(ui, "pe_pos", &mut e.pat.position, &POSITIONS.map(|(g, n)| (g, n.to_string())), 150.0);
                         ui.end_row();
-                        text(ui, "Birthdate", &mut e.birthdate, 100.0);
-                        text(ui, "SS#", &mut e.ssn, 120.0);
+                        if e.pronoun_visible {
+                            ui.label("Preferred Pronoun");
+                            let items: Vec<(PronounPreferred, String)> = (0..=3).map(|i| (PronounPreferred(i), PronounPreferred(i).name().to_string())).collect();
+                            combo(ui, "pe_pronoun", &mut e.note.pronoun, &items, 150.0);
+                            ui.end_row();
+                        }
+                        ui.label("Birthdate");
+                        ui.horizontal(|ui| {
+                            if e.birth_masked {
+                                ui.add_enabled(false, TextEdit::singleline(&mut e.birth_mask_text.clone()).desired_width(100.0));
+                            } else {
+                                ui.add(TextEdit::singleline(&mut e.birthdate).desired_width(100.0));
+                            }
+                            if e.birth_masked && e.birth_view_visible && ui.button("View").clicked() {
+                                view_birth = true;
+                            }
+                        });
+                        ui.end_row();
+                        ui.label("SS#");
+                        ui.horizontal(|ui| {
+                            ui.add_enabled(!e.ssn_read_only, TextEdit::singleline(&mut e.ssn).desired_width(120.0));
+                            if e.ssn_view_visible && e.ssn_read_only && ui.button("View").clicked() {
+                                view_ssn = true;
+                            }
+                        });
+                        ui.end_row();
                         text(ui, "Medicaid ID", &mut e.pat.medicaid_id, 120.0);
                         text(ui, "Chart Number", &mut e.pat.chart_number, 120.0);
                         text(ui, "Ask To Arrive Early", &mut e.arrive_early, 50.0);
@@ -153,6 +214,9 @@ impl Main {
                             ui.checkbox(&mut e.same_email_phone, "E-mail, Wireless Phone, Work Phone");
                             ui.checkbox(&mut e.same_bill_prov, "Billing / Provider");
                             ui.checkbox(&mut e.same_arrive_early, "Ask To Arrive Early");
+                            if e.super_visible {
+                                ui.checkbox(&mut e.same_address_super, "Same for entire super family");
+                            }
                         });
                         ui.end_row();
                         text(ui, "ICE Name", &mut e.note.ice_name, 150.0);
@@ -214,9 +278,45 @@ impl Main {
                         combo(ui, "pe_spec", &mut e.specialty, &sp, 170.0);
                         ui.end_row();
                         ui.label("");
-                        ui.checkbox(&mut e.restrict_sched, "Restrict scheduling");
+                        ui.add_enabled_ui(e.can_restrict, |ui| ui.checkbox(&mut e.restrict_sched, "Restrict scheduling"));
+                        ui.end_row();
+                        if e.super_billing_visible {
+                            ui.label("");
+                            ui.add_enabled_ui(e.lists.can_edit_billing, |ui| ui.checkbox(&mut e.pat.has_super_billing, "Included in Super Family Billing"));
+                            ui.end_row();
+                        }
+                        ui.label("Referred From");
+                        ui.horizontal(|ui| {
+                            ui.add_enabled(false, TextEdit::singleline(&mut e.referred_from.clone()).desired_width(140.0));
+                            if ui.add_enabled(e.can_save, egui::Button::new("...")).clicked() {
+                                referred_from = true;
+                            }
+                        });
+                        ui.end_row();
+                        ui.label("Family Relationships");
+                        ui.vertical(|ui| {
+                            egui::ScrollArea::vertical().id_salt("pe_guardians").max_height(70.0).show(ui, |ui| {
+                                for (i, line) in e.guardian_lines.iter().enumerate() {
+                                    if ui.selectable_label(false, line).double_clicked() {
+                                        edit_guardian = Some(i);
+                                    }
+                                }
+                            });
+                            ui.horizontal(|ui| {
+                                if ui.button("Add").clicked() {
+                                    add_guardian = true;
+                                }
+                                if ui.button("Defaults").clicked() {
+                                    defaults = true;
+                                }
+                            });
+                        });
                         ui.end_row();
                         if !e.lists.hide_public_health {
+                            text(ui, "Site (or Grade School)", &mut e.site, 150.0);
+                            ui.label("Responsible Party");
+                            ui.add_enabled(false, TextEdit::singleline(&mut e.resp_party_name.clone()).desired_width(150.0));
+                            ui.end_row();
                             text(ui, "County", &mut e.pat.county, 150.0);
                             ui.label("Grade Level");
                             let grades: Vec<(PatientGrade, String)> = (0..=16).map(|i| (PatientGrade(i), PatientGrade(i).name().to_string())).collect();
@@ -236,19 +336,45 @@ impl Main {
                 });
             });
             ui.separator();
-            if let Some((_, q)) = &st.ask {
-                ui.label(RichText::new(q).strong());
+            if let Some(m) = &st.edit_msg {
+                ui.label(RichText::new(m).strong());
+                if ui.button("OK").clicked() {
+                    msg_ok = true;
+                }
+            } else if st.defaults_ask {
+                ui.label(RichText::new("Replace existing relationships with default relationships for entire family?").strong());
                 ui.horizontal(|ui| {
                     if ui.button("OK").clicked() {
-                        answer = Some(true);
+                        defaults_answer = Some(true);
                     }
                     if ui.button("Cancel").clicked() {
+                        defaults_answer = Some(false);
+                    }
+                });
+            } else if st.referral_ask {
+                ui.label(RichText::new("Is the referral source an existing patient?").strong());
+                ui.horizontal(|ui| {
+                    if ui.button("Yes").clicked() {
+                        referral_answer = Some(true);
+                    }
+                    if ui.button("No").clicked() {
+                        referral_answer = Some(false);
+                    }
+                });
+            } else if let Some((q, text)) = &st.ask {
+                let (y, n) = if *q == EditAsk::DeleteFuture { ("Yes", "No") } else { ("OK", "Cancel") };
+                ui.label(RichText::new(text).strong());
+                ui.horizontal(|ui| {
+                    if ui.button(y).clicked() {
+                        answer = Some(true);
+                    }
+                    if ui.button(n).clicked() {
                         answer = Some(false);
                     }
                 });
             } else {
                 ui.horizontal(|ui| {
-                    if ui.button("Save").clicked() {
+                    if ui.add_enabled(e.can_save, egui::Button::new("Save")).clicked() {
                         save = true;
                     }
                     if ui.button("Cancel").clicked() {
@@ -257,6 +383,49 @@ impl Main {
                 });
             }
         });
+        if msg_ok {
+            st.edit_msg = None;
+        }
+        if view_ssn {
+            self.session.patient_edit_view_ssn(e).map_err(|e| e.0)?;
+        }
+        if view_birth {
+            self.session.patient_edit_view_birthdate(e).map_err(|e| e.0)?;
+        }
+        if add_guardian || edit_guardian.is_some() {
+            st.guardian = Some(self.session.guardian_edit_open(e, edit_guardian).map_err(|e| e.0)?);
+            st.guardian_pick = false;
+            return Ok(None);
+        }
+        if defaults {
+            if self.session.guardians_exist_for_family(e.pat.guarantor).map_err(|e| e.0)? {
+                st.defaults_ask = true;
+            } else {
+                defaults_answer = Some(true);
+            }
+        }
+        if let Some(a) = defaults_answer {
+            st.defaults_ask = false;
+            if a {
+                if let Some(m) = self.session.guardian_defaults(e).map_err(|e| e.0)? {
+                    st.edit_msg = Some(m);
+                }
+            }
+        }
+        if referred_from {
+            self.session.require(EnumPermType::RefAttachAdd).map_err(|e| e.0)?;
+            st.referral_ask = true;
+        }
+        if let Some(a) = referral_answer {
+            st.referral_ask = false;
+            if a {
+                st.edit_msg = Some("Picking a patient as the referral source is not built yet in this program.".into());
+            } else {
+                let rows = self.session.add_family_referrals().map_err(|e| e.0)?;
+                st.edit_referrals = Some((rows, None));
+            }
+            return Ok(None);
+        }
         if let Some(a) = answer {
             let (q, _) = st.ask.take().unwrap();
             if !a {
@@ -283,11 +452,144 @@ impl Main {
             }
             EditSave::Saved => {
                 let n = e.pat.pat_num;
+                let is_new = e.is_new;
                 self.patient_add.edit = None;
+                if !is_new {
+                    // GlobalFormOpenDental.PatientSelected and the module filled again.
+                    if let Some(p) = self.session.db.select_one::<Patient>(n).map_err(|e| e.to_string())? {
+                        self.select_patient(p)?;
+                    }
+                    return Ok(None);
+                }
                 self.session.patient_added(n).map_err(|e| e.0)?;
                 Ok(Some(n))
             }
         }
+    }
+
+    /// FrmGuardianEdit over the edit window, with FrmFamilyMemberSelect for Pick.
+    fn guardian_window(&mut self, ctx: &egui::Context) -> Outcome<()> {
+        let st = &mut self.patient_add;
+        let (Some(w), Some(e)) = (st.guardian.as_mut(), st.edit.as_mut()) else { return Ok(()) };
+        let (mut save, mut cancel, mut delete) = (false, false, false);
+        let mut picked: Option<i64> = None;
+        let names = relationship_names();
+        egui::Modal::new(Id::unique("guardian_edit")).show(ctx, |ui| {
+            ui.set_width(380.0);
+            ui.heading("Family Relationship");
+            if st.guardian_pick {
+                ui.label("Select Family Member");
+                for p in &e.family {
+                    if ui.selectable_label(false, format!("{}, {}", p.l_name, p.f_name)).double_clicked() {
+                        picked = Some(p.pat_num);
+                    }
+                }
+                if ui.button("Cancel").clicked() {
+                    st.guardian_pick = false;
+                }
+                return;
+            }
+            egui::Grid::new("ge").num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
+                ui.label("Patient");
+                ui.label(&w.patient);
+                ui.end_row();
+                ui.label("Family Member");
+                ui.horizontal(|ui| {
+                    ui.label(&w.member);
+                    if ui.button("Pick").clicked() {
+                        st.guardian_pick = true;
+                    }
+                });
+                ui.end_row();
+                ui.label("Relationship");
+                let shown = w.relationship.map(|i| names[i]).unwrap_or("");
+                ComboBox::from_id_salt("ge_rel").width(180.0).selected_text(shown).show_ui(ui, |ui| {
+                    for (i, n) in names.iter().enumerate() {
+                        if ui.selectable_label(w.relationship == Some(i), *n).clicked() {
+                            w.relationship = Some(i);
+                        }
+                    }
+                });
+                ui.end_row();
+                ui.label("");
+                ui.checkbox(&mut w.is_guardian, "Is Guardian");
+                ui.end_row();
+            });
+            ui.separator();
+            ui.horizontal(|ui| {
+                if ui.button("Delete").clicked() {
+                    delete = true;
+                }
+                if ui.button("Save").clicked() {
+                    save = true;
+                }
+                if ui.button("Cancel").clicked() {
+                    cancel = true;
+                }
+            });
+        });
+        if let Some(n) = picked {
+            st.guardian_pick = false;
+            self.session.guardian_pick(e, w, n).map_err(|e| e.0)?;
+        }
+        if save {
+            self.session.guardian_save(e, w).map_err(|e| e.0)?;
+            st.guardian = None;
+        } else if delete {
+            self.session.guardian_delete(e, w).map_err(|e| e.0)?;
+            st.guardian = None;
+        } else if cancel {
+            st.guardian = None;
+        }
+        Ok(())
+    }
+
+    /// FrmReferralSelect (doctors and others) for the edit window's Referred From.
+    fn edit_referral_window(&mut self, ctx: &egui::Context) -> Outcome<()> {
+        let st = &mut self.patient_add;
+        let Some((rows, sel)) = st.edit_referrals.as_mut() else { return Ok(()) };
+        let (mut ok, mut cancel) = (false, false);
+        egui::Modal::new(Id::unique("pe_referrals")).show(ctx, |ui| {
+            ui.set_width(420.0);
+            ui.heading("Select Referral");
+            egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                for (i, r) in rows.iter().enumerate() {
+                    let r_ = ui.selectable_label(*sel == Some(i), format!("{}, {}", r.l_name, r.f_name));
+                    if r_.clicked() {
+                        *sel = Some(i);
+                    }
+                    if r_.double_clicked() {
+                        ok = true;
+                    }
+                }
+            });
+            ui.horizontal(|ui| {
+                if ui.button("OK").clicked() {
+                    ok = true;
+                }
+                if ui.button("Cancel").clicked() {
+                    cancel = true;
+                }
+            });
+        });
+        if ok {
+            let Some(i) = *sel else {
+                st.edit_msg = Some("Please select a referral first.".into());
+                st.edit_referrals = None;
+                return Ok(());
+            };
+            let num = rows[i].referral_num;
+            st.edit_referrals = None;
+            if let Some(e) = st.edit.as_mut() {
+                self.session.patient_edit_attach_referral(e, num).map_err(|e| e.0)?;
+            }
+        } else if cancel {
+            st.edit_referrals = None;
+            if let Some(e) = st.edit.as_mut() {
+                self.session.patient_edit_fill_referrals(e).map_err(|e| e.0)?;
+            }
+        }
+        Ok(())
     }
 
     fn add_family_window(&mut self, ctx: &egui::Context) -> Outcome<Option<i64>> {

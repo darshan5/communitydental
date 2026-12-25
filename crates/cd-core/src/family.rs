@@ -860,33 +860,9 @@ fn was_merged(pat_num: i64, links: &[PatientLink]) -> bool {
     !links.iter().any(|l| l.pat_num_to == pat_num && l.date_time_link > last.date_time_link)
 }
 
+/// Guardians.GetGuardianRelationshipStr, by 24.3's stored values (the model's names follow the fork's numbering).
 fn guardian_abbr(r: GuardianRelationship) -> &'static str {
-    match r.name() {
-        "Brother" => "(br)",
-        "CareGiver" => "(cg)",
-        "Child" => "(c)",
-        "Father" => "(d)",
-        "FosterChild" => "(fc)",
-        "Friend" => "(f)",
-        "Grandchild" => "(gc)",
-        "Grandfather" => "(gf)",
-        "Grandmother" => "(gm)",
-        "Grandparent" => "(gp)",
-        "Guardian" => "(g)",
-        "LifePartner" => "(lp)",
-        "Mother" => "(m)",
-        "Other" => "(o)",
-        "Parent" => "(p)",
-        "Self" => "(se)",
-        "Sibling" => "(sb)",
-        "Sister" => "(ss)",
-        "Sitter" => "(s)",
-        "Spouse" => "(sp)",
-        "Stepchild" => "(sc)",
-        "Stepfather" => "(sf)",
-        "Stepmother" => "(sm)",
-        _ => "",
-    }
+    crate::patient_add::existing::relationship_abbr(r)
 }
 
 /// Referrals.GetNameLF.

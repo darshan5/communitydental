@@ -26,6 +26,7 @@ impl Main {
         }
         let Some(f) = &self.family else { return Ok(()) };
         let mut pick = None;
+        let mut edit: Option<(i64, bool)> = None;
         // As in the original: family members and recall across the top, patient information down the left, insurance beside it.
         let top = (ui.available_height() * 0.24).clamp(140.0, 240.0);
         egui::Panel::top("family_top").exact_size(top).show(ui, |ui| {
@@ -36,6 +37,10 @@ impl Main {
                     let selected = f.family_grid.rows.iter().position(|r| r.key == f.patient.pat_num);
                     let r = grid(ui, "family_members", &f.family_grid, selected);
                     pick = r.clicked.or(r.double_clicked).map(|i| f.family_grid.rows[i].key);
+                    // gridFamily_CellDoubleClick: the edit window for the patient just picked (no terminal check).
+                    if let Some(i) = r.double_clicked {
+                        edit = Some((f.family_grid.rows[i].key, false));
+                    }
                 });
                 ui.allocate_ui(vec2(ui.available_width(), full.y), |ui| {
                     grid(ui, "recall", &f.recall_grid, None);
@@ -43,14 +48,24 @@ impl Main {
             });
         });
         egui::Panel::left("family_patient").resizable(true).default_size(300.0).min_size(240.0).show(ui, |ui| {
-            grid(ui, "patient_info", &f.patient_grid, None);
+            let r = grid(ui, "patient_info", &f.patient_grid, None);
+            // gridPat_CellDoubleClick: rows without a link of their own (and the masked SS# and birthdate rows).
+            if let Some(i) = r.double_clicked {
+                if matches!(f.patient_grid.rows[i].tag.as_str(), "" | "SS#" | "DOB") {
+                    edit = Some((f.patient.pat_num, true));
+                }
+            }
         });
         egui::CentralPanel::default().show(ui, |ui| {
             grid(ui, "insurance", &f.ins_grid, None);
         });
         match pick {
-            Some(num) if num != patient.pat_num => self.select_patient_num(num),
-            _ => Ok(()),
+            Some(num) if num != patient.pat_num => self.select_patient_num(num)?,
+            _ => {}
+        }
+        match edit {
+            Some((num, terminal)) => self.patient_edit_existing(num, terminal),
+            None => Ok(()),
         }
     }
 }

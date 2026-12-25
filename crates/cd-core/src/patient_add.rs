@@ -6,6 +6,7 @@ use cd_model::table::{MIN_DATE, MIN_DATETIME};
 use cd_model::*;
 use chrono::{Datelike, NaiveDate};
 
+pub mod existing;
 pub mod family;
 
 /// Patients.CreateNewPatientNameHelper: the first letter in capitals.
@@ -86,6 +87,11 @@ pub enum EditAsk {
     Ssn,
     /// "This patient might already exist.  Continue anyway?"
     Duplicate,
+    /// "Required fields are missing or incorrect.  Click OK to save anyway or Cancel to return and finish editing patient
+    /// information."
+    RequiredMissing,
+    /// Set to Deceased with future appointments: "Would you like to delete them and set the patient to Deceased?" (Yes/No).
+    DeleteFuture,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -150,6 +156,33 @@ pub struct PatientEdit {
     pub same_arrive_early: bool,
     pub opt_out_text: bool,
     pub opt_out_email: bool,
+    // For a patient already saved (and shown for new ones too).
+    /// The family as the window opened (Family.ListPats).
+    pub family: Vec<Patient>,
+    /// A masked SS# that is filled in can't be typed over until View.
+    pub ssn_read_only: bool,
+    pub ssn_view_visible: bool,
+    pub masked_ssn_old: String,
+    /// A masked birthdate (shown as xx/xx/xxxx) is neither checked nor saved until View.
+    pub birth_masked: bool,
+    pub birth_view_visible: bool,
+    pub birth_mask_text: String,
+    pub same_address_super: bool,
+    pub super_visible: bool,
+    pub super_billing_visible: bool,
+    /// The site box (the public health tab).
+    pub site: String,
+    pub resp_party_name: String,
+    pub guardians: Vec<Guardian>,
+    pub guardian_lines: Vec<String>,
+    pub guardians_changed: bool,
+    pub guardians_fam_old: Vec<Guardian>,
+    pub referred_from: String,
+    pub required: Vec<(RequiredField, Vec<RequiredFieldCondition>)>,
+    /// An archived patient without ArchivedPatientEdit: Save and Referred From are off.
+    pub can_save: bool,
+    pub pronoun_visible: bool,
+    pub can_restrict: bool,
 }
 
 impl Session {
@@ -266,8 +299,39 @@ impl Session {
         let same_address = fam.iter().all(|f| f.hm_phone == pat.hm_phone && f.address == pat.address && f.address2 == pat.address2 && f.city == pat.city && f.state == pat.state && f.zip == pat.zip && f.country == pat.country);
         let same_bill_prov = fam.iter().all(|f| f.credit_type == pat.credit_type && f.billing_type == pat.billing_type && f.pri_prov == pat.pri_prov && f.sec_prov == pat.sec_prov && f.fee_sched == pat.fee_sched);
         let same_notes = fam.iter().all(|f| f.addr_note == pat.addr_note);
-        let same_email_phone = fam.iter().all(|f| f.email == pat.email && f.wireless_phone == pat.wireless_phone && f.wk_phone == pat.wk_phone && f.txt_msg_ok == pat.txt_msg_ok);
+        let same_email_phone = fam.iter().all(|f| f.email == pat.email && f.wireless_phone == pat.wireless_phone && f.wk_phone == pat.wk_phone);
         let same_arrive_early = fam.iter().all(|f| f.ask_to_arrive_early == pat.ask_to_arrive_early);
+        let unchecked = self.pa_on("SameForFamilyCheckboxesUnchecked")?;
+        let (same_address, same_bill_prov, same_notes, same_email_phone) =
+            if unchecked { (false, false, false, false) } else { (same_address, same_bill_prov, same_notes, same_email_phone) };
+        let super_visible = self.pa_on("ShowFeatureSuperfamilies")? && self.pa_on("PatientAllSuperFamilySync")? && pat.super_family != 0 && pat.pat_num == pat.super_family;
+        let same_address_super = super_visible && {
+            let mut q = String::from("SELECT COUNT(*) FROM patient WHERE SuperFamily=? AND (HmPhone!=? OR Address!=? OR Address2!=? OR City!=? OR State!=? OR Country!=? OR Zip!=?)");
+            if !archived_ok {
+                q += &format!(" AND patient.PatStatus!={}", PatientStatus::Archived.0);
+            }
+            self.db.rows(&q, (pat.super_family, pat.hm_phone.clone(), pat.address.clone(), pat.address2.clone(), pat.city.clone(), pat.state.clone(), pat.country.clone(), pat.zip.clone()))?[0][0].as_i64() == 0
+        };
+        // Masking (PatientSSNMasked / PatientSSNView, PatientDOBMasked / PatientDOBView).
+        let ssn_view = self.has_permission(EnumPermType::PatientSSNView)?;
+        let ssn_masked = self.pa_on("PatientSSNMasked")? || !ssn_view;
+        let ssn_text = crate::format::ssn(&pat.ssn, ssn_masked);
+        let dob_view = self.has_permission(EnumPermType::PatientDOBView)?;
+        let dob_masked_pref = self.pa_on("PatientDOBMasked")? || !dob_view;
+        let birth_masked = dob_masked_pref && pat.birthdate.year() >= 1880;
+        let site = self.site_description(pat.site_num)?;
+        let resp_party_name = if pat.respons_party != 0 {
+            self.db.select_one::<Patient>(pat.respons_party)?.map(|r| crate::format::name_lf(&r.l_name, &r.f_name, &r.preferred, &r.middle_i)).unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let fam_nums: Vec<String> = family.iter().map(|p| p.pat_num.to_string()).collect();
+        let guardians_fam_old = if fam_nums.is_empty() { vec![] } else { self.db.select::<Guardian>(&format!("WHERE PatNumChild IN ({}) ORDER BY Relationship", fam_nums.join(",")), ())? };
+        let required = self.patient_required_fields()?;
+        let can_save = !(pat.pat_status == PatientStatus::Archived && !archived_ok);
+        let pronoun_visible = self.pa_on("ShowPreferredPronounsForPats")?;
+        let can_restrict = self.has_permission(EnumPermType::PatientApptRestrict)?;
+        let super_billing_visible = self.pa_on("ShowFeatureSuperfamilies")? && pat.super_family != 0 && pat.guarantor == pat.pat_num;
         let mut pat = pat;
         if is_new {
             pat.pat_status = PatientStatus::Patient;
@@ -279,9 +343,29 @@ impl Session {
         let language = lists.languages.iter().position(|l| l.0 == pat.language).map_or(0, |i| i + 1);
         let employer = if pat.employer_num == 0 { String::new() } else { self.db.select_one::<Employer>(pat.employer_num)?.map(|e| e.emp_name).unwrap_or_default() };
         let fmt = |d: NaiveDate| if d.year() < 1880 { String::new() } else { d.format("%-m/%-d/%Y").to_string() };
-        Ok(PatientEdit {
+        let mut e = PatientEdit {
             birthdate: fmt(pat.birthdate),
-            ssn: crate::format::ssn(&pat.ssn, false),
+            ssn: ssn_text.clone(),
+            ssn_read_only: ssn_masked && !ssn_text.is_empty(),
+            ssn_view_visible: ssn_masked && ssn_view && !ssn_text.is_empty(),
+            masked_ssn_old: if ssn_masked { ssn_text.clone() } else { String::new() },
+            birth_masked,
+            birth_view_visible: dob_masked_pref && dob_view && pat.birthdate.year() >= 1880,
+            birth_mask_text: crate::patient_select::dob_format(pat.birthdate, true),
+            same_address_super,
+            super_visible,
+            super_billing_visible,
+            site,
+            resp_party_name,
+            guardians: vec![],
+            guardian_lines: vec![],
+            guardians_changed: false,
+            guardians_fam_old,
+            referred_from: String::new(),
+            required,
+            can_save,
+            pronoun_visible,
+            can_restrict,
             employer,
             arrive_early: if pat.ask_to_arrive_early > 0 { pat.ask_to_arrive_early.to_string() } else { String::new() },
             first_visit: fmt(pat.date_first_visit),
@@ -302,6 +386,7 @@ impl Session {
             opt_out_text: comm.opt_out_sms.0 & CommOptOutType::All.0 != 0,
             opt_out_email: comm.opt_out_email.0 & CommOptOutType::All.0 != 0,
             family_nums: family.iter().map(|p| p.pat_num).collect(),
+            family: family.clone(),
             pat,
             old,
             is_new,
@@ -310,7 +395,10 @@ impl Session {
             comm,
             def_link,
             lists,
-        })
+        };
+        self.patient_edit_fill_guardians(&mut e)?;
+        self.patient_edit_fill_referrals(&mut e)?;
+        Ok(e)
     }
 
     fn patient_edit_lists(&mut self, pat: &Patient) -> Result<EditLists> {
@@ -324,7 +412,11 @@ impl Session {
             }
             fee_scheds.push((f.fee_sched_num, if f.is_hidden { format!("{} (Hidden)", f.description) } else { f.description }));
         }
-        let languages = self.pa_pref("LanguagesUsedByPatients")?.split(',').filter(|l| !l.is_empty()).map(|l| (l.to_string(), crate::setup_display::required::language_name(l))).collect();
+        let mut codes: Vec<String> = self.pa_pref("LanguagesUsedByPatients")?.split(',').filter(|l| !l.is_empty()).map(|l| l.to_string()).collect();
+        if !pat.language.trim().is_empty() && !codes.contains(&pat.language) {
+            codes.push(pat.language.clone());
+        }
+        let languages = codes.iter().map(|l| (l.clone(), crate::setup_display::required::language_name(l))).collect();
         let clinics_enabled = self.clinics_on()?;
         let clinics = if clinics_enabled { self.db.select::<Clinic>("ORDER BY ItemOrder", ())?.into_iter().map(|c| (c.clinic_num, c.abbr)).collect() } else { vec![] };
         let specialties = self.db.select::<Def>("WHERE Category = ? AND IsHidden = 0 ORDER BY ItemOrder", (DefCat::ClinicSpecialty.0,))?.into_iter().map(|d| (d.def_num, d.item_name)).collect();
@@ -362,7 +454,11 @@ impl Session {
     /// butSave_Click: the checks, the boxes into the patient, ValidatePatientEdit, SavePatientEdit.
     pub fn patient_edit_save(&mut self, e: &mut PatientEdit, yes: &[EditAsk]) -> Result<EditSave> {
         let birth = if e.birthdate.trim().is_empty() { Some(MIN_DATE) } else { pin_date(&e.birthdate) };
-        let Some(birth) = birth else { return fail("Patient's Birthdate is not a valid or allowed date.") };
+        let birth = match birth {
+            Some(b) => b,
+            None if e.birth_masked => e.old.birthdate,
+            None => return fail("Patient's Birthdate is not a valid or allowed date."),
+        };
         let date_ok = |t: &str| t.trim().is_empty() || pin_date(t).is_some();
         if !date_ok(&e.first_visit) || (!e.lists.hide_hospitals && (!date_ok(&e.admit_date) || !date_ok(&e.discharge_date))) {
             return fail("Please fix data entry errors first.");
@@ -385,21 +481,46 @@ impl Session {
         if e.pat.pri_prov == 0 || !e.lists.providers.iter().any(|p| p.0 == e.pat.pri_prov) {
             return fail("Primary provider must be set.");
         }
-        if !e.ssn.is_empty() && ssn_remove_dashes(&e.ssn) != e.old.ssn && !is_ssn_dashed(&e.ssn) && !yes.contains(&EditAsk::Ssn) {
+        if !e.ssn.is_empty() && !e.ssn_read_only && ssn_remove_dashes(&e.ssn) != e.old.ssn && !is_ssn_dashed(&e.ssn) && !yes.contains(&EditAsk::Ssn) {
             return Ok(EditSave::Ask(EditAsk::Ssn, "SSN not valid. Continue anyway?".into()));
+        }
+        if self.patient_required_missing(e)? {
+            if !yes.contains(&EditAsk::RequiredMissing) {
+                return Ok(EditSave::Ask(
+                    EditAsk::RequiredMissing,
+                    "Required fields are missing or incorrect.  Click OK to save anyway or Cancel to return and finish editing patient information.".into(),
+                ));
+            }
+            // Written once per click of Save: when this question was the one just answered.
+            if yes.last() == Some(&EditAsk::RequiredMissing) {
+                security_log::write(&mut self.db, &self.user, EnumPermType::RequiredFields, e.pat.pat_num, "Saved patient with required fields missing.", 0)?;
+            }
         }
         let mut p = e.pat.clone();
         if p.pat_status == PatientStatus::Deceased && e.old.pat_status != PatientStatus::Deceased {
-            let n = self.db.rows("SELECT COUNT(*) FROM appointment WHERE PatNum = ? AND AptDateTime > NOW() AND AptStatus = 1", (p.pat_num,))?[0][0].as_i64();
-            if n > 0 {
-                return fail("This patient has scheduled appointments in the future. Deleting them from this window is not built yet in this program.");
+            let future = self.future_sched_appts(p.pat_num)?;
+            if !future.is_empty() {
+                if !yes.contains(&EditAsk::DeleteFuture) {
+                    let dates: Vec<String> = future.iter().take(10).map(|a| a.apt_date_time.format("%-m/%-d/%Y %-I:%M:%S %p").to_string()).collect();
+                    let mut list = dates.join("\r\n");
+                    if future.len() > 10 {
+                        list += "(...)";
+                    }
+                    return Ok(EditSave::Ask(
+                        EditAsk::DeleteFuture,
+                        format!("This patient has scheduled appointments in the future:\r\n{list}\r\nWould you like to delete them and set the patient to Deceased?"),
+                    ));
+                }
+                for a in &future {
+                    self.delete_appt_with_signal(a)?;
+                }
             }
         }
-        if e.old.birthdate != birth {
+        if !e.birth_masked && e.old.birthdate != birth {
             p.birthdate = birth;
         }
         p.date_time_deceased = deceased;
-        if ssn_remove_dashes(&e.ssn) != e.old.ssn {
+        if !e.ssn_read_only && ssn_remove_dashes(&e.ssn) != e.old.ssn {
             p.ssn = if is_ssn_dashed(&e.ssn) { e.ssn.replace('-', "") } else { e.ssn.clone() };
         }
         if e.is_new && !yes.contains(&EditAsk::Duplicate) {
@@ -424,6 +545,11 @@ impl Session {
         if p.guarantor == 0 {
             p.guarantor = p.pat_num;
         }
+        if e.site.is_empty() {
+            p.site_num = 0;
+        } else if e.site != self.site_description(p.site_num)? {
+            p.site_num = self.find_match_site(&e.site)?;
+        }
         // ValidatePatientEdit.
         if p.l_name.is_empty() {
             return fail("Last Name must be entered.");
@@ -436,6 +562,12 @@ impl Session {
         if !p.county.is_empty() && self.db.rows("SELECT COUNT(*) FROM county WHERE CountyName = ?", (p.county.clone(),))?[0][0].as_i64() == 0 {
             return fail("County name invalid. The County entered is not present in the list of Counties. Please add the new County.");
         }
+        if !e.site.is_empty() && e.site != self.site_description(p.site_num)? && self.find_match_site(&e.site)? == -1 {
+            return fail("Invalid Site description.");
+        }
+        if e.old.pat_status != p.pat_status && e.old.pat_status == PatientStatus::Archived && self.was_patient_merged(e.old.pat_num)? {
+            return fail("Not allowed to change the status of a merged patient.");
+        }
         if e.is_new && e.lists.clinics_enabled && !self.pa_on("ClinicAllowPatientsAtHeadquarters")? && p.clinic_num == 0 {
             return fail("Current settings for clinics do not allow patients to be added to the 'Unassigned' clinic. Please select a clinic.");
         }
@@ -443,10 +575,21 @@ impl Session {
         Ok(EditSave::Saved)
     }
 
+    /// PatientLinks.WasPatientMerged: merged into another patient, and not merged into since.
+    fn was_patient_merged(&mut self, pat_num: i64) -> Result<bool> {
+        let links = self.db.select::<PatientLink>("WHERE (PatNumFrom = ? OR PatNumTo = ?) AND LinkType = 1", (pat_num, pat_num))?;
+        let Some(m) = links.iter().filter(|l| l.pat_num_from == pat_num).max_by_key(|l| l.date_time_link) else { return Ok(false) };
+        Ok(!links.iter().any(|l| l.pat_num_to == pat_num && l.date_time_link > m.date_time_link))
+    }
+
     /// Patients.SavePatientEdit.
     fn patient_edit_write(&mut self, e: &mut PatientEdit, p: Patient) -> Result<()> {
         let old = e.old.clone();
         self.db.update(&p, &old)?;
+        let phone_table = self.pa_on("PatientPhoneUsePhonenumberTable")?;
+        if phone_table && (p.hm_phone != old.hm_phone || p.wk_phone != old.wk_phone || p.wireless_phone != old.wireless_phone) {
+            self.phone_sync_pats(std::slice::from_ref(&p))?;
+        }
         let n = &e.note;
         self.db.execute(
             &format!(
@@ -503,19 +646,25 @@ impl Session {
         if e.same_arrive_early {
             self.db.execute(&format!("UPDATE patient SET AskToArriveEarly = '{}' WHERE guarantor = '{}'{not_archived}", p.ask_to_arrive_early, p.guarantor), ())?;
         }
-        if e.same_address {
-            let olds: Vec<Patient> = self.db.select(&format!("WHERE Guarantor = {}{not_archived}", p.guarantor), ())?;
+        // Only the family checked, or the super family (with or without the family).
+        if e.same_address || e.same_address_super {
+            let wher = if e.same_address_super { format!("WHERE SuperFamily = {}{not_archived}", p.super_family) } else { format!("WHERE Guarantor = {}{not_archived}", p.guarantor) };
+            let olds: Vec<Patient> = self.pats_text_order(&wher)?;
             self.db.execute(
-                &format!("UPDATE patient SET Address = ?,Address2 = ?,City = ?,State = ?,Country = ?,Zip = ?,HmPhone = ? WHERE Guarantor = {}{not_archived}", p.guarantor),
+                &format!("UPDATE patient SET Address = ?,Address2 = ?,City = ?,State = ?,Country = ?,Zip = ?,HmPhone = ? {wher}"),
                 (p.address.clone(), p.address2.clone(), p.city.clone(), p.state.clone(), p.country.clone(), p.zip.clone(), p.hm_phone.clone()),
             )?;
-            self.family_change_logs(&olds, &format!("WHERE Guarantor = {}{not_archived}", p.guarantor), false)?;
+            let news: Vec<Patient> = self.db.select(&wher, ())?;
+            self.family_change_logs(&olds, &wher, false)?;
+            if phone_table && olds.iter().any(|o| news.iter().any(|n| n.pat_num == o.pat_num && n.hm_phone != o.hm_phone)) {
+                self.phone_sync_pats(&news)?;
+            }
         }
         if e.same_bill_prov {
             let others = self.db.select::<Patient>("WHERE Guarantor = ? AND PatNum != ? AND PriProv != ?", (p.guarantor, p.pat_num, p.pri_prov))?;
             let others = others.into_iter().filter(|x| archived_ok || x.pat_status != PatientStatus::Archived).count();
             let change_pri = others > 0 && self.has_permission(EnumPermType::PatPriProvEdit)?;
-            let olds: Vec<Patient> = self.db.select("WHERE Guarantor = ?", (p.guarantor,))?;
+            let olds: Vec<Patient> = self.pats_text_order(&format!("WHERE Guarantor = {}", p.guarantor))?;
             let pri = if change_pri { format!("priprov = {},", p.pri_prov) } else { String::new() };
             self.db.execute(
                 &format!("UPDATE patient SET credittype = ?,{pri}secprov = {},feesched = {},billingtype = {} WHERE Guarantor = {}{not_archived}", p.sec_prov, p.fee_sched, p.billing_type, p.guarantor),
@@ -527,11 +676,15 @@ impl Session {
             self.db.execute(&format!("UPDATE patient SET addrnote = ? WHERE guarantor = '{}'{not_archived}", p.guarantor), (p.addr_note.clone(),))?;
         }
         if e.same_email_phone {
-            let olds: Vec<Patient> = self.db.select("WHERE Guarantor = ?", (p.guarantor,))?;
+            let olds: Vec<Patient> = self.pats_text_order(&format!("WHERE Guarantor = {}", p.guarantor))?;
             self.db.execute(
                 &format!("UPDATE patient SET Email=?,WirelessPhone=?,WkPhone=?,TxtMsgOk='{}' WHERE Guarantor = {}{not_archived}", p.txt_msg_ok.0, p.guarantor),
                 (p.email.clone(), p.wireless_phone.clone(), p.wk_phone.clone()),
             )?;
+            if phone_table {
+                let fam: Vec<Patient> = self.db.select("WHERE Guarantor = ?", (p.guarantor,))?;
+                self.phone_sync_pats(&fam)?;
+            }
             self.family_change_logs(&olds, &format!("WHERE Guarantor = {}", p.guarantor), false)?;
         }
         if p.billing_type != old.billing_type {
@@ -575,6 +728,15 @@ impl Session {
         }
         e.pat = p;
         Ok(())
+    }
+
+    /// Crud.PatientCrud.SelectMany("SELECT * FROM patient "+where): the rows in the order MySQL gives a plain-text query,
+    /// which decides the order of the family's change entries.
+    fn pats_text_order(&mut self, wher: &str) -> Result<Vec<Patient>> {
+        let order: Vec<i64> = self.db.rows_text(&format!("SELECT * FROM patient {wher}"))?.iter().map(|r| r[0].as_i64()).collect();
+        let mut rows: Vec<Patient> = self.db.select(wher, ())?;
+        rows.sort_by_key(|p| order.iter().position(|n| *n == p.pat_num).unwrap_or(usize::MAX));
+        Ok(rows)
     }
 
     /// The change entries a family update makes, comparing the rows before with the rows after.
@@ -674,6 +836,9 @@ impl Session {
     /// marked Deleted (Patients.Delete), and the entry.
     pub fn patient_edit_cancel(&mut self, e: &PatientEdit) -> Result<()> {
         if !e.is_new {
+            if e.guardians_changed {
+                self.guardians_revert(e)?;
+            }
             return Ok(());
         }
         self.db.execute("DELETE FROM refattach WHERE PatNum = ?", (e.pat.pat_num,))?;
@@ -684,6 +849,9 @@ impl Session {
         }
         self.db.execute("UPDATE patient SET PatStatus=?, Guarantor=PatNum WHERE PatNum =?", (PatientStatus::Deleted.0, e.pat.pat_num))?;
         security_log::write(&mut self.db, &self.user, EnumPermType::PatientEdit, e.pat.pat_num, "Canceled creating new patient. Deleting patient record.", 0)?;
+        if e.guardians_changed {
+            self.guardians_revert(e)?;
+        }
         Ok(())
     }
 

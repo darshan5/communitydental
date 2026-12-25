@@ -20,7 +20,11 @@ fn main() {
             continue;
         }
         let a: HashMap<String, String> = line.split('\t').filter_map(|kv| kv.split_once('=').map(|(k, v)| (k.to_string(), v.to_string()))).collect();
-        let n = if args[1] == "addpt" { add_pt(&mut s, &a) } else { add_all(&mut s, &a) };
+        let n = match args[1].as_str() {
+            "addpt" => add_pt(&mut s, &a),
+            "edit" => edit(&mut s, &a),
+            _ => add_all(&mut s, &a),
+        };
         println!("{n}");
     }
 }
@@ -185,4 +189,126 @@ fn add_all(s: &mut Session, a: &HashMap<String, String>) -> i64 {
             }
         }
     }
+}
+
+/// An existing patient's edit window (AddPtRef's `edit`): the buttons asked for, then Save with only the keys given
+/// changed, answering yes to every question (delfuture=0 answers No).
+fn edit(s: &mut Session, a: &HashMap<String, String>) -> i64 {
+    let mut e: PatientEdit = s.patient_edit_open_existing(num(a, "pat", 0), true).unwrap();
+    if g(a, "viewssn") == "1" {
+        s.patient_edit_view_ssn(&mut e).unwrap();
+    }
+    if let Some(v) = a.get("gadd") {
+        let parts: Vec<&str> = v.split(':').collect();
+        let mut w = s.guardian_edit_open(&e, None).unwrap();
+        s.guardian_pick(&e, &mut w, parts[0].parse().unwrap()).unwrap();
+        w.relationship = Some(parts[1].parse().unwrap());
+        w.is_guardian = parts[2] == "1";
+        s.guardian_save(&mut e, &mut w).unwrap();
+    }
+    if a.contains_key("position") {
+        e.pat.position = PatientPosition(num(a, "position", 0));
+    }
+    if g(a, "gdefaults") == "1" {
+        if let Some(m) = s.guardian_defaults(&mut e).unwrap() {
+            eprintln!("{m}");
+        }
+    }
+    if a.contains_key("refattach") {
+        s.patient_edit_attach_referral(&mut e, num(a, "refattach", 0)).unwrap();
+    }
+    if g(a, "cancel") == "1" {
+        s.patient_edit_cancel(&e).unwrap();
+        return e.pat.pat_num;
+    }
+    let p = &mut e.pat;
+    let set = |k: &str, f: &mut String| {
+        if let Some(v) = a.get(k) {
+            *f = v.clone();
+        }
+    };
+    set("l", &mut p.l_name);
+    set("f", &mut p.f_name);
+    set("mi", &mut p.middle_i);
+    set("pref", &mut p.preferred);
+    set("wk", &mut p.wk_phone);
+    set("wl", &mut p.wireless_phone);
+    set("email", &mut p.email);
+    set("chartno", &mut p.chart_number);
+    set("hm", &mut p.hm_phone);
+    set("addr", &mut p.address);
+    set("addr2", &mut p.address2);
+    set("city", &mut p.city);
+    set("st", &mut p.state);
+    set("zip", &mut p.zip);
+    set("credit", &mut p.credit_type);
+    set("addrnote", &mut p.addr_note);
+    set("county", &mut p.county);
+    set("ward", &mut p.ward);
+    set("student", &mut p.student_status);
+    if a.contains_key("status") {
+        p.pat_status = PatientStatus(num(a, "status", 0));
+    }
+    if a.contains_key("gender") {
+        p.gender = PatientGender(num(a, "gender", 0));
+    }
+    if a.contains_key("pri") {
+        p.pri_prov = num(a, "pri", 0);
+    }
+    if a.contains_key("sec") {
+        p.sec_prov = num(a, "sec", 0);
+    }
+    if a.contains_key("fee") {
+        p.fee_sched = num(a, "fee", 0);
+    }
+    if a.contains_key("bill") {
+        p.billing_type = num(a, "bill", 0);
+    }
+    if a.contains_key("pronoun") {
+        e.note.pronoun = PronounPreferred(num(a, "pronoun", 0));
+    }
+    set("ice", &mut e.note.ice_name);
+    set("birth2", &mut e.birthdate);
+    set("ssn", &mut e.ssn);
+    set("employer", &mut e.employer);
+    set("early", &mut e.arrive_early);
+    set("site", &mut e.site);
+    if let Some(t) = a.get("txt") {
+        e.txt_yes = t == "Y";
+        e.txt_no = t == "N";
+    }
+    if a.contains_key("optsms") {
+        e.opt_out_text = g(a, "optsms") == "1";
+    }
+    if a.contains_key("optemail") {
+        e.opt_out_email = g(a, "optemail") == "1";
+    }
+    if a.contains_key("spec") {
+        e.specialty = num(a, "spec", 0);
+    }
+    let b = |k: &str, d: bool| a.get(k).map_or(d, |v| v == "1");
+    e.restrict_sched = b("restrict", e.restrict_sched);
+    e.same_arrive_early = b("sameearly", e.same_arrive_early);
+    e.same_address = b("sameaddr", e.same_address);
+    e.same_address_super = b("samesuper", e.same_address_super);
+    e.same_bill_prov = b("samebill", e.same_bill_prov);
+    e.same_notes = b("samenotes", e.same_notes);
+    e.same_email_phone = b("sameemail", e.same_email_phone);
+    let mut yes = vec![];
+    loop {
+        match s.patient_edit_save(&mut e, &yes) {
+            Ok(EditSave::Ask(q, _)) => {
+                if q == cd_core::patient_add::EditAsk::DeleteFuture && g(a, "delfuture") == "0" {
+                    return -1;
+                }
+                yes.push(q)
+            }
+            Ok(EditSave::Saved) => break,
+            Err(x) => {
+                eprintln!("{}", x.0);
+                return -1;
+            }
+        }
+    }
+    e.pat.pat_num
 }
