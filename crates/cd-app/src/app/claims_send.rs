@@ -39,6 +39,29 @@ pub(super) struct SendState {
     secondaries: Vec<cd_model::Claim>,
     /// The claim preview (Preview or a double-click on a claim).
     preview: Option<super::claim_print::Preview>,
+    /// A history row opened: FormEtransEdit, or FormEtrans277Edit for a 277.
+    pub(super) etrans: Option<super::etrans_view::EtransWin>,
+    pub(super) w277: Option<super::etrans_view::Win277>,
+}
+
+/// gridHistory_CellDoubleClick: a 277 opens FormEtrans277Edit, an ERA its window (the number is returned), anything
+/// else FormEtransEdit.
+pub(super) fn history_open(st: &mut SendState, s: &mut cd_core::Session, i: usize) -> Option<i64> {
+    let h = st.v.history.get(i)?;
+    if h.etype == cd_model::EtransType::StatusNotify_277 {
+        match s.etrans_277_open(h.etrans_num) {
+            Ok(v) => st.w277 = Some(super::etrans_view::Win277 { v, raw: false }),
+            Err(e) => st.notice = Some(e.0),
+        }
+    } else if h.etype == cd_model::EtransType::ERA_835 {
+        return Some(h.etrans_num);
+    } else {
+        match s.etrans_view_open(h.etrans_num) {
+            Ok(v) => st.etrans = Some(super::etrans_view::EtransWin { v, notice: None }),
+            Err(e) => st.notice = Some(e.0),
+        }
+    }
+    None
 }
 
 impl SendState {
@@ -71,7 +94,7 @@ impl Main {
         }
         self.session.db.ensure_connected().map_err(|e| e.to_string())?;
         let v = self.session.claims_send_open().map_err(|e| e.0)?;
-        self.claims_send = Some(Box::new(SendState { v, selected: vec![], hist_selected: vec![], ask: None, notice: None, queued: vec![], sending: None, secondaries: vec![], preview: None }));
+        self.claims_send = Some(Box::new(SendState { v, selected: vec![], hist_selected: vec![], ask: None, notice: None, queued: vec![], sending: None, secondaries: vec![], preview: None, etrans: None, w277: None }));
         Ok(())
     }
 
@@ -87,6 +110,24 @@ impl Main {
                     st.notice = if st.queued.is_empty() { None } else { Some(st.queued.remove(0)) };
                 }
             });
+            return Ok(());
+        }
+        // The history row's window (read only for a 277; the history refills after Save or a print).
+        if let Some(w) = &mut st.w277 {
+            if super::etrans_view::show_277(ctx, w) {
+                st.w277 = None;
+            }
+            return Ok(());
+        }
+        if let Some(w) = &mut st.etrans {
+            if let Some(ok) = super::etrans_view::show_etrans(ctx, s, w) {
+                let num = w.v.etrans.etrans_num;
+                st.etrans = None;
+                if ok {
+                    let _ = s.claims_send_history(&mut st.v);
+                    st.hist_selected = st.v.history.iter().position(|h| h.etrans_num == num).into_iter().collect();
+                }
+            }
             return Ok(());
         }
         // A question from Send E-Claims.
@@ -484,13 +525,7 @@ impl Main {
         // gridHistory_CellDoubleClick: an ERA opens its window; the others open FormEtransEdit / FormEtrans277Edit.
         let mut era: Option<i64> = None;
         if let Some(i) = hist_double {
-            if let Some(h) = st.v.history.get(i) {
-                if h.etype == cd_model::EtransType::ERA_835 {
-                    era = Some(h.etrans_num);
-                } else {
-                    st.notice = Some("Viewing this kind of transaction (FormEtransEdit, FormEtrans277Edit) is not built yet in this program.".into());
-                }
-            }
+            era = history_open(st, s, i);
         }
         if !open || close {
             self.claims_send = None;

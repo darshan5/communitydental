@@ -39,6 +39,7 @@ pub enum Ask {
     RemoveMed,
     DeleteProblem,
     DeleteAllergy,
+    DeleteVital,
 }
 
 #[derive(Default)]
@@ -51,6 +52,8 @@ pub struct State {
     pub allergy: Option<AllergyEdit>,
     pub notice: Option<String>,
     pub ask: Option<Ask>,
+    /// The vital sign window (FormVitalsignEdit2014).
+    pub vital: Option<cd_core::vitals::VitalEdit>,
 }
 
 fn win(title: &str, id: &str) -> egui::Window<'static> {
@@ -124,7 +127,7 @@ impl Main {
         if let Some(a) = st.ask {
             let text = match a {
                 Ask::RemoveMed => "Remove this medication from this patient?  Patient notes will be lost.",
-                Ask::DeleteProblem | Ask::DeleteAllergy => "Delete?",
+                Ask::DeleteProblem | Ask::DeleteAllergy | Ask::DeleteVital => "Delete?",
             };
             let mut answer = None;
             egui::Modal::new(egui::Id::unique("md_ask")).show(ctx, |ui| {
@@ -157,6 +160,8 @@ impl Main {
             show_disease(ctx, st, s);
         } else if st.allergy.is_some() {
             show_allergy(ctx, st, s);
+        } else if st.vital.is_some() {
+            show_vital(ctx, st, s);
         } else {
             show_main(ctx, st, s);
         }
@@ -166,7 +171,11 @@ impl Main {
 
 fn refill(st: &mut State, s: &mut Session) {
     let Some(w) = st.win.as_mut() else { return };
-    let r = s.medical_fill_meds(&mut w.m).and_then(|_| s.medical_fill_problems(&mut w.m)).and_then(|_| s.medical_fill_allergies(&mut w.m));
+    let r = s
+        .medical_fill_meds(&mut w.m)
+        .and_then(|_| s.medical_fill_problems(&mut w.m))
+        .and_then(|_| s.medical_fill_allergies(&mut w.m))
+        .and_then(|_| s.medical_fill_vitals(&mut w.m));
     if let Err(e) = r {
         st.notice = Some(e.0);
     }
@@ -180,6 +189,7 @@ fn answer_ask(st: &mut State, s: &mut Session, a: Ask) {
         Ask::RemoveMed => st.medpat.take().map(|e| s.medpat_remove(&e)),
         Ask::DeleteProblem => st.disease.take().map(|e| s.disease_delete(&e)),
         Ask::DeleteAllergy => st.allergy.take().map(|e| s.allergy_delete(&e)),
+        Ask::DeleteVital => st.vital.take().map(|e| s.vital_delete(&e)),
     };
     if let Some(Err(e)) = r {
         st.notice = Some(e.0);
@@ -198,6 +208,8 @@ enum Act {
     OpenMed(usize),
     OpenProblem(usize),
     OpenAllergy(usize),
+    AddVital,
+    OpenVital(usize),
     NotBuilt(&'static str),
 }
 
@@ -308,15 +320,15 @@ fn show_main(ctx: &egui::Context, st: &mut State, s: &mut Session) {
             _ => {
                 ui.horizontal(|ui| {
                     if btn(ui, "Add Vital Sign") {
-                        act = Some(Act::NotBuilt("The vital sign window is not built yet in this program."));
+                        act = Some(Act::AddVital);
                     }
                     if btn(ui, "Growth Chart") {
                         act = Some(Act::NotBuilt("The growth chart is not built yet in this program."));
                     }
                 });
                 let r = grid_box(ui, "md_vitals", &w.m.vitals_grid, vec2(810.0, 400.0), |_| false);
-                if r.double_clicked.is_some() {
-                    act = Some(Act::NotBuilt("The vital sign window is not built yet in this program."));
+                if let Some(i) = r.double_clicked {
+                    act = Some(Act::OpenVital(i));
                 }
             }
         }
@@ -378,6 +390,27 @@ fn show_main(ctx: &egui::Context, st: &mut State, s: &mut Session) {
             let Some(d) = st.win.as_ref().and_then(|w| w.m.problems.get(i).cloned()) else { return };
             match s.disease_open(&d) {
                 Ok(e) => st.disease = Some(e),
+                Err(e) => st.notice = Some(e.0),
+            }
+        }
+        Act::AddVital => {
+            let pat = w_pat(st);
+            match s.vital_new(pat) {
+                Ok(e) => {
+                    st.notice = e.loinc_notice.clone();
+                    st.vital = Some(e);
+                }
+                Err(e) => st.notice = Some(e.0),
+            }
+        }
+        Act::OpenVital(i) => {
+            let Some(num) = st.win.as_ref().and_then(|w| w.m.vitals.get(i)).map(|v| v.vitalsign_num) else { return };
+            match s.vital_open(num) {
+                Ok(Some(e)) => {
+                    st.notice = e.loinc_notice.clone();
+                    st.vital = Some(e);
+                }
+                Ok(None) => refill(st, s),
                 Err(e) => st.notice = Some(e.0),
             }
         }
@@ -686,5 +719,87 @@ fn show_allergy(ctx: &egui::Context, st: &mut State, s: &mut Session) {
                 st.allergy = Some(e);
             }
         }
+    }
+}
+
+/// FormVitalsignEdit2014: the exam's date, height, weight, BMI, blood pressure, pulse and the LOINC exam codes.
+fn show_vital(ctx: &egui::Context, st: &mut State, s: &mut Session) {
+    let Some(e) = st.vital.as_mut() else { return };
+    let (mut save, mut cancel, mut delete) = (false, false, false);
+    let (mut calc, mut date_left) = (false, false);
+    let bps_code = s.vital_bp_code(&e.bp_sys, "8480-6");
+    let bpd_code = s.vital_bp_code(&e.bp_dia, "8462-4");
+    win("Vital Sign", "md_vital").show(ctx, |ui| {
+        ui.set_width(460.0);
+        labeled(ui, "Date", |ui| {
+            let r = ui.add(egui::TextEdit::singleline(&mut e.date).desired_width(90.0));
+            date_left = r.lost_focus();
+        });
+        labeled(ui, "Height (inches)", |ui| {
+            calc |= ui.add(egui::TextEdit::singleline(&mut e.height).desired_width(60.0)).changed();
+        });
+        let heights: Vec<String> = std::iter::once("none".to_string()).chain(e.height_codes.iter().map(Session::vital_code_text)).collect();
+        labeled(ui, "Height Exam Code", |ui| combo(ui, "md_vital_hc", &heights, &mut e.height_sel, true, 240.0));
+        labeled(ui, "Weight (lbs.)", |ui| {
+            calc |= ui.add(egui::TextEdit::singleline(&mut e.weight).desired_width(60.0)).changed();
+        });
+        let weights: Vec<String> = std::iter::once("none".to_string()).chain(e.weight_codes.iter().map(Session::vital_code_text)).collect();
+        labeled(ui, "Weight Exam Code", |ui| combo(ui, "md_vital_wc", &weights, &mut e.weight_sel, true, 240.0));
+        labeled(ui, "BMI", |ui| {
+            ui.add_enabled(false, egui::TextEdit::singleline(&mut e.bmi_text.clone()).desired_width(60.0));
+            ui.label(&e.weight_label);
+            ui.label(&e.bmi_exam_code_text);
+        });
+        if e.percentile_visible {
+            labeled(ui, "BMI Percentile", |ui| {
+                ui.add_enabled(false, egui::TextEdit::singleline(&mut e.percentile_text.clone()).desired_width(40.0));
+                ui.label(&e.percentile_code_text);
+            });
+        }
+        labeled(ui, "BP Systolic", |ui| {
+            ui.add(egui::TextEdit::singleline(&mut e.bp_sys).desired_width(60.0));
+            ui.label(&bps_code);
+        });
+        labeled(ui, "BP Diastolic", |ui| {
+            ui.add(egui::TextEdit::singleline(&mut e.bp_dia).desired_width(60.0));
+            ui.label(&bpd_code);
+        });
+        labeled(ui, "Pulse", |ui| {
+            ui.add(egui::TextEdit::singleline(&mut e.pulse).desired_width(60.0));
+        });
+        ui.label(egui::RichText::new("Pregnancy, the \"not performed\" reason and interventions are not built yet; a vital sign keeps the ones it has.").small().weak());
+        ui.separator();
+        ui.horizontal(|ui| {
+            if btn(ui, "Delete") {
+                delete = true;
+            }
+            if btn(ui, "Save") {
+                save = true;
+            }
+            if btn(ui, "Cancel") {
+                cancel = true;
+            }
+        });
+    });
+    if date_left {
+        s.vital_date_left(e);
+    } else if calc {
+        s.vital_calc(e);
+    }
+    if save {
+        if let Err(x) = s.vital_save(e) {
+            st.notice = Some(x.0);
+            return;
+        }
+        st.vital = None;
+        refill(st, s);
+    } else if delete {
+        if e.is_new {
+            st.vital = None;
+        } else {
+            st.ask = Some(Ask::DeleteVital);
+        }
+    } else if cancel {
+        st.vital = None;
     }
 }

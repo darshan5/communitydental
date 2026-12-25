@@ -158,11 +158,14 @@ fn medical_window_from_the_chart() {
     assert_eq!(one("SELECT AllergyDefNum,Reaction,StatusIsActive,DATE_FORMAT(DateAdverseReaction,'%Y-%m-%d') FROM allergy WHERE PatNum = ?"), "1|hives|1|2025-03-04");
     assert_eq!(main(&mut h).medical.win.as_ref().unwrap().m.allergies_grid.rows[0].cells[1].text, "hives 3/4/2025");
 
-    // Vital Signs: the list only.
+    // Vital Signs: Add opens the vital sign window (with 24.3's LOINC notice, cdtest having no LOINC codes); cancelled
+    // here, health_test saves one.
     press(&mut h, "Vital Signs");
     press(&mut h, "Add Vital Sign");
-    assert!(main(&mut h).medical.notice.as_deref().is_some_and(|m| m.contains("not built")));
+    assert!(main(&mut h).medical.notice.as_deref().is_some_and(|m| m.starts_with("The LOINC table")));
     main(&mut h).medical.notice = None;
+    assert!(main(&mut h).medical.vital.is_some());
+    main(&mut h).medical.vital = None;
 
     // Medical Info, then Save.
     press(&mut h, "Medical Info");

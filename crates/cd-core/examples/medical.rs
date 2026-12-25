@@ -128,6 +128,77 @@ fn main() {
             }
             meds_after(&mut s, e.med_pat.pat_num);
         }
+        "vital" => {
+            // The vital sign window, as MedicalRef's vital mode.
+            let mut e = if let Some(p) = args[1].strip_prefix("new:") { s.vital_new(num(p)).unwrap() } else { s.vital_open(num(&args[1])).unwrap().unwrap() };
+            if let Some(v) = k.get("date") {
+                e.date = v.clone();
+                s.vital_date_left(&mut e);
+            }
+            if let Some(v) = k.get("height") {
+                e.height = v.clone();
+                s.vital_calc(&mut e);
+            }
+            if let Some(v) = k.get("weight") {
+                e.weight = v.clone();
+                s.vital_calc(&mut e);
+            }
+            if let Some(v) = k.get("bps") {
+                e.bp_sys = v.clone();
+            }
+            if let Some(v) = k.get("bpd") {
+                e.bp_dia = v.clone();
+            }
+            if let Some(v) = k.get("pulse") {
+                e.pulse = v.clone();
+            }
+            if let Some(v) = k.get("hsel") {
+                e.height_sel = v.parse().unwrap();
+            }
+            if let Some(v) = k.get("wsel") {
+                e.weight_sel = v.parse().unwrap();
+            }
+            let bps = s.vital_bp_code(&e.bp_sys, "8480-6");
+            let bpd = s.vital_bp_code(&e.bp_dia, "8462-4");
+            println!(
+                "F|bmi={}|label={}|pct={}|bmicode={}|pctcode={}|bpscode={}|bpdcode={}|hsel={}|wsel={}",
+                e.bmi_text, e.weight_label, e.percentile_text, e.bmi_exam_code_text, e.percentile_code_text, bps, bpd, e.height_sel, e.weight_sel
+            );
+            if k.contains_key("delete") {
+                if e.is_new {
+                    println!("CLOSED");
+                } else {
+                    s.vital_delete(&e).unwrap();
+                    println!("DELETED");
+                }
+                return;
+            }
+            if !k.contains_key("save") {
+                return;
+            }
+            if let Err(x) = s.vital_save(&mut e) {
+                println!("ERR|{}", x.0);
+                return;
+            }
+            let w = s.db.select_one::<cd_model::Vitalsign>(e.v.vitalsign_num).unwrap().unwrap();
+            println!(
+                "V|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+                w.pat_num,
+                w.date_taken.format("%Y-%m-%d"),
+                w.height,
+                w.weight,
+                w.bp_systolic,
+                w.bp_diastolic,
+                w.pulse,
+                w.bmi_percentile,
+                w.bmi_exam_code,
+                w.height_exam_code,
+                w.weight_exam_code,
+                w.weight_code,
+                w.preg_disease_num,
+                w.ehr_not_performed_num
+            );
+        }
         "medrm" => {
             let mp = s.db.select_one::<MedicationPat>(num(&args[1])).unwrap().unwrap();
             let e = s.medpat_open(&mp).unwrap();

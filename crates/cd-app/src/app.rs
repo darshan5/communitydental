@@ -33,6 +33,9 @@ mod tasks;
 mod billing;
 mod billing_setup;
 mod claims_send;
+mod etrans_view;
+#[cfg(test)]
+mod etrans_view_test;
 mod claim_print;
 #[cfg(test)]
 mod claim_print_test;
@@ -62,6 +65,8 @@ mod msg_print_test;
 mod tasks_more_test;
 #[cfg(test)]
 mod leftovers3_test;
+#[cfg(test)]
+mod health_test;
 mod setup_sheets;
 mod setup_misc;
 mod clinics;

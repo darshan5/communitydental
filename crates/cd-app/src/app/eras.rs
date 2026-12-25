@@ -35,6 +35,10 @@ pub(super) struct EraViewState {
     pub(super) preauth_ask: bool,
     /// FormEtrans835ClaimSelect when the ERA's claim was not found.
     pub(super) claim_select: Option<ClaimSelWin>,
+    /// Add Tracking Status: the claim picker was opened for it (not for a payment).
+    track_select: bool,
+    /// Add Tracking Status's window and the ERA claim row it is for.
+    tracking: Option<(super::etrans_view::TrackWin, usize)>,
 }
 
 /// FormEtrans835ClaimSelect while it shows: the question asked by OK, the answers given, and a patient pick asked for.
@@ -295,11 +299,20 @@ impl EraViewState {
     }
 
     pub(super) fn new(v: EraView, selected: Vec<usize>) -> Self {
-        EraViewState { v, selected, eob: None, raw: false, claim_ask: None, pay: None, secondaries: vec![], preauth_ask: false, claim_select: None }
+        EraViewState { v, selected, eob: None, raw: false, claim_ask: None, pay: None, secondaries: vec![], preauth_ask: false, claim_select: None, track_select: false, tracking: None }
     }
 }
 
 impl EraViewState {
+    /// Add Tracking Status once the claim is known: attached to the ERA claim (hard when needed), then the tracking
+    /// window with the ERA claim's remarks as its note.
+    fn track_start(&mut self, s: &mut cd_core::Session, i: usize, claim_num: i64, needed: bool, set_identifier: bool) -> Result<(), String> {
+        let note = s.era_track_attach(&mut self.v, i, claim_num, needed, set_identifier).map_err(|e| e.0)?;
+        let v = s.claim_track_open(vec![claim_num], &note, None).map_err(|e| e.0)?;
+        self.tracking = Some((super::etrans_view::TrackWin { v, ask_none: false, notice: None }, i));
+        Ok(())
+    }
+
     /// What follows gridClaimDetails_CellDoubleClick once the claim is known.
     fn after_claim_open(&mut self, s: &mut cd_core::Session, notice: &mut Option<String>, open_claim: &mut Option<i64>, i: usize, o: EraClaimOpen) {
         match o {
@@ -507,6 +520,21 @@ impl Main {
         let mut batch_check: Option<cd_core::claims::CheckView> = None;
         let mut open_claim: Option<i64> = None;
         if let Some(vs) = &mut st.view {
+            // Add Tracking Status's window: an error code chosen detaches the claim from the ERA for convenience.
+            if let Some((w, i)) = &mut vs.tracking {
+                let i = *i;
+                if let Some(done) = super::etrans_view::show_track(ctx, s, w) {
+                    vs.tracking = None;
+                    if let Some(saved) = done {
+                        if saved.first().is_some_and(|t| t.tracking_error_def_num != 0) {
+                            if let Err(e) = s.era_detach_rows(&mut vs.v, &[i]) {
+                                st.notice = Some(e.0);
+                            }
+                        }
+                    }
+                }
+                return Ok(());
+            }
             if !vs.secondaries.is_empty() {
                 // ClaimL.PromptForPrimaryOrSecondaryClaim after the ERA payment was saved.
                 let mut choice: Option<bool> = None;
@@ -694,9 +722,19 @@ impl Main {
                 }
                 if cancel {
                     vs.claim_select = None;
+                    vs.track_select = false;
                 } else if ok || retry_ok {
                     match s.era_claim_select_ok(&vs.v, &w.cs, w.fee_ok, w.date_ok) {
                         Err(e) => st.notice = Some(e.0),
+                        Ok(ClaimSelectOk::Picked(n)) if vs.track_select => {
+                            // ClaimSelectionHelper for Add Tracking Status: the picked claim, its identifier set to an
+                            // e-claim's tracking number, hard attached, then the tracking window.
+                            vs.claim_select = None;
+                            vs.track_select = false;
+                            if let Err(e) = vs.track_start(s, i, n, true, true) {
+                                st.notice = Some(e);
+                            }
+                        }
                         Ok(ClaimSelectOk::Picked(n)) => {
                             vs.claim_select = None;
                             match s.era_claim_picked(&mut vs.v, i, n) {
@@ -900,6 +938,7 @@ impl Main {
             }
             let mut open = true;
             let (mut save, mut details, mut detach, mut find, mut delete, mut raw, mut goto_acct) = (false, false, false, false, false, false, false);
+            let mut add_tracking = false;
             let (mut auto, mut batch) = (false, false);
             let mut dbl: Option<usize> = None;
             let mut clicked: Option<(usize, bool)> = None;
@@ -966,7 +1005,7 @@ impl Main {
                     detach = ui.button("Detach").clicked();
                     find = ui.button("Find Claim Match").clicked();
                     goto_acct = ui.button("Go to Account").clicked();
-                    ui.add_enabled(false, Button::new("Add Tracking Status")).on_disabled_hover_text("Not built yet.");
+                    add_tracking = ui.add_enabled(vs.selected.len() == 1, Button::new("Add Tracking Status")).on_disabled_hover_text("Select one claim.").clicked();
                     ui.separator();
                     ui.label(format!("Claims InsPaid: {sum_paid}   Provider Adjustments: {sum_adj}   Payment: {calc}"));
                 });
@@ -1082,6 +1121,28 @@ impl Main {
                         _ => st.notice = Some("Patient could not be found.  Please manually attach to a claim and try again.".into()),
                     },
                     Some(_) => st.notice = Some("Patient could not be found.  Please manually attach to a claim and try again.".into()),
+                }
+            }
+            if add_tracking {
+                // gridClaimDetails' Add Tracking Status: the claim from the database, else picked by hand.
+                if let Some(&i) = vs.selected.first() {
+                    let c = &vs.v.era.claims[i];
+                    let (claim_num, needed) = (c.claim_num, !c.is_attached_to_claim);
+                    let found = if claim_num == 0 { None } else { s.db.select_one::<cd_model::Claim>(claim_num).ok().flatten() };
+                    match found {
+                        Some(c) => {
+                            if let Err(e) = vs.track_start(s, i, c.claim_num, needed, false) {
+                                st.notice = Some(e);
+                            }
+                        }
+                        None => match s.era_claim_select_open(&vs.v, i) {
+                            Ok(cs) => {
+                                vs.claim_select = Some(ClaimSelWin { cs, ask: None, fee_ok: false, date_ok: false, pick_requested: false });
+                                vs.track_select = true;
+                            }
+                            Err(e) => st.notice = Some(e.0),
+                        },
+                    }
                 }
             }
             if raw {

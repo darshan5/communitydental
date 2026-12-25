@@ -8,6 +8,7 @@ use chrono::{Datelike, NaiveDate};
 
 pub mod existing;
 pub mod family;
+pub mod health;
 
 /// Patients.CreateNewPatientNameHelper: the first letter in capitals.
 pub fn cap_first(name: &str) -> String {
@@ -183,6 +184,15 @@ pub struct PatientEdit {
     pub can_save: bool,
     pub pronoun_visible: bool,
     pub can_restrict: bool,
+    /// The public health tab: races and ethnicities (PatientRaces.GetForPatient), edited in the race window while the
+    /// EHR feature is off.
+    pub races: Vec<health::RaceRow>,
+    pub race_window_on: bool,
+    /// The SOGI combos (index into health::SEX_ORIENTATIONS / GENDER_IDS) and the "specify" boxes.
+    pub sex_orientation: Option<usize>,
+    pub sex_orientation_note: String,
+    pub gender_identity: Option<usize>,
+    pub gender_identity_note: String,
 }
 
 impl Session {
@@ -366,6 +376,12 @@ impl Session {
             can_save,
             pronoun_visible,
             can_restrict,
+            races: self.patient_races(pat.pat_num)?,
+            race_window_on: !self.pa_on("ShowFeatureEhr")?,
+            sex_orientation: health::snomed_index(&health::SEX_ORIENTATIONS, &ehr.sexual_orientation),
+            sex_orientation_note: ehr.sexual_orientation_note.clone(),
+            gender_identity: health::snomed_index(&health::GENDER_IDS, &ehr.gender_identity),
+            gender_identity_note: ehr.gender_identity_note.clone(),
             employer,
             arrive_early: if pat.ask_to_arrive_early > 0 { pat.ask_to_arrive_early.to_string() } else { String::new() },
             first_visit: fmt(pat.date_first_visit),
@@ -496,6 +512,7 @@ impl Session {
                 security_log::write(&mut self.db, &self.user, EnumPermType::RequiredFields, e.pat.pat_num, "Saved patient with required fields missing.", 0)?;
             }
         }
+        self.patient_edit_fill_sogi(e);
         let mut p = e.pat.clone();
         if p.pat_status == PatientStatus::Deceased && e.old.pat_status != PatientStatus::Deceased {
             let future = self.future_sched_appts(p.pat_num)?;
@@ -619,7 +636,8 @@ impl Session {
             ),
             (h.mother_maiden_fname.clone(), h.mother_maiden_lname.clone(), h.medicaid_state.clone(), h.sexual_orientation.clone(), h.gender_identity.clone(), h.sexual_orientation_note.clone(), h.gender_identity_note.clone()),
         )?;
-        // PatientRaces.Reconcile with the races as loaded changes nothing (race editing is not built).
+        let races = e.races.clone();
+        self.patient_races_reconcile(p.pat_num, &races)?;
         // CommOptOuts.Upsert.
         match self.db.select::<CommOptOut>("WHERE PatNum = ?", (p.pat_num,))?.pop() {
             None => {

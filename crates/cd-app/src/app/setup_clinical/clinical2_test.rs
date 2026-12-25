@@ -47,6 +47,8 @@ const SUM: &str = "SELECT (SELECT SUM(CRC32(CONCAT_WS('|',AutoCodeNum,Descriptio
 #[test]
 fn setup_clinical2_windows() {
     let mut h = started();
+    // A failed earlier run leaves its note behind; clear it first so it doesn't throw this run's checks off.
+    main(&mut h).session.db.execute("DELETE FROM autonote WHERE AutoNoteName = 'ZZ kittest'", ()).unwrap();
     let before = num(&mut h, SUM);
     let msg = num(&mut h, "SELECT IFNULL(MAX(SignalNum),0) FROM signalod");
     let man = num(&mut h, "SELECT IFNULL(MAX(AutoNoteNum),0) FROM autonote");
@@ -146,7 +148,7 @@ fn setup_clinical2_windows() {
 
     // Clean up: the note, a first expanded-categories pref, and the signals these windows sent.
     let db = &mut main(&mut h).session.db;
-    db.execute(&format!("DELETE FROM autonote WHERE AutoNoteNum > {man}"), ()).unwrap();
+    db.execute(&format!("DELETE FROM autonote WHERE AutoNoteNum > {man} AND AutoNoteName = 'ZZ kittest'"), ()).unwrap();
     db.execute(&format!("DELETE FROM userodpref WHERE UserOdPrefNum > {mup}"), ()).unwrap();
     db.execute(&format!("DELETE FROM signalod WHERE SignalNum > {msg} AND IType IN (7,39,42,100)"), ()).unwrap();
     assert_eq!(num(&mut h, SUM), before, "cdtest's rows are as they were");

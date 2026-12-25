@@ -72,6 +72,8 @@ pub mod pt_info;
 pub mod ortho_chart;
 pub mod ortho_case;
 pub mod medical;
+pub mod vitals;
+mod vitals_lms;
 pub mod patient_add;
 pub mod setup_misc;
 pub mod setup_sheets;
@@ -125,6 +127,9 @@ pub mod security_log;
 pub mod wave;
 pub mod x837;
 pub mod x835;
+pub mod x277;
+mod x277_codes;
+pub mod etrans_view;
 pub mod era_pay;
 
 use cd_db::{Db, DbError, Settings};

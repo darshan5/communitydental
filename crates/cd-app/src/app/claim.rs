@@ -50,6 +50,8 @@ pub(super) struct ClaimWindow {
     /// Opened for an ERA's Batch (FormFinalizePaymentHelper): only the check and batch windows show, and the claim
     /// window closes with them.
     pub close_after_check: bool,
+    /// The custom tracking status history grid and its status window.
+    pub ext: super::etrans_view::ClaimExtra,
 }
 
 /// What FormPayPlanSelect was asked for.
@@ -154,7 +156,7 @@ impl Main {
         let view = self.session.claim_open(made[0], true).map_err(|e| e.0)?;
         self.session.claim_shown_automation(&view).map_err(|e| e.0)?;
         let fields = self.session.claim_fields(&view);
-        self.claim = Some(Box::new(ClaimWindow { provider_transfer: false, view, fields, question: None, answered: vec![], confirm: None, error: None, chosen, pay: None, pay_question: None, allowed_question: None, allowed_answer: None, mark_all_question: false, payment_entered: false, secondary_prompt: false, check: None, check_question: None, batch_cancel_question: false, stamp: Default::default(), total_input: None, pay_total: false, pay_supp: false, picked: vec![], preview: None, plan_pick: None, total_line: None, close_after_check: false }));
+        self.claim = Some(Box::new(ClaimWindow { provider_transfer: false, view, fields, question: None, answered: vec![], confirm: None, error: None, chosen, pay: None, pay_question: None, allowed_question: None, allowed_answer: None, mark_all_question: false, payment_entered: false, secondary_prompt: false, check: None, check_question: None, batch_cancel_question: false, stamp: Default::default(), total_input: None, pay_total: false, pay_supp: false, picked: vec![], preview: None, plan_pick: None, total_line: None, close_after_check: false, ext: Default::default() }));
         Ok(())
     }
 
@@ -168,7 +170,7 @@ impl Main {
         let view = self.session.claim_open(claim_num, is_new).map_err(|e| e.0)?;
         self.session.claim_shown_automation(&view).map_err(|e| e.0)?;
         let fields = self.session.claim_fields(&view);
-        self.claim = Some(Box::new(ClaimWindow { provider_transfer: false, view, fields, question: None, answered: vec![], confirm: None, error: None, chosen: vec![], pay: None, pay_question: None, allowed_question: None, allowed_answer: None, mark_all_question: false, payment_entered: false, secondary_prompt: false, check: None, check_question: None, batch_cancel_question: false, stamp: Default::default(), total_input: None, pay_total: false, pay_supp: false, picked: vec![], preview: None, plan_pick: None, total_line: None, close_after_check: false }));
+        self.claim = Some(Box::new(ClaimWindow { provider_transfer: false, view, fields, question: None, answered: vec![], confirm: None, error: None, chosen: vec![], pay: None, pay_question: None, allowed_question: None, allowed_answer: None, mark_all_question: false, payment_entered: false, secondary_prompt: false, check: None, check_question: None, batch_cancel_question: false, stamp: Default::default(), total_input: None, pay_total: false, pay_supp: false, picked: vec![], preview: None, plan_pick: None, total_line: None, close_after_check: false, ext: Default::default() }));
         Ok(())
     }
 
@@ -667,6 +669,7 @@ impl Main {
             let (mut save, mut delete, mut cancel, mut by_proc, mut finalize, mut by_total, mut supp, mut split, mut batch) = (false, false, false, false, false, false, false, false, false);
             let (mut print, mut preview) = (false, false);
             let mut status_refused = false;
+            let mut track_set: Option<i64> = None;
             let v = &w.view;
             let f = &mut w.fields;
             egui::Modal::new(egui::Id::unique("claim_edit")).show(ctx, |ui| {
@@ -805,6 +808,7 @@ impl Main {
                         batch = ui.add(Button::new("Batch")).on_hover_text("Finalize every received claim's unattached payments on one check").clicked();
                     }
                 });
+                track_set = super::etrans_view::claim_tracking_section(ui, s, v.claim.claim_num, v.is_new, &mut w.ext, &mut w.error);
                 ui.weak("Sending, attachments and the other tabs are not built yet. Electronic claim data checks are not run.");
                 if let Some(e) = &w.error {
                     ui.colored_label(Color32::DARK_RED, e);
@@ -820,6 +824,10 @@ impl Main {
                     });
                 });
             });
+            if let Some(t) = track_set {
+                // 24.3's tracking window sets the shared claim object's custom tracking.
+                w.view.claim.custom_tracking = t;
+            }
             if finalize || batch {
                 w.error = None;
                 w.stamp = w.view.claim.sec_date_t_edit;

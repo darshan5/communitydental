@@ -3,6 +3,7 @@ use super::shell::Main;
 use super::Outcome;
 use cd_core::patient_add::family::{AddFamily, FamSave};
 use cd_core::patient_add::existing::{relationship_names, GuardianEdit};
+use cd_core::patient_add::health::{self, RaceWindow, TreeNode};
 use cd_core::patient_add::{status_name, EditAsk, EditSave, PatientEdit};
 use cd_core::setup_ins::{PlanFilter, PlanRow};
 use cd_model::*;
@@ -31,6 +32,24 @@ pub struct State {
     pub edit_referrals: Option<(Vec<Referral>, Option<usize>)>,
     /// A message shown over the edit window.
     pub edit_msg: Option<String>,
+    /// The public health tab's windows: races and ethnicities (with the selected tree nodes and grid rows), the
+    /// responsible party's family member list, the site list.
+    pub race_win: Option<RaceWin>,
+    pub resp_pick: bool,
+    pub site_pick: Option<(Vec<Site>, Option<usize>)>,
+    /// Referred From with a patient as the source: the patient search, then the referral window.
+    pub ref_pat_pick: Option<(String, Vec<(i64, String)>, Option<usize>)>,
+    pub ref_edit: Option<cd_core::referrals::ReferralEdit>,
+    pub ref_same_ask: bool,
+}
+
+/// FrmPatientRaceEthnicity on screen.
+pub struct RaceWin {
+    pub w: RaceWindow,
+    pub race_tree: Option<usize>,
+    pub eth_tree: Option<usize>,
+    pub race_rows: Vec<usize>,
+    pub eth_rows: Vec<usize>,
 }
 
 fn text(ui: &mut egui::Ui, label: &str, v: &mut String, w: f32) -> bool {
@@ -106,6 +125,13 @@ impl Main {
         if self.patient_add.edit_referrals.is_some() {
             return self.edit_referral_window(ctx).map(|_| None);
         }
+        if self.patient_add.race_win.is_some() || self.patient_add.resp_pick || self.patient_add.site_pick.is_some() || self.patient_add.ref_pat_pick.is_some() || self.patient_add.ref_edit.is_some() {
+            return self.public_health_windows(ctx).map(|_| None);
+        }
+        let mut pick_race = false;
+        let mut pick_resp = false;
+        let mut clear_resp = false;
+        let mut pick_site = false;
         let st = &mut self.patient_add;
         let Some(e) = st.edit.as_mut() else { return Ok(None) };
         let mut save = false;
@@ -313,9 +339,47 @@ impl Main {
                         });
                         ui.end_row();
                         if !e.lists.hide_public_health {
-                            text(ui, "Site (or Grade School)", &mut e.site, 150.0);
+                            ui.label("Race");
+                            ui.horizontal(|ui| {
+                                ui.add_enabled(false, TextEdit::singleline(&mut health::race_description(&e.races)).desired_width(130.0));
+                                if e.race_window_on && ui.button("...").clicked() {
+                                    pick_race = true;
+                                }
+                            });
+                            ui.end_row();
+                            ui.label("Ethnicity");
+                            ui.add_enabled(false, TextEdit::singleline(&mut health::ethnicity_description(&e.races)).desired_width(150.0));
+                            ui.end_row();
+                            ui.label("Sexual Orientation");
+                            sogi_combo(ui, "pe_sexor", &mut e.sex_orientation, &health::SEX_ORIENTATIONS);
+                            ui.end_row();
+                            if e.sex_orientation == Some(health::SEX_ORIENTATION_OTHER) {
+                                text(ui, "Please specify", &mut e.sex_orientation_note, 150.0);
+                            }
+                            ui.label("Gender Identity");
+                            sogi_combo(ui, "pe_gender_id", &mut e.gender_identity, &health::GENDER_IDS);
+                            ui.end_row();
+                            if e.gender_identity == Some(health::GENDER_ID_OTHER) {
+                                text(ui, "Please specify", &mut e.gender_identity_note, 150.0);
+                            }
+                            ui.label("Site (or Grade School)");
+                            ui.horizontal(|ui| {
+                                ui.add(TextEdit::singleline(&mut e.site).desired_width(130.0));
+                                if ui.button("...").clicked() {
+                                    pick_site = true;
+                                }
+                            });
+                            ui.end_row();
                             ui.label("Responsible Party");
-                            ui.add_enabled(false, TextEdit::singleline(&mut e.resp_party_name.clone()).desired_width(150.0));
+                            ui.horizontal(|ui| {
+                                ui.add_enabled(false, TextEdit::singleline(&mut e.resp_party_name.clone()).desired_width(110.0));
+                                if ui.button("...").clicked() {
+                                    pick_resp = true;
+                                }
+                                if ui.button("Clear").clicked() {
+                                    clear_resp = true;
+                                }
+                            });
                             ui.end_row();
                             text(ui, "County", &mut e.pat.county, 150.0);
                             ui.label("Grade Level");
@@ -392,6 +456,24 @@ impl Main {
         if view_birth {
             self.session.patient_edit_view_birthdate(e).map_err(|e| e.0)?;
         }
+        if pick_race {
+            let w = self.session.race_window_open(&e.races).map_err(|e| e.0)?;
+            st.race_win = Some(RaceWin { w, race_tree: None, eth_tree: None, race_rows: vec![], eth_rows: vec![] });
+            return Ok(None);
+        }
+        if pick_resp {
+            st.resp_pick = true;
+            return Ok(None);
+        }
+        if clear_resp {
+            self.session.patient_edit_clear_resp_party(e);
+        }
+        if pick_site {
+            let sites = self.session.patient_edit_sites().map_err(|e| e.0)?;
+            let sel = sites.iter().position(|x| x.site_num == e.pat.site_num);
+            st.site_pick = Some((sites, sel));
+            return Ok(None);
+        }
         if add_guardian || edit_guardian.is_some() {
             st.guardian = Some(self.session.guardian_edit_open(e, edit_guardian).map_err(|e| e.0)?);
             st.guardian_pick = false;
@@ -419,7 +501,7 @@ impl Main {
         if let Some(a) = referral_answer {
             st.referral_ask = false;
             if a {
-                st.edit_msg = Some("Picking a patient as the referral source is not built yet in this program.".into());
+                st.ref_pat_pick = Some((String::new(), vec![], None));
             } else {
                 let rows = self.session.add_family_referrals().map_err(|e| e.0)?;
                 st.edit_referrals = Some((rows, None));
@@ -911,6 +993,316 @@ impl Main {
             self.patient_add.pick_referral = None;
             if let Some(f) = self.patient_add.family.as_mut() {
                 f.referral = Some(r);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A SOGI combo: blank while nothing is picked, as 24.3's combo starts when the stored code isn't one of its items.
+fn sogi_combo(ui: &mut egui::Ui, id: &str, v: &mut Option<usize>, items: &[(&str, &str)]) {
+    let shown = v.and_then(|i| items.get(i)).map_or("", |x| x.0).to_string();
+    ComboBox::from_id_salt(id).width(150.0).selected_text(shown).show_ui(ui, |ui| {
+        for (i, (name, _)) in items.iter().enumerate() {
+            if ui.selectable_label(*v == Some(i), *name).clicked() {
+                *v = Some(i);
+            }
+        }
+    });
+}
+
+/// One level of the race or ethnicity tree.
+fn tree_nodes(ui: &mut egui::Ui, nodes: &[TreeNode], sel: &mut Option<usize>, dbl: &mut Option<usize>, id: &str) {
+    for n in nodes {
+        if n.children.is_empty() {
+            let r = ui.selectable_label(*sel == Some(n.index), &n.text);
+            if r.clicked() {
+                *sel = Some(n.index);
+            }
+            if r.double_clicked() {
+                *dbl = Some(n.index);
+            }
+        } else {
+            egui::CollapsingHeader::new(&n.text).id_salt(format!("{id}_{}", n.index)).default_open(false).show(ui, |ui| {
+                if ui.selectable_label(*sel == Some(n.index), "(this group)").clicked() {
+                    *sel = Some(n.index);
+                }
+                tree_nodes(ui, &n.children, sel, dbl, id);
+            });
+        }
+    }
+}
+
+fn race_grid(ui: &mut egui::Ui, id: &str, list: &[Cdcrec], sel: &mut Vec<usize>) {
+    egui::ScrollArea::vertical().id_salt(id).max_height(140.0).show(ui, |ui| {
+        egui::Grid::new(id).striped(true).num_columns(2).show(ui, |ui| {
+            ui.strong("CDCREC Code");
+            ui.strong("Description");
+            ui.end_row();
+            for (i, row) in health::race_grid_rows(list).iter().enumerate() {
+                let on = sel.contains(&i);
+                if ui.selectable_label(on, &row[0]).clicked() | ui.selectable_label(on, &row[1]).clicked() {
+                    if on {
+                        sel.retain(|x| *x != i);
+                    } else {
+                        sel.push(i);
+                    }
+                }
+                ui.end_row();
+            }
+        });
+    });
+}
+
+impl Main {
+    /// The public health tab's windows and Referred From's patient path.
+    fn public_health_windows(&mut self, ctx: &egui::Context) -> Outcome<()> {
+        let st = &mut self.patient_add;
+        let Some(e) = st.edit.as_mut() else { return Ok(()) };
+        if let Some(m) = st.edit_msg.clone() {
+            egui::Modal::new(Id::unique("pe_ph_msg")).show(ctx, |ui| {
+                ui.set_max_width(440.0);
+                ui.label(m);
+                if ui.button("OK").clicked() {
+                    st.edit_msg = None;
+                }
+            });
+            return Ok(());
+        }
+        if let Some(rw) = st.race_win.as_mut() {
+            let (mut left, mut right, mut save, mut cancel) = (false, false, false, false);
+            let (mut dbl_race, mut dbl_eth) = (None, None);
+            let race_tree = health::race_tree(&rw.w.race_all);
+            let eth_tree = health::race_tree(&rw.w.eth_all);
+            egui::Modal::new(Id::unique("pe_race_win")).show(ctx, |ui| {
+                ui.set_width(760.0);
+                ui.heading("Race and Ethnicity");
+                if rw.w.need_codes {
+                    ui.label(RichText::new("CDCREC codes need to be imported (Setup | Chart | EHR, Code System Importer: not built in this program).").weak());
+                }
+                ui.columns(3, |c| {
+                    c[0].strong("Race");
+                    race_grid(&mut c[0], "pe_race_grid", &rw.w.race_pat, &mut rw.race_rows);
+                    c[0].strong("Ethnicity");
+                    race_grid(&mut c[0], "pe_eth_grid", &rw.w.eth_pat, &mut rw.eth_rows);
+                    c[1].add_space(80.0);
+                    if c[1].button("<-- Add").clicked() {
+                        left = true;
+                    }
+                    if c[1].button("Remove -->").clicked() {
+                        right = true;
+                    }
+                    c[2].strong("Races");
+                    egui::ScrollArea::vertical().id_salt("pe_race_tree").max_height(160.0).show(&mut c[2], |ui| tree_nodes(ui, &race_tree, &mut rw.race_tree, &mut dbl_race, "rt"));
+                    c[2].strong("Ethnicities");
+                    egui::ScrollArea::vertical().id_salt("pe_eth_tree").max_height(160.0).show(&mut c[2], |ui| tree_nodes(ui, &eth_tree, &mut rw.eth_tree, &mut dbl_eth, "et"));
+                });
+                ui.horizontal(|ui| {
+                    if ui.button("Save").clicked() {
+                        save = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+            if left {
+                health::race_window_add(&mut rw.w, rw.race_tree, rw.eth_tree);
+            }
+            if dbl_race.is_some() {
+                health::race_window_add(&mut rw.w, dbl_race, None);
+            }
+            if dbl_eth.is_some() {
+                health::race_window_add(&mut rw.w, None, dbl_eth);
+            }
+            if right {
+                health::race_window_remove(&mut rw.w, &rw.race_rows, &rw.eth_rows);
+                rw.race_rows.clear();
+                rw.eth_rows.clear();
+            }
+            if save {
+                match health::race_window_save(&rw.w) {
+                    Ok(races) => {
+                        self.session.patient_edit_set_races(e, races);
+                        st.race_win = None;
+                    }
+                    Err(x) => st.edit_msg = Some(x.0),
+                }
+            } else if cancel {
+                st.race_win = None;
+            }
+            return Ok(());
+        }
+        if st.resp_pick {
+            // FrmFamilyMemberSelect.
+            let mut pick = None;
+            let mut cancel = false;
+            egui::Modal::new(Id::unique("pe_resp_pick")).show(ctx, |ui| {
+                ui.set_width(320.0);
+                ui.heading("Select Family Member");
+                for p in &e.family {
+                    if ui.selectable_label(false, cd_core::format::name_lf(&p.l_name, &p.f_name, &p.preferred, &p.middle_i)).double_clicked() {
+                        pick = Some(p.pat_num);
+                    }
+                }
+                if ui.button("Cancel").clicked() {
+                    cancel = true;
+                }
+            });
+            if let Some(n) = pick {
+                self.session.patient_edit_pick_resp_party(e, n).map_err(|e| e.0)?;
+                st.resp_pick = false;
+            } else if cancel {
+                st.resp_pick = false;
+            }
+            return Ok(());
+        }
+        if let Some((sites, sel)) = st.site_pick.as_mut() {
+            let (mut ok, mut cancel) = (false, false);
+            egui::Modal::new(Id::unique("pe_site_pick")).show(ctx, |ui| {
+                ui.set_width(320.0);
+                ui.heading("Sites");
+                egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+                    for (i, x) in sites.iter().enumerate() {
+                        let r = ui.selectable_label(*sel == Some(i), &x.description);
+                        if r.clicked() {
+                            *sel = Some(i);
+                        }
+                        if r.double_clicked() {
+                            ok = true;
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    if ui.button("OK").clicked() {
+                        ok = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+            if ok {
+                if let Some(num) = sel.and_then(|i| sites.get(i)).map(|x| x.site_num) {
+                    self.session.patient_edit_pick_site(e, num).map_err(|e| e.0)?;
+                    st.site_pick = None;
+                } else {
+                    st.edit_msg = Some("Please select an item first.".into());
+                }
+            } else if cancel {
+                st.site_pick = None;
+            }
+            return Ok(());
+        }
+        if let Some((search, rows, sel)) = st.ref_pat_pick.as_mut() {
+            let (mut ok, mut cancel, mut find) = (false, false, false);
+            egui::Modal::new(Id::unique("pe_ref_pat")).show(ctx, |ui| {
+                ui.set_width(360.0);
+                ui.heading("Select Patient");
+                ui.horizontal(|ui| {
+                    ui.label("Last Name");
+                    find |= ui.add(TextEdit::singleline(search).desired_width(160.0)).changed();
+                });
+                egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                    for (i, (_, name)) in rows.iter().enumerate() {
+                        let r = ui.selectable_label(*sel == Some(i), name);
+                        if r.clicked() {
+                            *sel = Some(i);
+                        }
+                        if r.double_clicked() {
+                            *sel = Some(i);
+                            ok = true;
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    if ui.button("OK").clicked() {
+                        ok = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+            if find {
+                *rows = self
+                    .session
+                    .db
+                    .select::<Patient>("WHERE LName LIKE ? AND PatStatus <> 4 ORDER BY LName, FName LIMIT 40", (format!("{search}%"),))
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|x| (x.pat_num, format!("{}, {}", x.l_name, x.f_name)))
+                    .collect();
+                *sel = None;
+            }
+            if ok {
+                if let Some(num) = sel.and_then(|i| rows.get(i)).map(|r| r.0) {
+                    st.ref_pat_pick = None;
+                    st.ref_edit = Some(self.session.patient_edit_patient_referral(num).map_err(|e| e.0)?);
+                }
+            } else if cancel {
+                st.ref_pat_pick = None;
+            }
+            return Ok(());
+        }
+        if let Some(r) = st.ref_edit.as_mut() {
+            let (mut save, mut cancel) = (false, false);
+            let mut answer = None;
+            egui::Modal::new(Id::unique("pe_ref_edit")).show(ctx, |ui| {
+                ui.set_width(420.0);
+                ui.heading("Edit Referral");
+                if st.ref_same_ask {
+                    ui.label("Referral of same name exists. Add anyway?");
+                    ui.horizontal(|ui| {
+                        if ui.button("Yes").clicked() {
+                            answer = Some(true);
+                        }
+                        if ui.button("No").clicked() {
+                            answer = Some(false);
+                        }
+                    });
+                    return;
+                }
+                egui::Grid::new("pe_ref_grid").num_columns(2).show(ui, |ui| {
+                    ui.label("Last Name");
+                    ui.add_enabled(!r.is_patient, TextEdit::singleline(&mut r.cur.l_name).desired_width(200.0));
+                    ui.end_row();
+                    ui.label("First Name");
+                    ui.add_enabled(!r.is_patient, TextEdit::singleline(&mut r.cur.f_name).desired_width(200.0));
+                    ui.end_row();
+                    ui.label("Notes");
+                    ui.add(TextEdit::multiline(&mut r.cur.note).desired_width(200.0).desired_rows(3));
+                    ui.end_row();
+                });
+                ui.label(RichText::new("The rest of the referral window is in the patient's Referrals (Family module).").weak().small());
+                ui.horizontal(|ui| {
+                    if ui.button("Save").clicked() {
+                        save = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+            let add_anyway = answer == Some(true);
+            if answer == Some(false) {
+                st.ref_same_ask = false;
+                return Ok(());
+            }
+            if save || add_anyway {
+                st.ref_same_ask = false;
+                match self.session.referral_save(r, add_anyway) {
+                    Ok(Some(_)) => st.ref_same_ask = true,
+                    Ok(None) => {
+                        let r = st.ref_edit.take().unwrap();
+                        self.session.patient_edit_patient_referral_saved(e, &r).map_err(|e| e.0)?;
+                    }
+                    Err(x) => st.edit_msg = Some(x.0),
+                }
+            } else if cancel {
+                let r = st.ref_edit.take().unwrap();
+                self.session.referral_cancel(&r).map_err(|e| e.0)?;
+                self.session.patient_edit_fill_referrals(e).map_err(|e| e.0)?;
             }
         }
         Ok(())

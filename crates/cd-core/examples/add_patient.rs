@@ -221,6 +221,49 @@ fn edit(s: &mut Session, a: &HashMap<String, String>) -> i64 {
         s.patient_edit_cancel(&e).unwrap();
         return e.pat.pat_num;
     }
+    // The public health tab: the race window (everything removed, then the codes added and saved), the SOGI
+    // combos, the responsible party and the site picked from the list.
+    if let Some(v) = a.get("races") {
+        use cd_core::patient_add::health;
+        let mut w = s.race_window_open(&e.races).unwrap();
+        let (nr, ne) = (w.race_pat.len(), w.eth_pat.len());
+        health::race_window_remove(&mut w, &(0..nr).collect::<Vec<_>>(), &(0..ne).collect::<Vec<_>>());
+        for code in v.split(',').filter(|c| !c.is_empty()) {
+            let ri = w.race_all.iter().position(|c| c.cdcrec_code == code);
+            let ei = w.eth_all.iter().position(|c| c.cdcrec_code == code);
+            health::race_window_add(&mut w, ri, ei);
+        }
+        match health::race_window_save(&w) {
+            Ok(r) => s.patient_edit_set_races(&mut e, r),
+            Err(x) => {
+                eprintln!("{}", x.0);
+                return -1;
+            }
+        }
+    }
+    if a.contains_key("sexor") {
+        e.sex_orientation = Some(num(a, "sexor", 0) as usize);
+    }
+    if let Some(v) = a.get("sexnote") {
+        e.sex_orientation_note = v.clone();
+    }
+    if a.contains_key("genderid") {
+        e.gender_identity = Some(num(a, "genderid", 0) as usize);
+    }
+    if let Some(v) = a.get("gendernote") {
+        e.gender_identity_note = v.clone();
+    }
+    if a.contains_key("resp") {
+        let n = num(a, "resp", 0);
+        if n == 0 {
+            s.patient_edit_clear_resp_party(&mut e);
+        } else {
+            s.patient_edit_pick_resp_party(&mut e, n).unwrap();
+        }
+    }
+    if a.contains_key("sitepick") {
+        s.patient_edit_pick_site(&mut e, num(a, "sitepick", 0)).unwrap();
+    }
     let p = &mut e.pat;
     let set = |k: &str, f: &mut String| {
         if let Some(v) = a.get(k) {

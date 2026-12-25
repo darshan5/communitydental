@@ -41,7 +41,7 @@ pub fn pin_decimal(s: &str) -> Decimal {
 }
 
 /// PIn.Long / PIn.Int: Convert.ToInt64, which throws on text it can't read.
-fn pin_long(s: &str) -> std::result::Result<i64, String> {
+pub(crate) fn pin_long(s: &str) -> std::result::Result<i64, String> {
     if s.is_empty() {
         return Ok(0);
     }
@@ -76,6 +76,10 @@ pub struct Seg {
 }
 
 impl Seg {
+    /// The message's subelement separator.
+    pub fn sub_sep(&self) -> char {
+        self.sub
+    }
     pub fn get(&self, i: usize) -> &str {
         self.el.get(i).map_or("", |s| s.as_str())
     }
@@ -2356,6 +2360,7 @@ impl Session {
             /// 997 or 999: the type, batch number, batch ack, and (trans num, ack) for a partial batch.
             FuncAck(EtransType, i32, String, Vec<(i32, String)>),
             Era(Vec<(Etrans, Era)>),
+            S277(crate::x277::X277),
         }
         let kind: Result<Kind> = (|| Ok(match &x {
             None => Kind::Text,
@@ -2409,8 +2414,8 @@ impl Session {
                         }
                     }
                     Kind::FuncAck(ty, batch, batch_ack, per)
-                } else if fg1 && x.groups[0].header.get(1) == "HN" {
-                    return crate::fail("Importing 277 claim status reports is not built yet in this program.");
+                } else if crate::x277::is_277(x) {
+                    Kind::S277(crate::x277::X277::from_x12(x).map_err(crate::Error)?)
                 } else if x.is_835() {
                     let mut list = vec![];
                     for id in x.tran_set_ids() {
@@ -2473,6 +2478,55 @@ impl Session {
                             self.db.execute(&format!("UPDATE etrans SET AckCode='{ack}', AckEtransNum={} WHERE BatchNumber={batch} AND TransSetNum={n}{window}", et.etrans_num), ())?;
                         }
                     }
+                }
+            }
+            Kind::S277(x277) => {
+                let mut et = base;
+                et.etype = EtransType::StatusNotify_277;
+                self.db.insert(&mut et)?;
+                // One update per ack code for the claims matched, in the order the codes first appear.
+                let mut by_ack: Vec<(String, Vec<ClaimMatch>)> = vec![];
+                for id in x277.tracking_numbers().map_err(crate::Error)? {
+                    let info = x277.claim_info(&id).map_err(crate::Error)?;
+                    let date = |t: &str| NaiveDate::parse_from_str(t, "%m/%d/%Y").unwrap_or(MIN_DATE);
+                    // 24.3 reads the last name (0) into the first name and the first name (1) into the last name.
+                    let m = ClaimMatch {
+                        claim_identifier: id.clone(),
+                        pat_fname: info[0].clone(),
+                        pat_lname: info[1].clone(),
+                        date_service_start: date(&info[6]),
+                        date_service_end: date(&info[7]),
+                        claim_fee: info[9].trim().replace(',', "").parse::<f64>().unwrap_or(0.0),
+                        subscriber_id: info[10].clone(),
+                        etrans_num: et.etrans_num,
+                        ..Default::default()
+                    };
+                    match by_ack.iter_mut().find(|(a, _)| *a == info[3]) {
+                        Some((_, l)) => l.push(m),
+                        None => by_ack.push((info[3].clone(), vec![m])),
+                    }
+                }
+                let fmt = |d: NaiveDateTime| d.format("'%Y-%m-%d %H:%M:%S'").to_string();
+                for (ack, list) in by_ack {
+                    let Some(nums) = self.claims_from_x12(&list)? else { continue };
+                    let nums: Vec<String> = nums.into_iter().filter(|n| *n != 0).map(|n| n.to_string()).collect();
+                    if nums.is_empty() {
+                        continue;
+                    }
+                    self.db.execute(
+                        &format!(
+                            "UPDATE etrans SET AckCode='{}', AckEtransNum={} WHERE EType IN ({},{})  AND ClaimNum IN({}) AND ClearinghouseNum={} AND DateTimeTrans > {} AND DateTimeTrans < {}",
+                            ack,
+                            et.etrans_num,
+                            EtransType::ClaimSent.0,
+                            EtransType::Claim_Ren.0,
+                            nums.join(","),
+                            hq_clearinghouse_num,
+                            fmt(when - chrono::Duration::days(14)),
+                            fmt(when + chrono::Duration::days(1))
+                        ),
+                        (),
+                    )?;
                 }
             }
             Kind::Era(list) => {

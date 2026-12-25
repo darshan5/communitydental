@@ -131,7 +131,10 @@ fn dated_trunk_search_history_reply_change_user_and_popups() {
     {
         let s = &mut main(&mut h).session;
         let mut e = s.task_edit_open(9872).unwrap();
-        assert_eq!(s.task_edit_change_user(&mut e, "Admin", "nope").unwrap_err().0, "Invalid username or password.");
+        // A wrong password counts as a failed log-on attempt, as in 24.3; use the Doctor account (not Admin, which every
+        // test logs on as, and five failures lock it) and clear the attempt again.
+        assert_eq!(s.task_edit_change_user(&mut e, "Doctor", "nope").unwrap_err().0, "Invalid username or password.");
+        s.db.execute("UPDATE userod SET FailedAttempts=0, DateTFail='0001-01-01 00:00:00' WHERE UserName='Doctor'", ()).unwrap();
         s.task_edit_change_user(&mut e, "Admin", "").unwrap();
         assert_eq!(e.task.user_num, 1);
         let to = s.task_reply_to(&e).unwrap();
