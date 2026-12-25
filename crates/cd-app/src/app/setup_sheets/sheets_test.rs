@@ -309,7 +309,8 @@ fn sheet_editor_mobile_layout_and_eclipboard() {
     {
         let db = &mut main(&mut h).session.db;
         db.execute("UPDATE sheetdef SET Description='ZZ Mobile' WHERE SheetDefNum=?", (new,)).unwrap();
-        db.execute("INSERT INTO eclipboardsheetdef (SheetDefNum,IgnoreSheetDefNums,Frequency,SheetDefNumsConsidered) VALUES (?,'',0,'')", (new,)).unwrap();
+        // Through the model, which leaves out SheetDefNumsConsidered on a database with 24.3's schema.
+        db.insert(&mut cd_model::EClipboardSheetDef { sheet_def_num: new, ..Default::default() }).unwrap();
         let m = main(&mut h);
         let w = m.session.sheets_window().unwrap();
         m.setup_sheets.list = Some(ListWin { w, filter: vec![], sel_internal: None, sel_custom: None });

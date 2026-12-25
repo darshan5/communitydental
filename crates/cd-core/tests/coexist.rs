@@ -22,3 +22,16 @@ fn task_category_round_trips_in_the_databases_column() {
     db.execute("DELETE FROM task WHERE TaskNum = ?", (num,)).unwrap();
     assert_eq!((stored, back.category, updated), (4242, 4242, 4343));
 }
+
+#[test]
+fn model_insert_leaves_out_columns_the_database_lacks() {
+    // eclipboardsheetdef.SheetDefNumsConsidered exists only in the newer layout; on 24.3's schema the insert skips it.
+    let mut db = db();
+    let has = db.has_column("eclipboardsheetdef", "SheetDefNumsConsidered");
+    let mut e = EClipboardSheetDef { sheet_def_num: 987654, sheet_def_nums_considered: "1,2".into(), ..Default::default() };
+    let num = db.insert(&mut e).unwrap();
+    let back = db.select_one::<EClipboardSheetDef>(num).unwrap().unwrap();
+    db.execute("DELETE FROM eclipboardsheetdef WHERE EClipboardSheetDefNum = ?", (num,)).unwrap();
+    assert_eq!(back.sheet_def_num, 987654);
+    assert_eq!(back.sheet_def_nums_considered, if has { "1,2" } else { "" });
+}
