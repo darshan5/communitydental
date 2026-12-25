@@ -70,6 +70,9 @@ pub struct TaskView {
     pub tasks: Vec<TaskItem>,
     pub notes: Vec<TaskNote>,
     pub rows: Vec<TaskRow>,
+    /// The clinic or region filter (and FrmTaskFilter's dates and patient), and the filter type in use.
+    pub filter: crate::clinics_billing::TaskFilter,
+    pub filter_type: EnumTaskFilterType,
 }
 
 impl TaskTab {
@@ -119,9 +122,6 @@ const NOT_FUTURE_REMINDER: &str = "NOT(COALESCE(task.ReminderGroupId,'') != '' A
 
 impl Session {
     fn task_checks(&mut self) -> Result<()> {
-        if self.db.pref("TasksGlobalFilterType")?.as_deref().is_some_and(|x| x != "0") && self.db.pref("EasyNoClinics")?.as_deref() == Some("0") {
-            return fail("Task filters by clinic or region are not built yet in this program.");
-        }
         if self.db.pref("DockPhonePanelShow")?.as_deref() == Some("1") {
             return fail("Tasks with the phone panel are not built yet in this program.");
         }
@@ -148,7 +148,10 @@ impl Session {
             tasks: vec![],
             notes: vec![],
             rows: vec![],
+            filter: Default::default(),
+            filter_type: EnumTaskFilterType::None,
         };
+        self.tasks_filter_default(&mut v)?;
         self.tasks_refresh(&mut v, true)?;
         Ok(v)
     }
@@ -162,17 +165,48 @@ impl Session {
     pub fn tasks_tab(&mut self, v: &mut TaskView, tab: TaskTab) -> Result<()> {
         v.tab = tab;
         v.tree.clear();
+        self.tasks_filter_default(v)?;
         self.tasks_refresh(v, true)
+    }
+
+    /// SetFiltersToDefault for the list open (the last of the tree), or the trunk.
+    pub fn tasks_filter_default(&mut self, v: &mut TaskView) -> Result<()> {
+        let (t, f) = crate::clinics_billing::task_filter_default(&mut self.db, v.tree.last())?;
+        v.filter_type = t;
+        v.filter = f;
+        Ok(())
+    }
+
+    /// FrmTaskFilter closed with OK: the filter chosen (Clear All: back to the list's default).
+    pub fn tasks_filter_set(&mut self, v: &mut TaskView, f: Option<crate::clinics_billing::TaskFilter>) -> Result<()> {
+        match f {
+            Some(f) => v.filter = f,
+            None => self.tasks_filter_default(v)?,
+        }
+        self.tasks_refresh(v, false)
+    }
+
+    /// The Task Filter button shows when the global filter type isn't Disabled.
+    pub fn tasks_filter_shown(&mut self) -> Result<bool> {
+        Ok(self.db.pref("TasksGlobalFilterType")?.unwrap_or_default().trim().parse::<i64>().unwrap_or(0) != EnumTaskFilterType::Disabled.0)
+    }
+
+    /// The tree's last node text: the list's name, then the filter in parentheses (FillTree).
+    pub fn tasks_filter_text(&mut self, v: &TaskView) -> Result<String> {
+        let today = self.today();
+        crate::clinics_billing::task_filter_text(&mut self.db, &v.filter, today)
     }
 
     /// A list opened (double-click) or a level of the tree clicked (`level` keeps that many lists).
     pub fn tasks_open_list(&mut self, v: &mut TaskView, list: TaskList) -> Result<()> {
         v.tree.push(list);
+        self.tasks_filter_default(v)?;
         self.tasks_refresh(v, true)
     }
 
     pub fn tasks_tree_to(&mut self, v: &mut TaskView, level: usize) -> Result<()> {
         v.tree.truncate(level);
+        self.tasks_filter_default(v)?;
         self.tasks_refresh(v, true)
     }
 
@@ -193,6 +227,17 @@ impl Session {
             format!("TaskStatus != {}", TaskStatusEnum::Done.0)
         };
         let new_count_simple = format!("task.TaskStatus={}", TaskStatusEnum::New.0);
+        // The clinic/region filters: TaskLists' (new-task counts, by the current clinic and its region) and Tasks'.
+        let me = self.user.clone();
+        let cur_clinic = crate::clinics::current();
+        let cur_region = crate::clinics_billing::current_region(&mut self.db)?;
+        let lj = crate::clinics_billing::tasklist_filter_joins(&mut self.db, cur_clinic)?;
+        let lw = crate::clinics_billing::tasklist_filter_where(&mut self.db, &me, cur_clinic, cur_region)?;
+        let cr = crate::clinics_billing::TaskFilter { clinics: v.filter.clinics.clone(), regions: v.filter.regions.clone(), date_start: None, date_end: None, pat_num: 0 };
+        let tj = crate::clinics_billing::task_filter_joins(&mut self.db, true, Some(&cr))?;
+        let tjp = crate::clinics_billing::task_filter_joins(&mut self.db, false, Some(&cr))?;
+        let tw = crate::clinics_billing::task_filter_where(&mut self.db, &me, Some(&cr))?;
+        let tw_children = crate::clinics_billing::task_filter_where(&mut self.db, &me, Some(&v.filter))?;
         let (lists_sql, tasks_sql): (Option<String>, Option<String>) = if let Some(last) = v.tree.last() {
             let inbox = self.db.rows("SELECT UserNum FROM userod WHERE TaskListInBox = ? LIMIT 1", (v.tree[0].task_list_num,))?.first().map_or(0, |r| r[0].as_i64());
             let unread_user = if inbox > 0 { inbox } else { user };
@@ -204,12 +249,12 @@ impl Session {
             let parent = last.task_list_num;
             (
                 Some(format!(
-                    "SELECT tasklist.TaskListNum,(SELECT COUNT(*) FROM taskancestor INNER JOIN task ON task.TaskNum=taskancestor.TaskNum WHERE taskancestor.TaskListNum=tasklist.TaskListNum AND {type_clause} AND {new_clause}) NewTaskCount,'' FROM tasklist WHERE Parent={parent} ORDER BY tasklist.Descript,tasklist.DateTimeEntry"
+                    "SELECT tasklist.TaskListNum,(SELECT COUNT(*) FROM taskancestor INNER JOIN task ON task.TaskNum=taskancestor.TaskNum {lj}WHERE taskancestor.TaskListNum=tasklist.TaskListNum AND {type_clause} AND {new_clause}{lw}) NewTaskCount,'' FROM tasklist WHERE Parent={parent} ORDER BY tasklist.Descript,tasklist.DateTimeEntry"
                 )),
                 Some(format!(
                     "SELECT task.TaskNum,(SELECT COUNT(*) FROM taskunread WHERE task.TaskNum=taskunread.TaskNum AND taskunread.UserNum={unread_user}) IsUnread,'',patient.LName,patient.FName,patient.Preferred \
-                     FROM task LEFT JOIN patient ON task.KeyNum=patient.PatNum AND task.ObjectType={} LEFT JOIN tasknote ON task.TaskNum=tasknote.TaskNum \
-                     WHERE TaskListNum={parent} AND {type_clause} AND {} GROUP BY task.TaskNum ORDER BY DateTimeEntry",
+                     FROM task LEFT JOIN patient ON task.KeyNum=patient.PatNum AND task.ObjectType={}{tj} LEFT JOIN tasknote ON task.TaskNum=tasknote.TaskNum \
+                     WHERE TaskListNum={parent} AND {type_clause} AND {}{tw_children} GROUP BY task.TaskNum ORDER BY DateTimeEntry",
                     TaskObjectType::Patient.0,
                     if v.show_done { format!("(({done_clause}) OR DateTimeFinished = '0001-01-01 00:00:00')") } else { done_clause.clone() }
                 )),
@@ -227,7 +272,7 @@ impl Session {
                             "SELECT tasklist.TaskListNum,COALESCE(unreadtasks.Count,0) NewTaskCount,CONCAT(IF(t3.Descript IS NULL OR t3.Descript='','',CONCAT(t3.Descript,'/')),IF(t2.Descript IS NULL OR t2.Descript='','',CONCAT(t2.Descript,'/'))) FROM tasklist \
                              LEFT JOIN tasksubscription ON tasksubscription.TaskListNum=tasklist.TaskListNum LEFT JOIN tasklist t2 ON t2.TaskListNum=tasklist.Parent \
                              LEFT JOIN tasklist t3 ON t3.TaskListNum=t2.Parent LEFT JOIN (SELECT taskancestor.TaskListNum,COUNT(*) Count FROM taskancestor \
-                             INNER JOIN task ON task.TaskNum=taskancestor.TaskNum AND {NOT_FUTURE_REMINDER} {unread} GROUP BY taskancestor.TaskListNum) unreadtasks \
+                             INNER JOIN task ON task.TaskNum=taskancestor.TaskNum AND {NOT_FUTURE_REMINDER} {lj}{unread}{lw} GROUP BY taskancestor.TaskListNum) unreadtasks \
                              ON unreadtasks.TaskListNum = tasklist.TaskListNum WHERE tasksubscription.UserNum={user} AND tasksubscription.TaskListNum!=0 ORDER BY tasklist.Descript,tasklist.DateTimeEntry"
                         )),
                         None,
@@ -238,7 +283,7 @@ impl Session {
                     Some(format!(
                         "SELECT task.TaskNum,1,tasklist.Descript,patient.LName,patient.FName,patient.Preferred FROM task INNER JOIN taskunread ON task.TaskNum=taskunread.TaskNum AND taskunread.UserNum = {user} \
                          LEFT JOIN tasklist ON task.TaskListNum=tasklist.TaskListNum LEFT JOIN tasknote ON task.TaskNum=tasknote.TaskNum \
-                         LEFT JOIN patient ON task.KeyNum=patient.PatNum AND task.ObjectType={} WHERE {NOT_FUTURE_REMINDER} AND task.TaskStatus!={} GROUP BY task.TaskNum ORDER BY task.DateTimeEntry",
+                         LEFT JOIN patient ON task.KeyNum=patient.PatNum AND task.ObjectType={}{tj} WHERE {NOT_FUTURE_REMINDER} AND task.TaskStatus!={}{tw} GROUP BY task.TaskNum ORDER BY task.DateTimeEntry",
                         TaskObjectType::Patient.0,
                         TaskStatusEnum::Done.0
                     )),
@@ -247,9 +292,9 @@ impl Session {
                     None,
                     Some(format!(
                         "SELECT task.TaskNum,(SELECT COUNT(*) FROM taskunread WHERE task.TaskNum=taskunread.TaskNum AND taskunread.UserNum={user}),tasklist.Descript,patient.LName,patient.FName,patient.Preferred \
-                         FROM task LEFT JOIN tasklist ON task.TaskListNum=tasklist.TaskListNum LEFT JOIN patient ON task.KeyNum=patient.PatNum AND task.ObjectType={p} \
+                         FROM task LEFT JOIN tasklist ON task.TaskListNum=tasklist.TaskListNum LEFT JOIN patient ON task.KeyNum=patient.PatNum AND task.ObjectType={p}{tj} \
                          WHERE NOT EXISTS(SELECT * FROM taskancestor LEFT JOIN tasklist ON tasklist.TaskListNum=taskancestor.TaskListNum WHERE taskancestor.TaskNum=task.TaskNum AND tasklist.DateType!=0) \
-                         AND task.DateType=0 AND task.ObjectType={p} AND task.IsRepeating=0 AND {NOT_FUTURE_REMINDER} AND task.UserNum={user} AND TaskStatus!={done} ORDER BY DateTimeEntry",
+                         AND task.DateType=0 AND task.ObjectType={p} AND task.IsRepeating=0 AND {NOT_FUTURE_REMINDER} AND task.UserNum={user} AND TaskStatus!={done}{tw} ORDER BY DateTimeEntry",
                         p = TaskObjectType::Patient.0,
                         done = TaskStatusEnum::Done.0
                     )),
@@ -261,7 +306,7 @@ impl Session {
                     } else {
                         Some(format!(
                             "SELECT task.TaskNum,(SELECT COUNT(*) FROM taskunread WHERE task.TaskNum=taskunread.TaskNum AND taskunread.UserNum={user}),tasklist.Descript,NULL,NULL,NULL \
-                             FROM task LEFT JOIN tasklist ON task.TaskListNum=tasklist.TaskListNum WHERE task.ObjectType={} AND task.KeyNum={} AND TaskStatus!={} ORDER BY DateTimeEntry",
+                             FROM task LEFT JOIN tasklist ON task.TaskListNum=tasklist.TaskListNum{tjp} WHERE task.ObjectType={} AND task.KeyNum={} AND TaskStatus!={}{tw} ORDER BY DateTimeEntry",
                             TaskObjectType::Patient.0,
                             v.pat_num,
                             TaskStatusEnum::Done.0
@@ -281,24 +326,24 @@ impl Session {
                     (
                         Some(format!(
                             "SELECT tasklist.TaskListNum,COALESCE(unreadtasks.Count,0) NewTaskCount,'' FROM tasklist LEFT JOIN (SELECT tasklist.TaskListNum,COUNT(*) Count FROM tasklist \
-                             INNER JOIN taskancestor ON taskancestor.TaskListNum = tasklist.TaskListNum INNER JOIN task ON task.TaskNum = taskancestor.TaskNum AND {type_clause} {unread_join}\
-                             WHERE TRUE GROUP BY tasklist.TaskListNum) unreadtasks ON unreadtasks.TaskListNum=tasklist.TaskListNum WHERE Parent=0 AND DateTL < '1880-01-01' AND IsRepeating=0 ORDER BY tasklist.Descript,tasklist.DateTimeEntry"
+                             INNER JOIN taskancestor ON taskancestor.TaskListNum = tasklist.TaskListNum INNER JOIN task ON task.TaskNum = taskancestor.TaskNum AND {type_clause} {unread_join}{lj}\
+                             WHERE TRUE {lw}GROUP BY tasklist.TaskListNum) unreadtasks ON unreadtasks.TaskListNum=tasklist.TaskListNum WHERE Parent=0 AND DateTL < '1880-01-01' AND IsRepeating=0 ORDER BY tasklist.Descript,tasklist.DateTimeEntry"
                         )),
                         Some(format!(
                             "SELECT task.TaskNum,(SELECT COUNT(*) FROM taskunread WHERE task.TaskNum=taskunread.TaskNum AND taskunread.UserNum={user}),'',patient.LName,patient.FName,patient.Preferred \
-                             FROM task LEFT JOIN patient ON task.KeyNum=patient.PatNum AND task.ObjectType={} WHERE TaskListNum=0 AND DateTask < '1880-01-01' AND IsRepeating=0 AND {type_clause} AND {done_clause} ORDER BY DateTimeEntry",
+                             FROM task LEFT JOIN patient ON task.KeyNum=patient.PatNum AND task.ObjectType={}{tj} WHERE TaskListNum=0 AND DateTask < '1880-01-01' AND IsRepeating=0 AND {type_clause} AND {done_clause}{tw} ORDER BY DateTimeEntry",
                             TaskObjectType::Patient.0
                         )),
                     )
                 }
                 TaskTab::Repeating => (
                     Some(format!(
-                        "SELECT tasklist.TaskListNum,(SELECT COUNT(*) FROM taskancestor,task WHERE taskancestor.TaskListNum=tasklist.TaskListNum AND task.TaskNum=taskancestor.TaskNum AND {new_count_simple} AND COALESCE(task.ReminderGroupId,'')='') NewTaskCount,'' \
+                        "SELECT tasklist.TaskListNum,(SELECT COUNT(*) FROM taskancestor,task {lj}WHERE taskancestor.TaskListNum=tasklist.TaskListNum AND task.TaskNum=taskancestor.TaskNum AND {new_count_simple} AND COALESCE(task.ReminderGroupId,'')=''{lw}) NewTaskCount,'' \
                          FROM tasklist WHERE Parent=0 AND DateTL < '1880-01-01' AND IsRepeating=1 ORDER BY tasklist.Descript,tasklist.DateTimeEntry"
                     )),
                     Some(format!(
-                        "SELECT task.TaskNum,0,'',patient.LName,patient.FName,patient.Preferred FROM task LEFT JOIN patient ON task.KeyNum=patient.PatNum AND task.ObjectType={} \
-                         WHERE TaskListNum=0 AND DateTask < '1880-01-01' AND IsRepeating=1 AND COALESCE(task.ReminderGroupId,'')='' ORDER BY DateTimeEntry",
+                        "SELECT task.TaskNum,0,'',patient.LName,patient.FName,patient.Preferred FROM task LEFT JOIN patient ON task.KeyNum=patient.PatNum AND task.ObjectType={}{tj} \
+                         WHERE TaskListNum=0 AND DateTask < '1880-01-01' AND IsRepeating=1 AND COALESCE(task.ReminderGroupId,'')=''{tw} ORDER BY DateTimeEntry",
                         TaskObjectType::Patient.0
                     )),
                 ),

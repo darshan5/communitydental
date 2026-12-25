@@ -356,6 +356,8 @@ mod patsel_search_test;
 #[cfg(test)]
 mod clinics_manage_test;
 #[cfg(test)]
+mod clinics_billing_test;
+#[cfg(test)]
 mod recall_sched_test;
 #[cfg(test)]
 mod small_gaps_test;
@@ -377,6 +379,8 @@ mod appt_complete_more_test;
 mod appt_rules_test;
 #[cfg(test)]
 mod reports_raw_test;
+#[cfg(test)]
+mod reports_clinics_test;
 #[cfg(test)]
 mod acct_more_test;
 #[cfg(test)]

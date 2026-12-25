@@ -63,7 +63,23 @@ struct OptionsForm {
     sound: bool,
 }
 
+/// FrmTaskFilter: clinics or regions (none picked: All), dates, and the patient.
+pub(super) struct FilterForm {
+    clinics: Vec<(i64, String)>,
+    regions: Vec<(i64, String)>,
+    pick_clinics: Vec<i64>,
+    pick_regions: Vec<i64>,
+    start: String,
+    end: String,
+    /// 0 all patients, 1 the patient in the main window, 2 the selected task's patient.
+    pat_mode: u8,
+    main_pat: i64,
+    task_pat: i64,
+}
+
 pub(super) struct TasksState {
+    filter_form: Option<FilterForm>,
+    filter_shown: bool,
     pub(super) view: TaskView,
     tabs: Vec<TaskTab>,
     selected: Option<usize>,
@@ -697,7 +713,10 @@ impl Main {
         let tabs = s.tasks_offered().map_err(|e| e.0)?;
         let priorities = s.db.select::<Def>("WHERE Category = ? AND IsHidden = 0 ORDER BY ItemOrder", (cd_model::DefCat::TaskPriorities.0,)).map_err(|e| e.to_string())?;
         let tracked = s.db.pref("TasksNewTrackedByUser").map_err(|e| e.to_string())?.as_deref() == Some("1");
+        let filter_shown = s.tasks_filter_shown().map_err(|e| e.0)?;
         self.tasks = Some(Box::new(TasksState {
+            filter_form: None,
+            filter_shown,
             view,
             tabs,
             selected: None,
@@ -923,6 +942,130 @@ impl Main {
                 t.list_edit = None;
             }
         }
+        if let Some(f) = &mut t.filter_form {
+            let (mut ok, mut cancel, mut clear) = (false, false, false);
+            egui::Modal::new(egui::Id::unique("task_filter")).show(ctx, |ui| {
+                ui.set_min_width(380.0);
+                ui.label(RichText::new("Task Filter").strong().size(15.0));
+                egui::Grid::new("task_filter_grid").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
+                    ui.label("Clinics");
+                    let txt = if f.pick_clinics.is_empty() { "All".to_string() } else { f.clinics.iter().filter(|c| f.pick_clinics.contains(&c.0)).map(|c| c.1.clone()).collect::<Vec<_>>().join(",") };
+                    ComboBox::from_id_salt("tf_clinics").selected_text(txt).width(200.0).show_ui(ui, |ui| {
+                        if ui.selectable_label(f.pick_clinics.is_empty(), "All").clicked() {
+                            f.pick_clinics.clear();
+                        }
+                        for (n, name) in &f.clinics {
+                            let on = f.pick_clinics.contains(n);
+                            if ui.selectable_label(on, name).clicked() {
+                                if on {
+                                    f.pick_clinics.retain(|x| x != n);
+                                } else {
+                                    f.pick_clinics.push(*n);
+                                }
+                                // A clinic picked: regions back to All.
+                                if !f.pick_clinics.is_empty() {
+                                    f.pick_regions.clear();
+                                }
+                            }
+                        }
+                    });
+                    ui.end_row();
+                    ui.label("Regions");
+                    let txt = if f.pick_regions.is_empty() { "All".to_string() } else { f.regions.iter().filter(|c| f.pick_regions.contains(&c.0)).map(|c| c.1.clone()).collect::<Vec<_>>().join(",") };
+                    ComboBox::from_id_salt("tf_regions").selected_text(txt).width(200.0).show_ui(ui, |ui| {
+                        if ui.selectable_label(f.pick_regions.is_empty(), "All").clicked() {
+                            f.pick_regions.clear();
+                        }
+                        for (n, name) in &f.regions {
+                            let on = f.pick_regions.contains(n);
+                            if ui.selectable_label(on, name).clicked() {
+                                if on {
+                                    f.pick_regions.retain(|x| x != n);
+                                } else {
+                                    f.pick_regions.push(*n);
+                                }
+                                if !f.pick_regions.is_empty() {
+                                    f.pick_clinics.clear();
+                                }
+                            }
+                        }
+                    });
+                    ui.end_row();
+                    ui.label("Date Start");
+                    ui.add(TextEdit::singleline(&mut f.start).desired_width(100.0));
+                    ui.end_row();
+                    ui.label("Date End");
+                    ui.add(TextEdit::singleline(&mut f.end).desired_width(100.0));
+                    ui.end_row();
+                });
+                ui.horizontal(|ui| {
+                    let today = cd_core::format::short_date_raw(chrono::Local::now().date_naive());
+                    let tomorrow = cd_core::format::short_date_raw(chrono::Local::now().date_naive() + chrono::Duration::days(1));
+                    let week = cd_core::format::short_date_raw(chrono::Local::now().date_naive() + chrono::Duration::days(6));
+                    if ui.button("All Dates").clicked() {
+                        f.start.clear();
+                        f.end.clear();
+                    }
+                    if ui.button("Today").clicked() {
+                        f.start = today.clone();
+                        f.end = today.clone();
+                    }
+                    if ui.button("Tomorrow").clicked() {
+                        f.start = tomorrow.clone();
+                        f.end = tomorrow;
+                    }
+                    if ui.button("Next 7 Days").clicked() {
+                        f.start = today;
+                        f.end = week;
+                    }
+                    if ui.button("All").on_hover_text("All clinics and regions").clicked() {
+                        f.pick_clinics.clear();
+                        f.pick_regions.clear();
+                    }
+                });
+                ui.radio_value(&mut f.pat_mode, 0, "All Patients");
+                ui.add_enabled_ui(f.main_pat != 0, |ui| {
+                    ui.radio_value(&mut f.pat_mode, 1, "Patient selected in main window");
+                });
+                ui.add_enabled_ui(f.task_pat != 0, |ui| {
+                    ui.radio_value(&mut f.pat_mode, 2, "Patient of selected task");
+                });
+                ui.horizontal(|ui| {
+                    clear = ui.button("Clear All").clicked();
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        cancel = ui.add(Button::new("Cancel").min_size(vec2(75.0, 24.0))).clicked();
+                        ok = ui.add(Button::new(RichText::new("OK").strong()).min_size(vec2(75.0, 24.0))).clicked();
+                    });
+                });
+            });
+            if clear {
+                t.filter_form = None;
+                if let Err(e) = s.tasks_filter_set(&mut t.view, None) {
+                    t.error = Some(e.0);
+                }
+            } else if ok {
+                let pd = |x: &str| if x.trim().is_empty() { Ok(None) } else { cd_core::format::parse_short_date(x).map(Some).ok_or(()) };
+                match (pd(&f.start), pd(&f.end)) {
+                    (_, Err(())) => t.error = Some("Please input a valid End Date.".into()),
+                    (Err(()), _) => t.error = Some("Please input a valid Start Date.".into()),
+                    (Ok(a), Ok(b)) if b.is_some() && a.is_some_and(|a| Some(a) > b) => t.error = Some("End Date cannot be before Start Date.".into()),
+                    (Ok(a), Ok(b)) => {
+                        let pat = match f.pat_mode {
+                            1 => f.main_pat,
+                            2 => f.task_pat,
+                            _ => 0,
+                        };
+                        let nf = cd_core::clinics_billing::TaskFilter { clinics: f.pick_clinics.clone(), regions: f.pick_regions.clone(), date_start: a, date_end: b, pat_num: pat };
+                        t.filter_form = None;
+                        if let Err(e) = s.tasks_filter_set(&mut t.view, Some(nf)) {
+                            t.error = Some(e.0);
+                        }
+                    }
+                }
+            } else if cancel {
+                t.filter_form = None;
+            }
+        }
         if let Some(o) = &mut t.options {
             let (mut save, mut cancel) = (false, false);
             egui::Modal::new(egui::Id::unique("task_options")).show(ctx, |ui| {
@@ -961,6 +1104,8 @@ impl Main {
         let mut tab_pick: Option<TaskTab> = None;
         let mut tree_to: Option<usize> = None;
         let (mut add_list, mut add_task, mut add_reminder, mut options, mut refilter) = (false, false, false, false, false);
+        let mut filter_btn = false;
+        let filter_text = if t.view.tree.is_empty() { String::new() } else { s.tasks_filter_text(&t.view).unwrap_or_default() };
         let user_name = s.user.user_name.clone();
         egui::Window::new("Tasks").id(egui::Id::unique("tasks_window")).default_size([980.0, 640.0]).open(&mut open).show(ctx, |ui| {
             ui.horizontal(|ui| {
@@ -975,6 +1120,9 @@ impl Main {
                 });
                 ui.add_enabled(false, Button::new("Search")).on_disabled_hover_text("Not built yet.");
                 ui.add_enabled(false, Button::new("Manage Blocks")).on_disabled_hover_text("Not built yet.");
+                if t.filter_shown {
+                    filter_btn = ui.button("Task Filter").on_hover_text("Select filter.").clicked();
+                }
             });
             ui.horizontal_wrapped(|ui| {
                 for tab in &t.tabs {
@@ -988,9 +1136,11 @@ impl Main {
                 if ui.link("Top").on_hover_text("Back to the tab's own lists").clicked() {
                     tree_to = Some(0);
                 }
+                let last = t.view.tree.len();
                 for (i, l) in t.view.tree.iter().enumerate() {
                     ui.label(">");
-                    if ui.link(&l.descript).clicked() {
+                    let text = if i + 1 == last && !filter_text.is_empty() { format!("{} ({filter_text})", l.descript) } else { l.descript.clone() };
+                    if ui.link(text).clicked() {
                         tree_to = Some(i + 1);
                     }
                 }
@@ -1018,6 +1168,25 @@ impl Main {
             t.selected = None;
             if let Err(e) = s.tasks_tab(&mut t.view, tab) {
                 err = Some(e.0);
+            }
+        }
+        if filter_btn {
+            let user = s.user.clone();
+            match cd_core::clinics_billing::task_filter_choices(&mut s.db, &user) {
+                Ok((clinics, regions)) => {
+                    let pick_clinics: Vec<i64> = t.view.filter.clinics.iter().copied().filter(|c| clinics.iter().any(|x| x.0 == *c)).collect();
+                    let pick_regions: Vec<i64> = t.view.filter.regions.iter().copied().filter(|c| regions.iter().any(|x| x.0 == *c)).collect();
+                    let sd = |d: Option<chrono::NaiveDate>| d.map_or(String::new(), cd_core::format::short_date_raw);
+                    let task_pat = t
+                        .selected
+                        .and_then(|i| t.view.rows.get(i))
+                        .and_then(|r| r.task.as_ref())
+                        .map_or(0, |tk| if tk.object_type == cd_model::TaskObjectType::Patient { tk.key_num } else { 0 });
+                    let main_pat = self.patient.as_ref().map_or(0, |p| p.pat_num);
+                    let pat_mode = if t.view.filter.pat_num != 0 && t.view.filter.pat_num == main_pat { 1 } else if t.view.filter.pat_num != 0 && t.view.filter.pat_num == task_pat { 2 } else { 0 };
+                    t.filter_form = Some(FilterForm { clinics, regions, pick_clinics, pick_regions, start: sd(t.view.filter.date_start), end: sd(t.view.filter.date_end), pat_mode, main_pat, task_pat });
+                }
+                Err(e) => err = Some(e.0),
             }
         }
         if let Some(level) = tree_to {

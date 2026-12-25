@@ -4,7 +4,7 @@
 use super::shell::Main;
 use super::widgets;
 use super::Outcome;
-use cd_core::billing::{mode_name, modes, BillRow, BillingLists, BillingOptions, FilingChoice, StatementEdit};
+use cd_core::billing::{mode_name, modes, BillRow, BillingLists, BillingOptions, BillingStart, FilingChoice, StatementEdit};
 use cd_core::grid::{cells, Grid};
 use eframe::egui::{self, vec2, Button, Color32, ComboBox, RichText, TextEdit};
 
@@ -15,6 +15,48 @@ pub(super) struct BillListState {
     to: String,
     pub(super) rows: Vec<BillRow>,
     pub(super) selected: Vec<usize>,
+    /// The clinic picker (clinics on): All, then the user's clinics; the clinics picked, or All.
+    pub(super) clinic_choices: Vec<(i64, String)>,
+    pub(super) clinics: Vec<i64>,
+    pub(super) all_clinics: bool,
+}
+
+/// A multi-select clinic picker (ComboBoxClinicPicker with IsMultiSelect): All (-2) or any of the clinics.
+/// True when the choice changed.
+fn clinic_multi(ui: &mut egui::Ui, id: &str, choices: &[(i64, String)], sel: &mut Vec<i64>, all: &mut bool) -> bool {
+    let text = if *all {
+        "All".to_string()
+    } else {
+        let names: Vec<String> = choices.iter().filter(|c| sel.contains(&c.0)).map(|c| c.1.clone()).collect();
+        if names.is_empty() { String::new() } else if names.join(",").len() > 30 { "Multiple".into() } else { names.join(",") }
+    };
+    let mut changed = false;
+    ComboBox::from_id_salt(id).selected_text(text).width(220.0).show_ui(ui, |ui| {
+        for (n, name) in choices {
+            if *n == cd_core::clinics_setup::ALL {
+                if ui.selectable_label(*all, name).clicked() {
+                    *all = true;
+                    sel.clear();
+                    changed = true;
+                }
+                continue;
+            }
+            let on = !*all && sel.contains(n);
+            if ui.selectable_label(on, name).clicked() {
+                if *all {
+                    *all = false;
+                    sel.clear();
+                }
+                if on {
+                    sel.retain(|x| x != n);
+                } else {
+                    sel.push(*n);
+                }
+                changed = true;
+            }
+        }
+    });
+    changed
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -56,12 +98,35 @@ fn tri(ui: &mut egui::Ui, v: &mut Option<bool>, label: &str, enabled: bool) {
 
 impl BillListState {
     fn new() -> Self {
-        BillListState { sent: false, by_name: false, from: String::new(), to: String::new(), rows: vec![], selected: vec![] }
+        BillListState { sent: false, by_name: false, from: String::new(), to: String::new(), rows: vec![], selected: vec![], clinic_choices: vec![], clinics: vec![], all_clinics: true }
+    }
+
+    /// FormBilling with its clinic picker (All plus the user's clinics, no Unassigned): the clinics passed in that it
+    /// lists, else All.
+    fn with_clinics(s: &mut cd_core::Session, clinics: &[i64], all: bool) -> Result<Self, String> {
+        let mut l = Self::new();
+        if cd_core::clinics::enabled(&mut s.db).map_err(|e| e.0)? {
+            let user = s.user.clone();
+            let (choices, _) = cd_core::clinics_setup::picker(&mut s.db, &user, true, false, "Unassigned").map_err(|e| e.0)?;
+            l.clinic_choices = choices;
+            let kept: Vec<i64> = clinics.iter().copied().filter(|c| l.clinic_choices.iter().any(|x| x.0 == *c && *c != cd_core::clinics_setup::ALL)).collect();
+            l.all_clinics = all || kept.is_empty();
+            l.clinics = if l.all_clinics { vec![] } else { kept };
+        }
+        Ok(l)
     }
 
     fn fill(&mut self, s: &mut cd_core::Session, initial: bool) -> Result<(), String> {
         let keep: Vec<i64> = self.selected.iter().filter_map(|i| self.rows.get(*i)).map(|r| r.statement_num).collect();
-        self.rows = s.billing_list(self.sent, self.by_name, &self.from, &self.to).map_err(|e| e.0)?;
+        // ListClinicNumsSelected: every clinic listed for All.
+        let clinics: Vec<i64> = if self.clinic_choices.is_empty() {
+            vec![]
+        } else if self.all_clinics {
+            self.clinic_choices.iter().map(|c| c.0).filter(|c| *c != cd_core::clinics_setup::ALL).collect()
+        } else {
+            self.clinics.clone()
+        };
+        self.rows = s.billing_list_clinics(self.sent, self.by_name, &self.from, &self.to, &clinics).map_err(|e| e.0)?;
         self.selected = if initial { (0..self.rows.len()).collect() } else { self.rows.iter().enumerate().filter(|(_, r)| keep.contains(&r.statement_num)).map(|(i, _)| i).collect() };
         Ok(())
     }
@@ -70,14 +135,15 @@ impl BillListState {
 impl Main {
     pub(super) fn open_billing(&mut self) -> Outcome<()> {
         self.session.db.ensure_connected().map_err(|e| e.to_string())?;
-        let unsent = self.session.billing_open().map_err(|e| e.0)?;
+        let start = self.session.billing_open_start().map_err(|e| e.0)?;
         let mut st = BillingState::default();
-        if unsent {
-            let mut l = BillListState::new();
-            l.fill(&mut self.session, true)?;
-            st.list = Some(l);
-        } else {
-            st.options = Some(self.session.billing_options_open().map_err(|e| e.0)?);
+        match start {
+            BillingStart::List(clinics) => {
+                let mut l = BillListState::with_clinics(&mut self.session, &clinics, false)?;
+                l.fill(&mut self.session, true)?;
+                st.list = Some(l);
+            }
+            BillingStart::Options => st.options = Some(self.session.billing_options_open().map_err(|e| e.0)?),
         }
         self.billing = Some(Box::new(st));
         Ok(())
@@ -275,6 +341,7 @@ impl Main {
         // The options window.
         if let Some((o, lists)) = &mut b.options {
             let (mut create, mut cancel, mut save_default, mut show_list) = (false, false, false, false);
+            let mut clinics_changed: Option<(Vec<i64>, bool)> = None;
             egui::Modal::new(egui::Id::unique("billing_options")).show(ctx, |ui| {
                 ui.set_min_width(900.0);
                 ui.label(RichText::new("Billing Options").strong().size(16.0));
@@ -392,7 +459,11 @@ impl Main {
                             }
                         });
                         ui.label("General Message (in addition to any dunning messages below)");
-                        super::spell::note(ui, &mut o.note, |t| t.desired_width(440.0).desired_rows(3));
+                        if cd_core::Session::billing_note_visible(o) {
+                            super::spell::note(ui, &mut o.note, |t| t.desired_width(440.0).desired_rows(3));
+                        } else {
+                            ui.label("Practice General Message or Clinic General message(s) will be used, filter for only one clinic to see message");
+                        }
                         ui.label(RichText::new("Dunning Messages").strong());
                         let mut g = Grid::new("", &[("Billing Type", 80.0), ("Aging", 70.0), ("Ins", 40.0), ("Message", 120.0), ("Bold Message", 100.0), ("Email", 40.0)]);
                         for r in &lists.dunning_rows {
@@ -407,9 +478,22 @@ impl Main {
                         });
                     });
                 });
+                if !lists.clinic_choices.is_empty() {
+                    ui.horizontal(|ui| {
+                        ui.label("Clinics");
+                        let (mut sel, mut all) = (if o.all_clinics { vec![] } else { o.clinics.clone() }, o.all_clinics);
+                        if clinic_multi(ui, "bill_clinics", &lists.clinic_choices, &mut sel, &mut all) {
+                            clinics_changed = Some((sel, all));
+                        }
+                        if o.clinics.len() > 1 {
+                            ui.checkbox(&mut o.use_clinic_defaults, "Use clinic default billing options");
+                        }
+                    });
+                }
                 ui.separator();
                 ui.horizontal(|ui| {
-                    save_default = ui.button("Save As Default").on_hover_text("Saves the filters as the office's defaults").clicked();
+                    let save_hint = if lists.clinic_choices.is_empty() { "(except the date at the top)" } else { "(except the date at the top and clinic at the bottom)" };
+                    save_default = ui.add_enabled(o.clinics.len() <= 1, Button::new("Save As Default")).on_hover_text(save_hint).clicked();
                     show_list = ui.button("Undo Billing / Show List").clicked();
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         cancel = ui.add(Button::new("Cancel").min_size(vec2(80.0, 26.0))).clicked();
@@ -417,6 +501,12 @@ impl Main {
                     });
                 });
             });
+            if let Some((sel, all)) = clinics_changed {
+                if let Err(e) = s.billing_clinics_set(o, lists, &sel, all) {
+                    b.notice = Some(e.0);
+                }
+                return Ok(());
+            }
             if save_default {
                 match s.billing_save_defaults(o) {
                     Ok(()) => b.notice = Some("Settings saved.".into()),
@@ -425,19 +515,29 @@ impl Main {
             } else if show_list {
                 b.notice = Some("When the billing list comes up, use the radio button at the top to show the 'Sent' bills.\r\nThen, change their status back to unsent.\r\nYou can edit them as a group using the button at the right.".into());
                 b.show_since_zero = o.show_since_zero;
+                // ShowBilling with what ShowBillingOptions passed in: the current clinic (Create List hasn't set the choice).
                 b.options = None;
-                let mut l = BillListState::new();
+                let mut l = BillListState::with_clinics(s, &[cd_core::clinics::current()], false)?;
                 l.fill(s, true)?;
                 b.list = Some(l);
             } else if create {
-                match s.billing_create(o) {
-                    Ok(0) => b.notice = Some("List of created bills is empty.".into()),
-                    Ok(_) => {
+                match s.billing_create_clinics(o, lists) {
+                    Ok(r) if r.count == 0 => {
+                        if let Some(m) = r.message {
+                            b.notice = Some(m);
+                        }
+                    }
+                    Ok(r) => {
                         b.show_since_zero = o.show_since_zero;
+                        let (clinics, all) = (o.clinics.clone(), o.all_clinics);
                         b.options = None;
-                        let mut l = BillListState::new();
+                        let mut l = BillListState::with_clinics(s, &clinics, all)?;
                         l.fill(s, true)?;
                         b.list = Some(l);
+                        // Several clinics: the Billing List Results message.
+                        if let Some(m) = r.message {
+                            b.notice = Some(m);
+                        }
                     }
                     Err(e) => b.notice = Some(e.0),
                 }
@@ -477,6 +577,15 @@ impl Main {
                     refill |= ui.selectable_value(&mut l.by_name, false, "BillingType").clicked();
                     refill |= ui.selectable_value(&mut l.by_name, true, "PatientName").clicked();
                 });
+                ui.separator();
+                if !l.clinic_choices.is_empty() {
+                    ui.separator();
+                    ui.label("Clinics");
+                    let choices = l.clinic_choices.clone();
+                    if clinic_multi(ui, "bill_list_clinics", &choices, &mut l.clinics, &mut l.all_clinics) {
+                        refill = true;
+                    }
+                }
                 ui.separator();
                 ui.label("Statement dates");
                 ui.add(TextEdit::singleline(&mut l.from).desired_width(90.0));

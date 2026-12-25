@@ -34,6 +34,14 @@ pub struct BillingOptions {
     pub single_patient: bool,
     pub super_fam: bool,
     pub note: String,
+    /// The clinic picker's choice (ListClinicNumsSelected: every listed clinic when All is picked; empty with
+    /// clinics off) and whether All is picked.
+    pub clinics: Vec<i64>,
+    pub all_clinics: bool,
+    /// "Use clinic default filters" (several clinics picked).
+    pub use_clinic_defaults: bool,
+    /// The results message built up over Create List runs for several clinics (_popUpMessage, kept for the window).
+    pub popup: String,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -51,6 +59,22 @@ pub struct BillingLists {
     pub dunnings: Vec<Dunning>,
     pub dunning_rows: Vec<Vec<String>>,
     pub show_super_fam: bool,
+    /// The clinic picker (All -2, Unassigned 0, the user's clinics); empty with clinics off.
+    pub clinic_choices: Vec<(i64, String)>,
+}
+
+/// What Manage > Billing opens: the billing list for these clinics (empty: all), or the options window.
+#[derive(Clone, Debug, PartialEq)]
+pub enum BillingStart {
+    List(Vec<i64>),
+    Options,
+}
+
+/// What Create List made: how many statements, and (several clinics) the results message to show.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BillingCreated {
+    pub count: usize,
+    pub message: Option<String>,
 }
 
 /// A guarantor (or patient) the list found (PatAging).
@@ -65,6 +89,8 @@ struct PatAging {
 
 #[derive(Clone, Debug, Default)]
 struct AgingInfo {
+    /// PatAgingData.ClinicNum: the clinic of the row that first added this guarantor (or patient).
+    clinic_num: i64,
     date_bal_began: Option<NaiveDate>,
     date_bal_zero: Option<NaiveDate>,
     max_proc: Option<NaiveDate>,
@@ -154,9 +180,90 @@ impl Session {
     }
 
     fn billing_checks(&mut self) -> Result<()> {
-        if self.db.pref("EasyNoClinics")?.as_deref() == Some("0") {
-            return fail("Billing with clinics is not built yet in this program.");
+        Ok(())
+    }
+
+    /// The filter boxes from a set of saved values (the preferences, or one clinic's saved filters): SetFiltersForClinicNums.
+    fn billing_apply_filters(&mut self, o: &mut BillingOptions, lists: &BillingLists, clinic: Option<i64>, note_excluded: bool) -> Result<()> {
+        let mut vals: HashMap<&'static str, String> = HashMap::new();
+        let map = match clinic {
+            Some(_) => Some(crate::clinics_billing::billing_clinic_prefs(&mut self.db)?.1),
+            None => None,
+        };
+        for n in crate::clinics_billing::billing_pref_names() {
+            let v = match (&map, clinic) {
+                (Some(m), Some(c)) => crate::clinics_billing::clinic_value(m, c, n).unwrap_or_default(),
+                _ => self.pref_str(n)?,
+            };
+            vals.insert(n, v);
         }
+        let b = |n: &str| matches!(vals[n].trim(), "1" | "true" | "True");
+        o.include_changed = b("BillingIncludeChanged");
+        o.bill_types = vals["BillingSelectBillingTypes"]
+            .split(',')
+            .filter(|x| !x.is_empty())
+            .filter_map(|x| x.trim().parse::<i64>().ok())
+            .filter(|n| lists.bill_types.iter().any(|d| d.def_num == *n))
+            .collect();
+        let codes: Vec<&str> = vals["BillingSelectInsFilingCodes"].split(',').filter(|x| !x.is_empty()).collect();
+        o.filing_codes = if codes.is_empty() {
+            FilingChoice::None
+        } else if codes.contains(&"-1") {
+            FilingChoice::All
+        } else {
+            FilingChoice::Some(codes.iter().filter_map(|x| x.parse().ok()).filter(|n| lists.filing_codes.iter().any(|c| c.0 == *n)).collect())
+        };
+        o.age = match vals["BillingAgeOfAccount"].as_str() {
+            "30" => 1,
+            "60" => 2,
+            "90" => 3,
+            _ => 0,
+        };
+        o.bad_address = b("BillingExcludeBadAddresses");
+        o.exclude_inactive = b("BillingExcludeInactive");
+        o.show_negative = !b("BillingExcludeNegative");
+        o.exclude_ins_pending = b("BillingExcludeInsPending");
+        o.exclude_if_procs = b("BillingExcludeIfUnsentProcs");
+        o.exclude_less_than = vals["BillingExcludeLessThan"].clone();
+        o.ignore_in_person = b("BillingIgnoreInPerson");
+        o.show_since_zero = b("BillingShowTransSinceBalZero");
+        if !note_excluded {
+            o.note = vals["BillingDefaultsNote"].clone();
+        }
+        o.days_ins_pending = if o.exclude_ins_pending { vals["BillingDaysExcludeInsPending"].trim().parse::<i32>().unwrap_or(0).to_string() } else { "0".into() };
+        Ok(())
+    }
+
+    /// SetFiltersForClinicNums: the dunning messages for the clinics picked in the picker, then one clinic's saved filters when
+    /// exactly one clinic (not Unassigned) is picked and it has saved them, else the preferences.
+    fn billing_filters_for_clinics(&mut self, o: &mut BillingOptions, lists: &mut BillingLists, clinics: &[i64], note_excluded: bool) -> Result<()> {
+        // FillDunning reads the clinic picker, whatever clinics the filters are for.
+        let dun_clinics: Option<Vec<i64>> = if o.all_clinics || o.clinics.is_empty() { None } else { Some(o.clinics.clone()) };
+        self.billing_fill_dunning(lists, dun_clinics.as_deref())?;
+        let saved = crate::clinics_billing::billing_clinic_prefs(&mut self.db)?.1;
+        let one = if clinics.len() == 1 && clinics[0] != -1 && clinics[0] != 0 && saved.contains_key(&clinics[0]) { Some(clinics[0]) } else { None };
+        self.billing_apply_filters(o, lists, one, note_excluded)
+    }
+
+    /// The clinic picker changed (ComboClinic_SelectionChangeCommitted / SetClinicFilters). `chosen` are the clinics
+    /// picked; with `all`, every clinic listed.
+    pub fn billing_clinics_set(&mut self, o: &mut BillingOptions, lists: &mut BillingLists, chosen: &[i64], all: bool) -> Result<()> {
+        o.all_clinics = all;
+        o.clinics = if all { lists.clinic_choices.iter().map(|c| c.0).filter(|c| *c != crate::clinics_setup::ALL).collect() } else { chosen.to_vec() };
+        let clinics = o.clinics.clone();
+        self.billing_filters_for_clinics(o, lists, &clinics, false)
+    }
+
+    /// The General Message box shows unless clinic defaults are used for several clinics (UpdateGenMsgUI).
+    pub fn billing_note_visible(o: &BillingOptions) -> bool {
+        !(o.use_clinic_defaults && o.clinics.len() > 1)
+    }
+
+    /// FillDunning: Dunnings.Refresh for the clinics picked (all of them for All or with clinics off).
+    fn billing_fill_dunning(&mut self, lists: &mut BillingLists, clinics: Option<&[i64]>) -> Result<()> {
+        let (d, rows) = self.billing_dunnings(clinics)?;
+        lists.dunnings = d;
+        lists.dunning_rows = rows;
         Ok(())
     }
 
@@ -164,58 +271,70 @@ impl Session {
     pub fn billing_options_open(&mut self) -> Result<(BillingOptions, BillingLists)> {
         self.billing_checks()?;
         let today = self.today();
-        let lists = self.billing_lists()?;
-        let types: Vec<i64> = self
-            .pref_str("BillingSelectBillingTypes")?
-            .split(',')
-            .filter_map(|x| x.trim().parse::<i64>().ok())
-            .filter(|n| lists.bill_types.iter().any(|d| d.def_num == *n))
-            .collect();
-        let codes = self.pref_str("BillingSelectInsFilingCodes")?;
-        let codes: Vec<&str> = codes.split(',').filter(|x| !x.is_empty()).collect();
-        let filing_codes = if codes.is_empty() {
-            FilingChoice::None
-        } else if codes.contains(&"-1") {
-            FilingChoice::All
-        } else {
-            FilingChoice::Some(codes.iter().filter_map(|x| x.parse().ok()).filter(|n| lists.filing_codes.iter().any(|c| c.0 == *n)).collect())
-        };
-        let age = match self.pref_str("BillingAgeOfAccount")?.as_str() {
-            "30" => 1,
-            "60" => 2,
-            "90" => 3,
-            _ => 0,
-        };
-        let pending = self.pref_bool("BillingExcludeInsPending")?;
-        let o = BillingOptions {
+        let mut lists = self.billing_lists()?;
+        let mut o = BillingOptions {
             last_statement: short_date_raw(crate::pay_plans::add_months_pub(today, -1)),
-            include_changed: self.pref_bool("BillingIncludeChanged")?,
-            bill_types: types,
-            filing_codes,
-            age,
-            bad_address: self.pref_bool("BillingExcludeBadAddresses")?,
-            exclude_inactive: self.pref_bool("BillingExcludeInactive")?,
-            show_negative: !self.pref_bool("BillingExcludeNegative")?,
-            exclude_ins_pending: pending,
-            days_ins_pending: if pending { self.pref_str("BillingDaysExcludeInsPending")?.trim().parse::<i32>().unwrap_or(0).to_string() } else { "0".into() },
-            exclude_if_procs: self.pref_bool("BillingExcludeIfUnsentProcs")?,
-            exclude_less_than: self.pref_str("BillingExcludeLessThan")?,
-            ignore_in_person: self.pref_bool("BillingIgnoreInPerson")?,
-            show_since_zero: self.pref_bool("BillingShowTransSinceBalZero")?,
-            date_start: short_date_raw(today - Duration::days(self.pref_str("BillingDefaultsLastDays")?.trim().parse::<i64>().unwrap_or(0))),
-            date_end: short_date_raw(today),
-            intermingled: self.pref_bool("BillingDefaultsIntermingle")?,
-            single_patient: self.pref_bool("BillingDefaultsSinglePatient")?,
+            include_changed: false,
+            bill_types: vec![],
+            filing_codes: FilingChoice::None,
+            age: 0,
+            bad_address: false,
+            exclude_inactive: false,
+            show_negative: true,
+            exclude_ins_pending: false,
+            days_ins_pending: "0".into(),
+            exclude_if_procs: false,
+            exclude_less_than: String::new(),
+            ignore_in_person: false,
+            show_since_zero: false,
+            date_start: String::new(),
+            date_end: String::new(),
+            intermingled: false,
+            single_patient: false,
             super_fam: false,
-            note: self.pref_str("BillingDefaultsNote")?,
+            note: String::new(),
+            clinics: vec![],
+            all_clinics: false,
+            use_clinic_defaults: false,
+            popup: String::new(),
         };
+        if crate::clinics::enabled(&mut self.db)? {
+            let user = self.user.clone();
+            let (choices, sel) = crate::clinics_setup::picker(&mut self.db, &user, true, true, "Unassigned")?;
+            lists.clinic_choices = choices;
+            // An Unassigned start becomes All (FormBillingOptions_Load).
+            if sel == 0 || sel == crate::clinics_setup::ALL {
+                o.all_clinics = true;
+                o.clinics = lists.clinic_choices.iter().map(|c| c.0).filter(|c| *c != crate::clinics_setup::ALL).collect();
+            } else if sel > 0 {
+                o.clinics = vec![sel];
+            }
+        }
+        let clinics = o.clinics.clone();
+        self.billing_filters_for_clinics(&mut o, &mut lists, &clinics, false)?;
+        // SetDefaults.
+        o.date_start = short_date_raw(today - Duration::days(self.pref_str("BillingDefaultsLastDays")?.trim().parse::<i64>().unwrap_or(0)));
+        o.date_end = short_date_raw(today);
+        o.intermingled = self.pref_bool("BillingDefaultsIntermingle")?;
+        o.single_patient = self.pref_bool("BillingDefaultsSinglePatient")?;
+        o.show_since_zero = self.pref_bool("BillingShowTransSinceBalZero")?;
+        o.note = self.pref_str("BillingDefaultsNote")?;
         Ok((o, lists))
     }
 
     fn billing_lists(&mut self) -> Result<BillingLists> {
         let bill_types = self.db.select::<Def>("WHERE Category = ? AND IsHidden = 0 ORDER BY ItemOrder", (DefCat::BillingTypes.0,))?;
         let filing_codes = self.db.rows("SELECT InsFilingCodeNum,Descript FROM insfilingcode ORDER BY ItemOrder", ())?.iter().map(|r| (r[0].as_i64(), r[1].as_str())).collect();
-        let mut dunnings = self.db.select::<Dunning>("", ())?;
+        let (dunnings, dunning_rows) = self.billing_dunnings(None)?;
+        Ok(BillingLists { bill_types, filing_codes, dunnings, dunning_rows, show_super_fam: self.pref_bool("ShowFeatureSuperfamilies")?, clinic_choices: vec![] })
+    }
+
+    /// Dunnings.Refresh (for the clinics given, else all) in its order, with the grid rows.
+    fn billing_dunnings(&mut self, clinics: Option<&[i64]>) -> Result<(Vec<Dunning>, Vec<Vec<String>>)> {
+        let mut dunnings = match clinics {
+            Some(c) if !c.is_empty() => self.db.select::<Dunning>(&format!("WHERE ClinicNum IN ({})", c.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(",")), ())?,
+            _ => self.db.select::<Dunning>("", ())?,
+        };
         dunnings.sort_by(|a, b| {
             a.clinic_num
                 .cmp(&b.clinic_num)
@@ -242,7 +361,7 @@ impl Session {
                 ]
             })
             .collect();
-        Ok(BillingLists { bill_types, filing_codes, dunnings, dunning_rows, show_super_fam: self.pref_bool("ShowFeatureSuperfamilies")? })
+        Ok((dunnings, dunning_rows))
     }
 
     fn set_pref(&mut self, name: &str, value: &str) -> Result<()> {
@@ -250,7 +369,7 @@ impl Session {
         Ok(())
     }
 
-    /// Save As Default (no clinics): the filters become the office's defaults.
+    /// Save As Default: the filters become the office's defaults, or with one clinic picked, that clinic's.
     pub fn billing_save_defaults(&mut self, o: &BillingOptions) -> Result<()> {
         if !valid_double(&o.exclude_less_than) || !valid_date(&o.last_statement) {
             return fail("Please fix data entry errors first.");
@@ -264,6 +383,7 @@ impl Session {
         };
         let age = if (1..=3).contains(&o.age) { (30 * o.age).to_string() } else { String::new() };
         let days = o.days_ins_pending.trim().parse::<i32>().unwrap_or(0).to_string();
+        let mut pairs: Vec<(&str, String)> = vec![];
         for (n, v) in [
             ("BillingIncludeChanged", b(o.include_changed).to_string()),
             ("BillingSelectBillingTypes", types),
@@ -277,9 +397,54 @@ impl Session {
             ("BillingExcludeLessThan", o.exclude_less_than.clone()),
             ("BillingIgnoreInPerson", b(o.ignore_in_person).into()),
             ("BillingDefaultsNote", o.note.clone()),
-            ("BillingSelectInsFilingCodes", codes),
+            ("BillingSelectInsFilingCodes", codes.clone()),
         ] {
-            self.set_pref(n, &v)?;
+            pairs.push((n, v));
+        }
+        // Clinics off (none picked), several picked or Unassigned: the office's preferences.
+        if o.clinics.len() != 1 || o.clinics.contains(&0) {
+            for (n, v) in &pairs {
+                self.set_pref(n, v)?;
+            }
+            return Ok(());
+        }
+        // One clinic: its saved filters, then ClinicPrefs.Sync over every clinic's (missing ones filled in).
+        let clinic = o.clinics[0];
+        let (old, mut new) = crate::clinics_billing::billing_clinic_prefs(&mut self.db)?;
+        let since = b(o.show_since_zero).to_string();
+        let order: [(&str, String); 14] = [
+            ("BillingIncludeChanged", b(o.include_changed).into()),
+            ("BillingSelectBillingTypes", pairs[1].1.clone()),
+            ("BillingAgeOfAccount", pairs[2].1.clone()),
+            ("BillingExcludeBadAddresses", b(o.bad_address).into()),
+            ("BillingExcludeInactive", b(o.exclude_inactive).into()),
+            ("BillingExcludeNegative", b(!o.show_negative).into()),
+            ("BillingExcludeInsPending", b(o.exclude_ins_pending).into()),
+            ("BillingDaysExcludeInsPending", pairs[3].1.clone()),
+            ("BillingExcludeIfUnsentProcs", b(o.exclude_if_procs).into()),
+            ("BillingExcludeLessThan", o.exclude_less_than.clone()),
+            ("BillingIgnoreInPerson", b(o.ignore_in_person).into()),
+            ("BillingShowTransSinceBalZero", since),
+            ("BillingDefaultsNote", o.note.clone()),
+            ("BillingSelectInsFilingCodes", codes),
+        ];
+        match new.get_mut(&clinic) {
+            Some(list) => {
+                for (n, v) in &order {
+                    if let Some(p) = list.iter_mut().find(|p| p.pref_name == *n) {
+                        p.value_string = v.clone();
+                    }
+                }
+            }
+            None => {
+                new.insert(clinic, order.iter().map(|(n, v)| ClinicPref { clinic_pref_num: 0, clinic_num: clinic, pref_name: n.to_string(), value_string: v.clone() }).collect());
+            }
+        }
+        let all_new: Vec<ClinicPref> = new.into_values().flatten().collect();
+        let all_old: Vec<ClinicPref> = old.into_values().flatten().collect();
+        if crate::clinics_billing::sync_clinic_prefs(&mut self.db, &all_new, &all_old)? {
+            let mut sig = Signalod { i_type: InvalidType::ClinicPrefs, f_key_type: "Undefined".into(), ..Default::default() };
+            self.db.insert(&mut sig)?;
         }
         Ok(())
     }
@@ -342,13 +507,18 @@ impl Session {
         Ok(())
     }
 
-    /// AgingData.GetAgingData (no clinics): what the filters and the dunning messages need per guarantor.
-    fn aging_data(&mut self, o: &BillingOptions) -> Result<HashMap<i64, AgingInfo>> {
+    /// AgingData.GetAgingData: what the filters and the dunning messages need per guarantor (or patient), for the
+    /// clinics given (all when empty).
+    fn aging_data(&mut self, o: &BillingOptions, clinics: &[i64]) -> Result<HashMap<i64, AgingInfo>> {
         let mut m: HashMap<i64, AgingInfo> = HashMap::new();
         let gp = if o.single_patient { "patient" } else { "guar" };
         let days = o.days_ins_pending.trim().parse::<i64>().unwrap_or(0);
+        let cl = if clinics.is_empty() { String::new() } else { format!("AND {gp}.ClinicNum IN ({}) ", clinics.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(",")) };
+        fn ent(m: &mut HashMap<i64, AgingInfo>, pat: i64, clinic: i64) -> &mut AgingInfo {
+            m.entry(pat).or_insert_with(|| AgingInfo { clinic_num: clinic, ..Default::default() })
+        }
         if o.include_changed || o.exclude_if_procs {
-            let mut c = format!("SELECT {gp}.PatNum,MAX(procedurelog.ProcDate) MaxProcDate");
+            let mut c = format!("SELECT {gp}.PatNum,{gp}.ClinicNum,MAX(procedurelog.ProcDate) MaxProcDate");
             if o.exclude_if_procs {
                 c += ",MAX(CASE WHEN insplan.IsMedical=1 THEN 0 ELSE COALESCE(claimproc.ProcNum,0) END)>0 HasUnsentProcs";
             }
@@ -356,54 +526,54 @@ impl Session {
             if o.exclude_if_procs {
                 c += "LEFT JOIN claimproc ON claimproc.ProcNum = procedurelog.ProcNum AND claimproc.NoBillIns=0 AND claimproc.Status = 6 AND procedurelog.ProcDate > CURDATE()-INTERVAL 6 MONTH LEFT JOIN insplan ON insplan.PlanNum=claimproc.PlanNum ";
             }
-            c += &format!("WHERE procedurelog.ProcFee > 0 AND procedurelog.ProcStatus = 2 GROUP BY {gp}.PatNum ORDER BY NULL");
+            c += &format!("WHERE procedurelog.ProcFee > 0 AND procedurelog.ProcStatus = 2 {cl}GROUP BY {gp}.PatNum ORDER BY NULL");
             for r in self.db.rows(&c, ())? {
-                let e = m.entry(r[0].as_i64()).or_default();
+                let e = ent(&mut m, r[0].as_i64(), r[1].as_i64());
                 if o.include_changed {
-                    e.max_proc = dv(&r[1]);
+                    e.max_proc = dv(&r[2]);
                 }
                 if o.exclude_if_procs {
-                    e.has_unsent_procs = r[2].as_i64() != 0;
+                    e.has_unsent_procs = r[3].as_i64() != 0;
                 }
             }
         }
         if o.include_changed {
             for r in self.db.rows(
-                &format!("SELECT {gp}.PatNum,MAX(claimproc.DateCP) FROM claimproc INNER JOIN patient ON patient.PatNum = claimproc.PatNum INNER JOIN patient guar ON guar.PatNum=patient.Guarantor WHERE claimproc.InsPayAmt > 0 GROUP BY {gp}.PatNum"),
+                &format!("SELECT {gp}.PatNum,{gp}.ClinicNum,MAX(claimproc.DateCP) FROM claimproc INNER JOIN patient ON patient.PatNum = claimproc.PatNum INNER JOIN patient guar ON guar.PatNum=patient.Guarantor WHERE claimproc.InsPayAmt > 0 {cl}GROUP BY {gp}.PatNum"),
                 (),
             )? {
-                m.entry(r[0].as_i64()).or_default().max_claim = dv(&r[1]);
+                ent(&mut m, r[0].as_i64(), r[1].as_i64()).max_claim = dv(&r[2]);
             }
             let adv = self.pref_str("PayPlansBillInAdvanceDays")?.trim().parse::<f64>().unwrap_or(0.0) as i64;
             let until = self.today() + Duration::days(adv);
             for r in self.db.rows(
                 &format!(
-                    "SELECT {gp}.PatNum,MAX(payplancharge.ChargeDate),MAX(payplancharge.SecDateTEntry) FROM payplancharge INNER JOIN patient ON patient.PatNum = payplancharge.PatNum \
+                    "SELECT {gp}.PatNum,{gp}.ClinicNum,MAX(payplancharge.ChargeDate),MAX(payplancharge.SecDateTEntry) FROM payplancharge INNER JOIN patient ON patient.PatNum = payplancharge.PatNum \
                      INNER JOIN patient guar ON guar.PatNum=patient.Guarantor INNER JOIN payplan ON payplan.PayPlanNum = payplancharge.PayPlanNum AND payplan.PlanNum = 0 \
-                     WHERE payplancharge.Principal + payplancharge.Interest>0 AND payplancharge.ChargeType = 0 AND payplancharge.ChargeDate <= {} GROUP BY {gp}.PatNum",
+                     WHERE payplancharge.Principal + payplancharge.Interest>0 AND payplancharge.ChargeType = 0 AND payplancharge.ChargeDate <= {} {cl}GROUP BY {gp}.PatNum",
                     d(until)
                 ),
                 (),
             )? {
-                let e = m.entry(r[0].as_i64()).or_default();
-                e.max_ppc = dv(&r[1]);
-                e.max_ppc_entry = dv(&r[2]);
+                let e = ent(&mut m, r[0].as_i64(), r[1].as_i64());
+                e.max_ppc = dv(&r[2]);
+                e.max_ppc_entry = dv(&r[3]);
             }
         }
         if o.exclude_ins_pending {
             let sent = if days > 0 { format!("AND claim.DateSent>CURDATE() - INTERVAL {days} DAY") } else { String::new() };
             for r in self.db.rows(
                 &format!(
-                    "SELECT {gp}.PatNum FROM claim INNER JOIN patient ON patient.PatNum=claim.PatNum INNER JOIN patient guar ON guar.PatNum=patient.Guarantor \
-                     WHERE claim.ClaimStatus IN ('U','H','W','S','I') AND claim.ClaimType IN ('P','S','Other') {sent} GROUP BY {gp}.PatNum"
+                    "SELECT {gp}.PatNum,{gp}.ClinicNum FROM claim INNER JOIN patient ON patient.PatNum=claim.PatNum INNER JOIN patient guar ON guar.PatNum=patient.Guarantor \
+                     WHERE claim.ClaimStatus IN ('U','H','W','S','I') AND claim.ClaimType IN ('P','S','Other') {cl}{sent} GROUP BY {gp}.PatNum"
                 ),
                 (),
             )? {
-                m.entry(r[0].as_i64()).or_default().has_pending_ins = true;
+                ent(&mut m, r[0].as_i64(), r[1].as_i64()).has_pending_ins = true;
             }
         }
-        for (pat, began, zero) in self.date_balance_began(None)? {
-            let e = m.entry(pat).or_default();
+        for (pat, clinic, began, zero) in self.date_balance_began_clinics(None, clinics)? {
+            let e = ent(&mut m, pat, clinic);
             e.date_bal_began = began;
             e.date_bal_zero = zero;
         }
@@ -413,9 +583,25 @@ impl Session {
     /// Ledgers.GetDateBalanceBegan (not super bills, no clinics): for each guarantor with a balance (or the ones given),
     /// the first date of the current balance and the first date after it was last zero.
     pub(crate) fn date_balance_began(&mut self, guarantors: Option<Vec<i64>>) -> Result<Vec<(i64, Option<NaiveDate>, Option<NaiveDate>)>> {
+        Ok(self.date_balance_began_clinics(guarantors, &[])?.into_iter().map(|(g, _, a, b)| (g, a, b)).collect())
+    }
+
+    /// As date_balance_began, for the guarantors of the clinics given (all when empty), with each guarantor's clinic.
+    fn date_balance_began_clinics(&mut self, guarantors: Option<Vec<i64>>, clinics: &[i64]) -> Result<Vec<(i64, i64, Option<NaiveDate>, Option<NaiveDate>)>> {
+        let in_clinics = clinics.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(",");
         let (guars, pat_str) = match guarantors {
             None => (
-                self.db.rows("SELECT PatNum FROM patient WHERE (Bal_0_30 + Bal_31_60 + Bal_61_90 + BalOver90 - InsEst > '0.005' AND PatNum=Guarantor) ORDER BY LName,FName", ())?.iter().map(|r| r[0].as_i64()).collect::<Vec<_>>(),
+                self.db
+                    .rows(
+                        &format!(
+                            "SELECT PatNum FROM patient WHERE (Bal_0_30 + Bal_31_60 + Bal_61_90 + BalOver90 - InsEst > '0.005' {}AND PatNum=Guarantor) ORDER BY LName,FName",
+                            if clinics.is_empty() { String::new() } else { format!("AND ClinicNum IN ({in_clinics}) ") }
+                        ),
+                        (),
+                    )?
+                    .iter()
+                    .map(|r| r[0].as_i64())
+                    .collect::<Vec<_>>(),
                 String::new(),
             ),
             Some(g) => {
@@ -436,10 +622,20 @@ impl Session {
             &format!(
                 "SELECT patient.Guarantor PatNum,RawPatTrans.TranDate,SUM(CASE WHEN RawPatTrans.TranAmount>0 THEN RawPatTrans.TranAmount ELSE 0 END) AS ChargeForDate,\
                  SUM(CASE WHEN RawPatTrans.TranAmount<0 THEN RawPatTrans.TranAmount ELSE 0 END) AS PayForDate FROM ({trans}) RawPatTrans \
-                 INNER JOIN patient ON patient.PatNum=RawPatTrans.PatNum GROUP BY patient.Guarantor,RawPatTrans.TranDate ORDER BY patient.Guarantor,RawPatTrans.TranDate"
+                 INNER JOIN patient ON patient.PatNum=RawPatTrans.PatNum {}GROUP BY patient.Guarantor,RawPatTrans.TranDate ORDER BY patient.Guarantor,RawPatTrans.TranDate",
+                if clinics.is_empty() { String::new() } else { format!("INNER JOIN patient guar ON patient.Guarantor=guar.PatNum AND guar.ClinicNum IN ({in_clinics}) ") }
             ),
             (),
         )?;
+        let guar_clinic: HashMap<i64, i64> = if guars.is_empty() {
+            HashMap::new()
+        } else {
+            self.db
+                .rows(&format!("SELECT PatNum,ClinicNum FROM patient WHERE PatNum IN ({})", guars.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(",")), ())?
+                .iter()
+                .map(|r| (r[0].as_i64(), r[1].as_i64()))
+                .collect()
+        };
         let mut credits: HashMap<i64, f64> = HashMap::new();
         for r in &rows {
             *credits.entry(r[0].as_i64()).or_default() += r[3].as_f64();
@@ -460,21 +656,22 @@ impl Session {
         }
         let mut out = vec![];
         for g in guars {
+            let c = guar_clinic.get(&g).copied().unwrap_or(0);
             let Some(v) = bals.get(&g) else {
-                out.push((g, None, None));
+                out.push((g, c, None, None));
                 continue;
             };
             let began = v.iter().filter(|x| x.1 > 0.005).map(|x| x.0).min();
             let last_zero = v.iter().filter(|x| x.2 <= 0.005).map(|x| x.0).max().unwrap_or_else(min_date);
             let zero = v.iter().filter(|x| x.0 > last_zero).map(|x| x.0).min();
             let keep = |x: Option<NaiveDate>| x.filter(|d| *d > min_date());
-            out.push((g, keep(began), keep(zero)));
+            out.push((g, c, keep(began), keep(zero)));
         }
         Ok(out)
     }
 
     /// Patients.GetAgingList (no clinics, not super statements, not finance billing).
-    fn aging_list(&mut self, o: &BillingOptions, data: &HashMap<i64, AgingInfo>, last_statement: NaiveDate) -> Result<Vec<PatAging>> {
+    fn aging_list(&mut self, o: &BillingOptions, data: &HashMap<i64, AgingInfo>, last_statement: NaiveDate, clinics: &[i64]) -> Result<Vec<PatAging>> {
         let gp = if o.single_patient { "pat" } else { "guar" };
         let minus = if self.pref_bool("BalancesDontSubtractIns")? { "" } else { "-guar.InsEst" };
         let less = o.exclude_less_than.trim().parse::<f64>().unwrap_or(0.0);
@@ -498,6 +695,9 @@ impl Session {
             wh.push("guar.Zip!=''".into());
         }
         wh.push(format!("(guar.PatStatus!={} OR ROUND(guar.BalTotal,3) != 0)", PatientStatus::Archived.0));
+        if !clinics.is_empty() {
+            wh.push(format!("guar.ClinicNum IN ({})", clinics.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(",")));
+        }
         let codes: Vec<i64> = match &o.filing_codes {
             FilingChoice::None => vec![],
             FilingChoice::All => self.db.rows("SELECT InsFilingCodeNum FROM insfilingcode", ())?.iter().map(|r| r[0].as_i64()).collect(),
@@ -538,7 +738,8 @@ impl Session {
         for r in self.db.rows(&sql, ())? {
             let pat = r[0].as_i64();
             let last = dv(&r[16]).unwrap_or_else(min_date);
-            let info = data.get(&pat);
+            // CreateHelper only passes on the aging data of the clinics being billed.
+            let info = data.get(&pat).filter(|i| clinics.is_empty() || clinics.contains(&i.clinic_num));
             // AgingData.GetDateLastTrans.
             let mut max_date = min_date();
             if o.include_changed {
@@ -563,9 +764,21 @@ impl Session {
         Ok(out)
     }
 
-    /// Create List: aging run, the list, then a statement for each with its dunning message. Returns how many were
-    /// made (0: "List of created bills is empty." and the window stays open).
+    /// Create List (no clinic picker): as Create List with the window's dunning messages for its clinics. Returns how
+    /// many were made (0: "List of created bills is empty." and the window stays open).
     pub fn billing_create(&mut self, o: &BillingOptions) -> Result<usize> {
+        let mut o = o.clone();
+        let mut lists = self.billing_lists()?;
+        if !o.all_clinics && !o.clinics.is_empty() {
+            let c = o.clinics.clone();
+            self.billing_fill_dunning(&mut lists, Some(&c))?;
+        }
+        Ok(self.billing_create_clinics(&mut o, &mut lists)?.count)
+    }
+
+    /// butCreate_Click: the checks, the aging run, then one clinic (or clinics off) through CreateHelper, or several
+    /// through CreateManyHelper with its results message.
+    pub fn billing_create_clinics(&mut self, o: &mut BillingOptions, lists: &mut BillingLists) -> Result<BillingCreated> {
         self.billing_checks()?;
         if !valid_double(&o.exclude_less_than) || !valid_date(&o.last_statement) || !valid_date(&o.date_start) || !valid_date(&o.date_end) {
             return fail("Please fix data entry errors first.");
@@ -578,18 +791,75 @@ impl Session {
             return fail("Statement links for the patient portal are not built yet in this program (the billing e-mail text uses one).");
         }
         self.run_aging_enterprise("FormBillingOptions")?;
-        let data = self.aging_data(o)?;
+        let clinics = o.clinics.clone();
+        if clinics.len() > 1 {
+            // CreateManyHelper: the aging data once, grouped by clinic.
+            let all = self.aging_data(o, &clinics)?;
+            let mut by_clinic: HashMap<i64, HashMap<i64, AgingInfo>> = HashMap::new();
+            for (k, v) in all {
+                by_clinic.entry(v.clinic_num).or_default().insert(k, v);
+            }
+            let mut total = 0;
+            for c in &clinics {
+                let data = by_clinic.remove(c).unwrap_or_default();
+                let use_prefs = o.use_clinic_defaults;
+                let (n, m) = self.billing_create_helper(o, lists, *c, use_prefs, true, Some(data))?;
+                o.popup += &m;
+                total += n;
+            }
+            if o.popup.is_empty() {
+                return Ok(BillingCreated { count: 0, message: None });
+            }
+            if total == 0 {
+                return Ok(BillingCreated { count: 0, message: Some("List of created bills is empty for the specified filters.".into()) });
+            }
+            return Ok(BillingCreated { count: total, message: Some(o.popup.clone()) });
+        }
+        let clinic = if clinics.len() == 1 { clinics[0] } else { -2 };
+        let (n, m) = self.billing_create_helper(o, lists, clinic, false, false, None)?;
+        o.popup += &m;
+        Ok(BillingCreated { count: n, message: if n == 0 { Some("List of created bills is empty.".into()) } else { None } })
+    }
+
+    /// CreateHelper: one clinic's statements (-2: clinics off). With `use_prefs` the clinic's saved filters replace
+    /// the window's (the General Message kept while it shows).
+    fn billing_create_helper(&mut self, o: &mut BillingOptions, lists: &mut BillingLists, clinic: i64, use_prefs: bool, suppress: bool, data: Option<HashMap<i64, AgingInfo>>) -> Result<(usize, String)> {
+        if use_prefs {
+            let note_excluded = Self::billing_note_visible(o);
+            self.billing_filters_for_clinics(o, lists, &[clinic], note_excluded)?;
+        }
+        let on = crate::clinics::enabled(&mut self.db)?;
+        let clinic_list: Vec<i64> = if on && clinic >= 0 { vec![clinic] } else { vec![] };
+        let o: &BillingOptions = o;
+        let data = match data {
+            Some(d) => d,
+            None => self.aging_data(o, &clinic_list)?,
+        };
         let today = self.today();
         let last_statement = if o.last_statement.trim().is_empty() { today } else { parse_short_date(&o.last_statement).unwrap() };
-        let list = self.aging_list(o, &data, last_statement)?;
+        let list = self.aging_list(o, &data, last_statement, &clinic_list)?;
+        let mut msg = String::new();
+        if on {
+            let abbr = match clinic {
+                -1 | -2 => "All".to_string(),
+                0 => "Unassigned".to_string(),
+                c => crate::clinics::abbr(&mut self.db, c)?,
+            };
+            msg += &format!("{abbr} - ");
+        }
+        msg += &if list.is_empty() {
+            if suppress { "List of created bills is empty.\r\n".to_string() } else { String::new() }
+        } else {
+            format!("Statements created: {}\r\n", list.len())
+        };
         if list.is_empty() {
-            return Ok(0);
+            return Ok((0, msg));
         }
         let from = parse_short_date(&o.date_start).unwrap_or_else(min_date);
         let to = if o.date_end.trim().is_empty() { today } else { parse_short_date(&o.date_end).unwrap() };
         let electronic = self.pref_str("BillingUseElectronic")?.trim() != "0" && !self.pref_str("BillingUseElectronic")?.trim().is_empty();
         let types = self.db.select::<Def>("WHERE Category = ?", (DefCat::BillingTypes.0,))?;
-        let dunnings = self.billing_lists()?.dunnings;
+        let dunnings = lists.dunnings.clone();
         let guars: Vec<String> = list.iter().map(|p| p.pat_num.to_string()).collect();
         let plans = self.db.select::<InstallmentPlan>(&format!("WHERE PatNum IN ({}) ORDER BY InstallmentPlanNum", guars.join(",")), ())?;
         let mut made = 0;
@@ -658,11 +928,16 @@ impl Session {
             self.db.insert(&mut s)?;
             made += 1;
         }
-        Ok(made)
+        Ok((made, msg))
     }
 
     /// Statements.GetBilling: the billing list (unsent or sent, by billing type or name, statement dates).
     pub fn billing_list(&mut self, sent: bool, by_name: bool, from: &str, to: &str) -> Result<Vec<BillRow>> {
+        self.billing_list_clinics(sent, by_name, from, to, &[])
+    }
+
+    /// As billing_list, for the patients of the clinics given (all when empty).
+    pub fn billing_list_clinics(&mut self, sent: bool, by_name: bool, from: &str, to: &str, clinics: &[i64]) -> Result<Vec<BillRow>> {
         let from = parse_short_date(from).unwrap_or_else(min_date);
         let to = if to.trim().is_empty() { NaiveDate::from_ymd_opt(2200, 1, 1).unwrap() } else { parse_short_date(to).unwrap_or_else(|| NaiveDate::from_ymd_opt(2200, 1, 1).unwrap()) };
         let mut c = "SELECT guar.BalTotal,patient.BillingType,patient.FName,guar.InsEst,statement.IsSent,IFNULL(MAX(s2.DateSent),'0001-01-01') LastStatement,\
@@ -677,6 +952,9 @@ impl Session {
             c += "LEFT JOIN definition ON patient.BillingType=definition.DefNum ";
         }
         c += &format!("WHERE statement.IsSent={} AND statement.DateSent>={} AND statement.DateSent<{} ", if sent { 1 } else { 0 }, d(from), d(to + Duration::days(1)));
+        if !clinics.is_empty() && crate::clinics::enabled(&mut self.db)? {
+            c += &format!("AND patient.ClinicNum IN ({}) ", clinics.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(","));
+        }
         c += "GROUP BY guar.BalTotal,patient.BillingType,patient.FName,guar.InsEst,statement.IsSent,patient.LName,patient.MiddleI,statement.Mode_,guar.PayPlanDue,patient.Preferred,statement.PatNum,statement.StatementNum,statement.SuperFamily ";
         c += if by_name { "ORDER BY patient.LName,patient.FName,statement.StatementNum" } else { "ORDER BY definition.ItemOrder,patient.LName,patient.FName,patient.MiddleI,guar.PayPlanDue,statement.StatementNum" };
         let types = self.db.select::<Def>("WHERE Category = ?", (DefCat::BillingTypes.0,))?;
@@ -911,12 +1189,28 @@ impl Session {
     /// The Manage Billing button: Billing permission; true when unsent statements exist (the list opens straight
     /// away), false for the options window. Its audit entry either way.
     pub fn billing_open(&mut self) -> Result<bool> {
+        Ok(matches!(self.billing_open_start()?, BillingStart::List(_)))
+    }
+
+    /// butBilling_Click: with unsent statements, the billing list (with clinics on, the current clinic's when it has
+    /// unsent ones, else the options window); otherwise the options window. The Billing entry either way.
+    pub fn billing_open_start(&mut self) -> Result<BillingStart> {
         self.require(EnumPermType::Billing)?;
         self.billing_checks()?;
         let unsent = self.db.rows("SELECT COUNT(*) FROM statement WHERE IsSent=0", ())?[0][0].as_i64() != 0;
+        let start = if !unsent {
+            BillingStart::Options
+        } else if crate::clinics::enabled(&mut self.db)? {
+            let cur = crate::clinics::current();
+            let has = cur == 0
+                || self.db.rows("SELECT COUNT(*) FROM statement LEFT JOIN patient ON statement.PatNum=patient.PatNum WHERE statement.IsSent=0 AND patient.ClinicNum=?", (cur,))?[0][0].as_i64() != 0;
+            if has { BillingStart::List(vec![cur]) } else { BillingStart::Options }
+        } else {
+            BillingStart::List(vec![0])
+        };
         let user = self.user.clone();
         security_log::write(&mut self.db, &user, EnumPermType::Billing, 0, "", 0)?;
-        Ok(unsent)
+        Ok(start)
     }
 }
 

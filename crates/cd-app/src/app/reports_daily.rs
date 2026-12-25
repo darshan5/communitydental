@@ -103,6 +103,28 @@ fn daily(ui: &mut egui::Ui, d: &mut DailyOpts) {
     dates(ui, &mut d.from, &mut d.to);
     let enabled = d.all_allowed;
     providers(ui, &mut d.all_provs, &mut d.prov_sel, &d.provs, enabled);
+    clinics(ui, &mut d.clinics);
+}
+
+/// The clinic list with its All box, shown only with clinics on (checking All selects every row, unchecking clears the
+/// list; picking a row unchecks All).
+pub(super) fn clinics(ui: &mut egui::Ui, c: &mut cd_core::clinics_reports::ClinicPick) {
+    if !c.enabled {
+        return;
+    }
+    ui.label(RichText::new("Clinics").strong());
+    let mut all = c.all;
+    if ui.checkbox(&mut all, "All (Includes hidden)").changed() {
+        c.set_all(all);
+    }
+    egui::ScrollArea::vertical().id_salt("rd_clinics").max_height(120.0).show(ui, |ui| {
+        for i in 0..c.items.len() {
+            let on = c.sel.contains(&i);
+            if ui.selectable_label(on, c.items[i].clone()).clicked() {
+                c.toggle(i);
+            }
+        }
+    });
 }
 
 fn multi(ui: &mut egui::Ui, label: &str, all: &mut bool, sel: &mut Vec<usize>, names: &[String]) {

@@ -14,6 +14,8 @@ pub mod claims;
 pub mod clinics;
 pub mod clinics_setup;
 pub mod clinics_more;
+pub mod clinics_reports;
+pub mod clinics_billing;
 pub mod pay_plans;
 pub mod dyn_plans;
 pub mod discount;

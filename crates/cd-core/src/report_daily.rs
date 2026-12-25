@@ -348,6 +348,8 @@ pub struct DailyOpts {
     pub provs: Vec<Provider>,
     /// For the provider list: whether the user may pick any provider.
     pub all_allowed: bool,
+    /// The clinic list (shown only with clinics on).
+    pub clinics: crate::clinics_reports::ClinicPick,
 }
 
 impl Session {
@@ -381,7 +383,9 @@ impl Session {
             provs.insert(0, Provider { prov_num: 0, abbr: "No Provider".into(), ..Default::default() });
         }
         let today = short_date_raw(self.today());
-        let mut o = DailyOpts { from: today.clone(), to: today, all_provs: true, prov_sel: vec![], provs, all_allowed };
+        let user = self.user.clone();
+        let clinics = crate::clinics_reports::ClinicPick::load(&mut self.db, &user)?;
+        let mut o = DailyOpts { from: today.clone(), to: today, all_provs: true, prov_sel: vec![], provs, all_allowed, clinics };
         if !all_allowed {
             let me = self.user.prov_num;
             let first = o.provs.iter().find(|p| p.prov_num == me).cloned();
@@ -402,6 +406,12 @@ impl Session {
         Ok(self.db.pref("PracticeTitle")?.unwrap_or_default())
     }
 
+    /// listClinicNums for the daily sheets (empty with clinics off).
+    fn daily_clinics(&mut self, o: &DailyOpts) -> Result<Vec<i64>> {
+        let user = self.user.clone();
+        o.clinics.nums(&mut self.db, &user)
+    }
+
     fn daily_log(&mut self, text: &str) -> Result<()> {
         let user = self.user.clone();
         security_log::write(&mut self.db, &user, EnumPermType::Reports, 0, text, 0)
@@ -418,6 +428,7 @@ fn daily_common(o: &DailyOpts, check_order: bool) -> Result<(NaiveDate, NaiveDat
     if !o.all_provs && o.prov_sel.is_empty() {
         return fail("At least one provider must be selected.");
     }
+    o.clinics.check()?;
     let provs: Vec<i64> = if o.all_provs { o.provs.iter().map(|p| p.prov_num).collect() } else { o.prov_sel.iter().map(|i| o.provs[*i].prov_num).collect() };
     let sub = if o.all_provs { "All Providers".to_string() } else { o.prov_sel.iter().map(|i| o.provs[*i].abbr.clone()).collect::<Vec<_>>().join(", ") };
     Ok((from, to, provs, sub))
@@ -495,13 +506,21 @@ impl Session {
         } else {
             o.type_sel.iter().map(|i| o.types[*i].def_num).collect()
         };
-        let mut q = "SELECT adjustment.AdjDate,CONCAT(patient.LName,', ',patient.FName,', ',patient.MiddleI),provider.Abbr,definition.ItemName,adjustment.AdjNote,adjustment.AdjAmt \
+        let on = o.daily.clinics.enabled;
+        let clinic_nums = self.daily_clinics(&o.daily)?;
+        let mut q = "SELECT adjustment.AdjDate,CONCAT(patient.LName,', ',patient.FName,', ',patient.MiddleI),provider.Abbr,".to_string();
+        if on {
+            q += &format!("{},", crate::clinics_reports::CLINIC_COL);
+        }
+        q += "definition.ItemName,adjustment.AdjNote,adjustment.AdjAmt \
             FROM adjustment INNER JOIN definition ON definition.DefNum=adjustment.AdjType INNER JOIN patient ON patient.PatNum=adjustment.PatNum \
-            LEFT JOIN provider ON provider.ProvNum=adjustment.ProvNum LEFT JOIN clinic ON clinic.ClinicNum=adjustment.ClinicNum "
-            .to_string();
+            LEFT JOIN provider ON provider.ProvNum=adjustment.ProvNum LEFT JOIN clinic ON clinic.ClinicNum=adjustment.ClinicNum ";
         q += &format!("WHERE adjustment.AdjDate >= {} AND adjustment.AdjDate <= {} ", d(from), d(to));
         if !provs.is_empty() {
             q += &format!(" AND adjustment.ProvNum IN({}) ", ids(&provs));
+        }
+        if on && !clinic_nums.is_empty() {
+            q += &format!(" AND adjustment.ClinicNum IN({}) ", ids(&clinic_nums));
         }
         if !types.is_empty() {
             q += &format!(" AND adjustment.AdjType IN({}) ", ids(&types));
@@ -509,16 +528,20 @@ impl Session {
         q += "ORDER BY adjustment.AdjDate";
         let rows = text_rows(&mut self.db, &q)?;
         let today = short_date_raw(self.today());
+        let mut subtitles = vec![self.daily_practice_title()?, format!("{} - {}", short_date_raw(from), short_date_raw(to)), sub];
+        let mut names: Vec<String> = vec!["AdjDate".into(), "Name".into(), "Abbr".into()];
+        let mut cols = vec![qc("Date", 90.0, Kind::Date), qc("Patient Name", 130.0, Kind::Str), qc("Prov", 60.0, Kind::Str)];
+        if on {
+            subtitles.push(o.daily.clinics.subtitle("All Clinics (includes hidden)"));
+            names.push("Clinic".into());
+            cols.push(qc("Clinic", 70.0, Kind::Str));
+        }
+        names.extend(["ItemName".into(), "AdjNote".into(), "AdjAmt".into()]);
+        cols.extend([qc("AdjustmentType", 150.0, Kind::Str), qc("Note", 180.0, Kind::Str), qc("Amount", 75.0, Kind::Num)]);
         let layout = Layout {
             title: "Daily Adjustments".into(),
-            subtitles: vec![self.daily_practice_title()?, format!("{} - {}", short_date_raw(from), short_date_raw(to)), sub],
-            queries: vec![Query {
-                title: format!("Date: {today}"),
-                names: vec!["AdjDate".into(), "Name".into(), "Abbr".into(), "ItemName".into(), "AdjNote".into(), "AdjAmt".into()],
-                rows,
-                cols: vec![qc("Date", 90.0, Kind::Date), qc("Patient Name", 130.0, Kind::Str), qc("Prov", 60.0, Kind::Str), qc("AdjustmentType", 150.0, Kind::Str), qc("Note", 180.0, Kind::Str), qc("Amount", 75.0, Kind::Num)],
-                ..Default::default()
-            }],
+            subtitles,
+            queries: vec![Query { title: format!("Date: {today}"), names, rows, cols, ..Default::default() }],
         };
         self.daily_log("Adjustments report run.")?;
         Ok(layout.render())
@@ -539,6 +562,12 @@ impl Session {
     pub fn writeoff_sheet_run(&mut self, o: &WriteoffOpts) -> Result<ReportOutput> {
         let (from, to, provs, sub) = daily_common(&o.daily, true)?;
         let wp = if provs.is_empty() { String::new() } else { format!(" AND claimproc.ProvNum IN({}) ", ids(&provs)) };
+        let on = o.daily.clinics.enabled;
+        let clinic_nums = self.daily_clinics(&o.daily)?;
+        let wc = if on && !clinic_nums.is_empty() { format!(" AND claimproc.ClinicNum IN({}) ", ids(&clinic_nums)) } else { String::new() };
+        let wp = format!("{wp}{wc}");
+        let cc = if on { format!("{} Clinic,", crate::clinics_reports::CLINIC_COL) } else { String::new() };
+        let wcol = if on { "writeoff.Clinic," } else { "" };
         let (fd, td) = ("@FromDate", "@ToDate");
         let name = "CONCAT(patient.LName,', ',patient.FName,' ',patient.MiddleI)";
         let joins = "LEFT JOIN insplan ON claimproc.PlanNum = insplan.PlanNum LEFT JOIN patient ON claimproc.PatNum = patient.PatNum \
@@ -547,7 +576,7 @@ impl Session {
         let (q, names, cols): (String, Vec<&str>, Vec<QCol>) = match o.by {
             0 => (
                 format!(
-                    "SELECT DATE(claimproc.DateCP) date,{name},carrier.CarrierName,provider.Abbr,SUM(claimproc.WriteOff) $writeoff, claimproc.ClaimNum FROM claimproc {joins}\
+                    "SELECT DATE(claimproc.DateCP) date,{name},carrier.CarrierName,provider.Abbr,{cc}SUM(claimproc.WriteOff) $writeoff, claimproc.ClaimNum FROM claimproc {joins}\
                     WHERE claimproc.Status IN (1,4) {wp}AND DATE(claimproc.DateCP) >= {fd} AND DATE(claimproc.DateCP) <= {td} \
                     AND (claimproc.WriteOff > .0001 OR claimproc.WriteOff < -.0001) GROUP BY claimproc.ProvNum,claimproc.DateCP,claimproc.ClinicNum,claimproc.PatNum \
                     ORDER BY claimproc.DateCP,claimproc.PatNum"
@@ -557,7 +586,7 @@ impl Session {
             ),
             1 => (
                 format!(
-                    "SELECT DATE(claimproc.ProcDate) date, {name}, carrier.CarrierName, provider.Abbr,SUM(claimproc.WriteOff) $writeoff FROM claimproc {joins}\
+                    "SELECT DATE(claimproc.ProcDate) date, {name}, carrier.CarrierName, provider.Abbr,{cc}SUM(claimproc.WriteOff) $writeoff FROM claimproc {joins}\
                     WHERE claimproc.Status IN (1,4,0) {wp}AND DATE(claimproc.ProcDate) >= {fd} AND DATE(claimproc.ProcDate) <= {td} \
                     AND (claimproc.WriteOff > .0001 OR claimproc.WriteOff < -.0001) GROUP BY claimproc.ProvNum,claimproc.ProcDate,claimproc.ClinicNum,claimproc.PatNum \
                     ORDER BY claimproc.ProcDate,claimproc.PatNum"
@@ -567,7 +596,7 @@ impl Session {
             ),
             _ => (
                 format!(
-                    "SELECT writeoff.date, writeoff.patient, writeoff.CarrierName, writeoff.Abbr, writeoff.Estimate, writeoff.Adjustment, writeoff.Estimate + writeoff.Adjustment $writeoff FROM( \
+                    "SELECT writeoff.date, writeoff.patient, writeoff.CarrierName, writeoff.Abbr, {wcol}writeoff.Estimate, writeoff.Adjustment, writeoff.Estimate + writeoff.Adjustment $writeoff FROM( \
                     SELECT DATE(claimsnapshot.DateTEntry) 'date', CONCAT(patient.LName,', ',patient.FName,' ',patient.MiddleI) patient, carrier.CarrierName, provider.Abbr, \
                     IF(clinic.IsHidden,CONCAT(clinic.Abbr,'(hidden)'),clinic.Abbr) Clinic, SUM(COALESCE(NULLIF(claimsnapshot.WriteOff,-1),0)) 'Estimate', 0 'Adjustment', \
                     claimproc.ProvNum, claimproc.ClinicNum, claimproc.PatNum FROM claimproc INNER JOIN claimsnapshot ON claimsnapshot.ClaimProcNum=claimproc.ClaimProcNum {joins}\
@@ -597,13 +626,25 @@ impl Session {
         self.db.execute(&format!("SET @FromDate={}, @ToDate={}", d(from), d(to)), ())?;
         let rows = text_rows(&mut self.db, &q)?;
         let today = short_date_raw(self.today());
-        let mut query = Query { title: format!("Date: {today}"), names: names.iter().map(|s| s.to_string()).collect(), rows, cols, ..Default::default() };
+        let mut names: Vec<String> = names.iter().map(|s| s.to_string()).collect();
+        let mut cols = cols;
+        if on {
+            names.insert(4, "Clinic".into());
+            cols.insert(4, qc("Clinic", 80.0, Kind::Str));
+        }
+        let mut query = Query { title: format!("Date: {today}"), names, rows, cols, ..Default::default() };
         if o.by == 2 {
             query.summaries.push(("Write-off (Write-off Estimate + Write-off Adjustment)".into(), "$writeoff".into(), vec![0], String::new()));
         }
         let layout = Layout {
             title: "Daily Write-offs".into(),
-            subtitles: vec![self.daily_practice_title()?, format!("{} - {}", short_date_raw(from), short_date_raw(to)), sub],
+            subtitles: {
+                let mut v = vec![self.daily_practice_title()?, format!("{} - {}", short_date_raw(from), short_date_raw(to)), sub];
+                if on {
+                    v.push(o.daily.clinics.subtitle("All Clinics (Includes hidden)"));
+                }
+                v
+            },
             queries: vec![query],
         };
         self.daily_log("Daily Writeoffs report run.")?;
@@ -622,18 +663,32 @@ impl Session {
         let code = o.code.to_uppercase().replace('\\', "\\\\").replace('\'', "\\'");
         let today = short_date_raw(self.today());
         let practice = self.daily_practice_title()?;
-        let medical = self.db.pref("PracticeIsMedicalOnly")?.as_deref() == Some("1");
+        let on = o.daily.clinics.enabled;
+        let clinic_nums = self.daily_clinics(&o.daily)?;
+        // AnyClinicSelectedIsMedical: the practice with clinics off, else the clinics picked.
+        let medical = if on { o.daily.clinics.any_medical(&mut self.db)? } else { crate::clinics_reports::is_medical(&mut self.db, 0)? };
         let layout = if o.individual {
             let mut q = "SELECT procedurelog.ProcDate,CONCAT(patient.LName,', ',patient.FName,' ',patient.MiddleI) AS plfname, procedurecode.ProcCode,".to_string();
             if !medical {
                 q += "procedurelog.ToothNum,";
             }
-            q += "procedurelog.Surf AS Area,procedurecode.Descript,provider.Abbr,procedurelog.ProcFee*(procedurelog.UnitQty+procedurelog.BaseUnits)-COALESCE(SUM(claimproc.WriteOff),0) $fee \
+            q += "procedurelog.Surf AS Area,procedurecode.Descript,provider.Abbr,";
+            if on {
+                q += &format!("COALESCE({},\"Unassigned\") Clinic,", crate::clinics_reports::CLINIC_COL);
+            }
+            q += "procedurelog.ProcFee*(procedurelog.UnitQty+procedurelog.BaseUnits)-COALESCE(SUM(claimproc.WriteOff),0) $fee \
                 FROM patient INNER JOIN procedurelog ON procedurelog.PatNum=patient.PatNum INNER JOIN procedurecode ON procedurecode.CodeNum=procedurelog.CodeNum \
-                INNER JOIN provider ON provider.ProvNum=procedurelog.ProvNum LEFT JOIN claimproc ON procedurelog.ProcNum=claimproc.ProcNum AND claimproc.Status=7 \
+                INNER JOIN provider ON provider.ProvNum=procedurelog.ProvNum ";
+            if on {
+                q += "LEFT JOIN clinic ON clinic.ClinicNum=procedurelog.ClinicNum ";
+            }
+            q += "LEFT JOIN claimproc ON procedurelog.ProcNum=claimproc.ProcNum AND claimproc.Status=7 \
                 WHERE procedurelog.ProcStatus=2 ";
             if !o.daily.all_provs {
                 q += &format!("AND procedurelog.ProvNum IN ({}) ", ids(&provs));
+            }
+            if on && !clinic_nums.is_empty() {
+                q += &format!("AND procedurelog.ClinicNum IN ({}) ", ids(&clinic_nums));
             }
             if !code.is_empty() {
                 q += &format!("AND UPPER(procedurecode.ProcCode) LIKE '%{code}%' ");
@@ -654,11 +709,21 @@ impl Session {
                     r[3] = Val::Str(if t.is_empty() { String::new() } else if nomen == 0 { t } else { crate::tooth_chart::display_graphic(&t, nomen) });
                 }
             }
-            names.extend(["Area", "Descript", "Abbr", "$fee"]);
-            cols.extend([qc("Area", 60.0, Kind::Str), qc("Description", 140.0, Kind::Str), qc("Prov", 60.0, Kind::Str), qc("Fee", 65.0, Kind::Num)]);
+            names.extend(["Area", "Descript", "Abbr"]);
+            cols.extend([qc("Area", 60.0, Kind::Str), qc("Description", 140.0, Kind::Str), qc("Prov", 60.0, Kind::Str)]);
+            if on {
+                names.push("Clinic");
+                cols.push(qc("Clinic", 100.0, Kind::Str));
+            }
+            names.push("$fee");
+            cols.push(qc("Fee", 65.0, Kind::Num));
+            let mut subtitles = vec![practice, format!("{} - {}", short_date_raw(from), short_date_raw(to)), sub];
+            if on {
+                subtitles.push(o.daily.clinics.subtitle("All Clinics (includes hidden)"));
+            }
             Layout {
                 title: "Daily Procedures".into(),
-                subtitles: vec![practice, format!("{} - {}", short_date_raw(from), short_date_raw(to)), sub],
+                subtitles,
                 queries: vec![Query { title: format!("Date: {today}"), names: names.iter().map(|s| s.to_string()).collect(), rows, cols, ..Default::default() }],
             }
         } else {
@@ -670,6 +735,9 @@ impl Session {
             if !o.daily.all_provs {
                 q += &format!("AND procedurelog.ProvNum IN ({}) ", ids(&provs));
             }
+            if on {
+                q += &format!("AND procedurelog.ClinicNum IN ({}) ", ids(&clinic_nums));
+            }
             if !code.is_empty() {
                 q += &format!("AND UPPER(procedurecode.ProcCode) LIKE '%{code}%' ");
             }
@@ -677,7 +745,13 @@ impl Session {
             let rows = text_rows(&mut self.db, &q)?;
             Layout {
                 title: "Procedures By Procedure Code".into(),
-                subtitles: vec![practice, format!("{} - {}", short_date_raw(from), short_date_raw(to)), sub],
+                subtitles: {
+                    let mut v = vec![practice, format!("{} - {}", short_date_raw(from), short_date_raw(to)), sub];
+                    if on {
+                        v.push(o.daily.clinics.subtitle("All Clinics (includes hidden)"));
+                    }
+                    v
+                },
                 queries: vec![Query {
                     title: format!("Date: {today}"),
                     names: ["ItemName", "ProcCode", "Descript", "COUNT(*)", "$AvgFee", "$TotFee"].iter().map(|s| s.to_string()).collect(),
@@ -729,12 +803,15 @@ impl Session {
         if !dopt.all_provs && dopt.prov_sel.is_empty() {
             return fail("At least one provider must be selected.");
         }
+        dopt.clinics.check()?;
         if !o.all_pat_types && o.pat_type_sel.is_empty() && !o.all_ins_types && o.ins_type_sel.is_empty() {
             return fail("At least one payment type must be selected.");
         }
         if (o.all_ins_types || !o.ins_type_sel.is_empty()) && !o.all_pay_groups && o.pay_group_sel.is_empty() {
             return fail("At least one claim payment group must be selected when any insurance payment types are selected.");
         }
+        let on = dopt.clinics.enabled;
+        let clinic_nums = self.daily_clinics(dopt)?;
         let from = crate::format::parse_short_date(&dopt.from).ok_or_else(|| crate::Error("Please fix data entry errors first.".into()))?;
         let to = crate::format::parse_short_date(&dopt.to).ok_or_else(|| crate::Error("Please fix data entry errors first.".into()))?;
         let provs: Vec<i64> = if dopt.all_provs { dopt.provs.iter().map(|p| p.prov_num).collect() } else { dopt.prov_sel.iter().map(|i| dopt.provs[*i].prov_num).collect() };
@@ -745,14 +822,23 @@ impl Session {
         // Insurance payments (RpPaySheet.GetInsTable).
         let mut ins_rows: Vec<Vec<Val>> = vec![];
         if !provs.is_empty() {
-            let mut q = "SELECT claimproc.DateCP,carrier.CarrierName,MAX(CONCAT(patient.LName,', ',patient.FName,' ',patient.MiddleI)) lfname,GROUP_CONCAT(DISTINCT provider.Abbr) Provider, \
-                claimpayment.CheckNum,SUM(claimproc.InsPayAmt) amt,claimproc.ClaimNum,claimpayment.PayType,COUNT(DISTINCT claimproc.PatNum) countPats \
+            let mut q = "SELECT claimproc.DateCP,carrier.CarrierName,MAX(CONCAT(patient.LName,', ',patient.FName,' ',patient.MiddleI)) lfname,GROUP_CONCAT(DISTINCT provider.Abbr) Provider, ".to_string();
+            if on {
+                q += "clinic.Abbr Clinic, ";
+            }
+            q += "claimpayment.CheckNum,SUM(claimproc.InsPayAmt) amt,claimproc.ClaimNum,claimpayment.PayType,COUNT(DISTINCT claimproc.PatNum) countPats \
                 FROM claimproc LEFT JOIN insplan ON claimproc.PlanNum = insplan.PlanNum LEFT JOIN patient ON claimproc.PatNum = patient.PatNum \
                 LEFT JOIN carrier ON carrier.CarrierNum = insplan.CarrierNum LEFT JOIN provider ON provider.ProvNum=claimproc.ProvNum \
-                LEFT JOIN claimpayment ON claimproc.ClaimPaymentNum = claimpayment.ClaimPaymentNum WHERE (claimproc.Status=1 OR claimproc.Status=4) "
-                .to_string();
+                LEFT JOIN claimpayment ON claimproc.ClaimPaymentNum = claimpayment.ClaimPaymentNum ";
+            if on {
+                q += "LEFT JOIN clinic ON clinic.ClinicNum=claimproc.ClinicNum ";
+            }
+            q += "WHERE (claimproc.Status=1 OR claimproc.Status=4) ";
             if !dopt.all_provs {
                 q += &format!(" AND claimproc.ProvNum IN({}) ", ids(&provs));
+            }
+            if on {
+                q += &format!(" AND claimproc.ClinicNum IN({}) ", ids(&clinic_nums));
             }
             if !o.all_pay_groups && !groups.is_empty() {
                 q += &format!(" AND PayGroup IN ({}) ", ids(&groups));
@@ -765,6 +851,9 @@ impl Session {
             if o.prov_separate {
                 q += "provider.ProvNum,";
             }
+            if on {
+                q += "claimproc.ClinicNum,clinic.Abbr,";
+            }
             q += "carrier.CarrierName,claimpayment.CheckNum";
             if o.by_patient {
                 q += ",patient.PatNum";
@@ -774,11 +863,22 @@ impl Session {
                 q += " LIMIT 0";
             }
             ins_rows = text_rows(&mut self.db, &q)?;
+            // The Clinic column travels at the end of each row until the table is laid out.
+            if on {
+                for r in &mut ins_rows {
+                    let c = r.remove(4);
+                    r.push(c);
+                }
+            }
             for r in &mut ins_rows {
                 if cell_f64(&r[8]) > 1.0 {
                     r[2] = Val::Str(format!("{}*", cell_text(&r[2]).trim_end()));
                 }
+                let clinic = if on { r.last().cloned() } else { None };
                 r.truncate(8);
+                if let Some(c) = clinic {
+                    r.push(c);
+                }
             }
         }
         // Patient payments (RpPaySheet.GetPatTable).
@@ -787,12 +887,20 @@ impl Session {
         } else {
             self.db.select::<Def>("WHERE Category = ? AND ItemValue != ''", (DefCat::PaySplitUnearnedType.0,))?.iter().map(|x| x.def_num).collect()
         };
-        let mut q = "SELECT payment.PayDate DatePay,MAX(CONCAT(patient.LName,', ',patient.FName,' ',patient.MiddleI)) lfname,GROUP_CONCAT(DISTINCT provider.Abbr),\
-            payment.CheckNum,SUM(COALESCE(paysplit.SplitAmt,0)) amt,payment.PayNum,ItemName,payment.PayType,MerchantFee,PaymentSource \
+        let mut q = "SELECT payment.PayDate DatePay,MAX(CONCAT(patient.LName,', ',patient.FName,' ',patient.MiddleI)) lfname,GROUP_CONCAT(DISTINCT provider.Abbr),".to_string();
+        if on {
+            q += &format!("{} clinicAbbr,", crate::clinics_reports::CLINIC_COL);
+        }
+        q += "payment.CheckNum,SUM(COALESCE(paysplit.SplitAmt,0)) amt,payment.PayNum,ItemName,payment.PayType,MerchantFee,PaymentSource \
             FROM payment LEFT JOIN paysplit ON payment.PayNum=paysplit.PayNum LEFT JOIN patient ON payment.PatNum=patient.PatNum \
-            LEFT JOIN provider ON paysplit.ProvNum=provider.ProvNum LEFT JOIN definition ON payment.PayType=definition.DefNum "
-            .to_string();
+            LEFT JOIN provider ON paysplit.ProvNum=provider.ProvNum LEFT JOIN definition ON payment.PayType=definition.DefNum ";
+        if on {
+            q += "LEFT JOIN clinic ON clinic.ClinicNum=paysplit.ClinicNum ";
+        }
         q += &format!("WHERE payment.PayDate BETWEEN {fd} AND {td} ");
+        if on && !clinic_nums.is_empty() {
+            q += &format!("AND paysplit.ClinicNum IN({}) ", ids(&clinic_nums));
+        }
         if !dopt.all_provs && !provs.is_empty() {
             q += &format!("AND paysplit.ProvNum IN({}) ", ids(&provs));
         }
@@ -808,6 +916,9 @@ impl Session {
         if o.prov_separate {
             q += ",provider.ProvNum ";
         }
+        if on {
+            q += ",clinic.Abbr ";
+        }
         if o.by_patient {
             q += ",patient.PatNum ";
         }
@@ -816,6 +927,13 @@ impl Session {
             q += " LIMIT 0";
         }
         let mut pat_rows = text_rows(&mut self.db, &q)?;
+        // The Clinic column goes to the end of each row (index 10) until the table is laid out.
+        if on {
+            for r in &mut pat_rows {
+                let c = r.remove(3);
+                r.push(c);
+            }
+        }
         // Columns: 0 DatePay,1 lfname,2 provs,3 CheckNum,4 amt,5 PayNum,6 ItemName,7 PayType,8 MerchantFee,9 PaymentSource.
         const CARECREDIT: i64 = 6; // CreditCardSource values: see is_payconnect.
         let is_payconnect = |src: i64| [3, 4, 9, 10, 13, 14].contains(&src);
@@ -831,6 +949,9 @@ impl Session {
                     let mut n = pat_rows[i].clone();
                     n[4] = Val::I64(0);
                     n[2] = Val::Str(String::new());
+                    if on {
+                        n[10] = Val::Str(String::new());
+                    }
                     pat_rows.insert(i + 1, n);
                     visited.push(pay);
                 }
@@ -840,11 +961,11 @@ impl Session {
         // afterFee (column 10).
         for r in &mut pat_rows {
             let a = r[4].clone();
-            r.push(a);
+            r.insert(10, a);
         }
         for r in &mut ins_rows {
             let a = r[5].clone();
-            r.push(a);
+            r.insert(8, a);
         }
         let mut online_rows: Vec<Vec<Val>> = vec![];
         if o.online_separate && !pat_rows.is_empty() {
@@ -884,11 +1005,22 @@ impl Session {
         }
         let mut queries = vec![];
         if !ins_rows.is_empty() {
+            let mut names: Vec<String> = ["DateCP", "CarrierName", "lfname", "Provider", "CheckNum", "amt", "ClaimNum", "PayType", "afterFee"].iter().map(|s| s.to_string()).collect();
+            let mut cols = vec![qc("Date", 90.0, Kind::Date), qc("Carrier", 150.0, Kind::Str), qc("Patient Name", 150.0, Kind::Str), qc("Provider", 90.0, Kind::Str), qc("Check#", 75.0, Kind::Str), qc("Amount", 90.0, Kind::Num)];
+            let mut ins_rows = ins_rows;
+            if on {
+                names.insert(4, "Clinic".into());
+                cols.insert(4, qc("Clinic", 120.0, Kind::Str));
+                for r in &mut ins_rows {
+                    let c = r.pop().unwrap_or(Val::Str(String::new()));
+                    r.insert(4, c);
+                }
+            }
             queries.push(Query {
                 title: "Insurance Payments".into(),
-                names: ["DateCP", "CarrierName", "lfname", "Provider", "CheckNum", "amt", "ClaimNum", "PayType", "afterFee"].iter().map(|s| s.to_string()).collect(),
+                names,
                 rows: ins_rows,
-                cols: vec![qc("Date", 90.0, Kind::Date), qc("Carrier", 150.0, Kind::Str), qc("Patient Name", 150.0, Kind::Str), qc("Provider", 90.0, Kind::Str), qc("Check#", 75.0, Kind::Str), qc("Amount", 90.0, Kind::Num)],
+                cols,
                 group: 1,
                 split: Some(("PayType".into(), Split::Definition(ins_names))),
                 summaries: vec![("Total Insurance Payments:".into(), "amt".into(), vec![1], String::new())],
@@ -896,8 +1028,14 @@ impl Session {
             });
         }
         let pat_query = |title: &str, rows: Vec<Vec<Val>>, group: i32, label: &str, names: &HashMap<i64, String>| -> Query {
-            let mut names_v: Vec<String> = ["DatePay", "lfname", "GROUP_CONCAT(DISTINCT provider.Abbr)", "CheckNum"].iter().map(|s| s.to_string()).collect();
-            let mut cols = vec![qc("Date", 90.0, Kind::Date), qc("Paying Patient", len_name, Kind::Str), qc("Provider", 90.0, Kind::Str), qc("Check#", 75.0, Kind::Str)];
+            let mut names_v: Vec<String> = ["DatePay", "lfname", "GROUP_CONCAT(DISTINCT provider.Abbr)"].iter().map(|s| s.to_string()).collect();
+            let mut cols = vec![qc("Date", 90.0, Kind::Date), qc("Paying Patient", len_name, Kind::Str), qc("Provider", 90.0, Kind::Str)];
+            if on {
+                names_v.push("clinicAbbr".into());
+                cols.push(qc("Clinic", 120.0, Kind::Str));
+            }
+            names_v.push("CheckNum".into());
+            cols.push(qc("Check#", 75.0, Kind::Str));
             let mut rows = rows;
             // The fee columns go before "amt" in the table (SetOrdinal), and change afterFee.
             if o.carecredit_fees {
@@ -921,7 +1059,11 @@ impl Session {
                 .map(|r| {
                     let (amt, fee, src) = (cell_f64(&r[4]), cell_f64(&r[8]), cell_f64(&r[9]) as i64);
                     let mut after = cell_f64(&r[10]);
-                    let mut out = vec![r[0].clone(), r[1].clone(), r[2].clone(), r[3].clone()];
+                    let mut out = vec![r[0].clone(), r[1].clone(), r[2].clone()];
+                    if on {
+                        out.push(r.get(11).cloned().unwrap_or(Val::Str(String::new())));
+                    }
+                    out.push(r[3].clone());
                     if o.carecredit_fees {
                         let mut f = 0.0;
                         if src == CARECREDIT {
@@ -977,7 +1119,11 @@ impl Session {
                 last.summaries.push(("Total All Payments After Fees:".into(), "afterFee".into(), vec![1, 2, 3], String::new()));
             }
         }
-        let layout = Layout { title: "Daily Payments".into(), subtitles: vec![self.daily_practice_title()?, sub], queries };
+        let mut subtitles = vec![self.daily_practice_title()?, sub];
+        if on {
+            subtitles.push(dopt.clinics.subtitle_unless_restricted("All Clinics (includes hidden)"));
+        }
+        let layout = Layout { title: "Daily Payments".into(), subtitles, queries };
         self.daily_log("Daily Payments report run.")?;
         Ok(layout.render())
     }
