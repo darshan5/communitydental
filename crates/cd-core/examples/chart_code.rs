@@ -23,12 +23,41 @@ fn main() {
             x => panic!("status {x}"),
         };
         let teeth = if f[3] == "-" { vec![] } else { f[3].split(',').map(String::from).collect() };
-        let tx = EnterTx { status, date: String::new(), priority: 0, dx: 0, prognosis: 0, teeth, surf: if f[4] == "-" { String::new() } else { f[4].into() } };
+        let tx = EnterTx { auto_answers: None, auto_asked: Default::default(), auto_used: Default::default(), status, date: String::new(), priority: 0, dx: 0, prognosis: 0, teeth, surf: if f[4] == "-" { String::new() } else { f[4].into() } };
         let pat: i64 = f[0].parse().unwrap();
-        match s.enter_typed_code(pat, f[1], &tx) {
+        // The auto code answers, one Y or N per question in order (N when they run out), as the reference reads them.
+        let auto: Vec<bool> = std::env::var("AUTO").unwrap_or_default().chars().map(|c| c == 'Y').collect();
+        let mut used = 0usize;
+        let first = s.enter_typed_code(pat, f[1], &tx);
+        let res = match first {
+            Ok(r) if !r.questions.is_empty() => {
+                let n = r.questions.len();
+                let answers: Vec<bool> = (0..n).map(|i| auto.get(i).copied().unwrap_or(false)).collect();
+                for (q, a) in r.questions.iter().zip(&answers) {
+                    let code = s.db.select_one::<cd_model::ProcedureCode>(q.code_num).unwrap().unwrap();
+                    println!("autocode {} {}", code.proc_code, if *a { "Y" } else { "N" });
+                }
+                used = n;
+                s.enter_typed_code(pat, f[1], &tx.answered(answers))
+            }
+            x => x,
+        };
+        let tx = tx.answered(vec![]);
+        match res {
             Ok(r) => {
                 println!("added {:?}", r.added);
                 for p in r.pending {
+                    let q = s.chart_pending_question(pat, &p, status).unwrap();
+                    let tx = match q {
+                        Some(q) => {
+                            let a = auto.get(used).copied().unwrap_or(false);
+                            used += 1;
+                            let code = s.db.select_one::<cd_model::ProcedureCode>(q.code_num).unwrap().unwrap();
+                            println!("autocode {} {}", code.proc_code, if a { "Y" } else { "N" });
+                            tx.answered(vec![a])
+                        }
+                        None => tx.answered(vec![]),
+                    };
                     let n = match s.chart_pending(pat, p, &tx) {
                         Ok(n) => n,
                         Err(e) => {
@@ -55,7 +84,20 @@ fn main() {
                             _ => panic!("key {k}"),
                         }
                     }
-                    match s.proc_edit_save(&mut v, &mut fl, &[], false) {
+                    // The window's own auto code question (TryAutoCodesPrompt), answered from AUTO as well.
+                    let mut answered = vec![];
+                    let saved = loop {
+                        match s.proc_edit_save(&mut v, &mut fl, &answered, false) {
+                            Ok(ProcSave::Ask(cd_core::proc_edit::ProcQuestion::AutoCode)) => {
+                                let a = auto.get(used).copied().unwrap_or(false);
+                                used += 1;
+                                println!("autocode {} {}", v.auto_text.split(' ').next().unwrap_or(""), if a { "Y" } else { "N" });
+                                answered.push(if a { cd_core::proc_edit::ProcQuestion::AutoCode } else { cd_core::proc_edit::ProcQuestion::AutoCodeNo });
+                            }
+                            other => break other,
+                        }
+                    };
+                    match saved {
                         Ok(ProcSave::Done) => {
                             s.chart_pending_saved(n, &tx).unwrap();
                             println!("saved {n}");

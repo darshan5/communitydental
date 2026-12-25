@@ -77,9 +77,10 @@ impl ProcEditWindow {
         }
         if let Some(q) = self.question {
             let mut answer = None;
+            let text = if q == ProcQuestion::AutoCode { self.view.auto_text.clone() } else { q.text().to_string() };
             egui::Modal::new(egui::Id::unique("proc_edit_q")).show(ctx, |ui| {
                 ui.set_max_width(420.0);
-                ui.label(q.text());
+                ui.label(&text);
                 ui.horizontal(|ui| {
                     if ui.button("Yes").clicked() {
                         answer = Some(true);
@@ -91,6 +92,13 @@ impl ProcEditWindow {
             });
             match answer {
                 None => return Ok(ProcEditDone::Open),
+                // No to the auto code question keeps the code and saves.
+                Some(false) if q == ProcQuestion::AutoCode => {
+                    self.question = None;
+                    self.answered.push(ProcQuestion::AutoCodeNo);
+                    s.db.ensure_connected().map_err(|e| e.to_string())?;
+                    return Ok(if self.save(s)? { ProcEditDone::Closed { changed: true } } else { ProcEditDone::Open });
+                }
                 Some(false) => {
                     self.question = None;
                     self.answered.clear();

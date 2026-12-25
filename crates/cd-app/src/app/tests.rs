@@ -1022,7 +1022,7 @@ fn edit_procedure_window_saves_and_deletes() {
     let mut h = started("cd-test-procedit");
     let plans_before: Vec<i64> = main(&mut h).session.db.select::<cd_model::TreatPlan>("WHERE PatNum = 9004", ()).unwrap().iter().map(|t| t.treat_plan_num).collect();
     main(&mut h).select_patient_num(9004).unwrap();
-    let tx = cd_core::chart_entry::EnterTx { status: cd_model::ProcStat::TP, date: String::new(), priority: 0, dx: 0, prognosis: 0, teeth: vec!["14".into()], surf: String::new() };
+    let tx = cd_core::chart_entry::EnterTx { auto_answers: None, auto_asked: Default::default(), auto_used: Default::default(), status: cd_model::ProcStat::TP, date: String::new(), priority: 0, dx: 0, prognosis: 0, teeth: vec!["14".into()], surf: String::new() };
     let n = main(&mut h).session.enter_typed_code(9004, "T6531", &tx).unwrap().added[0];
     main(&mut h).edit_procedure(n).unwrap();
     h.run_steps(3);
@@ -1142,7 +1142,7 @@ fn chart_procedure_button() {
 fn chart_right_click_delete() {
     let mut h = started("cd-test-chartdelete");
     main(&mut h).select_patient_num(8).unwrap();
-    let tx = cd_core::chart_entry::EnterTx { status: cd_model::ProcStat::TP, date: String::new(), priority: 0, dx: 0, prognosis: 0, teeth: vec![], surf: String::new() };
+    let tx = cd_core::chart_entry::EnterTx { auto_answers: None, auto_asked: Default::default(), auto_used: Default::default(), status: cd_model::ProcStat::TP, date: String::new(), priority: 0, dx: 0, prognosis: 0, teeth: vec![], surf: String::new() };
     let n = main(&mut h).session.enter_typed_code(8, "T1665", &tx).unwrap().added[0];
     click(&mut h, "Chart");
     h.run_steps(6);
@@ -1164,7 +1164,7 @@ fn chart_right_click_delete() {
 fn chart_right_click_set_ec() {
     let mut h = started("cd-test-chartstatus");
     main(&mut h).select_patient_num(8).unwrap();
-    let tx = cd_core::chart_entry::EnterTx { status: cd_model::ProcStat::TP, date: String::new(), priority: 0, dx: 0, prognosis: 0, teeth: vec![], surf: String::new() };
+    let tx = cd_core::chart_entry::EnterTx { auto_answers: None, auto_asked: Default::default(), auto_used: Default::default(), status: cd_model::ProcStat::TP, date: String::new(), priority: 0, dx: 0, prognosis: 0, teeth: vec![], surf: String::new() };
     let n = main(&mut h).session.enter_typed_code(8, "T1698", &tx).unwrap().added[0];
     click(&mut h, "Chart");
     h.run_steps(6);
@@ -1226,7 +1226,7 @@ fn edit_procedure_change_code() {
     let mut h = started("cd-test-changecode");
     let plans_before: Vec<i64> = main(&mut h).session.db.select::<cd_model::TreatPlan>("WHERE PatNum = 9004", ()).unwrap().iter().map(|t| t.treat_plan_num).collect();
     main(&mut h).select_patient_num(9004).unwrap();
-    let tx = cd_core::chart_entry::EnterTx { status: cd_model::ProcStat::TP, date: String::new(), priority: 0, dx: 0, prognosis: 0, teeth: vec![], surf: String::new() };
+    let tx = cd_core::chart_entry::EnterTx { auto_answers: None, auto_asked: Default::default(), auto_used: Default::default(), status: cd_model::ProcStat::TP, date: String::new(), priority: 0, dx: 0, prognosis: 0, teeth: vec![], surf: String::new() };
     let n = main(&mut h).session.enter_typed_code(9004, "T1356", &tx).unwrap().added[0];
     main(&mut h).edit_procedure(n).unwrap();
     h.run_steps(8);
@@ -1258,7 +1258,7 @@ fn edit_procedure_change_code() {
 #[test]
 fn account_new_claim_and_save() {
     let mut h = started("cd-test-newclaim");
-    let tx = cd_core::chart_entry::EnterTx { status: cd_model::ProcStat::TP, date: String::new(), priority: 0, dx: 0, prognosis: 0, teeth: vec![], surf: String::new() };
+    let tx = cd_core::chart_entry::EnterTx { auto_answers: None, auto_asked: Default::default(), auto_used: Default::default(), status: cd_model::ProcStat::TP, date: String::new(), priority: 0, dx: 0, prognosis: 0, teeth: vec![], surf: String::new() };
     let n = main(&mut h).session.enter_typed_code(9003, "T1665", &tx).unwrap().added[0];
     {
         let s = &mut main(&mut h).session;
@@ -1296,7 +1296,7 @@ fn account_new_claim_and_save() {
 #[test]
 fn claim_receive_by_procedure() {
     let mut h = started("cd-test-claimpay");
-    let tx = cd_core::chart_entry::EnterTx { status: cd_model::ProcStat::TP, date: String::new(), priority: 0, dx: 0, prognosis: 0, teeth: vec![], surf: String::new() };
+    let tx = cd_core::chart_entry::EnterTx { auto_answers: None, auto_asked: Default::default(), auto_used: Default::default(), status: cd_model::ProcStat::TP, date: String::new(), priority: 0, dx: 0, prognosis: 0, teeth: vec![], surf: String::new() };
     let n = main(&mut h).session.enter_typed_code(9004, "T1698", &tx).unwrap().added[0];
     main(&mut h).session.db.execute("UPDATE procedurelog SET ProcStatus = 2, DateComplete = CURDATE() WHERE ProcNum = ?", (n,)).unwrap();
     let (made, _) = main(&mut h).session.claims_create(9004, &[n], false).unwrap();
@@ -1352,7 +1352,7 @@ fn claim_receive_by_procedure() {
 #[test]
 fn claim_receive_by_total() {
     let mut h = started("cd-test-claimtotal");
-    let tx = cd_core::chart_entry::EnterTx { status: cd_model::ProcStat::TP, date: String::new(), priority: 0, dx: 0, prognosis: 0, teeth: vec![], surf: String::new() };
+    let tx = cd_core::chart_entry::EnterTx { auto_answers: None, auto_asked: Default::default(), auto_used: Default::default(), status: cd_model::ProcStat::TP, date: String::new(), priority: 0, dx: 0, prognosis: 0, teeth: vec![], surf: String::new() };
     let n = main(&mut h).session.enter_typed_code(9001, "T1698", &tx).unwrap().added[0];
     main(&mut h).session.db.execute("UPDATE procedurelog SET ProcStatus = 2, DateComplete = CURDATE() WHERE ProcNum = ?", (n,)).unwrap();
     let (made, _) = main(&mut h).session.claims_create(9001, &[n], false).unwrap();
@@ -1417,7 +1417,7 @@ fn claim_receive_by_total() {
 #[test]
 fn claim_split() {
     let mut h = started("cd-test-claimsplit");
-    let tx = cd_core::chart_entry::EnterTx { status: cd_model::ProcStat::TP, date: String::new(), priority: 0, dx: 0, prognosis: 0, teeth: vec![], surf: String::new() };
+    let tx = cd_core::chart_entry::EnterTx { auto_answers: None, auto_asked: Default::default(), auto_used: Default::default(), status: cd_model::ProcStat::TP, date: String::new(), priority: 0, dx: 0, prognosis: 0, teeth: vec![], surf: String::new() };
     let a = main(&mut h).session.enter_typed_code(9001, "T1698", &tx).unwrap().added[0];
     let b = main(&mut h).session.enter_typed_code(9001, "T1356", &tx).unwrap().added[0];
     main(&mut h).session.db.execute("UPDATE procedurelog SET ProcStatus = 2, DateComplete = CURDATE() WHERE ProcNum IN (?, ?)", (a, b)).unwrap();

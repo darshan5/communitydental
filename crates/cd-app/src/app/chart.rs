@@ -2,6 +2,7 @@
 use super::{Outcome, FINISH_FIRST, RED};
 use crate::recorder::Recorder;
 use cd_core::chart::Line;
+use cd_core::chart_entry::EnterTx;
 use cd_core::format::short_date;
 use cd_core::wave::{self, Audio};
 use cd_core::Session;
@@ -53,6 +54,11 @@ pub(super) struct Chart {
     pub buttons: cd_core::proc_buttons::ButtonPanel,
     pub button_cat: i64,
     pub button_run: Option<cd_core::proc_buttons::ButtonRun>,
+    /// The auto code questions (FrmAutoCodeLessIntrusive) of a typed code or button, answered before it is charted.
+    pub auto_ask: Option<AutoAsk>,
+    /// The auto code question of the procedure about to open in Edit Procedure, and the answer once given.
+    pub auto_pending: Option<(cd_model::Procedure, cd_core::chart_entry::EnterTx, cd_core::chart_entry::AutoQuestion)>,
+    pub auto_pending_answer: Option<bool>,
     /// The patient information grid (gridPtInfo), a row double-clicked in it (its tag and key), and whether a window
     /// it opened is still open (the grid is filled again when it closes, as 24.3's ModuleSelected does).
     pub pt_info: cd_core::grid::Grid,
@@ -110,6 +116,19 @@ pub(super) fn stop_recording(chart: &mut Chart) -> Result<(), String> {
     Ok(())
 }
 
+/// What the auto code questions are for: a typed code, or a procedure button (or quick button).
+pub(super) enum AutoFor {
+    Typed(String),
+    Button(Option<i64>, Option<i64>),
+}
+
+pub(super) struct AutoAsk {
+    pub what: AutoFor,
+    pub tx: EnterTx,
+    pub questions: Vec<cd_core::chart_entry::AutoQuestion>,
+    pub answers: Vec<bool>,
+}
+
 impl Chart {
     pub fn open(session: &mut Session, patient: Patient) -> cd_core::Result<Chart> {
         session.db.ensure_connected()?;
@@ -143,6 +162,9 @@ impl Chart {
             buttons: session.proc_button_panel()?,
             button_cat: 0,
             button_run: None,
+            auto_ask: None,
+            auto_pending: None,
+            auto_pending_answer: None,
             pt_info: Default::default(),
             pt_info_click: None,
             pt_info_waiting: false,
@@ -763,30 +785,97 @@ impl Chart {
         ui.weak("Diagnosis, priority, prognosis and the date are not built yet.");
         if let Some((button, quick)) = clicked {
             let e = &mut self.entry;
-            let tx = EnterTx { status: e.status, date: String::new(), priority: 0, dx: 0, prognosis: 0, teeth: e.teeth.clone(), surf: e.surf.clone() };
+            let tx = EnterTx { auto_answers: None, auto_asked: Default::default(), auto_used: Default::default(), status: e.status, date: String::new(), priority: 0, dx: 0, prognosis: 0, teeth: e.teeth.clone(), surf: e.surf.clone() };
             session.db.ensure_connected().map_err(|x| x.to_string())?;
-            match session.proc_button_start(self.patient.pat_num, button, quick, &tx) {
-                Ok(run) => {
+            match session.proc_button_questions(self.patient.pat_num, button, quick, &tx) {
+                Ok(q) if !q.is_empty() => {
                     e.error = None;
-                    self.button_run = Some(run);
+                    self.auto_ask = Some(AutoAsk { what: AutoFor::Button(button, quick), tx, questions: q, answers: vec![] });
                 }
+                Ok(_) => self.start_button(session, button, quick, tx.answered(vec![])),
                 Err(x) => e.error = Some(x.0),
             }
         }
         let e = &mut self.entry;
         if enter {
-            let tx = EnterTx { status: e.status, date: String::new(), priority: 0, dx: 0, prognosis: 0, teeth: e.teeth.clone(), surf: e.surf.clone() };
+            let tx = EnterTx { auto_answers: None, auto_asked: Default::default(), auto_used: Default::default(), status: e.status, date: String::new(), priority: 0, dx: 0, prognosis: 0, teeth: e.teeth.clone(), surf: e.surf.clone() };
             session.db.ensure_connected().map_err(|x| x.to_string())?;
-            match session.enter_typed_code(self.patient.pat_num, &e.code, &tx) {
-                Ok(r) => {
-                    self.pending = r.pending.into_iter().collect();
-                    self.pending_tx = Some(tx.clone());
-                    // ClearButtons, and the chart refills without the selection.
-                    *e = Entry { status: e.status, ..Entry::default() };
-                    self.refresh(session).map_err(|x| x.to_string())?;
+            let code = e.code.clone();
+            match session.enter_typed_code(self.patient.pat_num, &code, &tx) {
+                Ok(r) if !r.questions.is_empty() => {
+                    e.error = None;
+                    self.auto_ask = Some(AutoAsk { what: AutoFor::Typed(code), tx, questions: r.questions, answers: vec![] });
                 }
+                Ok(r) => self.typed_done(session, r, tx)?,
                 Err(x) => e.error = Some(x.0),
             }
+        }
+        self.show_auto_questions(ui.ctx(), session)?;
+        Ok(())
+    }
+
+    fn typed_done(&mut self, session: &mut Session, r: cd_core::chart_entry::EnterResult, tx: EnterTx) -> Outcome<()> {
+        self.pending = r.pending.into_iter().collect();
+        self.pending_tx = Some(tx.answered(vec![]));
+        // ClearButtons, and the chart refills without the selection.
+        let e = &mut self.entry;
+        *e = Entry { status: e.status, ..Entry::default() };
+        self.refresh(session).map_err(|x| x.to_string())?;
+        Ok(())
+    }
+
+    fn start_button(&mut self, session: &mut Session, button: Option<i64>, quick: Option<i64>, tx: EnterTx) {
+        match session.proc_button_start(self.patient.pat_num, button, quick, &tx) {
+            Ok(run) => {
+                self.entry.error = None;
+                self.button_run = Some(run);
+            }
+            Err(x) => self.entry.error = Some(x.0),
+        }
+    }
+
+    /// FrmAutoCodeLessIntrusive: "... is the recommended procedure code for this procedure.  Change procedure code and
+    /// fee?" Yes / No, one question at a time; the code or button is charted once all are answered.
+    fn show_auto_questions(&mut self, ctx: &egui::Context, session: &mut Session) -> Outcome<()> {
+        let mut answer: Option<bool> = None;
+        let text = if let Some(a) = &self.auto_ask {
+            a.questions.get(a.answers.len()).map(|q| q.text.clone())
+        } else {
+            self.auto_pending.as_ref().filter(|_| self.auto_pending_answer.is_none()).map(|p| p.2.text.clone())
+        };
+        let Some(text) = text else { return Ok(()) };
+        egui::Window::new("Auto Code").id(egui::Id::unique("auto_code_question")).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+            ui.set_max_width(420.0);
+            ui.label(&text);
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button("Yes").clicked() {
+                    answer = Some(true);
+                }
+                if ui.button("No").clicked() {
+                    answer = Some(false);
+                }
+            });
+        });
+        let Some(ans) = answer else { return Ok(()) };
+        if self.auto_ask.is_none() {
+            self.auto_pending_answer = Some(ans);
+            return Ok(());
+        }
+        let a = self.auto_ask.as_mut().expect("asking");
+        a.answers.push(ans);
+        if a.answers.len() < a.questions.len() {
+            return Ok(());
+        }
+        let a = self.auto_ask.take().expect("asking");
+        let tx = a.tx.answered(a.answers);
+        session.db.ensure_connected().map_err(|x| x.to_string())?;
+        match a.what {
+            AutoFor::Typed(code) => match session.enter_typed_code(self.patient.pat_num, &code, &tx) {
+                Ok(r) => self.typed_done(session, r, tx)?,
+                Err(x) => self.entry.error = Some(x.0),
+            },
+            AutoFor::Button(button, quick) => self.start_button(session, button, quick, tx),
         }
         Ok(())
     }

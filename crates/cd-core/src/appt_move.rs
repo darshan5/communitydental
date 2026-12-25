@@ -176,20 +176,58 @@ impl Session {
         Ok(out)
     }
 
+    /// FeeScheds.GetMedFeeSched: the medical plan with the lowest ordinal (under 10), else the dental schedule; with no
+    /// primary plan, the patient's schedule, else the provider's.
+    pub(crate) fn med_fee_sched(&mut self, data: &InsData, pat: &Patient, prov_num: i64) -> Result<i64> {
+        let pri_sub = data.pat_plans.iter().find(|x| x.ordinal == 1).map_or(0, |x| x.ins_sub_num);
+        if pri_sub != 0 {
+            let mut ordinal = 10;
+            let mut has_med = false;
+            for pp in &data.pat_plans {
+                let sub = data.sub(pp.ins_sub_num);
+                if pp.ordinal < ordinal && data.plan(sub.plan_num).is_some_and(|x| x.is_medical) {
+                    ordinal = pp.ordinal;
+                    has_med = true;
+                }
+            }
+            if !has_med {
+                return Ok(self.fee_sched_for(data, prov_num));
+            }
+            let sub_num = data.pat_plans.iter().find(|x| x.ordinal == ordinal).map_or(0, |x| x.ins_sub_num);
+            if let Some(plan) = data.plan(data.sub(sub_num).plan_num) {
+                return Ok(plan.fee_sched);
+            }
+        }
+        if pat.fee_sched != 0 {
+            return Ok(pat.fee_sched);
+        }
+        if pat.pri_prov == 0 {
+            // Providers.GetFirst(true): the first not hidden.
+            return Ok(self.db.select::<Provider>("WHERE IsHidden = 0 ORDER BY ItemOrder LIMIT 1", ())?.first().map_or(0, |x| x.fee_sched));
+        }
+        let first = self.db.select::<Provider>("ORDER BY ItemOrder LIMIT 1", ())?.first().map_or(0, |x| x.fee_sched);
+        Ok(self.db.select_one::<Provider>(pat.pri_prov)?.map_or(first, |x| x.fee_sched))
+    }
+
     /// Procedures.GetProcFee.
     pub fn proc_fee(&mut self, data: &InsData, pat: &Patient, p: &Procedure) -> Result<f64> {
         if p.date_complete.year() > 1880 && p.date_complete < self.today() && p.proc_status == ProcStat::C {
             return Ok(p.proc_fee);
         }
-        if self.pref_is("MedicalFeeUsedForNewProcs", "1")? && !p.medical_code.is_empty() {
-            return not_built("Fees from medical codes (MedicalFeeUsedForNewProcs)");
-        }
         let primary = data.pat_plans.iter().find(|x| x.ordinal == 1).and_then(|pp| data.plan(data.sub(pp.ins_sub_num).plan_num)).cloned();
-        let plan_sched = primary.as_ref().map_or(0, |x| x.fee_sched);
-        let prov_for = if p.prov_num != 0 { p.prov_num } else { pat.pri_prov };
-        let prov_sched = self.db.select_one::<Provider>(prov_for)?.map_or(0, |x| x.fee_sched);
-        let sched = [plan_sched, pat.fee_sched, prov_sched].into_iter().find(|f| *f > 0).unwrap_or(0);
-        let mut fee = self.fee_amount0(data, p.code_num, sched, p.clinic_num, p.prov_num)?;
+        let mut fee = if self.pref_is("MedicalFeeUsedForNewProcs", "1")? && !p.medical_code.is_empty() {
+            // The medical code's fee (ProcedureCodes.GetProcCode(MedicalCode): none when it isn't a code) from the medical
+            // fee schedule.
+            let sched = self.med_fee_sched(data, pat, p.prov_num)?;
+            let med = self.db.select::<ProcedureCode>("WHERE ProcCode = ?", (p.medical_code.clone(),))?.first().map_or(0, |c| c.code_num);
+            self.fee_amount0(data, med, sched, p.clinic_num, p.prov_num)?
+        } else {
+            let plan_sched = primary.as_ref().map_or(0, |x| x.fee_sched);
+            let prov_for = if p.prov_num != 0 { p.prov_num } else { pat.pri_prov };
+            let prov_sched = self.db.select_one::<Provider>(prov_for)?.map_or(0, |x| x.fee_sched);
+            let sched = [plan_sched, pat.fee_sched, prov_sched].into_iter().find(|f| *f > 0).unwrap_or(0);
+            self.fee_amount0(data, p.code_num, sched, p.clinic_num, p.prov_num)?
+        };
         let pat_prov = if pat.pri_prov != 0 { pat.pri_prov } else { self.db.pref("PracticeDefaultProv")?.and_then(|v| v.parse().ok()).unwrap_or(0) };
         let ucr_sched = self.db.select_one::<Provider>(pat_prov)?.map_or(0, |x| x.fee_sched);
         if let Some(plan) = &primary {

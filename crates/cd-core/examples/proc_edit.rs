@@ -88,6 +88,11 @@ fn main() {
                     let y = answers.get(i).copied().unwrap_or(false);
                     i += 1;
                     println!("ask {:?} -> {y}", q);
+                    // No to the auto code question goes on saving with the code as it is.
+                    if q == cd_core::proc_edit::ProcQuestion::AutoCode {
+                        answered.push(if y { q } else { cd_core::proc_edit::ProcQuestion::AutoCodeNo });
+                        continue;
+                    }
                     if !y {
                         break;
                     }

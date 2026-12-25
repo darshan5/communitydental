@@ -23,8 +23,24 @@ fn main() {
         };
         let pat: i64 = f[0].parse().unwrap();
         let teeth = if f[3] == "-" { vec![] } else { f[3].split(',').map(String::from).collect() };
-        let tx = EnterTx { status, date: String::new(), priority: 0, dx: 0, prognosis: 0, teeth, surf: if f[4] == "-" { String::new() } else { f[4].into() } };
+        let tx = EnterTx { auto_answers: None, auto_asked: Default::default(), auto_used: Default::default(), status, date: String::new(), priority: 0, dx: 0, prognosis: 0, teeth, surf: if f[4] == "-" { String::new() } else { f[4].into() } };
         let (button, quick) = if let Some(q) = f[1].strip_prefix('q') { (None, Some(q.parse().unwrap())) } else { (Some(f[1].parse().unwrap()), None) };
+        // The auto code answers, one Y or N per question in order (N when they run out), as the reference reads them.
+        let auto: Vec<bool> = std::env::var("AUTO").unwrap_or_default().chars().map(|c| c == 'Y').collect();
+        let questions = match s.proc_button_questions(pat, button, quick, &tx) {
+            Ok(q) => q,
+            Err(e) => {
+                println!("refused {a}: {}", e.0);
+                continue;
+            }
+        };
+        let answers: Vec<bool> = (0..questions.len()).map(|i| auto.get(i).copied().unwrap_or(false)).collect();
+        for (q, a) in questions.iter().zip(&answers) {
+            let code = s.db.select_one::<cd_model::ProcedureCode>(q.code_num).unwrap().unwrap();
+            println!("autocode {} {}", code.proc_code, if *a { "Y" } else { "N" });
+        }
+        let mut used = answers.len();
+        let tx = tx.answered(answers);
         let mut run = match s.proc_button_start(pat, button, quick, &tx) {
             Ok(r) => r,
             Err(e) => {
@@ -36,8 +52,21 @@ fn main() {
             match s.button_run_next(&mut run) {
                 Ok(RunStep::Done) => break,
                 Ok(RunStep::Window(p)) => {
-                    let n = match s.chart_pending(pat, p, &run.tx) {
-                        Ok(n) => n,
+                    let ptx = match s.chart_pending_question(pat, &p, status).unwrap() {
+                        Some(q) => {
+                            let a = auto.get(used).copied().unwrap_or(false);
+                            used += 1;
+                            let code = s.db.select_one::<cd_model::ProcedureCode>(q.code_num).unwrap().unwrap();
+                            println!("autocode {} {}", code.proc_code, if a { "Y" } else { "N" });
+                            run.tx.answered(vec![a])
+                        }
+                        None => run.tx.answered(vec![]),
+                    };
+                    let n = match s.chart_pending(pat, p, &ptx) {
+                        Ok(n) => {
+                            run.charted_procs.push(n);
+                            n
+                        }
                         Err(e) => {
                             println!("refused pending: {}", e.0);
                             continue;
@@ -61,7 +90,20 @@ fn main() {
                             _ => panic!("key {k}"),
                         }
                     }
-                    match s.proc_edit_save(&mut v, &mut fl, &[], false) {
+                    // The window's own auto code question (TryAutoCodesPrompt), answered from AUTO as well.
+                    let mut answered = vec![];
+                    let saved = loop {
+                        match s.proc_edit_save(&mut v, &mut fl, &answered, false) {
+                            Ok(ProcSave::Ask(cd_core::proc_edit::ProcQuestion::AutoCode)) => {
+                                let a = auto.get(used).copied().unwrap_or(false);
+                                used += 1;
+                                println!("autocode {} {}", v.auto_text.split(' ').next().unwrap_or(""), if a { "Y" } else { "N" });
+                                answered.push(if a { cd_core::proc_edit::ProcQuestion::AutoCode } else { cd_core::proc_edit::ProcQuestion::AutoCodeNo });
+                            }
+                            other => break other,
+                        }
+                    };
+                    match saved {
                         Ok(ProcSave::Done) => {
                             s.chart_pending_saved(n, &run.tx).unwrap();
                             println!("saved {n}");

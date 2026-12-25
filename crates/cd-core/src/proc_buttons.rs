@@ -1,13 +1,20 @@
 //! The Chart module's procedure buttons and quick buttons (ControlChart.ProcButtonClicked in 24.3). A click charts its
 //! codes, then its auto codes, for each selected tooth. A procedure that needs the Edit Procedure window pauses the
 //! run until the window closes, as 24.3's loop does, so later procedures see what the earlier ones charted.
-use crate::chart_entry::{arches_of, claim_surf, maxillary, quads_of, surf_to_db, EnterTx};
+use crate::chart_entry::{arches_of, claim_surf, maxillary, quads_of, surf_to_db, AutoQuestion, EnterTx};
 use crate::{fail, Result, Session};
 use cd_model::*;
 use chrono::NaiveDate;
 
-fn not_built<T>(what: &str) -> Result<T> {
-    fail(format!("{what} is not built yet in this program. Use the original program to chart this."))
+
+/// 24.3 charts these from one procedure object, so _listProceduresCharted holds it once per insert, all with the last
+/// procedure's number: the multi-visit groups see only that one.
+fn same_object(r: &mut ButtonRun, before: usize) {
+    if let Some(&last) = r.charted_procs.last() {
+        for n in r.charted_procs.iter_mut().skip(before) {
+            *n = last;
+        }
+    }
 }
 
 /// The panel: categories with their buttons, and the quick buttons.
@@ -37,6 +44,9 @@ pub struct ButtonRun {
     pub messages: Vec<String>,
     /// The codes of the procedures charted (listProcCodes), for the ProcedureComplete automation at the end.
     charted: Vec<i64>,
+    /// A multi-visit button, and the procedures it charted (_listProceduresCharted), for its groups at the end.
+    multi: bool,
+    pub charted_procs: Vec<i64>,
 }
 
 /// What the run needs next.
@@ -89,20 +99,15 @@ impl Session {
             }
             _ => return fail("No button."),
         };
-        if multi {
-            return not_built("Multi-visit procedure buttons");
-        }
         // What the procedures would need that is not ported, before anything is written.
         let first = codes.first().copied().unwrap_or(0);
         let code = self.db.select_one::<ProcedureCode>(first)?.unwrap_or_default();
         self.refuse_chart_entry(pat_num, &code, tx)?;
         for c in codes.iter() {
             let pc = self.db.select_one::<ProcedureCode>(*c)?.unwrap_or_default();
-            if pc.area_also_tooth_range && !tx.teeth.is_empty() {
-                return not_built("Charting a quadrant or arch code that also takes a tooth range");
-            }
+            // An arch code without teeth takes CodeMapping's arch (a CDT code is refused before anything is written).
             if pc.treat_area == TreatmentArea::Arch && tx.teeth.is_empty() {
-                return not_built("Charting an arch code without teeth (the arch it suggests)");
+                Session::arch_surface_from_code(&pc)?;
             }
         }
         if !autos.is_empty() && tx.teeth.is_empty() {
@@ -111,7 +116,7 @@ impl Session {
                 for it in items {
                     let pc = self.db.select_one::<ProcedureCode>(it.code_num)?.unwrap_or_default();
                     if pc.treat_area == TreatmentArea::Arch {
-                        return not_built("Charting an arch auto code without teeth (the arch it suggests)");
+                        Session::arch_surface_from_code(&pc)?;
                     }
                 }
             }
@@ -124,7 +129,7 @@ impl Session {
                 any = true;
             }
         }
-        if any {
+        if any && tx.auto_answers.is_some() {
             let pat = self.db.select_one::<Patient>(pat_num)?.unwrap_or_default();
             if chrono::Datelike::year(&pat.date_first_visit) <= 1880 {
                 let done = self.db.rows(
@@ -149,7 +154,82 @@ impl Session {
                 tx.teeth.clear();
             }
         }
-        Ok(ButtonRun { tx, codes, autos, quick_surf, is_quick, periapical_six, phase: 0, i: 0, n: 0, quad_count: 0, date_tp, pat_num, messages: vec![], charted: vec![] })
+        Ok(ButtonRun { tx, codes, autos, quick_surf, is_quick, periapical_six, phase: 0, i: 0, n: 0, quad_count: 0, date_tp, pat_num, messages: vec![], charted: vec![], multi, charted_procs: vec![] })
+    }
+
+    /// The multi-visit groups at the end of a multi-visit button (ProcMultiVisits.CreateGroup): the procedures charted
+    /// that still exist (not deleted); one group when the button has auto codes, else one per selected tooth (teeth
+    /// outside a range; with none selected, per tooth charted), and one for the procedures without a tooth.
+    fn multi_visit_groups(&mut self, r: &mut ButtonRun) -> Result<()> {
+        r.multi = false;
+        let nums: Vec<i64> = r.charted_procs.iter().copied().filter(|n| *n != 0).collect();
+        if nums.is_empty() {
+            return Ok(());
+        }
+        let list = nums.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(",");
+        let procs: Vec<Procedure> = self.db.select::<Procedure>(&format!("WHERE ProcNum IN ({list})"), ())?.into_iter().filter(|p| p.proc_status != ProcStat::D).collect();
+        if !r.autos.is_empty() {
+            return self.create_multi_visit_group(&procs);
+        }
+        for t in r.tx.teeth.clone() {
+            let group: Vec<Procedure> = procs.iter().filter(|p| p.tooth_num == t && p.tooth_range.is_empty()).cloned().collect();
+            self.create_multi_visit_group(&group)?;
+        }
+        if r.tx.teeth.is_empty() {
+            let with_teeth: Vec<&Procedure> = procs.iter().filter(|p| !p.tooth_num.is_empty() && p.tooth_range.is_empty()).collect();
+            let mut distinct: Vec<String> = vec![];
+            for p in &with_teeth {
+                if !distinct.contains(&p.tooth_num) {
+                    distinct.push(p.tooth_num.clone());
+                }
+            }
+            for t in distinct {
+                let group: Vec<Procedure> = with_teeth.iter().filter(|p| p.tooth_num == t).map(|p| (*p).clone()).collect();
+                self.create_multi_visit_group(&group)?;
+            }
+        }
+        let ranged: Vec<Procedure> = procs.iter().filter(|p| p.tooth_num.is_empty()).cloned().collect();
+        self.create_multi_visit_group(&ranged)
+    }
+
+    /// ProcMultiVisits.CreateGroup: rows for two or more procedures (the first row's number is the group's), in process
+    /// when some are treatment planned and some complete; their unsent claims become In Process; the signal.
+    pub(crate) fn create_multi_visit_group(&mut self, procs: &[Procedure]) -> Result<()> {
+        if procs.len() < 2 {
+            return Ok(());
+        }
+        let in_process = procs.iter().any(|p| matches!(p.proc_status, ProcStat::TP | ProcStat::TPi)) && procs.iter().any(|p| p.proc_status == ProcStat::C);
+        let mut group = 0;
+        for (i, p) in procs.iter().enumerate() {
+            let mut m = ProcMultiVisit { proc_num: p.proc_num, proc_status: p.proc_status, pat_num: p.pat_num, is_in_process: in_process, group_proc_multi_visit_num: group, ..Default::default() };
+            self.db.insert(&mut m)?;
+            if i == 0 {
+                group = m.proc_multi_visit_num;
+                let old = m.clone();
+                m.group_proc_multi_visit_num = group;
+                self.db.update(&m, &old)?;
+            }
+            let claims: Vec<i64> = self.db.select::<ClaimProc>("WHERE ProcNum = ?", (p.proc_num,))?.iter().map(|c| c.claim_num).filter(|n| *n != 0).collect();
+            for cn in claims {
+                if let Some(c) = self.db.select_one::<Claim>(cn)? {
+                    if matches!(c.claim_status.as_str(), "U" | "W" | "H") {
+                        let mut n = c.clone();
+                        n.claim_status = "I".into();
+                        self.db.update(&n, &c)?;
+                    }
+                }
+            }
+        }
+        crate::setup_misc::signal(self, InvalidType::ProcMultiVisits)
+    }
+
+    /// A first pass of the button that writes nothing: the auto code questions of the procedures charted without the
+    /// Edit Procedure window (those with the window ask when it opens, through `chart_pending_question`).
+    pub fn proc_button_questions(&mut self, pat_num: i64, button: Option<i64>, quick: Option<i64>, tx: &EnterTx) -> Result<Vec<AutoQuestion>> {
+        let dry = EnterTx { auto_answers: None, auto_asked: Default::default(), auto_used: Default::default(), ..tx.clone() };
+        let mut r = self.proc_button_start(pat_num, button, quick, &dry)?;
+        while let RunStep::Window(_) = self.button_run_next(&mut r)? {}
+        self.auto_questions_checked(&r.tx)
     }
 
     /// The loop, up to the next procedure that needs the window, or the end.
@@ -163,8 +243,11 @@ impl Session {
                     r.n = 0;
                     continue;
                 }
-                // ProcButtonClicked's end: the ProcedureComplete automation for completed procedures.
-                if r.tx.status == ProcStat::C && r.phase == 1 {
+                // ProcButtonClicked's end: a multi-visit button's groups, then the ProcedureComplete automation.
+                if r.phase == 1 && r.multi && r.tx.auto_answers.is_some() {
+                    self.multi_visit_groups(r)?;
+                }
+                if r.tx.status == ProcStat::C && r.phase == 1 && r.tx.auto_answers.is_some() {
                     r.phase = 2;
                     let codes = self.automation_codes_of(&r.charted)?;
                     self.automation_trigger(cd_model::EnumAutomationTrigger::ProcedureComplete, Some(&codes), r.pat_num, 0, &crate::automation::TriggerObj::None)?;
@@ -189,10 +272,14 @@ impl Session {
 
     fn quick(&mut self, r: &mut ButtonRun, p: Procedure, additional: bool) -> Result<()> {
         let date_tp = r.date_tp;
-        let tx = r.tx.clone();
+        // The run's own entry, so the auto code questions and answers carry from one procedure to the next.
+        let tx = std::mem::take(&mut r.tx);
         let code_num = p.code_num;
-        match self.add_quick_as(r.pat_num, p, &tx, date_tp, additional) {
-            Ok(_) => {
+        let res = self.add_quick_as(r.pat_num, p, &tx, date_tp, additional);
+        r.tx = tx;
+        match res {
+            Ok(nums) => {
+                r.charted_procs.extend(nums);
                 r.charted.push(code_num);
                 Ok(())
             }
@@ -228,8 +315,17 @@ impl Session {
             return Ok(None);
         }
         if code.area_also_tooth_range {
-            // Without teeth only (refused with teeth at the start).
-            return self.window(r, p);
+            if teeth.is_empty() {
+                return self.window(r, p);
+            }
+            // AddArchProcsWithToothRange / AddQuadProcsWithToothRange.
+            for (surf, range) in crate::chart_entry::area_tooth_ranges(area, teeth) {
+                let mut c = p.clone();
+                c.surf = surf;
+                c.tooth_range = range;
+                self.quick(r, c, false)?;
+            }
+            return Ok(None);
         }
         match area {
             TreatmentArea::Quad => {
@@ -298,6 +394,11 @@ impl Session {
                 }
             }
             TreatmentArea::Arch => {
+                if teeth.is_empty() {
+                    let code = self.db.select_one::<ProcedureCode>(p.code_num)?.unwrap_or_default();
+                    p.surf = Session::arch_surface_from_code(&code)?;
+                    return self.window(r, p);
+                }
                 for a in arches_of(teeth) {
                     let mut c = p.clone();
                     c.surf = a;
@@ -387,16 +488,24 @@ impl Session {
                 } else {
                     let max: Vec<String> = teeth.iter().filter(|t| maxillary(t)).cloned().collect();
                     let man: Vec<String> = teeth.iter().filter(|t| !maxillary(t)).cloned().collect();
+                    let before = r.charted_procs.len();
                     for list in [max, man] {
                         let mut c = p.clone();
                         c.tooth_range = list.join(",");
                         c.code_num = self.auto_code_num_for(auto, &list[0], "", additional, r.pat_num, will_be_missing)?;
                         self.quick(r, c, additional)?;
                     }
+                    same_object(r, before);
                 }
                 Ok(None)
             }
             TreatmentArea::Arch => {
+                if teeth.is_empty() {
+                    let code = self.db.select_one::<ProcedureCode>(p.code_num)?.unwrap_or_default();
+                    p.surf = Session::arch_surface_from_code(&code)?;
+                    return self.window(r, p);
+                }
+                let before = r.charted_procs.len();
                 for a in arches_of(teeth) {
                     let mut c = p.clone();
                     let t = if a == "L" { "32" } else { "1" };
@@ -404,6 +513,7 @@ impl Session {
                     c.code_num = self.auto_code_num_for(auto, t, "", additional, r.pat_num, will_be_missing)?;
                     self.quick(r, c, additional)?;
                 }
+                same_object(r, before);
                 Ok(None)
             }
             TreatmentArea::Sextant => self.window(r, p),

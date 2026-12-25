@@ -43,6 +43,8 @@ pub struct ProcEdit {
     pub pay_rows: Vec<[String; 3]>,
     pub adj_rows: Vec<[String; 3]>,
     pub can_edit_note: bool,
+    /// The auto code question's text, when Save asks it (ProcQuestion::AutoCode).
+    pub auto_text: String,
 }
 
 /// What the user typed or picked.
@@ -84,6 +86,10 @@ pub enum ProcQuestion {
     AdjustmentsGo,
     SplitProv,
     AdjProv,
+    /// FrmAutoCodeLessIntrusive (the text is in ProcEdit::auto_text): Yes changes the code and fee.
+    AutoCode,
+    /// No to the auto code question: Save goes on with the code as it is.
+    AutoCodeNo,
 }
 
 impl ProcQuestion {
@@ -93,6 +99,7 @@ impl ProcQuestion {
             ProcQuestion::AdjustmentsGo => "This procedure has adjustments attached to it. Changing the status from completed will delete any adjustments for the procedure. Continue?",
             ProcQuestion::SplitProv => "The provider for the associated payment splits will be changed to match the provider on the procedure. Continue?",
             ProcQuestion::AdjProv => "The provider for the associated adjustments will be changed to match the provider on the procedure. Continue?",
+            ProcQuestion::AutoCode | ProcQuestion::AutoCodeNo => "Change procedure code and fee?",
         }
     }
 }
@@ -230,6 +237,7 @@ impl Session {
             pay_rows: vec![],
             adj_rows: vec![],
             can_edit_note,
+            auto_text: String::new(),
         };
         self.proc_edit_rows(&mut v)?;
         Ok(v)
@@ -627,11 +635,26 @@ impl Session {
         }
         // Procedures.TryAutoCodesPrompt: a different suggested code would open the auto code window.
         let may = !is_done(v.old.proc_status) || self.require_dated(existing(EnumPermType::ProcCompleteEdit, &p), perm_date(&p, None), 0, -1.0).is_ok();
+        let mut auto_code = None;
         if may {
+            // 24.3 passes "no tooth selected in the upper range list" as isMandibular.
             let mandibular = !f.range.iter().any(|t| t.parse::<i64>().is_ok_and(|n| (1..=16).contains(&n)));
             let code = v.code.clone();
-            if self.recommended_code_num(&p, &code, mandibular, false)? != p.code_num {
-                return not_built("The auto code suggestion (a different code fits this tooth and surfaces)");
+            let attached = v.claim_procs.iter().any(|c| c.claim_num != 0 && c.proc_num == p.proc_num);
+            let recommended = self.recommended_code_num(&p, &code, mandibular, attached)?;
+            if recommended != p.code_num {
+                if answered.contains(&ProcQuestion::AutoCode) {
+                    auto_code = Some(recommended);
+                } else if !answered.contains(&ProcQuestion::AutoCodeNo) {
+                    let c = self.db.select_one::<ProcedureCode>(recommended)?.unwrap_or_default();
+                    v.auto_text = format!("{} ({}) is the recommended procedure code for this procedure.  Change procedure code and fee?", c.proc_code, c.descript);
+                    return Ok(ProcSave::Ask(ProcQuestion::AutoCode));
+                } else if self.db.pref("ProcEditRequireAutoCodes")?.as_deref() == Some("1") {
+                    // The window stays open for the treatment area to be fixed.
+                    return fail("Change the treatment area to fit the code, or use the recommended code (Setup, Preferences, ProcEditRequireAutoCodes).");
+                } else if matches!(p.proc_status, ProcStat::EC | ProcStat::EO) {
+                    p.date_entry_c = self.today();
+                }
             }
         }
         // Point of no return.
@@ -676,6 +699,16 @@ impl Session {
             let pat = v.patient.clone();
             p.proc_fee = self.proc_fee(&data, &pat, &p)?;
         }
+        // TryAutoCodesPrompt, Yes (asked before anything was written): ApplyAutoCodeToProcedure on the procedure as the
+        // window holds it, just before the update.
+        if let Some(rec) = auto_code {
+            let code = v.code.clone();
+            // listBoxTeeth.Text: the first upper tooth selected in the range list.
+            let teeth = f.range.iter().filter_map(|t| t.parse::<i64>().ok()).filter(|n| (1..=16).contains(n)).min().map(|n| n.to_string()).unwrap_or_default();
+            self.apply_auto_code(&mut p, rec, &code, Some(&teeth))?;
+            // The prompt may have added claimprocs (ClaimProcs.RefreshForProc).
+            v.claim_procs = self.db.select::<ClaimProc>("WHERE ProcNum = ?", (p.proc_num,))?;
+        }
         // FormProcEditUpdate.
         let old = v.old.clone();
         self.proc_update(&mut p, &old, (&f.note, new_note_user, sig_cleared, &v.note, v.note_user, v.signed))?;
@@ -690,6 +723,10 @@ impl Session {
         if opened != ProcStat::C && opened != ProcStat::D && p.proc_status == ProcStat::C {
             let codes = self.automation_codes_of(&[p.code_num])?;
             self.automation_trigger(EnumAutomationTrigger::ProcedureComplete, Some(&codes), p.pat_num, 0, &crate::automation::TriggerObj::None)?;
+        }
+        // Procedures.AfterProcsSetComplete when the window set it complete (not Quick Add).
+        if old.proc_status != ProcStat::C && p.proc_status == ProcStat::C {
+            self.after_procs_set_complete(std::slice::from_ref(&p))?;
         }
         v.proc = p;
         // FormClosing with OK: the estimates again, without this procedure's own history.
@@ -753,9 +790,7 @@ impl Session {
             return not_built("Completing a procedure with prepayments attached (the transfer)");
         }
         if status == ProcStat::C {
-            if self.pref_is("SalesTaxDoAutomate", "1")? {
-                return not_built("Completed procedures with automatic sales tax");
-            }
+            self.refuse_sales_tax_transworld()?;
             if v.old.proc_status != ProcStat::C {
                 if !self.db.select::<DiscountPlanSub>("WHERE PatNum = ?", (v.proc.pat_num,))?.is_empty() {
                     return not_built("Completing a procedure for a patient with a discount plan");

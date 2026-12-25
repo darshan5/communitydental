@@ -323,6 +323,8 @@ mod statement_test;
 #[cfg(test)]
 mod tp_print_test;
 #[cfg(test)]
+mod chart_more_test;
+#[cfg(test)]
 mod patsel_search_test;
 #[cfg(test)]
 mod recall_sched_test;

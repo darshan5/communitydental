@@ -23,7 +23,7 @@ fn cents(x: f64) -> f64 {
 }
 
 /// Math.Round(double, 2) in .NET Framework (halves to even).
-fn math_round2(x: f64) -> f64 {
+pub(crate) fn math_round2(x: f64) -> f64 {
     let v = x * 100.0;
     let mut flr = (v + 0.5).floor();
     if flr == v + 0.5 && flr % 2.0 != 0.0 {

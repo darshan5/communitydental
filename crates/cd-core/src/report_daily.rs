@@ -145,9 +145,8 @@ pub fn dotnet_double(x: f64) -> String {
     if r == r.trunc() && r.abs() < 1e15 {
         return format!("{}", r as i64);
     }
-    let s = format!("{:.15}", r);
-    let s = s.trim_end_matches('0').trim_end_matches('.').to_string();
-    s
+    // The value rounded to 15 significant digits, written as briefly as it reads back (10.72, not 10.720000000000001).
+    format!("{r}")
 }
 
 /// A report query sent as plain text (Db::rows_text), as 24.3 sends it: rows that tie in its ORDER BY come back in the

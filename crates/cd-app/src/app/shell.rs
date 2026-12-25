@@ -702,15 +702,44 @@ impl Main {
                         Err(e) => self.info = Some(e.0),
                     }
                 }
-                // A procedure button click in progress: on to its next procedure that needs the window, or its end.
+                // The auto code question of the procedure about to open in Edit Procedure, once answered.
                 if self.proc_edit.is_none() {
+                    if let Some(ans) = self.chart.as_mut().and_then(|c| c.auto_pending_answer.take()) {
+                        if let Some((p, tx, _)) = self.chart.as_mut().and_then(|c| c.auto_pending.take()) {
+                            let pat = self.chart.as_ref().map_or(0, |c| c.patient.pat_num);
+                            let tx = tx.answered(vec![ans]);
+                            let charted = self.session.chart_pending(pat, p, &tx);
+                            if let (Ok(n), Some(run)) = (&charted, self.chart.as_mut().and_then(|c| c.button_run.as_mut())) {
+                                run.charted_procs.push(*n);
+                            }
+                            match charted.and_then(|n| super::proc_edit::ProcEditWindow::open_new(&mut self.session, n, tx.answered(vec![]))) {
+                                Ok(w) => self.proc_edit = Some(Box::new(w)),
+                                Err(e) => self.info = Some(e.0),
+                            }
+                        }
+                    }
+                }
+                let asking = self.chart.as_ref().is_some_and(|c| c.auto_pending.is_some() || c.auto_ask.is_some());
+                // A procedure button click in progress: on to its next procedure that needs the window, or its end.
+                if self.proc_edit.is_none() && !asking {
                     if let Some(mut run) = self.chart.as_mut().and_then(|c| c.button_run.take()) {
                         let pat = self.chart.as_ref().map_or(0, |c| c.patient.pat_num);
                         match self.session.button_run_next(&mut run) {
                             Ok(cd_core::proc_buttons::RunStep::Window(p)) => {
-                                let tx = run.tx.clone();
-                                match self.session.chart_pending(pat, p, &tx).and_then(|n| super::proc_edit::ProcEditWindow::open_new(&mut self.session, n, tx)) {
-                                    Ok(w) => self.proc_edit = Some(Box::new(w)),
+                                let tx = run.tx.answered(vec![]);
+                                match self.session.chart_pending_question(pat, &p, tx.status) {
+                                    Ok(Some(q)) => {
+                                        if let Some(c) = &mut self.chart {
+                                            c.auto_pending = Some((p, tx, q));
+                                        }
+                                    }
+                                    Ok(None) => match self.session.chart_pending(pat, p, &tx).and_then(|n| {
+                                        run.charted_procs.push(n);
+                                        super::proc_edit::ProcEditWindow::open_new(&mut self.session, n, tx)
+                                    }) {
+                                        Ok(w) => self.proc_edit = Some(Box::new(w)),
+                                        Err(e) => run.messages.push(e.0),
+                                    },
                                     Err(e) => run.messages.push(e.0),
                                 }
                                 if let Some(c) = &mut self.chart {
@@ -737,15 +766,24 @@ impl Main {
                     }
                 }
                 // The next procedure waiting for the Edit Procedure window, charted only now (AddProcedure).
-                if self.proc_edit.is_none() {
+                let asking = self.chart.as_ref().is_some_and(|c| c.auto_pending.is_some() || c.auto_ask.is_some());
+                if self.proc_edit.is_none() && !asking {
                     if let Some((p, tx, pat)) = self.chart.as_mut().and_then(|c| Some((c.pending.pop_front()?, c.pending_tx.clone()?, c.patient.pat_num))) {
-                        match self.session.chart_pending(pat, p, &tx).and_then(|n| super::proc_edit::ProcEditWindow::open_new(&mut self.session, n, tx)) {
-                            Ok(w) => self.proc_edit = Some(Box::new(w)),
-                            Err(e) => {
-                                self.info = Some(e.0);
+                        let tx = tx.answered(vec![]);
+                        let opened = match self.session.chart_pending_question(pat, &p, tx.status) {
+                            Ok(Some(q)) => {
                                 if let Some(c) = &mut self.chart {
-                                    c.pending.clear();
+                                    c.auto_pending = Some((p, tx, q));
                                 }
+                                Ok(())
+                            }
+                            Ok(None) => self.session.chart_pending(pat, p, &tx).and_then(|n| super::proc_edit::ProcEditWindow::open_new(&mut self.session, n, tx)).map(|w| self.proc_edit = Some(Box::new(w))),
+                            Err(e) => Err(e),
+                        };
+                        if let Err(e) = opened {
+                            self.info = Some(e.0);
+                            if let Some(c) = &mut self.chart {
+                                c.pending.clear();
                             }
                         }
                     }

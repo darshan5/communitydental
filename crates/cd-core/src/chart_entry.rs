@@ -12,7 +12,7 @@ fn not_built<T>(what: &str) -> Result<T> {
 }
 
 /// What the Enter Treatment panel holds when a code is entered.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct EnterTx {
     pub status: ProcStat,
     /// The date box (empty for today).
@@ -24,6 +24,26 @@ pub struct EnterTx {
     pub teeth: Vec<String>,
     /// The surfaces box.
     pub surf: String,
+    /// The answers to the auto code questions (AddProcHelper's FrmAutoCodeLessIntrusive: Yes changes the code and
+    /// fee), in the order the procedures are charted. None: a first pass that writes nothing and lists the questions.
+    pub auto_answers: Option<Vec<bool>>,
+    /// The questions found by the first pass, and how many the second pass has used.
+    pub auto_asked: std::cell::RefCell<Vec<AutoQuestion>>,
+    pub auto_used: std::cell::Cell<usize>,
+}
+
+impl EnterTx {
+    /// The same entry for the second pass, with the answers.
+    pub fn answered(&self, answers: Vec<bool>) -> EnterTx {
+        EnterTx { auto_answers: Some(answers), auto_asked: Default::default(), auto_used: Default::default(), ..self.clone() }
+    }
+}
+
+/// One auto code question: the recommended code and the window's text.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AutoQuestion {
+    pub code_num: i64,
+    pub text: String,
 }
 
 /// What a typed code charted: procedures done, and those 24.3 opens the Edit Procedure window for (in order, each
@@ -32,6 +52,8 @@ pub struct EnterTx {
 pub struct EnterResult {
     pub added: Vec<i64>,
     pub pending: Vec<Procedure>,
+    /// The auto code questions to ask before charting again with their answers (nothing was written).
+    pub questions: Vec<AutoQuestion>,
 }
 
 /// Tooth.ToInt: permanent teeth by number, primary teeth by the permanent tooth they sit over.
@@ -113,6 +135,29 @@ impl Session {
     /// EnterTypedCode: the checks, then one procedure per selected tooth (or one for the mouth, quadrant or arch).
     /// Returns the procedures charted.
     pub fn enter_typed_code(&mut self, pat_num: i64, code_text: &str, tx: &EnterTx) -> Result<EnterResult> {
+        if tx.auto_answers.is_some() {
+            return self.enter_typed_code_pass(pat_num, code_text, tx);
+        }
+        // A first pass that writes nothing: the auto code questions 24.3 asks as each procedure is charted.
+        self.enter_typed_code_pass(pat_num, code_text, tx)?;
+        let questions = self.auto_questions_checked(tx)?;
+        if !questions.is_empty() {
+            return Ok(EnterResult { questions, ..Default::default() });
+        }
+        self.enter_typed_code_pass(pat_num, code_text, &tx.answered(vec![]))
+    }
+
+    /// The questions of a first pass; 24.3 opens Edit Procedure on No when ProcEditRequireAutoCodes is on.
+    pub(crate) fn auto_questions_checked(&mut self, tx: &EnterTx) -> Result<Vec<AutoQuestion>> {
+        let questions = tx.auto_asked.borrow().clone();
+        if !questions.is_empty() && self.db.pref("ProcEditRequireAutoCodes")?.as_deref() == Some("1") {
+            return not_built("Auto codes required for procedures (Setup, Preferences, ProcEditRequireAutoCodes)");
+        }
+        Ok(questions)
+    }
+
+    fn enter_typed_code_pass(&mut self, pat_num: i64, code_text: &str, tx: &EnterTx) -> Result<EnterResult> {
+        let dry = tx.auto_answers.is_none();
         let date_tp = if tx.date.trim().is_empty() { self.today() } else { crate::format::parse_short_date(&tx.date).unwrap_or(self.today()) };
         let mut text = code_text.trim().to_string();
         if tx.status == ProcStat::C {
@@ -138,7 +183,7 @@ impl Session {
         }
         // What the procedures would need that is not ported, before anything is written.
         self.refuse_chart_entry(pat_num, &code, tx)?;
-        if text != "D9986" && text != "D9987" {
+        if !dry && text != "D9986" && text != "D9987" {
             // Procedures.SetDateFirstVisit, situation 1.
             let pat = self.db.select_one::<Patient>(pat_num)?.unwrap_or_default();
             if chrono::Datelike::year(&pat.date_first_visit) <= 1880 {
@@ -166,7 +211,14 @@ impl Session {
                     pending.push(p);
                     continue;
                 }
-                return not_built("Charting a quadrant or arch code that also takes a tooth range");
+                // AddArchProcsWithToothRange / AddQuadProcsWithToothRange: one per arch or quadrant, with its teeth.
+                for (surf, range) in area_tooth_ranges(area, &tx.teeth) {
+                    let mut c = p.clone();
+                    c.surf = surf;
+                    c.tooth_range = range;
+                    added.extend(self.add_quick(pat_num, c, tx, date_tp)?);
+                }
+                continue;
             }
             match area {
                 TreatmentArea::Quad => {
@@ -215,7 +267,11 @@ impl Session {
                 }
                 TreatmentArea::Arch => {
                     if none {
-                        return not_built("Charting an arch code without teeth (the arch it suggests)");
+                        // The arch 24.3 suggests: the code's auto code item with only a maxillary or mandibular
+                        // condition, else CodeMapping; then the Edit Procedure window.
+                        p.surf = self.typed_arch_surface(&code)?;
+                        pending.push(p);
+                        continue;
                     }
                     for a in arches_for_teeth(&tx.teeth) {
                         let mut c = p.clone();
@@ -229,7 +285,7 @@ impl Session {
         }
         // EnterTypedCode's end: the ProcedureComplete automation with every procedure charted (those still to open in
         // Edit Procedure included).
-        if tx.status == ProcStat::C {
+        if tx.status == ProcStat::C && !dry {
             let mut nums = vec![];
             for n in &added {
                 nums.push(self.db.select_one::<Procedure>(*n)?.map_or(0, |p| p.code_num));
@@ -238,7 +294,7 @@ impl Session {
             let codes = self.automation_codes_of(&nums)?;
             self.automation_trigger(EnumAutomationTrigger::ProcedureComplete, Some(&codes), pat_num, 0, &crate::automation::TriggerObj::None)?;
         }
-        Ok(EnterResult { added, pending })
+        Ok(EnterResult { added, pending, questions: vec![] })
     }
 
     /// AddProcedure up to the window: the procedure charted (hidden as deleted while the window is open, unless it
@@ -261,15 +317,53 @@ impl Session {
             _ => false,
         };
         let status = if valid || !matches!(tx.status, ProcStat::TP | ProcStat::C) { tx.status } else { ProcStat::D };
-        let mut probe = p.clone();
-        probe.pat_num = pat_num;
-        let mandibular = !p.tooth_range.is_empty() && p.tooth_range.split(',').any(|t| !is_maxillary(t));
-        if self.recommended_code_num(&probe, &code, mandibular, false)? != p.code_num {
-            return not_built("The auto code suggestion (a different code fits this tooth and surfaces)");
+        if tx.auto_answers.is_none() && self.pending_recommended(pat_num, &p, &code, status)? != p.code_num {
+            return fail("The auto code question has to be answered first (chart_pending_question).");
         }
         let as_tx = EnterTx { status, ..tx.clone() };
         self.add_proc_helper(pat_num, &mut p, &code, &as_tx)?;
+        // AddProcHelper's end: FrmAutoCodeLessIntrusive when a different code is recommended (asked once it is in).
+        let mandibular = !p.tooth_range.is_empty() && p.tooth_range.split(',').any(|t| !is_maxillary(t));
+        let recommended = self.recommended_code_num(&p, &code, mandibular, false)?;
+        if recommended != p.code_num && self.auto_answer(tx) {
+            self.apply_auto_code(&mut p, recommended, &code, None)?;
+        }
         Ok(p.proc_num)
+    }
+
+    /// The auto code question `chart_pending` asks for this procedure, if any (nothing is written).
+    pub fn chart_pending_question(&mut self, pat_num: i64, p: &Procedure, tx_status: ProcStat) -> Result<Option<AutoQuestion>> {
+        let code = self.db.select_one::<ProcedureCode>(p.code_num)?.unwrap_or_default();
+        let status = self.pending_status(p, &code, tx_status);
+        let recommended = self.pending_recommended(pat_num, p, &code, status)?;
+        if recommended == p.code_num {
+            return Ok(None);
+        }
+        let tx = EnterTx::default();
+        self.auto_ask(&tx, recommended)?;
+        let q = self.auto_questions_checked(&tx)?;
+        Ok(q.into_iter().next())
+    }
+
+    fn pending_recommended(&mut self, pat_num: i64, p: &Procedure, code: &ProcedureCode, status: ProcStat) -> Result<i64> {
+        let mut probe = p.clone();
+        probe.pat_num = pat_num;
+        let mandibular = !p.tooth_range.is_empty() && p.tooth_range.split(',').any(|t| !is_maxillary(t));
+        let own = Self::own_extraction_tooth(code, &probe, status);
+        self.recommended_code_num_assuming(&probe, code, mandibular, false, false, own.as_deref())
+    }
+
+    /// The status `chart_pending` inserts with: the panel's, or deleted while the window fills in what is missing.
+    fn pending_status(&self, p: &Procedure, code: &ProcedureCode, tx_status: ProcStat) -> ProcStat {
+        let valid = match code.treat_area {
+            TreatmentArea::None | TreatmentArea::Mouth => true,
+            TreatmentArea::Surf => !(p.surf.is_empty() || p.tooth_num.is_empty()),
+            TreatmentArea::Tooth => !p.tooth_num.is_empty(),
+            TreatmentArea::Quad | TreatmentArea::Sextant | TreatmentArea::Arch => !p.surf.is_empty(),
+            TreatmentArea::ToothRange => !p.tooth_range.is_empty(),
+            _ => false,
+        };
+        if valid || !matches!(tx_status, ProcStat::TP | ProcStat::C) { tx_status } else { ProcStat::D }
     }
 
     /// AddProcedure after the window's Save: the treatment plan, the set-complete helper and the completed entry.
@@ -287,6 +381,7 @@ impl Session {
                     self.db.insert(&mut Encounter { pat_num: p.pat_num, prov_num: p.prov_num, date_encounter: p.proc_date, code_system: system, code_value: value, ..Default::default() })?;
                 }
             }
+            self.after_procs_set_complete(std::slice::from_ref(&p))?;
         }
         if matches!(p.proc_status, ProcStat::C | ProcStat::EC | ProcStat::EO) {
             self.recall_synch(p.pat_num)?;
@@ -306,10 +401,7 @@ impl Session {
     }
 
     /// The cases where 24.3 would open the Edit Procedure window or another window, and data not ported.
-    pub(crate) fn refuse_chart_entry(&mut self, pat_num: i64, code: &ProcedureCode, tx: &EnterTx) -> Result<()> {
-        if code.paint_type == ToothPaintingType::Extraction && !self.db.select::<AutoCodeItem>("WHERE CodeNum = ?", (code.code_num,))?.is_empty() {
-            return not_built("Charting an extraction code that has auto codes (Setup, Auto Codes)");
-        }
+    pub(crate) fn refuse_chart_entry(&mut self, pat_num: i64, _code: &ProcedureCode, tx: &EnterTx) -> Result<()> {
         if !self.db.select::<DiscountPlanSub>("WHERE PatNum = ?", (pat_num,))?.is_empty() {
             return not_built("Charting for a patient with a discount plan");
         }
@@ -317,12 +409,7 @@ impl Session {
             return not_built("Charting for a patient with an active ortho case");
         }
         if tx.status == ProcStat::C {
-            if self.db.pref("SalesTaxDoAutomate")?.as_deref() == Some("1") {
-                return not_built("Charting completed procedures with automatic sales tax");
-            }
-        }
-        if self.db.pref("MedicalFeeUsedForNewProcs")?.as_deref() == Some("1") && !code.medical_code.is_empty() {
-            return not_built("Fees from medical codes (MedicalFeeUsedForNewProcs)");
+            self.refuse_sales_tax_transworld()?;
         }
         Ok(())
     }
@@ -346,10 +433,21 @@ impl Session {
         let mut probe = p.clone();
         probe.pat_num = pat_num;
         let mandibular = !p.tooth_range.is_empty() && p.tooth_range.split(',').any(|t| !is_maxillary(t));
-        if self.recommended_code_num_as(&probe, &code, mandibular, false, additional)? != p.code_num {
-            return not_built("The auto code suggestion (a different code fits this tooth and surfaces)");
+        if tx.auto_answers.is_none() {
+            let own = Self::own_extraction_tooth(&code, &probe, tx.status);
+            let recommended = self.recommended_code_num_assuming(&probe, &code, mandibular, false, additional, own.as_deref())?;
+            if recommended != p.code_num {
+                self.auto_ask(tx, recommended)?;
+            }
+            return Ok(vec![]);
         }
         self.add_proc_helper(pat_num, &mut p, &code, tx)?;
+        // AddProcHelper's end: FrmAutoCodeLessIntrusive when a different code is recommended (asked once it is in).
+        let recommended = self.recommended_code_num_as(&p, &code, mandibular, false, additional)?;
+        if recommended != p.code_num && self.auto_answer(tx) {
+            self.apply_auto_code(&mut p, recommended, &code, None)?;
+        }
+        let code = self.db.select_one::<ProcedureCode>(p.code_num)?.unwrap_or(code);
         // ChartModules.AddProcSetCompleteHelper.
         if p.proc_status == ProcStat::C {
             let system = self.db.pref("CQMDefaultEncounterCodeSystem")?.unwrap_or_default();
@@ -360,6 +458,7 @@ impl Session {
                     self.db.insert(&mut Encounter { pat_num, prov_num: p.prov_num, date_encounter: p.proc_date, code_system: system, code_value: value, ..Default::default() })?;
                 }
             }
+            self.after_procs_set_complete(std::slice::from_ref(&p))?;
         }
         if matches!(p.proc_status, ProcStat::C | ProcStat::EC | ProcStat::EO) {
             self.recall_synch(pat_num)?;
@@ -376,6 +475,170 @@ impl Session {
             security_log::write(&mut self.db, &user, EnumPermType::ProcComplCreate, pat_num, &text, 0)?;
         }
         Ok(vec![p.proc_num])
+    }
+
+    /// The tooth a procedure's own extraction will make missing once inserted with `status` (WillBeMissing counts
+    /// extractions not deleted or inactive), for the questions asked before anything is written.
+    fn own_extraction_tooth(code: &ProcedureCode, p: &Procedure, status: ProcStat) -> Option<String> {
+        let stored = matches!(code.treat_area, TreatmentArea::Tooth | TreatmentArea::Surf);
+        (code.paint_type == ToothPaintingType::Extraction && stored && !p.tooth_num.is_empty() && !matches!(status, ProcStat::D | ProcStat::TPi)).then(|| p.tooth_num.clone())
+    }
+
+    /// CodeMapping.GetArchSurfaceFromProcCode: L for the CDT codes on the mandibular list, else U. That list comes from
+    /// 24.3's closed CDT library, so a CDT (D) code is refused; other codes are never on it.
+    pub(crate) fn arch_surface_from_code(code: &ProcedureCode) -> Result<String> {
+        if code.proc_code.starts_with('D') {
+            return not_built("Charting a CDT arch code without teeth (24.3 takes its arch from the CDT code list in its closed library)");
+        }
+        Ok("U".into())
+    }
+
+    /// EnterTypedCode's arch without teeth: the code's own auto code item with exactly one condition decides (U for
+    /// Maxillary, L for Mandibular, none for any other), else CodeMapping.
+    fn typed_arch_surface(&mut self, code: &ProcedureCode) -> Result<String> {
+        let first = self.db.select::<AutoCodeItem>("WHERE CodeNum = ? ORDER BY AutoCodeItemNum LIMIT 1", (code.code_num,))?.pop();
+        let item = match first {
+            Some(f) => self.db.select::<AutoCodeItem>("WHERE AutoCodeNum = ? AND CodeNum = ? ORDER BY AutoCodeItemNum LIMIT 1", (f.auto_code_num, code.code_num))?.pop(),
+            None => None,
+        };
+        let conds = match &item {
+            Some(it) => self.db.select::<AutoCodeCond>("WHERE AutoCodeItemNum = ? ORDER BY AutoCodeCondNum", (it.auto_code_item_num,))?,
+            None => vec![],
+        };
+        if conds.len() == 1 {
+            return Ok(match conds[0].cond {
+                AutoCondition::Maxillary => "U".into(),
+                AutoCondition::Mandibular => "L".into(),
+                _ => String::new(),
+            });
+        }
+        Self::arch_surface_from_code(code)
+    }
+
+    /// Sales tax adjustments with Transworld collections turned on (TsiTransLogs) are not ported.
+    pub(crate) fn refuse_sales_tax_transworld(&mut self) -> Result<()> {
+        if self.db.pref("SalesTaxDoAutomate")?.as_deref() == Some("1") && self.db.select::<Program>("WHERE ProgName = 'Transworld' AND Enabled = 1", ())?.first().is_some() {
+            return not_built("Automatic sales tax with Transworld collections turned on");
+        }
+        Ok(())
+    }
+
+    /// Procedures.AfterProcsSetComplete: with sales tax automated, AddSalesTaxIfNoneExists for each procedure
+    /// (Adjustments.CreateAdjustmentForSalesTax for taxed codes not linked to an ortho case and not taxed yet).
+    pub(crate) fn after_procs_set_complete(&mut self, procs: &[Procedure]) -> Result<()> {
+        if self.db.pref("SalesTaxDoAutomate")?.as_deref() != Some("1") {
+            return Ok(());
+        }
+        let adj_type: i64 = self.db.pref("SalesTaxAdjustmentType")?.and_then(|v| v.parse().ok()).unwrap_or(0);
+        for p in procs {
+            if !self.db.select::<OrthoProcLink>("WHERE ProcNum = ?", (p.proc_num,))?.is_empty() {
+                continue;
+            }
+            if self.db.select::<Adjustment>("WHERE ProcNum = ?", (p.proc_num,))?.iter().any(|a| a.adj_type == adj_type) {
+                continue;
+            }
+            let code = self.db.select_one::<ProcedureCode>(p.code_num)?.unwrap_or_default();
+            if !code.is_taxed {
+                continue;
+            }
+            let cps = self.db.select::<ClaimProc>("WHERE ProcNum = ?", (p.proc_num,))?;
+            // ClaimProcs.GetWriteOffFromList.
+            let mut write_off = 0.0;
+            for c in &cps {
+                if c.status == ClaimProcStatus::Estimate {
+                    if c.write_off_est_override != -1.0 {
+                        write_off += c.write_off_est_override;
+                    } else if c.write_off_est != -1.0 {
+                        write_off += c.write_off_est;
+                    }
+                } else if matches!(c.status, ClaimProcStatus::Received | ClaimProcStatus::NotReceived) && c.write_off != -1.0 {
+                    write_off += c.write_off;
+                }
+            }
+            let pct: f64 = self.db.pref("SalesTaxPercentage")?.and_then(|v| v.parse().ok()).unwrap_or(0.0);
+            let amt = crate::dyn_plans::math_round2((p.proc_fee - write_off) * (pct / 100.0));
+            let default_prov: i64 = self.db.pref("SalesTaxDefaultProvider")?.and_then(|v| v.parse().ok()).unwrap_or(0);
+            let prov_num = if default_prov != 0 {
+                default_prov
+            } else {
+                let practice: i64 = self.db.pref("PracticeDefaultProv")?.and_then(|v| v.parse().ok()).unwrap_or(0);
+                match self.db.select_one::<Clinic>(p.clinic_num)? {
+                    Some(c) if p.clinic_num != 0 && c.default_prov != 0 => c.default_prov,
+                    _ => practice,
+                }
+            };
+            let mut a = Adjustment {
+                adj_date: self.today(),
+                proc_date: p.proc_date,
+                pat_num: p.pat_num,
+                clinic_num: p.clinic_num,
+                adj_amt: amt,
+                adj_type,
+                proc_num: p.proc_num,
+                prov_num,
+                sec_user_num_entry: self.user.user_num,
+                ..Default::default()
+            };
+            self.db.insert(&mut a)?;
+            let user = self.user.clone();
+            security_log::write(&mut self.db, &user, EnumPermType::AdjustmentCreate, p.pat_num, &format!("Adjustment made for sales tax: {}", crate::report_daily::dotnet_double(amt)), 0)?;
+        }
+        Ok(())
+    }
+
+    /// Notes a first-pass question: "{code} ({descript}) is the recommended procedure code ...".
+    pub(crate) fn auto_ask(&mut self, tx: &EnterTx, recommended: i64) -> Result<()> {
+        let c = self.db.select_one::<ProcedureCode>(recommended)?.unwrap_or_default();
+        let text = format!("{} ({}) is the recommended procedure code for this procedure.  Change procedure code and fee?", c.proc_code, c.descript);
+        tx.auto_asked.borrow_mut().push(AutoQuestion { code_num: recommended, text });
+        Ok(())
+    }
+
+    /// The next answer of the second pass (No when there are fewer answers than questions).
+    pub(crate) fn auto_answer(&self, tx: &EnterTx) -> bool {
+        let i = tx.auto_used.get();
+        tx.auto_used.set(i + 1);
+        tx.auto_answers.as_ref().and_then(|a| a.get(i).copied()).unwrap_or(false)
+    }
+
+    /// AutoCodes.ApplyAutoCodeToProcedure on the procedure as it stands (in the Edit Procedure window, with the
+    /// window's changes not saved yet): the new code, its fee for TP/C/TPi/Cn procedures (a PPO plan keeps the higher
+    /// of that and the patient's provider's fee), estimates, recalls, and the entry for existing procedures.
+    pub(crate) fn apply_auto_code(&mut self, p: &mut Procedure, verify: i64, code_old: &ProcedureCode, teeth: Option<&str>) -> Result<()> {
+        p.code_num = verify;
+        let data = self.ins_data(p.pat_num)?;
+        if matches!(p.proc_status, ProcStat::TP | ProcStat::C | ProcStat::TPi | ProcStat::Cn) {
+            let sched = self.fee_sched_for(&data, p.prov_num);
+            let mut fee = self.fee_amount0(&data, p.code_num, sched, p.clinic_num, p.prov_num)?;
+            let first = data.pat_plans.first().and_then(|pp| data.plan(data.sub(pp.ins_sub_num).plan_num)).cloned();
+            if first.as_ref().is_some_and(|x| x.plan_type == "p") {
+                let pat_prov = if data.patient.pri_prov != 0 { data.patient.pri_prov } else { self.db.pref("PracticeDefaultProv")?.and_then(|v| v.parse().ok()).unwrap_or(0) };
+                let std_sched = self.db.select_one::<Provider>(pat_prov)?.map_or(0, |x| x.fee_sched);
+                let standard = self.fee_amount0(&data, p.code_num, std_sched, p.clinic_num, p.prov_num)?;
+                fee = fee.max(standard);
+            }
+            p.proc_fee = fee;
+        }
+        // Procedures.Update(procedure, its copy): only the code and the fee change in the row.
+        if let Some(row) = self.db.select_one::<Procedure>(p.proc_num)? {
+            let mut new = row.clone();
+            new.code_num = p.code_num;
+            new.proc_fee = p.proc_fee;
+            self.db.update(&new, &row)?;
+        }
+        let mut cps = self.db.select::<ClaimProc>("WHERE PatNum = ?", (p.pat_num,))?;
+        self.compute_estimates(p, &mut cps, true, &data, None, true)?;
+        self.recall_synch(p.pat_num)?;
+        if matches!(p.proc_status, ProcStat::EO | ProcStat::EC) {
+            let mut text = format!("{} ({}), ", code_old.proc_code, p.proc_status.name());
+            if let Some(t) = teeth.filter(|t| !t.trim().is_empty()) {
+                text += &format!("Teeth: {t}, ");
+            }
+            text += &format!("Fee: {:.2}, {}", p.proc_fee, code_old.descript);
+            let user = self.user.clone();
+            security_log::write(&mut self.db, &user, EnumPermType::ProcExistingEdit, p.pat_num, &text, 0)?;
+        }
+        Ok(())
     }
 
     /// ChartModules.AddProcHelper.
@@ -703,6 +966,12 @@ impl Session {
 
     /// As `recommended_code_num`, for a procedure charted as an additional one (procedure buttons, teeth after the first).
     pub fn recommended_code_num_as(&mut self, p: &Procedure, code: &ProcedureCode, is_mandibular: bool, attached_to_claim: bool, is_additional: bool) -> Result<i64> {
+        self.recommended_code_num_assuming(p, code, is_mandibular, attached_to_claim, is_additional, None)
+    }
+
+    /// As `recommended_code_num_as` for a procedure not charted yet: `missing` is the tooth its own extraction will
+    /// make missing once it is in the database (24.3 asks after inserting it).
+    pub(crate) fn recommended_code_num_assuming(&mut self, p: &Procedure, code: &ProcedureCode, is_mandibular: bool, attached_to_claim: bool, is_additional: bool, missing: Option<&str>) -> Result<i64> {
         if matches!(code.treat_area, TreatmentArea::Mouth | TreatmentArea::None | TreatmentArea::Quad | TreatmentArea::Sextant) || attached_to_claim {
             return Ok(p.code_num);
         }
@@ -721,7 +990,7 @@ impl Session {
             }
             _ => (p.tooth_num.clone(), surf_for_claims(&p.surf, &p.tooth_num)),
         };
-        self.verify_auto_code(code.code_num, &tooth, &surf, is_additional, p.pat_num)
+        self.verify_auto_code_assuming(code.code_num, &tooth, &surf, is_additional, p.pat_num, missing)
     }
 
     /// Procedures.WillBeMissing: missing already, or an extraction charted.
@@ -780,13 +1049,14 @@ impl Session {
     }
 
     /// AutoCodeItems.VerifyCode.
-    fn verify_auto_code(&mut self, code_num: i64, tooth: &str, surf: &str, is_additional: bool, pat_num: i64) -> Result<i64> {
+    /// VerifyCode, with a tooth counted as missing that isn't in the database yet (an extraction about to be charted).
+    fn verify_auto_code_assuming(&mut self, code_num: i64, tooth: &str, surf: &str, is_additional: bool, pat_num: i64, missing: Option<&str>) -> Result<i64> {
         let Some(item) = self.db.select::<AutoCodeItem>("WHERE CodeNum = ? ORDER BY AutoCodeItemNum LIMIT 1", (code_num,))?.pop() else { return Ok(code_num) };
         let Some(auto) = self.db.select_one::<AutoCode>(item.auto_code_num)? else { return Ok(code_num) };
         if auto.less_intrusive {
             return Ok(code_num);
         }
-        let will_be_missing = self.will_be_missing(tooth, pat_num)?;
+        let will_be_missing = missing.is_some_and(|m| !m.is_empty() && m == tooth) || self.will_be_missing(tooth, pat_num)?;
         let pat = self.db.select_one::<Patient>(pat_num)?.unwrap_or_default();
         let age = crate::ins_hist::age(pat.birthdate, self.today());
         if let Some(n) = self.auto_code_match(item.auto_code_num, tooth, surf, is_additional, will_be_missing, age)? {
@@ -796,6 +1066,40 @@ impl Session {
     }
 }
 
+
+/// AddArchProcsWithToothRange / AddQuadProcsWithToothRange: each arch or quadrant of the selected teeth, with the
+/// selected teeth in it (in the order picked; primary teeth are in none). Other areas chart nothing.
+pub(crate) fn area_tooth_ranges(area: TreatmentArea, teeth: &[String]) -> Vec<(String, String)> {
+    let span = |a: &str| -> (i64, i64) {
+        match a {
+            "U" => (1, 16),
+            "L" => (17, 32),
+            "UR" => (1, 8),
+            "UL" => (9, 16),
+            "LL" => (17, 24),
+            _ => (25, 32),
+        }
+    };
+    let areas = match area {
+        TreatmentArea::Arch => arches_for_teeth(teeth),
+        TreatmentArea::Quad => quads_for_teeth(teeth),
+        _ => return vec![],
+    };
+    areas
+        .into_iter()
+        .map(|a| {
+            let (lo, hi) = span(&a);
+            let mut seen: Vec<&String> = vec![];
+            for t in teeth {
+                if t.parse::<i64>().is_ok_and(|n| n >= lo && n <= hi) && !seen.contains(&t) {
+                    seen.push(t);
+                }
+            }
+            let range = seen.iter().map(|t| t.as_str()).collect::<Vec<_>>().join(",");
+            (a, range)
+        })
+        .collect()
+}
 
 /// Tooth.GetQuadsForTeeth and GetArchesForTeeth, for the procedure buttons.
 pub(crate) fn quads_of(teeth: &[String]) -> Vec<String> {
