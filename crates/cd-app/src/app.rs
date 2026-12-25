@@ -52,6 +52,9 @@ mod reports_routing;
 mod reports_monthly;
 mod reports_more;
 mod reports_more2;
+mod user_query;
+#[cfg(test)]
+mod user_query_test;
 mod reports_lists;
 mod recall;
 mod recall_list;

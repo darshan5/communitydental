@@ -104,6 +104,7 @@ pub(super) struct Main {
     pub sheets_fill: super::sheets_fill::State,
     pub referrals: super::referrals::State,
     pub medical: super::medical::State,
+    pub user_query: super::user_query::State,
     pub patient_add: super::patient_add::State,
     pub recall: Option<Box<super::recall::RecallState>>,
     pub recall_list: Option<Box<super::recall_list::RecallListState>>,
@@ -271,6 +272,7 @@ impl Main {
             sheets_fill: Default::default(),
             referrals: Default::default(),
             medical: Default::default(),
+            user_query: Default::default(),
             patient_add: Default::default(),
             recall: None,
             recall_list: None,
@@ -406,6 +408,7 @@ impl Main {
         result = result.and(self.setup_misc_show(ui.ctx()));
         result = result.and(self.referrals_show(ui.ctx()));
         result = result.and(self.medical_show(ui.ctx()));
+        result = result.and(self.user_query_show(ui.ctx()));
         result = result.and(self.sheets_fill_show(ui.ctx()));
         match self.patient_add_show(ui.ctx()) {
             Ok(Some(n)) => result = result.and(self.patient_add_finish(n)),
@@ -466,6 +469,18 @@ impl Main {
                 ui.menu_button("Reports", |ui| {
                     if ui.add_enabled(!busy, Button::new("Standard")).clicked() {
                         open_reports = true;
+                        ui.close();
+                    }
+                    if ui.add_enabled(!busy, Button::new("User Query")).clicked() {
+                        if let Err(e) = self.user_query_open() {
+                            self.info = Some(e);
+                        }
+                        ui.close();
+                    }
+                    if ui.add_enabled(!busy, Button::new("Query Favorites")).clicked() {
+                        if let Err(e) = self.user_query_favorites() {
+                            self.info = Some(e);
+                        }
                         ui.close();
                     }
                 });

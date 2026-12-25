@@ -178,6 +178,45 @@ impl Db {
         Ok(rows.iter().map(|r| (0..r.len()).map(|i| from_sql(r.as_ref(i))).collect()).collect())
     }
 
+    /// A user's query as plain text, as a data adapter fills a table: the first result set that has columns (SET
+    /// statements before a SELECT give none), with each column's name and type and each value's raw bytes (None for
+    /// NULL). Every result set is read so the connection stays usable.
+    pub fn table_text(&mut self, sql: &str) -> Result<TextTable> {
+        let mut out: Option<TextTable> = None;
+        let mut result = self.conn.query_iter(sql)?;
+        while let Some(set) = result.iter() {
+            let columns: Vec<TextColumn> = set
+                .columns()
+                .as_ref()
+                .iter()
+                .map(|c| TextColumn {
+                    name: c.name_str().into_owned(),
+                    type_code: c.column_type() as u8,
+                    binary: c.character_set() == 63,
+                    unsigned: c.flags().contains(mysql::consts::ColumnFlags::UNSIGNED_FLAG),
+                    length: c.column_length(),
+                })
+                .collect();
+            let mut rows = vec![];
+            for row in set {
+                let row = row?;
+                rows.push(
+                    (0..row.len())
+                        .map(|i| match row.as_ref(i) {
+                            None | Some(Value::NULL) => None,
+                            Some(Value::Bytes(b)) => Some(b.clone()),
+                            Some(v) => Some(v.as_sql(true).trim_matches('\'').as_bytes().to_vec()),
+                        })
+                        .collect(),
+                );
+            }
+            if out.is_none() && !columns.is_empty() {
+                out = Some(TextTable { columns, rows });
+            }
+        }
+        Ok(out.unwrap_or_default())
+    }
+
     /// Inserts the row, sets its primary key and returns it.
     pub fn insert<T: Table>(&mut self, item: &mut T) -> Result<i64> {
         self.check_writable::<T>()?;
@@ -277,6 +316,24 @@ fn test_database(name: &str) -> String {
 
 /// Columns this program's model names differently from 24.3 (table, model name, 24.3 name).
 const COLUMN_ALIASES: &[(&str, &str, &str)] = &[("task", "Category", "TriageCategory"), ("taskhist", "Category", "TriageCategory")];
+
+/// What [`Db::table_text`] returns.
+#[derive(Clone, Debug, Default)]
+pub struct TextTable {
+    pub columns: Vec<TextColumn>,
+    pub rows: Vec<Vec<Option<Vec<u8>>>>,
+}
+
+/// A result column: its name, MySQL type code (MYSQL_TYPE_*), whether it holds binary data (charset 63), whether it is
+/// unsigned, and its declared length.
+#[derive(Clone, Debug, Default)]
+pub struct TextColumn {
+    pub name: String,
+    pub type_code: u8,
+    pub binary: bool,
+    pub unsigned: bool,
+    pub length: u32,
+}
 
 fn from_sql(value: Option<&Value>) -> Val {
     match value {
