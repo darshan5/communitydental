@@ -85,6 +85,7 @@ pub(super) struct Main {
     pub supplies: Option<Box<super::supplies::SupplyState>>,
     pub tasks: Option<Box<super::tasks::TasksState>>,
     pub billing: Option<Box<super::billing::BillingState>>,
+    pub bill_setup: super::billing_setup::BillSetupState,
     pub claims_send: Option<Box<super::claims_send::SendState>>,
     pub email: Option<Box<super::email::EmailState>>,
     pub eras: Option<Box<super::eras::ErasState>>,
@@ -283,6 +284,7 @@ impl Main {
             supplies: None,
             tasks: None,
             billing: None,
+            bill_setup: Default::default(),
             claims_send: None,
             email: None,
             eras: None,
@@ -440,6 +442,7 @@ impl Main {
         result = result.and(self.show_supplies(ui.ctx()));
         result = result.and(self.show_tasks(ui.ctx()));
         result = result.and(self.show_billing(ui.ctx()));
+        result = result.and(self.show_bill_setup(ui.ctx()));
         result = result.and(self.show_claims_send(ui.ctx()));
         result = result.and(self.show_email(ui.ctx()));
         result = result.and(self.show_eras(ui.ctx()));

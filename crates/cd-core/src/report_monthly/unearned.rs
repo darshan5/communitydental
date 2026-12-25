@@ -23,6 +23,8 @@ pub struct UnearnedOpts {
     pub show_prov: bool,
     pub date_from: NaiveDate,
     pub date_to: NaiveDate,
+    /// The tab's clinic list with its All box (clinics on).
+    pub clinics: crate::clinics_reports::ClinicList,
 }
 
 fn fmt_f(x: f64) -> String {
@@ -42,6 +44,15 @@ impl Session {
             show_prov: self.rm_pref_bool("AllowPrepayProvider")?,
             date_from: first.checked_sub_months(chrono::Months::new(1)).unwrap(),
             date_to: first - chrono::Duration::days(1),
+            clinics: {
+                let user = self.user.clone();
+                let mut c = crate::clinics_reports::ClinicList::load(&mut self.db, &user)?;
+                // Checking All clears the list (the tabs' CheckedChanged), which Load does at headquarters.
+                if c.all {
+                    c.sel.clear();
+                }
+                c
+            },
         })
     }
 
@@ -138,7 +149,7 @@ WHERE procedurelog.ProcStatus = 2 AND procedurelog.PatNum IN ({f}) AND (procedur
             UnearnedKind::Allocation => self.rpt_unearned_allocation(o),
             UnearnedKind::Net => self.rpt_unearned_net(o),
             UnearnedKind::LineItem => self.rpt_unearned_line_items(o),
-            UnearnedKind::Accounts => self.rpt_unearned_accounts(),
+            UnearnedKind::Accounts => self.rpt_unearned_accounts(o),
         }
     }
 
@@ -155,7 +166,43 @@ WHERE procedurelog.ProcStatus = 2 AND procedurelog.PatNum IN ({f}) AND (procedur
         Ok(())
     }
 
+    /// listClinicNums: the selected clinics; with All, Union every clinic the user may see (hidden too) and 0
+    /// (AddHiddenClinicNums). Empty when clinics are off.
+    fn unearned_clinics(&mut self, o: &UnearnedOpts) -> Result<Vec<i64>> {
+        let c = &o.clinics;
+        if !c.enabled {
+            return Ok(vec![]);
+        }
+        let mut v: Vec<i64> = c.sel.iter().filter_map(|i| c.clinics.get(*i)).map(|x| x.clinic_num).collect();
+        if c.all {
+            let user = self.user.clone();
+            for n in crate::clinics::all_for_user(&mut self.db, &user)?.into_iter().map(|x| x.clinic_num).chain(std::iter::once(0)) {
+                if !v.contains(&n) {
+                    v.push(n);
+                }
+            }
+        }
+        Ok(v)
+    }
+
+    /// The Clinics subtitle (clinics on): "All Clinics", else the selected Abbrs joined by `sep`.
+    fn unearned_clinic_sub(rep: &mut Report, o: &UnearnedOpts, sep: &str) {
+        let c = &o.clinics;
+        if !c.enabled {
+            return;
+        }
+        rep.sub(if c.all { "All Clinics".to_string() } else { c.sel.iter().filter_map(|i| c.clinics.get(*i)).map(|x| x.abbr.clone()).collect::<Vec<_>>().join(sep) });
+    }
+
+    fn check_clinics(o: &UnearnedOpts) -> Result<()> {
+        if o.clinics.enabled && !o.clinics.all && o.clinics.sel.is_empty() {
+            return fail("At least one clinic must be selected.");
+        }
+        Ok(())
+    }
+
     fn check_unearned(o: &UnearnedOpts) -> Result<()> {
+        Self::check_clinics(o)?;
         if o.provs.as_ref().is_some_and(|p| p.is_empty()) {
             return fail("At least one provider must be selected.");
         }
@@ -175,8 +222,15 @@ WHERE procedurelog.ProcStatus = 2 AND procedurelog.PatNum IN ({f}) AND (procedur
             "SELECT patient.Guarantor, MIN(paysplit.DatePay) DatePay, SUM(paysplit.SplitAmt) UnallocAmt{} FROM paysplit INNER JOIN patient ON patient.PatNum = paysplit.PatNum ",
             if sp { ", provider.Abbr" } else { "" }
         );
-        if !provs.is_empty() {
-            q += &format!("INNER JOIN patient guar ON guar.PatNum = patient.Guarantor AND guar.PriProv IN ({}) ", super::aging::join(&provs));
+        let clin = self.unearned_clinics(o)?;
+        if !clin.is_empty() || !provs.is_empty() {
+            q += "INNER JOIN patient guar ON guar.PatNum = patient.Guarantor ";
+            if !clin.is_empty() {
+                q += &format!("AND guar.ClinicNum IN ({}) ", super::aging::join(&clin));
+            }
+            if !provs.is_empty() {
+                q += &format!("AND guar.PriProv IN ({}) ", super::aging::join(&provs));
+            }
         }
         if sp {
             q += "LEFT JOIN provider ON provider.ProvNum = paysplit.ProvNum ";
@@ -243,6 +297,7 @@ WHERE procedurelog.ProcStatus = 2 AND procedurelog.PatNum IN ({f}) AND (procedur
         }
         let mut rep = Report::new("Unearned Allocation Report");
         self.unearned_subtitles(&mut rep, o)?;
+        Self::unearned_clinic_sub(&mut rep, o, ", ");
         let mut qo = Query::new("Unearned Allocation Report");
         qo.col("Guarantor", 150.0, Kind::Str).col("FamBal", 100.0, Kind::Str).col("FamUnearned", 100.0, Kind::Str).col("FamRemAmt", 100.0, Kind::Str);
         if sp {
@@ -262,6 +317,10 @@ WHERE procedurelog.ProcStatus = 2 AND procedurelog.PatNum IN ({f}) AND (procedur
         let mut q = "SELECT patient.Guarantor, paysplit.PatNum, patient.FName, patient.LName, guar.FName GuarF, guar.LName GuarL,SUM(paysplit.SplitAmt) UnallocatedAmt FROM paysplit \
 INNER JOIN patient ON patient.PatNum = paysplit.PatNum "
             .to_string();
+        let clin = self.unearned_clinics(o)?;
+        if !clin.is_empty() {
+            q += &format!("AND patient.ClinicNum IN ({}) ", super::aging::join(&clin));
+        }
         if !provs.is_empty() {
             q += &format!("AND patient.PriProv IN ({}) ", super::aging::join(&provs));
         }
@@ -297,6 +356,7 @@ INNER JOIN patient ON patient.PatNum = paysplit.PatNum "
         }
         let mut rep = Report::new("Net Unearned Income");
         self.unearned_subtitles(&mut rep, o)?;
+        Self::unearned_clinic_sub(&mut rep, o, ", ");
         let mut qo = Query::new("");
         qo.col("Patient", 170.0, Kind::Str).col("Guarantor", 170.0, Kind::Str).col("Unearned Amt", 100.0, Kind::Num).col("Fam Bal", 100.0, Kind::Str);
         qo.rows = rows;
@@ -308,10 +368,14 @@ INNER JOIN patient ON patient.PatNum = paysplit.PatNum "
         if o.date_to < o.date_from {
             return fail("End date cannot be before start date.");
         }
+        Self::check_clinics(o)?;
+        let on = o.clinics.enabled;
+        let clin = self.unearned_clinics(o)?;
         let hidden = self.rm_hidden_unearned()?;
         let mut q = format!(
-            "SELECT results.DatePay,CONCAT(patient.LName,', ',patient.FName,' ',patient.MiddleI) Patient,definition.ItemName,{}results.SplitAmt FROM (SELECT SplitNum,DatePay,PatNum,UnearnedType,ClinicNum,SplitAmt,ProvNum FROM paysplit \
+            "SELECT results.DatePay,CONCAT(patient.LName,', ',patient.FName,' ',patient.MiddleI) Patient,definition.ItemName,{}{}results.SplitAmt FROM (SELECT SplitNum,DatePay,PatNum,UnearnedType,ClinicNum,SplitAmt,ProvNum FROM paysplit \
 WHERE paysplit.DatePay >= {} AND paysplit.DatePay <= {} ",
+            if on { "clinic.Abbr Clinic," } else { "" },
             if o.show_prov { "provider.Abbr," } else { "" },
             qd(o.date_from),
             qd(o.date_to)
@@ -319,18 +383,29 @@ WHERE paysplit.DatePay >= {} AND paysplit.DatePay <= {} ",
         if !hidden.is_empty() {
             q += &format!("AND paysplit.UnearnedType NOT IN ({}) ", super::aging::join(&hidden));
         }
+        if !clin.is_empty() {
+            q += &format!("AND paysplit.ClinicNum IN ({}) ", super::aging::join(&clin));
+        }
         q += "AND UnearnedType!=0 ) results INNER JOIN patient ON patient.PatNum=results.PatNum LEFT JOIN definition ON definition.DefNum=results.UnearnedType ";
         if o.show_prov {
             q += "LEFT JOIN provider on provider.ProvNum=results.ProvNum ";
+        }
+        if on {
+            q += "LEFT JOIN clinic ON clinic.ClinicNum=results.ClinicNum ";
         }
         q += "ORDER BY results.DatePay,Patient,results.SplitNum";
         let rows = self.rm_rows(&q)?;
         let mut rep = Report::new("Line Item Unearned Income Activity");
         rep.sub(self.rm_pref("PracticeTitle")?);
         rep.sub(format!("{} - {}", fmt_d(o.date_from), fmt_d(o.date_to)));
+        Self::unearned_clinic_sub(&mut rep, o, ",");
         let mut qo = Query::new("");
-        // A String column: the DataRow text of the date.
-        qo.col("Date", 100.0, Kind::Str).col("Patient", 260.0, Kind::Str).col("Type", 120.0, Kind::Str);
+        if on {
+            qo.col("Date", 100.0, Kind::Date).col("Patient", 180.0, Kind::Str).col("Type", 120.0, Kind::Str).col("Clinic", 80.0, Kind::Str);
+        } else {
+            // A String column: the DataRow text of the date.
+            qo.col("Date", 100.0, Kind::Str).col("Patient", 260.0, Kind::Str).col("Type", 120.0, Kind::Str);
+        }
         if o.show_prov {
             qo.col("Prov", 50.0, Kind::Str);
         }
@@ -348,21 +423,38 @@ WHERE paysplit.DatePay >= {} AND paysplit.DatePay <= {} ",
         Ok(rep.output())
     }
 
-    fn rpt_unearned_accounts(&mut self) -> Result<ReportOutput> {
+    fn rpt_unearned_accounts(&mut self, o: &UnearnedOpts) -> Result<ReportOutput> {
+        Self::check_clinics(o)?;
+        let on = o.clinics.enabled;
+        let clin = self.unearned_clinics(o)?;
         let hidden = self.rm_hidden_unearned()?;
-        let mut q = "SELECT CONCAT(guar.LName,', ',guar.FName,' ',guar.MiddleI),GROUP_CONCAT(DISTINCT definition.ItemName ORDER BY definition.ItemName SEPARATOR ','),SUM(splits.Amt) Amount FROM (\
-SELECT paysplit.PatNum, paysplit.SplitAmt Amt,paysplit.UnearnedType FROM paysplit WHERE paysplit.UnearnedType!=0 "
-            .to_string();
+        let mut q = format!(
+            "SELECT CONCAT(guar.LName,', ',guar.FName,' ',guar.MiddleI),GROUP_CONCAT(DISTINCT definition.ItemName ORDER BY definition.ItemName SEPARATOR ','){},SUM(splits.Amt) Amount FROM (\
+SELECT paysplit.PatNum, paysplit.SplitAmt Amt,paysplit.UnearnedType FROM paysplit WHERE paysplit.UnearnedType!=0 ",
+            if on { ",clinic.Abbr" } else { "" }
+        );
         if !hidden.is_empty() {
             q += &format!("AND paysplit.UnearnedType NOT IN ({}) ", super::aging::join(&hidden));
         }
         q += "GROUP BY paysplit.SplitNum) splits INNER JOIN patient ON patient.PatNum=splits.PatNum INNER JOIN patient guar ON guar.PatNum=patient.Guarantor \
-LEFT JOIN definition ON definition.DefNum=splits.UnearnedType GROUP BY guar.PatNum HAVING ABS(Amount) > 0.005 ORDER BY guar.LName, guar.FName, guar.MiddleI, Amount";
+LEFT JOIN definition ON definition.DefNum=splits.UnearnedType ";
+        if on {
+            q += "LEFT JOIN clinic ON clinic.ClinicNum=guar.ClinicNum ";
+        }
+        if !clin.is_empty() {
+            q += &format!("WHERE guar.ClinicNum IN ({}) ", super::aging::join(&clin));
+        }
+        q += "GROUP BY guar.PatNum HAVING ABS(Amount) > 0.005 ORDER BY guar.LName, guar.FName, guar.MiddleI, Amount";
         let rows = self.rm_rows(&q)?;
         let mut rep = Report::new("Unearned Accounts");
         rep.sub(self.rm_pref("PracticeTitle")?);
+        Self::unearned_clinic_sub(&mut rep, o, ",");
         let mut qo = Query::new("");
-        qo.col("Guarantor", 360.0, Kind::Str).col("Type", 120.0, Kind::Str).col("Amount", 100.0, Kind::Num);
+        if on {
+            qo.col("Guarantor", 280.0, Kind::Str).col("Type", 120.0, Kind::Str).col("Clinic", 80.0, Kind::Str).col("Amount", 100.0, Kind::Num);
+        } else {
+            qo.col("Guarantor", 360.0, Kind::Str).col("Type", 120.0, Kind::Str).col("Amount", 100.0, Kind::Num);
+        }
         qo.rows = rows;
         rep.queries.push(qo);
         Ok(rep.output())

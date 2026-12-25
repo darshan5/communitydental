@@ -13,6 +13,8 @@ pub struct PayPlansOpts {
     pub display: u8,
     pub hide_complete: bool,
     pub show_family_balance: bool,
+    /// listClin with checkAllClin (clinics on).
+    pub clinics: crate::clinics_reports::ClinicPick,
 }
 
 /// ToString("f") of a double, as .NET Framework writes it.
@@ -23,16 +25,25 @@ fn fmt_f(x: f64) -> String {
 impl Session {
     pub fn rpt_pay_plans_defaults(&mut self) -> PayPlansOpts {
         let t = self.today();
-        PayPlansOpts { date_start: t, date_end: t, has_date_range: true, provs: None, display: 2, hide_complete: true, show_family_balance: false }
+        let user = self.user.clone();
+        let clinics = crate::clinics_reports::ClinicPick::load(&mut self.db, &user).unwrap_or_default();
+        PayPlansOpts { date_start: t, date_end: t, has_date_range: true, provs: None, display: 2, hide_complete: true, show_family_balance: false, clinics }
     }
 
     pub fn rpt_pay_plans(&mut self, o: &PayPlansOpts) -> Result<ReportOutput> {
         if o.provs.as_ref().is_some_and(|p| p.is_empty()) {
             return fail("Please select at least one provider.");
         }
+        if o.clinics.enabled && o.clinics.sel.is_empty() {
+            return fail("Please select at least one clinic.");
+        }
         if o.date_start > o.date_end {
             return fail("Start date cannot be greater than the end date.");
         }
+        let on = o.clinics.enabled;
+        let user = self.user.clone();
+        // butOK_Click's listClinicNums: the selected rows' clinics, Union every clinic the user may see with All.
+        let clin = if on { o.clinics.nums(&mut self.db, &user)? } else { vec![] };
         let v2 = self.rm_pref("PayPlansVersion")?.trim() == "2";
         let unearned: Vec<i64> = self
             .db
@@ -55,7 +66,7 @@ WHEN payplan.IsDynamic=1 THEN dppprincipal.TotalPrincipal ELSE 0 END,0)'_princip
 COALESCE((SELECT SUM(Principal) FROM payplancharge WHERE payplancharge.PayPlanNum=payplan.PayPlanNum AND payplancharge.ChargeType=1),0) '_credits', \
 COALESCE((SELECT SUM(Principal) FROM payplancharge WHERE payplancharge.PayPlanNum=payplan.PayPlanNum AND payplancharge.ChargeType=1 AND ChargeDate > CURDATE()),0) '_notDue', \
 COALESCE(guar.PatNum,pat.PatNum) PatNum, COALESCE(payplancharge.ProvNum,dppprincipal.ProvNum) ProvNum \
-,COALESCE((SELECT SUM(Interest) FROM payplancharge WHERE payplancharge.PayPlanNum=payplan.PayPlanNum AND payplancharge.ChargeType=0 AND ChargeDate <= CURDATE()),0) '_interest' \
+{CLIN},COALESCE((SELECT SUM(Interest) FROM payplancharge WHERE payplancharge.PayPlanNum=payplan.PayPlanNum AND payplancharge.ChargeType=0 AND ChargeDate <= CURDATE()),0) '_interest' \
 FROM payplan LEFT JOIN patient guar ON guar.PatNum=payplan.Guarantor INNER JOIN patient pat ON pat.PatNum=payplan.PatNum LEFT JOIN payplancharge ON payplan.PayPlanNum=payplancharge.PayPlanNum \
 LEFT JOIN (SELECT payplanlink.PayPlanNum,ROUND(SUM(CASE WHEN payplanlink.AmountOverride!=0 THEN payplanlink.AmountOverride ELSE (CASE WHEN payplanlink.LinkType=1 THEN adjustment.AdjAmt \
 WHEN payplanlink.LinkType=2 THEN (CASE WHEN procedurelog.ProcStatus=1 THEN procedurelog.ProcFee-procedurelog.DiscountPlanAmt-procedurelog.Discount ELSE procedurelog.ProcFee END)*GREATEST(1,procedurelog.BaseUnits+procedurelog.UnitQty)\
@@ -71,8 +82,12 @@ ON procedurelog.ProcNum=sumins.ProcNum AND payplanlink.LinkType=2 GROUP BY paypl
         if o.has_date_range {
             q += &format!("AND payplan.PayPlanDate >= {} AND payplan.PayPlanDate <= {} ", qd(o.date_start), qd(o.date_end));
         }
+        q = q.replace("{CLIN}", if on { ", COALESCE(payplancharge.ClinicNum,dppprincipal.ClinicNum,0) ClinicNum " } else { "" });
         if let Some(p) = &o.provs {
             q += &format!(" AND COALESCE(payplancharge.ProvNum,dppprincipal.ProvNum) IN({}) ", super::aging::join(p));
+        }
+        if on {
+            q += &format!(" AND COALESCE(payplancharge.ClinicNum,dppprincipal.ClinicNum,0) IN({}) ", super::aging::join(&clin));
         }
         match o.display {
             1 => q += "AND payplan.PlanNum!=0 ",
@@ -82,7 +97,15 @@ ON procedurelog.ProcNum=sumins.ProcNum AND payplanlink.LinkType=2 GROUP BY paypl
         if o.hide_complete {
             q += "AND payplan.IsClosed=0 ";
         }
-        q += "GROUP BY FName,LName,MiddleI,Preferred,payplan.PayPlanNum ORDER BY LName,FName";
+        q += if on { "GROUP BY FName,LName,MiddleI,Preferred,payplan.PayPlanNum ORDER BY ClinicNum,LName,FName" } else { "GROUP BY FName,LName,MiddleI,Preferred,payplan.PayPlanNum ORDER BY LName,FName" };
+        let clinic_abbrs: std::collections::HashMap<i64, String> =
+            if on { self.db.select::<cd_model::Clinic>("", ())?.into_iter().map(|c| (c.clinic_num, c.abbr)).collect() } else { Default::default() };
+        // Each row's clinic name (clinics on), for the split tables and the totals.
+        let mut row_clinic: Vec<String> = vec![];
+        // famBal per row (the guarantor's BalTotal as decimal), summed into the totals' Fam Balance; 24.3 keeps the
+        // last value when a row has no family lookup.
+        let mut row_fam: Vec<f64> = vec![];
+        let mut fam_bal = 0f64;
         let raw = self.db.rows_text(&q)?;
         let provs = self.db.select::<Provider>("ORDER BY ItemOrder", ())?;
         let mut rows = vec![];
@@ -94,6 +117,10 @@ ON procedurelog.ProcNum=sumins.ProcNum AND payplanlink.LinkType=2 GROUP BY paypl
             let paid = if plan_num == "0" { g(8).f() } else { g(9).f() };
             let accum_due = g(6).f();
             let prov = g(14).f() as i64;
+            if on {
+                let a = clinic_abbrs.get(&(g(15).f() as i64)).cloned().unwrap_or_default();
+                row_clinic.push(if a.is_empty() { "Unassigned".into() } else { a });
+            }
             let mut row = vec![
                 s(provs.iter().rev().find(|p| p.prov_num == prov).map(|p| p.l_name.clone()).unwrap_or_default()),
                 s(crate::format::name_lf(&g(1).text(), &g(0).text(), &g(4).text(), &g(2).text())),
@@ -116,13 +143,18 @@ ON procedurelog.ProcNum=sumins.ProcNum AND payplanlink.LinkType=2 GROUP BY paypl
                 row.push(s(match fam.first() {
                     Some(f) => {
                         let (bal, est) = (Raw::from_val(&f[0]).f(), Raw::from_val(&f[1]).f());
+                        fam_bal = bal;
                         // Decimal arithmetic, then ToString("F").
                         let cents = ((bal * 100.0).round() - (est * 100.0).round()) / 100.0;
                         fmt_f(cents)
                     }
-                    None => String::new(),
+                    None => {
+                        fam_bal = 0.0;
+                        String::new()
+                    }
                 }));
             }
+            row_fam.push(fam_bal);
             rows.push(row);
         }
         let mut rep = Report::new("Payment Plans");
@@ -144,8 +176,64 @@ ON procedurelog.ProcNum=sumins.ProcNum AND payplanlink.LinkType=2 GROUP BY paypl
             qo.col("Fam Balance", 100.0, Kind::Str);
             qo.suppress = vec![qo.cols.len() - 1];
         }
-        qo.rows = rows;
-        rep.queries.push(qo);
+        if !on {
+            qo.rows = rows;
+            rep.queries.push(qo);
+            return Ok(rep.output());
+        }
+        // Clinics on: the table split by clinicName (one per run of a clinic, titled with it), then "Totals" with one
+        // row per clinic (24.3's tableTotals, its numbers through ToString()).
+        let mut totals: Vec<Vec<Raw>> = vec![];
+        let mut i = 0;
+        while i < rows.len() {
+            let name = row_clinic[i].clone();
+            let mut part = Query::new(name.clone());
+            part.cols = qo.cols.clone();
+            part.suppress = qo.suppress.clone();
+            let mut sums = [0f64; 6];
+            let mut fam_cents: i64 = 0;
+            while i < rows.len() && row_clinic[i] == name {
+                fam_cents += (row_fam[i] * 100.0).round() as i64;
+                let r = &rows[i];
+                let num = |k: usize| r[k].f();
+                sums[0] += num(3);
+                sums[1] += num(4);
+                sums[2] += num(5);
+                sums[3] += num(6);
+                sums[4] += num(7);
+                sums[5] += num(6) - num(7);
+                part.rows.push(r.clone());
+                i += 1;
+            }
+            rep.queries.push(part);
+            let mut t = vec![s(name), Raw::F(sums[0]), Raw::F(sums[1]), Raw::F(sums[2]), Raw::F(sums[3]), Raw::F(sums[4])];
+            if v2 {
+                t.push(Raw::F(sums[5]));
+            }
+            if o.show_family_balance {
+                // decimal.ToString(): no trailing zeros beyond the value's own scale.
+                let v = fam_cents as f64 / 100.0;
+                let mut txt = format!("{v:.2}");
+                if fam_cents % 100 == 0 {
+                    txt = format!("{}", fam_cents / 100);
+                } else if fam_cents % 10 == 0 {
+                    txt = format!("{v:.1}");
+                }
+                t.push(s(txt));
+            }
+            totals.push(t);
+        }
+        let mut qt = Query::new("Totals");
+        qt.col("Clinic", 360.0, Kind::Str).col("Princ", 100.0, Kind::Num).col("Accum Int", 100.0, Kind::Num).col("Paid", 100.0, Kind::Num).col("Balance", 100.0, Kind::Num).col("Due Now", 100.0, Kind::Num);
+        if v2 {
+            qt.col("Bal Not Due", 100.0, Kind::Num);
+        }
+        if o.show_family_balance {
+            qt.col("Fam Balance", 100.0, Kind::Str);
+            qt.suppress = vec![qt.cols.len() - 1];
+        }
+        qt.rows = totals;
+        rep.queries.push(qt);
         Ok(rep.output())
     }
 }

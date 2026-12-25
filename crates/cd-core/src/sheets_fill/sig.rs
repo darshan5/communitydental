@@ -136,6 +136,53 @@ fn key(key_data: &str) -> [[u8; 16]; 11] {
     expand(&h)
 }
 
+/// AES-128-CBC with PKCS7 padding and a zero IV under a raw 16-byte key, base 64 (MiscUtils.Encrypt's scheme).
+pub(crate) fn aes_cbc_encrypt(raw_key: &[u8; 16], data: &[u8]) -> String {
+    let k = expand(raw_key);
+    let mut data = data.to_vec();
+    let pad = 16 - data.len() % 16;
+    data.extend(std::iter::repeat_n(pad as u8, pad));
+    let mut prev = [0u8; 16];
+    let mut out = Vec::with_capacity(data.len());
+    for chunk in data.chunks(16) {
+        let mut b = [0u8; 16];
+        for i in 0..16 {
+            b[i] = chunk[i] ^ prev[i];
+        }
+        encrypt_block(&k, &mut b);
+        out.extend_from_slice(&b);
+        prev = b;
+    }
+    STANDARD.encode(out)
+}
+
+/// The reverse of `aes_cbc_encrypt`: None when the text isn't base 64, whole blocks, valid padding and UTF-8.
+pub(crate) fn aes_cbc_decrypt(raw_key: &[u8; 16], text: &str) -> Option<String> {
+    let bytes = STANDARD.decode(text).ok()?;
+    if bytes.is_empty() || bytes.len() % 16 != 0 {
+        return None;
+    }
+    let k = expand(raw_key);
+    let mut prev = [0u8; 16];
+    let mut out = Vec::with_capacity(bytes.len());
+    for chunk in bytes.chunks(16) {
+        let mut b = [0u8; 16];
+        b.copy_from_slice(chunk);
+        let c = b;
+        decrypt_block(&k, &mut b);
+        for i in 0..16 {
+            out.push(b[i] ^ prev[i]);
+        }
+        prev = c;
+    }
+    let pad = *out.last()? as usize;
+    if pad == 0 || pad > 16 || out[out.len() - pad..].iter().any(|&x| x as usize != pad) {
+        return None;
+    }
+    out.truncate(out.len() - pad);
+    String::from_utf8(out).ok()
+}
+
 /// SigBox.EncryptSigString with the MD5 of the key data (SetAutoKeyData). Blank points give "".
 pub fn encrypt(key_data: &str, points: &str) -> String {
     if points.trim().is_empty() {

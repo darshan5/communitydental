@@ -12,12 +12,16 @@ pub struct ProcOverpaidOpts {
     /// None: "All".
     pub provs: Option<Vec<i64>>,
     pub only_ins_or_wo: bool,
+    /// comboBoxMultiClinics (All with hidden, Unassigned), clinics on (Overpaid Procedures).
+    pub clinics: crate::clinics_reports::ClinicCombo,
 }
 
 impl Session {
     pub fn rpt_proc_overpaid_defaults(&mut self) -> ProcOverpaidOpts {
         let t = self.today();
-        ProcOverpaidOpts { date_from: t.checked_sub_months(chrono::Months::new(1)).unwrap_or(t), date_to: t, pat_num: 0, provs: None, only_ins_or_wo: false }
+        let user = self.user.clone();
+        let clinics = crate::clinics_reports::ClinicCombo::load(&mut self.db, &user, true, true, true, "Unassigned").unwrap_or_default();
+        ProcOverpaidOpts { date_from: t.checked_sub_months(chrono::Months::new(1)).unwrap_or(t), date_to: t, pat_num: 0, provs: None, only_ins_or_wo: false, clinics }
     }
 
     pub fn rpt_proc_overpaid(&mut self, o: &ProcOverpaidOpts) -> Result<ReportOutput> {
@@ -48,6 +52,11 @@ INNER JOIN provider ON provider.ProvNum=procedurelog.ProvNum WHERE procedurelog.
         );
         if !provs.is_empty() {
             q += &format!("AND procedurelog.ProvNum IN ({}) ", super::aging::join(&provs));
+        }
+        let user = self.user.clone();
+        let clin = o.clinics.nums(&mut self.db, &user)?;
+        if !clin.is_empty() {
+            q += &format!("AND procedurelog.ClinicNum IN ({}) ", super::aging::join(&clin));
         }
         if o.pat_num > 0 {
             q += &format!("AND procedurelog.PatNum={} ", o.pat_num);
@@ -128,6 +137,9 @@ WHERE claimproc.Status NOT IN(2,8,7,6,9) AND claimproc.ProcDate BETWEEN {a} AND 
                 format!("For Providers: {}", names.join(","))
             }
         });
+        if o.clinics.enabled {
+            rep.sub(o.clinics.selected_string());
+        }
         let mut qo = Query::new(fmt_d(self.today()));
         qo.col("Patient Name", 200.0, Kind::Str)
             .col("Date", 80.0, Kind::Date)

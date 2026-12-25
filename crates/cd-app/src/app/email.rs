@@ -132,6 +132,7 @@ impl Main {
         }
         let mut open = true;
         let (mut refresh, mut read, mut unread, mut change, mut delete, mut do_search, mut clear, mut pick_pat, mut close) = (false, false, false, false, false, false, false, false, false);
+        let mut setup = false;
         let mut address: Option<usize> = None;
         let mut clicked: Option<(i64, bool)> = None;
         let mut show_in_click: Option<usize> = None;
@@ -158,6 +159,7 @@ impl Main {
                 change = ui.button("Change Patient").clicked();
                 delete = ui.button("Delete").clicked();
                 refresh = ui.button("Refresh").clicked();
+                setup = ui.button("Setup").clicked();
                 close = ui.button("Close").clicked();
             });
             ui.horizontal(|ui| {
@@ -357,6 +359,15 @@ impl Main {
         }
         if !open || close {
             self.email = None;
+            return Ok(());
+        }
+        // menuItemSetup_Click: the email addresses window (Setup permission).
+        if setup {
+            if let Err(e) = self.open_email_addresses(false) {
+                if let Some(st) = &mut self.email {
+                    st.notice = Some(e);
+                }
+            }
         }
         Ok(())
     }

@@ -28,6 +28,8 @@ pub struct InsOverpaidOpts {
     pub date_start: NaiveDate,
     pub date_end: NaiveDate,
     pub group_by_proc: bool,
+    /// listClin with checkAllClin (clinics on).
+    pub clinics: crate::clinics_reports::ClinicPick,
 }
 
 /// PPOWriteoffDateCalc: 0 InsPayDate, 1 ProcDate, 2 ClaimPayDate.
@@ -150,26 +152,37 @@ INNER JOIN adjustment ON patient.PatNum=adjustment.PatNum AND adjustment.AdjDate
     /// FormRpInsOverpaid_Load: a month ago through today.
     pub fn rpt_ins_overpaid_defaults(&mut self) -> InsOverpaidOpts {
         let t = self.today();
-        InsOverpaidOpts { date_start: t.checked_sub_months(chrono::Months::new(1)).unwrap_or(t), date_end: t, group_by_proc: false }
+        let user = self.user.clone();
+        let clinics = crate::clinics_reports::ClinicPick::load(&mut self.db, &user).unwrap_or_default();
+        InsOverpaidOpts { date_start: t.checked_sub_months(chrono::Months::new(1)).unwrap_or(t), date_end: t, group_by_proc: true, clinics }
     }
 
     /// FormRpInsOverpaid.butOK_Click with RpInsOverpaid.GetInsuranceOverpaid.
     pub fn rpt_ins_overpaid(&mut self, o: &InsOverpaidOpts) -> Result<ReportOutput> {
+        o.clinics.check()?;
+        let user = self.user.clone();
+        let clin = o.clinics.nums(&mut self.db, &user)?;
+        let clin_in = |t: &str| if clin.is_empty() { String::new() } else { format!("AND {t}.ClinicNum IN({}) ", clin.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(",")) };
         let (a, b) = (qd(o.date_start), qd(o.date_end));
         let mut q = format!(
             "SELECT CONCAT(patient.LName,', ',patient.FName) patname ,procedurelog.ProcDate ,SUM(procedurelog.ProcFee*(procedurelog.UnitQty+procedurelog.BaseUnits)) $sumfee ,cp.PayAmt $PaidAndWriteoff \
 FROM procedurelog INNER JOIN ( SELECT claimproc.ProcNum ,claimproc.PatNum ,claimproc.ProcDate ,SUM(claimproc.InsPayAmt+claimproc.Writeoff) PayAmt FROM claimproc \
 WHERE claimproc.Status IN (1,4,5,7) AND claimproc.ProcDate BETWEEN DATE({a}) AND DATE({b}) "
         );
+        q += &clin_in("claimproc");
         q += if o.group_by_proc { "GROUP BY claimproc.ProcNum " } else { "GROUP BY claimproc.PatNum, claimproc.ProcDate " };
         q += "HAVING SUM(claimproc.InsPayAmt+claimproc.Writeoff)>0 ORDER BY NULL ) cp ";
         q += if o.group_by_proc { "ON cp.ProcNum=procedurelog.ProcNum " } else { "ON cp.PatNum = procedurelog.PatNum AND cp.ProcDate = procedurelog.ProcDate " };
         q += &format!("INNER JOIN patient ON patient.PatNum=procedurelog.PatNum WHERE procedurelog.ProcDate BETWEEN DATE({a}) AND DATE({b}) AND procedurelog.ProcStatus=2 AND procedurelog.ProcFee>=0 ");
+        q += &clin_in("procedurelog");
         q += if o.group_by_proc { "GROUP BY procedurelog.ProcNum " } else { "GROUP BY procedurelog.PatNum, procedurelog.ProcDate " };
         q += "HAVING ROUND($sumfee,3) < ROUND($PaidAndWriteoff,3) ORDER BY patient.LName,patient.FName,procedurelog.ProcDate";
         let rows = self.rm_rows(&q)?;
         let mut rep = Report::new("Insurance Overpaid");
         rep.sub(self.rm_pref("PracticeTitle")?);
+        if o.clinics.enabled {
+            rep.sub(o.clinics.subtitle("All Clinics"));
+        }
         let mut qo = Query::new(fmt_d(self.today()));
         qo.col("Pat Name", 200.0, Kind::Str).col("Date", 90.0, Kind::Date).col("Fee", 100.0, Kind::Num).col("InsPaid+W/O", 120.0, Kind::Num);
         qo.rows = rows;

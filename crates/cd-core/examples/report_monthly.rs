@@ -39,6 +39,28 @@ fn d(v: &str) -> chrono::NaiveDate {
     cd_core::format::parse_short_date(v).unwrap()
 }
 
+/// clin=all, or clin=n,m: the clinic numbers picked in a ComboBoxClinicPicker.
+fn combo(c: &mut cd_core::clinics_reports::ClinicCombo, v: Option<&String>) {
+    let Some(v) = v else { return };
+    if v == "all" {
+        c.select_all();
+    } else {
+        let nums: Vec<i64> = v.split(',').filter(|x| !x.is_empty()).map(|x| x.parse().unwrap()).collect();
+        c.sel = c.clinics.iter().enumerate().filter(|(_, x)| nums.contains(&x.clinic_num)).map(|(i, _)| i).collect();
+    }
+}
+
+/// clin=all, or the listClin rows picked (ClinicPick).
+fn pick(c: &mut cd_core::clinics_reports::ClinicPick, v: Option<&String>) {
+    let Some(v) = v else { return };
+    if v == "all" {
+        c.set_all(true);
+    } else {
+        c.all = false;
+        c.sel = v.split(',').filter(|x| !x.is_empty()).map(|x| x.parse().unwrap()).collect();
+    }
+}
+
 fn main() {
     let settings = Settings { server: "127.0.0.1".into(), database: "cdtest".into(), user: "root".into(), password: String::new() };
     let mut s = auth::log_on(open(&settings).unwrap(), "admin", "").map_err(|e| e.1).unwrap();
@@ -122,7 +144,8 @@ fn main() {
             let mut o = s.rpt_ins_overpaid_defaults();
             if let Some(v) = kv.get("from") { o.date_start = d(v); }
             if let Some(v) = kv.get("to") { o.date_end = d(v); }
-            o.group_by_proc = b("byproc");
+            if let Some(v) = kv.get("byproc") { o.group_by_proc = v == "Y"; }
+            pick(&mut o.clinics, kv.get("clin"));
             s.rpt_ins_overpaid(&o)
         }
         "ppo" => {
@@ -139,6 +162,7 @@ fn main() {
             if let Some(v) = kv.get("from") { o.date_from = d(v); }
             if let Some(v) = kv.get("to") { o.date_to = d(v); }
             if let Some(v) = kv.get("filter") { o.filter = v.parse().unwrap(); }
+            combo(&mut o.clinics, kv.get("clin"));
             s.rpt_claims_not_sent(&o)
         }
         "procnotbilled" => {
@@ -151,6 +175,7 @@ fn main() {
             o.proc_codes = t("codes", "");
             o.only_codes = b("only");
             o.exclude_codes = b("exclude");
+            combo(&mut o.clinics, kv.get("clin"));
             s.rpt_proc_not_billed(&o)
         }
         "payplans" => {
@@ -162,6 +187,14 @@ fn main() {
             if let Some(v) = kv.get("type") { o.display = v.parse().unwrap(); }
             if kv.contains_key("showclosed") { o.hide_complete = false; }
             o.show_family_balance = b("fam");
+            if let Some(v) = kv.get("clin") {
+                if v == "all" {
+                    o.clinics.set_all(true);
+                } else {
+                    o.clinics.all = false;
+                    o.clinics.sel = v.split(',').filter(|x| !x.is_empty()).map(|x| x.parse().unwrap()).collect();
+                }
+            }
             s.rpt_pay_plans(&o)
         }
         "presprod" | "presstats" => {
@@ -182,6 +215,7 @@ fn main() {
             o.provs = nums(&t("prov", "all"));
             o.only_ins_or_wo = b("onlyins");
             if let Some(v) = kv.get("pat") { o.pat_num = v.parse().unwrap(); }
+            if report != "dpp" { combo(&mut o.clinics, kv.get("clin")); }
             if report == "dpp" { s.rpt_dpp_overcharged(&o) } else { s.rpt_proc_overpaid(&o) }
         }
         "receivables" => {
@@ -205,6 +239,15 @@ fn main() {
             o.types = nums(&t("types", "all"));
             if let Some(v) = kv.get("zero") { o.exclude_zero = v == "Y"; }
             if let Some(v) = kv.get("showprov") { o.show_prov = v == "Y"; }
+            if let Some(v) = kv.get("clin") {
+                if v == "all" {
+                    o.clinics.all = true;
+                    o.clinics.sel.clear();
+                } else {
+                    o.clinics.all = false;
+                    o.clinics.sel = v.split(',').filter(|x| !x.is_empty()).map(|x| x.parse().unwrap()).collect();
+                }
+            }
             s.rpt_unearned(&o)
         }
         "inspayplans" => {

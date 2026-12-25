@@ -31,6 +31,7 @@ mod time_card;
 mod supplies;
 mod tasks;
 mod billing;
+mod billing_setup;
 mod claims_send;
 mod claim_print;
 #[cfg(test)]
@@ -345,6 +346,8 @@ mod add_patient_test;
 mod patient_edit_test;
 #[cfg(test)]
 mod billing_send_test;
+#[cfg(test)]
+mod billing_setup_test;
 #[cfg(test)]
 mod statement_test;
 #[cfg(test)]

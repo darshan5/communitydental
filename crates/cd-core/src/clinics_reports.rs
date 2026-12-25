@@ -360,6 +360,15 @@ impl ClinicCombo {
         }
     }
 
+    /// GetStringSelectedClinics: "All Clinics" when All is picked, else the picked Abbrs joined by commas.
+    pub fn selected_string(&self) -> String {
+        let picked: Vec<&Clinic> = self.sel.iter().filter_map(|i| self.clinics.get(*i)).collect();
+        if picked.iter().any(|c| c.clinic_num == Self::ALL) {
+            return "All Clinics".into();
+        }
+        picked.iter().map(|c| c.abbr.clone()).collect::<Vec<_>>().join(",")
+    }
+
     /// ListClinicNumsSelected.
     pub fn nums(&self, db: &mut Db, user: &Userod) -> Result<Vec<i64>> {
         if !self.enabled || self.sel.is_empty() {

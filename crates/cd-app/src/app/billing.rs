@@ -434,6 +434,7 @@ impl Main {
         if let Some((o, lists)) = &mut b.options {
             let (mut create, mut cancel, mut save_default, mut show_list) = (false, false, false, false);
             let mut clinics_changed: Option<(Vec<i64>, bool)> = None;
+            let (mut open_dun, mut open_defaults) = (false, false);
             egui::Modal::new(egui::Id::unique("billing_options")).show(ctx, |ui| {
                 ui.set_min_width(900.0);
                 ui.label(RichText::new("Billing Options").strong().size(16.0));
@@ -565,8 +566,8 @@ impl Main {
                         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::top_down(egui::Align::Min)));
                         widgets::grid(&mut child, "bill_dunning", &g, None);
                         ui.horizontal(|ui| {
-                            ui.add_enabled(false, Button::new("Setup Dunning Messages")).on_disabled_hover_text("Not built yet.");
-                            ui.add_enabled(false, Button::new("Defaults")).on_disabled_hover_text("Not built yet.");
+                            open_dun = ui.button("Setup Dunning Messages").clicked();
+                            open_defaults = ui.button("Defaults").clicked();
                         });
                     });
                 });
@@ -593,6 +594,12 @@ impl Main {
                     });
                 });
             });
+            if open_dun {
+                return self.open_dunning_setup();
+            }
+            if open_defaults {
+                return self.open_billing_defaults(false, true);
+            }
             if let Some((sel, all)) = clinics_changed {
                 if let Err(e) = s.billing_clinics_set(o, lists, &sel, all) {
                     b.notice = Some(e.0);
@@ -646,6 +653,7 @@ impl Main {
         let mut open = true;
         let (mut refill, mut edit, mut close_btn) = (false, false, false);
         let mut send_btn = false;
+        let mut defaults_btn = false;
         let send_counts = b.send_counts;
         let mut toggled: Option<(usize, bool)> = None;
         let mut dbl: Option<usize> = None;
@@ -723,6 +731,8 @@ impl Main {
                     ui.add_enabled(false, Button::new("Print List").min_size(vec2(130.0, 26.0))).on_disabled_hover_text("Not built yet.");
                     send_btn = ui.add(Button::new("Send").min_size(vec2(130.0, 26.0))).clicked();
                     ui.add_space(8.0);
+                    defaults_btn = ui.add(Button::new("Defaults").min_size(vec2(130.0, 26.0))).clicked();
+                    ui.add_space(8.0);
                     close_btn = ui.add(Button::new("Close").min_size(vec2(130.0, 26.0))).clicked();
                 });
             });
@@ -765,6 +775,9 @@ impl Main {
                     }
                 }
             }
+        }
+        if defaults_btn {
+            return self.open_billing_defaults(true, false);
         }
         if send_btn {
             // butSend_Click: the selected rows in grid order.

@@ -275,8 +275,9 @@ impl ReportDialog for MonthlyDialog {
             }
             Form::InsOverpaid { o, from, to } => {
                 two_dates(ui, from, to);
-                ui.radio_value(&mut o.group_by_proc, false, "Group by patient and date");
-                ui.radio_value(&mut o.group_by_proc, true, "Group by procedure");
+                ui.radio_value(&mut o.group_by_proc, true, "Filter results by procedure (default)");
+                ui.radio_value(&mut o.group_by_proc, false, "Filter results by patient and date (will show different results, see manual)");
+                super::reports_daily::clinics(ui, &mut o.clinics);
             }
             Form::Ppo { o, from, to } => {
                 two_dates(ui, from, to);
@@ -301,6 +302,12 @@ impl ReportDialog for MonthlyDialog {
                         }
                     });
                 });
+                if o.clinics.enabled {
+                    ui.horizontal(|ui| {
+                        ui.label("Clinics");
+                        super::reports_daily::clinic_combo(ui, "rm_cns_clin", &mut o.clinics);
+                    });
+                }
             }
             Form::ProcNotBilled { o, from, to } => {
                 two_dates(ui, from, to);
@@ -308,6 +315,12 @@ impl ReportDialog for MonthlyDialog {
                     ui.radio_value(&mut o.before_ins, i as u8, *l);
                 }
                 ui.checkbox(&mut o.include_medical, "Include medical procedures");
+                if o.clinics.enabled {
+                    ui.horizontal(|ui| {
+                        ui.label("Clinics");
+                        super::reports_daily::clinic_combo(ui, "rm_pnb_clin", &mut o.clinics);
+                    });
+                }
                 ui.checkbox(&mut o.show_in_process, "Show procedures in process");
                 ui.horizontal(|ui| {
                     ui.label("Procedure codes");
@@ -332,7 +345,10 @@ impl ReportDialog for MonthlyDialog {
                 });
                 ui.checkbox(&mut o.hide_complete, "Hide completed payment plans");
                 ui.checkbox(&mut o.show_family_balance, "Show family balance");
-                prov.show(ui);
+                ui.horizontal_top(|ui| {
+                    prov.show(ui);
+                    ui.vertical(|ui| super::reports_daily::clinics(ui, &mut o.clinics));
+                });
             }
             Form::Presented { o, stats, from, to, users } => {
                 two_dates(ui, from, to);
@@ -383,12 +399,23 @@ impl ReportDialog for MonthlyDialog {
                     }
                     UnearnedKind::Accounts => {}
                 }
+                super::reports_daily::clinic_list(ui, &mut o.clinics);
+                // Checking All clears the list (the tabs' CheckedChanged).
+                if o.clinics.all {
+                    o.clinics.sel.clear();
+                }
             }
             Form::Overpaid { o, from, to, prov, dpp } => {
                 two_dates(ui, from, to);
                 prov.show(ui);
                 if !*dpp {
                     ui.checkbox(&mut o.only_ins_or_wo, "Only show overpayments with insurance payments or write-offs");
+                    if o.clinics.enabled {
+                        ui.horizontal(|ui| {
+                            ui.label("Clinics");
+                            super::reports_daily::clinic_combo(ui, "rm_po_clin", &mut o.clinics);
+                        });
+                    }
                 }
             }
             Form::InsPayPlans { o, prov } => {

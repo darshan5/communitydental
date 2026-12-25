@@ -186,3 +186,97 @@ fn production_income_and_aging_with_clinics() {
     a.clinics.sel.clear();
     assert_eq!(s.rpt_aging(&a).unwrap_err().0, "At least one clinic must be selected.");
 }
+
+/// The payment plan, charge and unearned split of the part-3 test, removed even when it fails.
+struct Part3Rows;
+
+impl Part3Rows {
+    fn clean(db: &mut cd_db::Db) {
+        for sql in [
+            "DELETE FROM paysplit WHERE SplitNum=8895",
+            "DELETE FROM payment WHERE PayNum=8895",
+            "DELETE FROM payplancharge WHERE PayPlanChargeNum=8895",
+            "DELETE FROM payplan WHERE PayPlanNum=8895",
+        ] {
+            let _ = db.execute(sql, ());
+        }
+    }
+}
+
+impl Drop for Part3Rows {
+    fn drop(&mut self) {
+        let mut db = cd_db::Db::connect(&settings()).unwrap();
+        Part3Rows::clean(&mut db);
+    }
+}
+
+/// Part 3: Payment Plans split by clinic with its Totals table, Unearned Accounts and Insurance Overpaid with the
+/// clinic subtitle, Claims Not Sent and Overpaid Procedures with the clinic picker (All Clinics).
+#[test]
+fn payment_plans_unearned_and_claim_reports_with_clinics() {
+    let _turn = crate::app::setup_prefs::prefs_test::TURN.lock().unwrap_or_else(|e| e.into_inner());
+    let _g = Guard::new();
+    let _p = Part3Rows;
+    let mut h = started();
+    cd_core::clinics::set_current_raw(0);
+    let s = &mut main(&mut h).session;
+    Part3Rows::clean(&mut s.db);
+    for sql in [
+        "INSERT INTO payplan (PayPlanNum,PatNum,Guarantor,PayPlanDate,APR,Note,PlanNum,CompletedAmt,InsSubNum,PaySchedule,NumberOfPayments,PayAmt,DownPayment,IsClosed,Signature,SigIsTopaz,PlanCategory,IsDynamic,ChargeFrequency,DatePayPlanStart,IsLocked,DateInterestStart,DynamicPayPlanTPOption,MobileAppDeviceNum) \
+         VALUES (8895,9895,9895,'2026-12-21',0,'',0,0,0,0,0,0,0,0,'',0,0,0,0,'0001-01-01',0,'0001-01-01',0,0)",
+        "INSERT INTO payplancharge (PayPlanChargeNum,PayPlanNum,Guarantor,PatNum,ChargeDate,Principal,Interest,Note,ProvNum,ClinicNum,ChargeType,ProcNum,SecDateTEntry,StatementNum,FKey,LinkType,IsOffset) \
+         VALUES (8895,8895,9895,9895,'2026-12-21',150,0,'',1,9885,0,0,'2026-12-21',0,0,0,0)",
+        "INSERT INTO payment (PayNum,PayType,PayDate,PayAmt,CheckNum,PatNum,ClinicNum,DateEntry) VALUES (8895,69,'2026-12-21',40,'',9895,9885,'2026-12-21')",
+        "INSERT INTO paysplit (SplitNum,SplitAmt,PatNum,DatePay,PayNum,ProvNum,ClinicNum,DateEntry,UnearnedType) VALUES (8895,40,9895,'2026-12-21',8895,1,9885,'2026-12-21',284)",
+    ] {
+        s.db.execute(sql, ()).unwrap();
+    }
+    let day = chrono::NaiveDate::from_ymd_opt(2026, 12, 21).unwrap();
+    // Payment Plans: at headquarters every row is picked; the plan shows under its clinic, then the Totals table.
+    let mut o = s.rpt_pay_plans_defaults();
+    assert!(o.clinics.enabled && o.clinics.all);
+    o.date_start = day;
+    o.date_end = day;
+    let out = s.rpt_pay_plans(&o).unwrap();
+    let t = out.tables.iter().find(|t| t.title == "Zzrct1").expect("the clinic's table");
+    assert!(t.rows.iter().any(|r| r[1].contains("Zzrctkit")));
+    let tot = out.tables.last().unwrap();
+    assert_eq!(tot.title, "Totals");
+    assert!(tot.rows.iter().any(|r| r[0] == "Zzrct1" && r[1] == "150.00"), "{:?}", tot.rows);
+    // Only "Unassigned": the plan is left out.
+    o.clinics.set_all(false);
+    o.clinics.sel = vec![0];
+    let out = s.rpt_pay_plans(&o).unwrap();
+    assert!(!out.tables.iter().any(|t| t.title == "Zzrct1"));
+    o.clinics.sel.clear();
+    assert_eq!(s.rpt_pay_plans(&o).unwrap_err().0, "Please select at least one clinic.");
+    // Unearned Accounts: the Clinic column and "All Clinics"; one clinic filters and names it.
+    let mut u = s.rpt_unearned_defaults(cd_core::report_monthly::UnearnedKind::Accounts).unwrap();
+    assert!(u.clinics.all && u.clinics.sel.is_empty(), "All clears the list");
+    let out = s.rpt_unearned(&u).unwrap();
+    assert!(out.subtitles.contains(&"All Clinics".to_string()));
+    assert_eq!(out.tables[0].columns[2].heading, "Clinic");
+    assert!(out.tables[0].rows.iter().any(|r| r[0].starts_with("Zzrctkit") && r[2] == "Zzrct1"));
+    u.clinics.all = false;
+    u.clinics.sel = vec![u.clinics.clinics.iter().position(|c| c.clinic_num == 9885).unwrap()];
+    let out = s.rpt_unearned(&u).unwrap();
+    assert!(out.subtitles.contains(&"Zzrct1".to_string()));
+    assert!(out.tables[0].rows.iter().all(|r| r[2] == "Zzrct1"));
+    u.clinics.sel.clear();
+    assert_eq!(s.rpt_unearned(&u).unwrap_err().0, "At least one clinic must be selected.");
+    // Insurance Overpaid: the clinic subtitle; groups by procedure by default, as 24.3.
+    let io = s.rpt_ins_overpaid_defaults();
+    assert!(io.group_by_proc);
+    assert!(s.rpt_ins_overpaid(&io).unwrap().subtitles.contains(&"All Clinics".to_string()));
+    // Claims Not Sent and Overpaid Procedures: the picker's "All Clinics", the Clinic column first.
+    let mut c = s.rpt_claims_not_sent_defaults();
+    c.clinics.select_all();
+    let out = s.rpt_claims_not_sent(&c).unwrap();
+    assert!(out.subtitles.contains(&"All Clinics".to_string()));
+    assert_eq!(out.tables[0].columns[0].heading, "Clinic");
+    c.clinics.sel.clear();
+    assert_eq!(s.rpt_claims_not_sent(&c).unwrap_err().0, "At least one clinic must be selected.");
+    let mut p = s.rpt_proc_overpaid_defaults();
+    p.clinics.select_all();
+    assert!(s.rpt_proc_overpaid(&p).unwrap().subtitles.contains(&"All Clinics".to_string()));
+}

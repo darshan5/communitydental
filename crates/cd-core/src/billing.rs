@@ -267,6 +267,24 @@ impl Session {
         Ok(())
     }
 
+    /// Setup Dunning Messages closed: FillDunning for the clinics picked.
+    pub fn billing_refill_dunning(&mut self, o: &BillingOptions, lists: &mut BillingLists) -> Result<()> {
+        let dun_clinics: Option<Vec<i64>> = if o.all_clinics || o.clinics.is_empty() { None } else { Some(o.clinics.clone()) };
+        self.billing_fill_dunning(lists, dun_clinics.as_deref())
+    }
+
+    /// Billing Defaults closed with OK: SetDefaults.
+    pub fn billing_set_defaults(&mut self, o: &mut BillingOptions) -> Result<()> {
+        let today = self.today();
+        o.date_start = short_date_raw(today - Duration::days(self.pref_str("BillingDefaultsLastDays")?.trim().parse::<i64>().unwrap_or(0)));
+        o.date_end = short_date_raw(today);
+        o.intermingled = self.pref_bool("BillingDefaultsIntermingle")?;
+        o.single_patient = self.pref_bool("BillingDefaultsSinglePatient")?;
+        o.show_since_zero = self.pref_bool("BillingShowTransSinceBalZero")?;
+        o.note = self.pref_str("BillingDefaultsNote")?;
+        Ok(())
+    }
+
     /// FormBillingOptions_Load: the lists, the saved filters (SetFiltersForClinicNums), then SetDefaults.
     pub fn billing_options_open(&mut self) -> Result<(BillingOptions, BillingLists)> {
         self.billing_checks()?;

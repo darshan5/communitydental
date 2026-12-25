@@ -139,6 +139,13 @@ impl Main {
         if lists {
             return;
         }
+        // Setup > Email (menuItemEmail_Click): the email addresses window, logged "Email" when it closes.
+        if ui.button("Email").clicked() {
+            ui.close();
+            if let Err(e) = self.open_email_addresses(true) {
+                self.bill_setup_notice(e);
+            }
+        }
         let st = &mut self.setup_misc;
         let s = &mut self.session;
         let mut err = None;
