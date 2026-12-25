@@ -85,8 +85,11 @@ fn raw_reports_windows() {
         assert_eq!(w.text, "SELECT patient.LName FROM patient ");
         assert_eq!(w.title, "Patients Raw Report");
         let rows = w.grid.as_ref().expect("the result").row_count as i64;
-        let pats = m.session.db.rows("SELECT COUNT(*) FROM patient", ()).unwrap()[0][0].as_i64();
-        assert_eq!(rows, pats);
+        // Other tests add and remove their own patients meanwhile: the result counts every patient except those
+        // test patients (numbered 9100 and up), give or take the ones that came or went during the run.
+        let all = m.session.db.rows("SELECT COUNT(*) FROM patient", ()).unwrap()[0][0].as_i64();
+        let kept = m.session.db.rows("SELECT COUNT(*) FROM patient WHERE PatNum < 9100", ()).unwrap()[0][0].as_i64();
+        assert!(rows >= kept && rows <= all.max(kept) + 20, "{rows} rows for {kept}..{all} patients");
     }
     main(&mut h).user_query.win = None;
     h.run_steps(3);
