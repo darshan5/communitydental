@@ -128,6 +128,24 @@ fn parse_raw_date(v: &Val) -> NaiveDateTime {
     }
 }
 
+/// A query split by a column's value (SplitByKind.Value): one table per run of equal keys, titled with the key; the first
+/// part also carries the query's own title (its Initial Group Title) when the query has one or the first key is blank.
+pub fn qtables_split(title: &str, cols: &[QCol], rows: &[Vec<Val>], keys: &[String]) -> Vec<ReportTable> {
+    let mut out = vec![];
+    let mut i = 0;
+    while i < rows.len() {
+        let key = keys[i].clone();
+        let mut j = i;
+        while j < rows.len() && keys[j] == key {
+            j += 1;
+        }
+        let t = if i == 0 && (!title.is_empty() || key.is_empty()) { format!("{title}\n{key}") } else { key };
+        out.extend(qtable(&t, cols, &rows[i..j]));
+        i = j;
+    }
+    out
+}
+
 /// A QueryObject's table as shown: None when it has no rows (SubmitQueries leaves those out).
 pub fn qtable(title: &str, cols: &[QCol], rows: &[Vec<Val>]) -> Option<ReportTable> {
     if rows.is_empty() {
@@ -529,7 +547,7 @@ impl Session {
     }
 
     /// None in a list means its "All" box is checked.
-    pub fn rpt_active_patients(&mut self, start: NaiveDate, end: NaiveDate, provs: Option<&[usize]>, billing: Option<&[usize]>, statuses: Option<&[i64]>) -> Result<ReportOutput> {
+    pub fn rpt_active_patients(&mut self, start: NaiveDate, end: NaiveDate, provs: Option<&[usize]>, billing: Option<&[usize]>, statuses: Option<&[i64]>, clinics: &crate::clinics_reports::ClinicPick) -> Result<ReportOutput> {
         if billing.is_some_and(|b| b.is_empty()) {
             return fail("At least one Billing Type must be selected.");
         }
@@ -539,6 +557,11 @@ impl Session {
         if provs.is_some_and(|b| b.is_empty()) {
             return fail("At least one Provider must be selected.");
         }
+        if clinics.enabled && !clinics.all && clinics.sel.is_empty() {
+            return fail("At least one Clinic must be selected.");
+        }
+        let user = self.user.clone();
+        let clinic_nums = clinics.nums(&mut self.db, &user)?;
         let (types, plist) = self.rpt_active_lists()?;
         let all_status: Vec<i64> = (0..=6).filter(|x| *x != 4).collect();
         let st: Vec<i64> = statuses.map(|s| s.to_vec()).unwrap_or(all_status);
@@ -564,8 +587,25 @@ impl Session {
         if provs.is_some() {
             sql += &format!(" AND (patient.PriProv IN({p}) OR patient.SecProv IN({p})) ", p = j(&prov_nums));
         }
-        sql += &format!("AND patient.BillingType IN({}) GROUP BY patient.PatNum ORDER BY provider.Abbr,patient.LName,patient.FName", j(&bt));
-        let raw_rows = self.db.rows(&sql, ())?;
+        if !clinic_nums.is_empty() {
+            sql += &format!("AND patient.ClinicNum IN({}) ", j(&clinic_nums));
+        }
+        sql += &format!("AND patient.BillingType IN({}) GROUP BY patient.PatNum", j(&bt));
+        sql += if clinics.enabled { " ORDER BY patient.ClinicNum,provider.Abbr,patient.LName,patient.FName" } else { " ORDER BY provider.Abbr,patient.LName,patient.FName" };
+        let raw_rows = self.db.rows_text(&sql)?;
+        // Clinics.GetDesc, "Unassigned" when blank: the value the report splits on.
+        let descs: std::collections::HashMap<i64, String> = if clinics.enabled {
+            self.db.rows("SELECT ClinicNum, Description FROM clinic", ())?.iter().map(|r| (r[0].as_i64(), r[1].as_str())).collect()
+        } else {
+            Default::default()
+        };
+        let keys: Vec<String> = raw_rows
+            .iter()
+            .map(|r| {
+                let d = descs.get(&r[17].as_i64()).cloned().unwrap_or_default();
+                if d.is_empty() { "Unassigned".to_string() } else { d }
+            })
+            .collect();
         let all_provs = self.db.select::<Provider>("", ())?;
         let rows: Vec<Vec<Val>> = raw_rows
             .iter()
@@ -606,14 +646,19 @@ impl Session {
             qc("Zip", 70.0, Kind::Str),
             qc("Carrier", 120.0, Kind::Str),
         ];
-        let mut out = ReportOutput {
-            title: "Active Patients".into(),
-            subtitles: vec![format!("{} - {}", short_date_raw(start), short_date_raw(end)), sub_provs, sub_bill, sub_st],
-            ..Default::default()
-        };
+        let mut subtitles = vec![format!("{} - {}", short_date_raw(start), short_date_raw(end)), sub_provs];
+        if clinics.enabled {
+            subtitles.push(clinics.subtitle("All Clinics"));
+        }
+        subtitles.extend([sub_bill, sub_st]);
+        let mut out = ReportOutput { title: "Active Patients".into(), subtitles, ..Default::default() };
         let n = rows.len();
-        if let Some(t) = qtable("", &cols, &rows) {
-            out.tables.push(t);
+        if clinics.enabled {
+            out.tables.extend(qtables_split("", &cols, &rows, &keys));
+        } else {
+            out.tables.extend(qtable("", &cols, &rows));
+        }
+        if n > 0 {
             out.footer.push(format!("Patient Count: {n}"));
         }
         Ok(out)
@@ -632,7 +677,7 @@ pub enum BrokenBy {
 impl Session {
     // ---------------------------------------------------------------- Appointments
     /// `provs`: None for all. `created`: sort and filter by date created instead of appointment date.
-    pub fn rpt_appointments(&mut self, from: &str, to: &str, provs: Option<&[usize]>, created: bool, show_notes: bool, ws: [bool; 4]) -> Result<ReportOutput> {
+    pub fn rpt_appointments(&mut self, from: &str, to: &str, provs: Option<&[usize]>, created: bool, show_notes: bool, ws: [bool; 4], clinics: &crate::clinics_reports::ClinicPick) -> Result<ReportOutput> {
         let ok = |t: &str| t.trim().is_empty() || crate::format::parse_short_date(t).is_some();
         if !ok(from) || !ok(to) {
             return fail("Please fix data entry errors first.");
@@ -647,6 +692,11 @@ impl Session {
         if provs.is_some_and(|p| p.is_empty()) {
             return fail("You must select at least one provider.");
         }
+        if clinics.enabled && !clinics.all && clinics.sel.is_empty() {
+            return fail("You must select at least one clinic.");
+        }
+        let user = self.user.clone();
+        let clinic_nums = clinics.sel_nums(&mut self.db, &user)?;
         let plist = self.rl_providers()?;
         let nums: Vec<i64> = match provs {
             None => plist.iter().map(|p| p.prov_num).collect(),
@@ -660,6 +710,9 @@ impl Session {
         let mut w = format!(" appointment.AptStatus NOT IN ({}) AND ", j(&excl));
         if !nums.is_empty() {
             w += &format!(" (appointment.ProvNum IN({p}) OR appointment.ProvHyg IN({p})) AND ", p = j(&nums));
+        }
+        if clinics.enabled && !clinic_nums.is_empty() {
+            w += &format!(" appointment.ClinicNum IN({}) AND ", j(&clinic_nums));
         }
         // Web Sched appointments: eservicelog since 21.1, the security log before.
         let mut join = String::new();
@@ -705,6 +758,9 @@ impl Session {
             sql += &format!(" appointment.AptDateTime BETWEEN {} AND {} ORDER BY appointment.ClinicNum,appointment.AptDateTime,PatName", df.format("'%Y-%m-%d'"), (dt + chrono::Duration::days(1)).format("'%Y-%m-%d'"));
         }
         let rows = self.db.rows(&sql, ())?;
+        // ClinicDesc, the value the report splits on with clinics on.
+        let ci = if created { 11 } else { 10 };
+        let keys: Vec<String> = rows.iter().map(|r| raw(&r[ci])).collect();
         let mut cols = vec![];
         if !created {
             cols.push(QCol { suppress: true, ..qc("Date", 80.0, Kind::Date("d")) });
@@ -732,7 +788,11 @@ impl Session {
             subtitles: vec![self.rl_practice_title()?, format!("{} - {}", short_date_raw(df), short_date_raw(dt)), sub_provs],
             ..Default::default()
         };
-        out.tables.extend(qtable("", &cols, &rows));
+        if clinics.enabled {
+            out.tables.extend(qtables_split("", &cols, &rows, &keys));
+        } else {
+            out.tables.extend(qtable("", &cols, &rows));
+        }
         Ok(out)
     }
 
@@ -760,9 +820,12 @@ impl Session {
         Ok((by, proc, types, sel))
     }
 
-    pub fn rpt_broken(&mut self, start: NaiveDate, end: NaiveDate, provs: Option<&[usize]>, by: BrokenBy, adj_types: &[i64]) -> Result<ReportOutput> {
+    pub fn rpt_broken(&mut self, start: NaiveDate, end: NaiveDate, provs: Option<&[usize]>, by: BrokenBy, adj_types: &[i64], clinics: &crate::clinics_reports::ClinicPick) -> Result<ReportOutput> {
         if provs.is_some_and(|p| p.is_empty()) {
             return fail("At least one provider must be selected.");
+        }
+        if clinics.enabled && !clinics.all && clinics.sel.is_empty() {
+            return fail("At least one clinic must be selected.");
         }
         if by == BrokenBy::Adjustments && adj_types.is_empty() {
             return fail("At least one adjustment type must be selected.");
@@ -774,6 +837,12 @@ impl Session {
         };
         let j = |v: &[i64]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(",");
         let d = |x: NaiveDate| x.format("'%Y-%m-%d'").to_string();
+        let ce = clinics.enabled;
+        let user = self.user.clone();
+        let clinic_nums = clinics.sel_nums(&mut self.db, &user)?;
+        // whereClin: only when not All; the table the clinic is read from depends on the basis.
+        let where_clin = |table: &str| -> String { if ce && !clinic_nums.is_empty() && !clinics.all { format!(" AND {table}.ClinicNum IN({}) ", j(&clinic_nums)) } else { String::new() } };
+        let clin_col = if ce { ",COALESCE(clinic.Description,'Unassigned') ClinicDesc " } else { "" };
         let (sql, cols, summaries): (String, Vec<QCol>, Vec<(&str, usize, bool)>) = match by {
             BrokenBy::Procs(opt) => {
                 let wp = if nums.is_empty() { String::new() } else { format!(" AND procedurelog.ProvNum IN ({}) ", j(&nums)) };
@@ -782,12 +851,14 @@ impl Session {
                     3 => "procedurecode.ProcCode IN ('D9986','D9987') ",
                     _ => "procedurecode.ProcCode='D9986' ",
                 };
-                let sql = format!(
-                    "SELECT procedurelog.ProcDate ProcDate,provider.Abbr Provider,{}CONCAT(patient.LName,', ',patient.FName) Patient, procedurelog.ProcFee ProcFee FROM procedurelog                     INNER JOIN procedurecode ON procedurecode.CodeNum=procedurelog.CodeNum AND {code}INNER JOIN patient ON patient.PatNum=procedurelog.PatNum                     INNER JOIN provider ON provider.ProvNum=procedurelog.ProvNum {wp}WHERE procedurelog.ProcDate BETWEEN {} AND {} AND procedurelog.ProcStatus=2                     ORDER BY procedurelog.ProcDate,patient.LName,patient.FName",
+                let mut sql = format!(
+                    "SELECT procedurelog.ProcDate ProcDate,provider.Abbr Provider,{}CONCAT(patient.LName,', ',patient.FName) Patient, procedurelog.ProcFee ProcFee {clin_col}FROM procedurelog                     INNER JOIN procedurecode ON procedurecode.CodeNum=procedurelog.CodeNum AND {code}INNER JOIN patient ON patient.PatNum=procedurelog.PatNum                     INNER JOIN provider ON provider.ProvNum=procedurelog.ProvNum {wp}{}WHERE procedurelog.ProcDate BETWEEN {} AND {} AND procedurelog.ProcStatus=2 ",
                     if opt == 3 { "procedurecode.ProcCode," } else { "" },
+                    if ce { "LEFT JOIN clinic ON clinic.ClinicNum=procedurelog.ClinicNum " } else { "" },
                     d(start),
                     d(end)
                 );
+                sql += &if ce { format!("{} ORDER BY clinic.Description,procedurelog.ProcDate,patient.LName,patient.FName", where_clin("procedurelog")) } else { "ORDER BY procedurelog.ProcDate,patient.LName,patient.FName".to_string() };
                 let mut cols = vec![qc("Date", 85.0, Kind::Date("d")), qc("Provider", 180.0, Kind::Str)];
                 if opt == 3 {
                     cols.push(qc("Code", 75.0, Kind::Str));
@@ -798,22 +869,26 @@ impl Session {
             }
             BrokenBy::Adjustments => {
                 let wp = if nums.is_empty() { String::new() } else { format!(" AND adjustment.ProvNum IN ({}) ", j(&nums)) };
-                let sql = format!(
-                    "SELECT adjustment.AdjDate AdjDate,provider.Abbr Provider,CONCAT(patient.LName,', ',patient.FName) Patient,adjustment.AdjAmt AdjAmt,adjustment.AdjNote AdjNote                     FROM adjustment INNER JOIN patient ON patient.PatNum=adjustment.PatNum INNER JOIN provider ON provider.ProvNum=adjustment.ProvNum {wp}                    WHERE adjustment.AdjDate BETWEEN {} AND {} {}ORDER BY adjustment.AdjDate,patient.LName,patient.FName",
+                let mut sql = format!(
+                    "SELECT adjustment.AdjDate AdjDate,provider.Abbr Provider,CONCAT(patient.LName,', ',patient.FName) Patient,adjustment.AdjAmt AdjAmt,adjustment.AdjNote AdjNote {clin_col}                    FROM adjustment INNER JOIN patient ON patient.PatNum=adjustment.PatNum INNER JOIN provider ON provider.ProvNum=adjustment.ProvNum {wp}{}                    WHERE adjustment.AdjDate BETWEEN {} AND {} {}",
+                    if ce { "LEFT JOIN clinic ON clinic.ClinicNum=adjustment.ClinicNum " } else { "" },
                     d(start),
                     d(end),
                     if adj_types.is_empty() { String::new() } else { format!("AND adjustment.AdjType IN({}) ", j(adj_types)) }
                 );
+                sql += &if ce { format!("{} ORDER BY clinic.Description,adjustment.AdjDate,patient.LName,patient.FName", where_clin("adjustment")) } else { "ORDER BY adjustment.AdjDate,patient.LName,patient.FName".to_string() };
                 let cols = vec![qc("Date", 85.0, Kind::Date("d")), qc("Provider", 100.0, Kind::Str), qc("Patient", 220.0, Kind::Str), qc("Amount", 80.0, Kind::Num("n")), qc("Note", 300.0, Kind::Str)];
                 (sql, cols, vec![("Total Broken Appointment Adjustment Amount:", 3, true), ("Total Broken Appointments:", 3, false)])
             }
             BrokenBy::AptStatus => {
                 let wp = if nums.is_empty() { String::new() } else { format!(" AND (appointment.ProvNum IN ({p}) OR appointment.ProvHyg IN ({p})) ", p = j(&nums)) };
-                let sql = format!(
-                    "SELECT DATE_FORMAT(appointment.AptDateTime,'%m/%d/%Y %H:%i:%s') AptDateTime, CONCAT(patient.LName,', ',patient.FName) Patient,doctor.Abbr Doctor,hygienist.Abbr Hygienist,                     appointment.IsHygiene IsHygieneApt FROM appointment INNER JOIN patient ON appointment.PatNum=patient.PatNum LEFT JOIN provider doctor ON doctor.ProvNum=appointment.ProvNum                     LEFT JOIN provider hygienist ON hygienist.ProvNum=appointment.ProvHyg WHERE DATE(appointment.AptDateTime) BETWEEN {} AND {} AND appointment.AptStatus=5 {wp}                    ORDER BY appointment.AptDateTime,patient.LName,patient.FName ",
+                let mut sql = format!(
+                    "SELECT DATE_FORMAT(appointment.AptDateTime,'%m/%d/%Y %H:%i:%s') AptDateTime, CONCAT(patient.LName,', ',patient.FName) Patient,doctor.Abbr Doctor,hygienist.Abbr Hygienist,                     appointment.IsHygiene IsHygieneApt {clin_col}FROM appointment INNER JOIN patient ON appointment.PatNum=patient.PatNum LEFT JOIN provider doctor ON doctor.ProvNum=appointment.ProvNum                     LEFT JOIN provider hygienist ON hygienist.ProvNum=appointment.ProvHyg {}WHERE DATE(appointment.AptDateTime) BETWEEN {} AND {} AND appointment.AptStatus=5 {wp}",
+                    if ce { "LEFT JOIN clinic ON clinic.ClinicNum=appointment.ClinicNum " } else { "" },
                     d(start),
                     d(end)
                 );
+                sql += &if ce { format!("{} ORDER BY clinic.Description,appointment.AptDateTime,patient.LName,patient.FName", where_clin("appointment")) } else { "                    ORDER BY appointment.AptDateTime,patient.LName,patient.FName ".to_string() };
                 let cols = vec![qc("AptDate", 85.0, Kind::Date("d")), qc("Patient", 220.0, Kind::Str), qc("Doctor", 165.0, Kind::Str), qc("Hygienist", 165.0, Kind::Str), qc("IsHyg", 50.0, Kind::Bool)];
                 (sql, cols, vec![("Total Broken Appointments:", 0, false)])
             }
@@ -830,10 +905,17 @@ impl Session {
             None => "All Providers".to_string(),
             Some(ix) => ix.iter().map(|i| plist[*i].abbr.clone()).collect::<Vec<_>>().join(", "),
         };
-        let mut out = ReportOutput { title: "Broken Appointments".into(), subtitles: vec![desc, sub_provs, String::new()], ..Default::default() };
+        let mut out = ReportOutput { title: "Broken Appointments".into(), subtitles: vec![desc, sub_provs, if ce { clinics.subtitle("All Clinics") } else { String::new() }], ..Default::default() };
         let title = format!("Date: {}", self.rl_today_text());
-        if let Some(t) = qtable(&title, &cols, &rows) {
-            out.tables.push(t);
+        let tables = if ce {
+            let ci = rows.first().map_or(0, |r| r.len() - 1);
+            let keys: Vec<String> = rows.iter().map(|r| raw(&r[ci])).collect();
+            qtables_split(&title, &cols, &rows, &keys)
+        } else {
+            qtable(&title, &cols, &rows).into_iter().collect()
+        };
+        if !tables.is_empty() {
+            out.tables.extend(tables);
             // The group summaries: the column's values summed (currency) or counted.
             for (label, col, sum) in summaries {
                 let v = if sum { crate::format::currency(rows.iter().map(|r| pin_double(&raw(&r[col]))).sum()) } else { rows.len().to_string() };
@@ -926,13 +1008,18 @@ impl Session {
         Ok((p, t))
     }
 
-    pub fn rpt_hidden_splits(&mut self, from: NaiveDate, to: NaiveDate, provs: Option<&[usize]>, types: Option<&[usize]>) -> Result<ReportOutput> {
+    pub fn rpt_hidden_splits(&mut self, from: NaiveDate, to: NaiveDate, provs: Option<&[usize]>, types: Option<&[usize]>, clinics: &crate::clinics_reports::ClinicPick) -> Result<ReportOutput> {
         if provs.is_some_and(|p| p.is_empty()) {
             return fail("At least one provider must be selected.");
         }
         if types.is_some_and(|p| p.is_empty()) {
             return fail("At least one unearned type must be selected.");
         }
+        if clinics.enabled && !clinics.all && clinics.sel.is_empty() {
+            return fail("At least one clinic must be selected.");
+        }
+        let ce = clinics.enabled;
+        let clinic_nums = clinics.row_nums();
         let (plist, tlist) = self.rpt_hidden_lists()?;
         let (pn, sp): (Vec<i64>, String) = match provs {
             None => (plist.iter().map(|p| p.prov_num).collect(), "All Providers".into()),
@@ -944,23 +1031,30 @@ impl Session {
         };
         let j = |v: &[i64]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(",");
         let mut sql = format!(
-            "SELECT paysplit.DatePay, CONCAT(patient.LName,', ',patient.FName),COALESCE(provider.Abbr,'') Abbr,COALESCE(procedurecode.ProcCode,'') ProcCode,             COALESCE(procedurecode.Descript,'') Descript,paysplit.SplitAmt FROM paysplit INNER JOIN definition ON definition.DefNum=paysplit.UnearnedType AND definition.ItemValue!=''             INNER JOIN patient ON patient.PatNum=paysplit.PatNum LEFT JOIN procedurelog ON procedurelog.ProcNum=paysplit.ProcNum LEFT JOIN procedurecode ON procedurecode.CodeNum=procedurelog.CodeNum             LEFT JOIN provider ON provider.ProvNum=paysplit.ProvNum LEFT JOIN clinic ON clinic.ClinicNum=paysplit.ClinicNum WHERE paysplit.ProvNum IN ({}) ",
+            "SELECT paysplit.DatePay, CONCAT(patient.LName,', ',patient.FName),COALESCE(provider.Abbr,'') Abbr,{}COALESCE(procedurecode.ProcCode,'') ProcCode,             COALESCE(procedurecode.Descript,'') Descript,paysplit.SplitAmt FROM paysplit INNER JOIN definition ON definition.DefNum=paysplit.UnearnedType AND definition.ItemValue!=''             INNER JOIN patient ON patient.PatNum=paysplit.PatNum LEFT JOIN procedurelog ON procedurelog.ProcNum=paysplit.ProcNum LEFT JOIN procedurecode ON procedurecode.CodeNum=procedurelog.CodeNum             LEFT JOIN provider ON provider.ProvNum=paysplit.ProvNum LEFT JOIN clinic ON clinic.ClinicNum=paysplit.ClinicNum WHERE paysplit.ProvNum IN ({}) ",
+            if ce { "IF(clinic.IsHidden=0,clinic.Abbr,CONCAT(clinic.Abbr,'(hidden)'))," } else { "" },
             j(&pn)
         );
         if !tn.is_empty() {
             sql += &format!("AND paysplit.UnearnedType IN ({}) ", j(&tn));
         }
-        sql += &format!("AND paysplit.DatePay>={} AND paysplit.DatePay<={} ORDER BY paysplit.DatePay,patient.LName,patient.FName", from.format("'%Y-%m-%d 00:00:00'"), to.format("'%Y-%m-%d 23:59:59'"));
-        let rows = self.db.rows(&sql, ())?;
-        let cols = [
-            qc("Date", 90.0, Kind::Date("d")),
-            qc("Patient", 140.0, Kind::Str),
-            qc("Provider", 90.0, Kind::Str),
-            qc("Code", 65.0, Kind::Str),
-            qc("Description", 220.0, Kind::Str),
-            qc("Amount", 80.0, Kind::Num("n")),
-        ];
-        let mut out = ReportOutput { title: "Hidden Payment Splits".into(), subtitles: vec![self.rl_practice_title()?, sp, st], ..Default::default() };
+        sql += &format!("AND paysplit.DatePay>={} AND paysplit.DatePay<={} ", from.format("'%Y-%m-%d 00:00:00'"), to.format("'%Y-%m-%d 23:59:59'"));
+        if !clinic_nums.is_empty() {
+            sql += &format!("AND paysplit.ClinicNum IN ({}) ", j(&clinic_nums));
+        }
+        sql += "ORDER BY paysplit.DatePay,patient.LName,patient.FName";
+        // Db.GetTable reads it over the text protocol; rows tied on the order come back in that order.
+        let rows = self.db.rows_text(&sql)?;
+        let mut cols = vec![qc("Date", 90.0, Kind::Date("d")), qc("Patient", 140.0, Kind::Str), qc("Provider", 90.0, Kind::Str)];
+        if ce {
+            cols.push(qc("Clinic", 50.0, Kind::Str));
+        }
+        cols.extend([qc("Code", 65.0, Kind::Str), qc("Description", 220.0, Kind::Str), qc("Amount", 80.0, Kind::Num("n"))]);
+        let mut subtitles = vec![self.rl_practice_title()?, sp, st];
+        if ce {
+            subtitles.push(clinics.subtitle("All Clinics (includes hidden)"));
+        }
+        let mut out = ReportOutput { title: "Hidden Payment Splits".into(), subtitles, ..Default::default() };
         out.tables.extend(qtable("Hidden PaySplits", &cols, &rows));
         Ok(out)
     }

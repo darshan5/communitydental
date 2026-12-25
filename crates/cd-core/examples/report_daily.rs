@@ -33,6 +33,15 @@ pub fn dump(out: &ReportOutput) {
     }
 }
 
+/// A clinic picker spec as RptDailyRef sets it: "all:Y" (IsAllSelected) or "clinic:n" (ClinicNumSelected).
+fn combo_set(c: &mut cd_core::clinics_reports::ClinicCombo, v: &str) {
+    if v == "all:Y" {
+        c.select_all();
+    } else if let Some(n) = v.strip_prefix("clinic:") {
+        c.select_num(n.parse().unwrap());
+    }
+}
+
 fn main() {
     let settings = Settings { server: "127.0.0.1".into(), database: "cdtest".into(), user: "root".into(), password: String::new() };
     let user = std::env::var("RPT_USER").unwrap_or("Admin".into());
@@ -165,6 +174,9 @@ fn main() {
                     "radioWriteoffPay" if yes(v) => o.writeoff = 0,
                     "radioWriteoffProc" if yes(v) => o.writeoff = 1,
                     "radioWriteoffClaim" if yes(v) => o.writeoff = 2,
+                    "checkAllClin" => o.clinics.all = yes(v),
+                    "listClin" => o.clinics.sel = sel(v),
+                    "checkClinicBreakdown" => o.clinic_breakdown = yes(v),
                     _ => panic!("{k}"),
                 }
             }
@@ -202,6 +214,10 @@ fn main() {
                     }
                     "checkAllProv" => o.all_provs = yes(v),
                     "listProv" => o.prov_sel = sel(v),
+                    "checkAllClin" => o.clinics.set_all(yes(v)),
+                    "listClin" => {
+                        o.clinics.sel = sel(v);
+                    }
                     _ => panic!("{k}"),
                 }
             }
@@ -252,6 +268,7 @@ fn main() {
                     "radioPatient" if yes(v) => o.group_by = 1,
                     "radioProcDate" if yes(v) => o.group_by = 2,
                     "radioProc" if yes(v) => o.group_by = 0,
+                    "comboClinics" => combo_set(&mut o.clinics, v),
                     _ => {}
                 }
             }
@@ -266,6 +283,9 @@ fn main() {
                     o.from = a.into();
                     o.to = b.into();
                 }
+                if k == "comboBoxClinicPicker" {
+                    combo_set(&mut o.clinics, v);
+                }
             }
             grid = true;
             s.pat_portion_run(&o)
@@ -275,6 +295,9 @@ fn main() {
             for (k, v) in &spec {
                 if k == "textCarrier" {
                     o.carrier = v.clone();
+                }
+                if k == "comboClinics" {
+                    combo_set(&mut o.clinics, v);
                 }
             }
             grid = true;
@@ -312,6 +335,8 @@ fn main() {
                     "listBoxProvs" => o.prov_sel = sel(v),
                     "checkAllBillType" => o.all_bill = y,
                     "listBoxBillTypes" => o.bill_sel = sel(v),
+                    "checkAllClin" => o.all_clin = y,
+                    "listBoxClins" => o.clin_sel = sel(v),
                     _ => {}
                 }
             }
@@ -337,10 +362,11 @@ fn main() {
                     "checkUseTreatingProvider" => o.treating_prov = y,
                     "textOverAmount" => o.over_amount = v.clone(),
                     "comboMonthStart" => o.month_start = v.trim_start_matches("idx:").parse().unwrap(),
+                    "comboClinics" => combo_set(&mut o.clinics, v),
                     _ => panic!("{k}"),
                 }
             }
-            println!("C|LName|FName|Contact|Annual Max|Amt Used|Amt Pend|Amt Rem|Treat Plan|Insurance Carrier");
+            println!("C|LName|FName|Contact|Annual Max|Amt Used|Amt Pend|Amt Rem|Treat Plan|Insurance Carrier{}", if o.clinics.enabled { "|Clinic" } else { "" });
             for r in s.treat_finder_run(&o).unwrap() {
                 println!("R|{}", r.cells.iter().map(|c| c.replace("\r\n", "~")).collect::<Vec<_>>().join("|"));
             }

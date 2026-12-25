@@ -9,7 +9,12 @@ fn dump(o: &ReportOutput) {
         println!("H {t}");
     }
     for t in &o.tables {
-        println!("Q {}", t.title);
+        let mut lines: Vec<&str> = t.title.split('\n').collect();
+        let q = lines.pop().unwrap_or("");
+        for h in lines {
+            println!("QI {h}");
+        }
+        println!("Q {q}");
         println!("C {}", t.columns.iter().map(|c| c.heading.clone()).collect::<Vec<_>>().join("|"));
         for r in &t.rows {
             println!("R {}", r.iter().map(|c| c.replace("\r\n", "~")).collect::<Vec<_>>().join("|"));
@@ -32,6 +37,24 @@ fn main() {
     let o = |k: &str| opts.get(k).cloned().unwrap_or_default();
     let idx = |k: &str| -> Option<Vec<usize>> { let v = o(k); if v.is_empty() || v == "all" { None } else { Some(v.split(',').map(|x| x.parse().unwrap()).collect()) } };
     let date = |k: &str| chrono::NaiveDate::parse_from_str(&o(k), "%Y-%m-%d").unwrap();
+    // Clinics: clin=all (All checked), clin=n,m (rows selected), absent = the window's Load.
+    let user = s.user.clone();
+    let mut pick = match args[0].as_str() {
+        "appts" => cd_core::clinics_reports::ClinicPick::load_no_all(&mut s.db, &user).unwrap(),
+        "hidden" => cd_core::clinics_reports::ClinicPick::load_all_checked(&mut s.db, &user).unwrap(),
+        _ => cd_core::clinics_reports::ClinicPick::load(&mut s.db, &user).unwrap(),
+    };
+    if let Some(c) = opts.get("clin") {
+        if c == "all" {
+            pick.all = true;
+            if !pick.all_clears {
+                pick.sel = (0..pick.items.len()).collect();
+            }
+        } else {
+            pick.all = false;
+            pick.sel = if c.is_empty() { vec![] } else { c.split(',').map(|x| x.parse().unwrap()).collect() };
+        }
+    }
     let r = match args[0].as_str() {
         "inscos" => s.rpt_ins_co(&o("carrier")),
         "rx" => s.rpt_prescriptions(o("by") != "drug", &o("text")),
@@ -47,11 +70,11 @@ fn main() {
         "newpat" => s.rpt_new_patients(&o("from"), &o("to"), idx("provs").as_deref(), o("addr") == "Y", o("prod") == "Y"),
         "active" => {
             let st: Option<Vec<i64>> = idx("status").map(|v| v.iter().map(|i| cd_core::report_lists::PATIENT_STATUSES[*i].0).collect());
-            s.rpt_active_patients(date("start"), date("end"), idx("provs").as_deref(), idx("bill").as_deref(), st.as_deref())
+            s.rpt_active_patients(date("start"), date("end"), idx("provs").as_deref(), idx("bill").as_deref(), st.as_deref(), &pick)
         }
         "appts" => {
             let ws = [o("wsr") == "Y", o("wsn") == "Y", o("wsa") == "Y", o("wse") == "Y"];
-            s.rpt_appointments(&o("from"), &o("to"), idx("provs").as_deref(), o("created") == "Y", o("notes") == "Y", ws)
+            s.rpt_appointments(&o("from"), &o("to"), idx("provs").as_deref(), o("created") == "Y", o("notes") == "Y", ws, &pick)
         }
         "broken" => {
             let by = match o("by").as_str() {
@@ -61,10 +84,10 @@ fn main() {
             };
             let (_, _, types, _) = s.rpt_broken_defaults().unwrap();
             let adj: Vec<i64> = idx("adj").unwrap_or_default().iter().map(|i| types[*i].def_num).collect();
-            s.rpt_broken(date("start"), date("end"), idx("provs").as_deref(), by, &adj)
+            s.rpt_broken(date("start"), date("end"), idx("provs").as_deref(), by, &adj, &pick)
         }
         "refanalysis" => s.rpt_referral_analysis(&o("from"), &o("to"), idx("provs").as_deref(), o("addr") == "Y", o("land") == "Y", o("new") == "Y"),
-        "hidden" => s.rpt_hidden_splits(date("from"), date("to"), idx("provs").as_deref(), idx("types").as_deref()),
+        "hidden" => s.rpt_hidden_splits(date("from"), date("to"), idx("provs").as_deref(), idx("types").as_deref(), &pick),
         x => panic!("{x}"),
     };
     match r {

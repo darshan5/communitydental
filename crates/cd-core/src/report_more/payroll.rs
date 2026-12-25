@@ -24,6 +24,8 @@ pub struct PayrollOpts {
     pub periods: Vec<PayPeriod>,
     /// _selectedPayPeriodIdx (-1 without pay periods).
     pub period: i64,
+    /// listClin with its All box, shown with clinics on.
+    pub clinics: crate::clinics_reports::ClinicPick,
 }
 
 /// One row of a source table (ProviderPayrollRow).
@@ -51,7 +53,9 @@ impl Session {
         let periods = self.db.select::<PayPeriod>("ORDER BY DateStart", ())?;
         let allow_today = self.db.pref("ProviderPayrollAllowToday")?.as_deref() == Some("1");
         let today = self.today();
-        let mut o = PayrollOpts { detailed, from: today, to: today, provs, all_provs: false, all_provs_enabled, prov_sel: vec![], allow_today, periods, period: -1 };
+        let user = self.user.clone();
+        let clinics = crate::clinics_reports::ClinicPick::load(&mut self.db, &user)?;
+        let mut o = PayrollOpts { detailed, from: today, to: today, provs, all_provs: false, all_provs_enabled, prov_sel: vec![], allow_today, periods, period: -1, clinics };
         self.payroll_this_period(&mut o);
         Ok(o)
     }
@@ -107,12 +111,17 @@ impl Session {
         if !o.all_provs && o.prov_sel.is_empty() {
             return fail("At least one provider must be selected.");
         }
+        if o.clinics.enabled && !o.clinics.all && o.clinics.sel.is_empty() {
+            return fail("At least one clinic must be selected.");
+        }
         if o.to < o.from {
             return fail("To date cannot be before From date.");
         }
         let provs: Vec<i64> = if o.all_provs { o.provs.iter().map(|p| p.prov_num).collect() } else { o.prov_sel.iter().map(|i| o.provs[*i].prov_num).collect() };
         let has_provs = !o.all_provs && !provs.is_empty();
-        let tables = self.payroll_tables(o.from, o.to, &provs, has_provs)?;
+        // listClinics: the selected rows (All selects every row); hasAllClinics leaves the clinic out of the queries.
+        let clinic_nums: Vec<i64> = if o.clinics.enabled && !o.clinics.all { o.clinics.row_nums() } else { vec![] };
+        let tables = self.payroll_tables(o.from, o.to, &provs, has_provs, &clinic_nums)?;
         let mut sources: Vec<Vec<PRow>> = tables
             .iter()
             .enumerate()
@@ -203,8 +212,8 @@ impl Session {
         let practice = self.db.pref("PracticeTitle")?.unwrap_or_default();
         let provs_sub = if o.all_provs { "All Providers".to_string() } else { o.prov_sel.iter().map(|i| o.provs[*i].abbr.clone()).collect::<Vec<_>>().join(", ") };
         let mut subtitles = vec![practice, format!("{} - {}", short_date_raw(o.from), short_date_raw(o.to)), provs_sub];
-        if self.db.pref("EasyNoClinics")?.as_deref() == Some("0") {
-            subtitles.push("All Clinics (includes hidden)".into());
+        if o.clinics.enabled {
+            subtitles.push(o.clinics.subtitle("All Clinics (includes hidden)"));
         }
         Ok(Layout { title: "Provider Payroll Production and Income".into(), subtitles, queries: vec![query] }.render())
     }
@@ -212,11 +221,19 @@ impl Session {
     /// RpProdInc.GetProviderPayrollDataSet (no clinic filter: clinics are all included): production, write-off
     /// estimates, adjustments, write-offs, allocated and unallocated patient income, insurance income and insurance
     /// income not finalized; each row PatNum, ProvNum, ClinicNum, TranDate, Amount, WriteOff, WriteOffEst.
-    fn payroll_tables(&mut self, from: NaiveDate, to: NaiveDate, provs: &[i64], has_provs: bool) -> Result<Vec<Vec<Vec<Val>>>> {
+    fn payroll_tables(&mut self, from: NaiveDate, to: NaiveDate, provs: &[i64], has_provs: bool, clinic_nums: &[i64]) -> Result<Vec<Vec<Vec<Val>>>> {
         let d = |x: NaiveDate| format!("'{}'", x.format("%Y-%m-%d"));
         let (f, t) = (d(from), d(to));
         let list = provs.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(",");
-        let wp = |table: &str| if has_provs { format!("AND {table}.ProvNum IN ({list}) ") } else { String::new() };
+        let clist = clinic_nums.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(",");
+        // whereProv then whereClin.
+        let wp = |table: &str| {
+            let mut w = if has_provs { format!("AND {table}.ProvNum IN ({list}) ") } else { String::new() };
+            if !clinic_nums.is_empty() {
+                w += &format!("AND {table}.ClinicNum IN ({clist}) ");
+            }
+            w
+        };
         let hidden: Vec<String> = self.db.select::<Def>("WHERE Category = ? AND ItemValue != ''", (DefCat::PaySplitUnearnedType.0,))?.iter().map(|d| d.def_num.to_string()).collect();
         let bad_debt = self.db.pref("BadDebtAdjustmentTypes")?.filter(|x| !x.is_empty()).unwrap_or_else(|| "0".into());
         let mut out = vec![];

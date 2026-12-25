@@ -56,6 +56,21 @@ impl ClinicPick {
         Ok(p)
     }
 
+    /// The Load of FormRpAppointments: "Unassigned" (unless restricted) selected, then the current clinic's row instead;
+    /// All is never checked at load.
+    pub fn load_no_all(db: &mut Db, user: &Userod) -> Result<ClinicPick> {
+        let mut p = ClinicPick::load(db, user)?;
+        if p.enabled {
+            p.all = false;
+            let current = clinics::current();
+            p.sel = if p.restricted { vec![] } else { vec![0] };
+            if let Some(i) = p.clinics.iter().position(|c| c.clinic_num == current) {
+                p.sel = vec![i + if p.restricted { 0 } else { 1 }];
+            }
+        }
+        Ok(p)
+    }
+
     /// checkAllClin_Click: checking selects every row, unchecking clears the list (for `all_clears` windows checking
     /// clears the list).
     pub fn set_all(&mut self, on: bool) {
@@ -164,6 +179,32 @@ impl ClinicPick {
             return Ok(out);
         }
         Ok(v)
+    }
+
+    /// The selected rows' clinic numbers (with All every row), without the hidden clinics All adds elsewhere
+    /// (FormRpHiddenPaySplits' listBoxClinic items). Empty when clinics are off.
+    pub fn row_nums(&self) -> Vec<i64> {
+        if !self.enabled {
+            return vec![];
+        }
+        self.rows().iter().map(|r| self.row_clinic(*r)).collect()
+    }
+
+    /// The selected rows' clinic numbers (no All handling), then with All every clinic the user may see
+    /// (FormRpAppointments / FormRpBrokenAppointments: SelectedIndices, then Union GetAllForUserod).
+    pub fn sel_nums(&self, db: &mut Db, user: &Userod) -> Result<Vec<i64>> {
+        if !self.enabled {
+            return Ok(vec![]);
+        }
+        let mut out: Vec<i64> = self.sel.iter().map(|r| self.row_clinic(*r)).collect();
+        if self.all {
+            for c in clinics::all_for_user(db, user)? {
+                if !out.contains(&c.clinic_num) {
+                    out.push(c.clinic_num);
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// GetClinicsForReport: the selected rows' clinics ("Unassigned" as clinic 0 with that Abbr and no Description),

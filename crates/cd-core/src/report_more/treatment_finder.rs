@@ -27,6 +27,8 @@ pub struct TreatFinderOpts {
     pub code_to: String,
     pub assume_general: bool,
     pub treating_prov: bool,
+    /// comboClinics (All with hidden, Unassigned, multi-select), shown with clinics on.
+    pub clinics: crate::clinics_reports::ClinicCombo,
 }
 
 /// One row: the patient, the grid's cells and the export's raw values.
@@ -60,6 +62,8 @@ impl Session {
         }
         let bills = self.db.select::<Def>("WHERE Category = ? AND IsHidden = 0 ORDER BY ItemOrder", (DefCat::BillingTypes.0,))?;
         let today = self.today();
+        let user = self.user.clone();
+        let clinics = crate::clinics_reports::ClinicCombo::load(&mut self.db, &user, true, true, true, "Unassigned")?;
         Ok(TreatFinderOpts {
             include_no_ins: false,
             include_with_appts: false,
@@ -77,10 +81,11 @@ impl Session {
             code_to: String::new(),
             assume_general: self.db.pref("TreatFinderProcsAllGeneral")?.as_deref() == Some("1"),
             treating_prov: false,
+            clinics,
         })
     }
 
-    /// FillGrid with GetTreatmentFinderList (clinics off).
+    /// FillGrid with GetTreatmentFinderList; with clinics on the patients' clinic is filtered on and shown last.
     pub fn treat_finder_run(&mut self, o: &TreatFinderOpts) -> Result<Vec<TreatFinderRow>> {
         let esc = |s: &str| s.replace('\\', "\\\\").replace('\'', "\\'");
         let above: f64 = o.over_amount.trim().parse().unwrap_or(0.0);
@@ -113,6 +118,11 @@ impl Session {
         }
         if !bills.is_empty() && !bills.contains(&0) {
             q += &format!(" AND patient.BillingType IN ({})", join(&bills));
+        }
+        let user = self.user.clone();
+        let clinic_nums = o.clinics.nums(&mut self.db, &user)?;
+        if o.clinics.enabled && !clinic_nums.is_empty() {
+            q += &format!(" AND patient.ClinicNum IN ({})", join(&clinic_nums));
         }
         if !o.include_with_appts {
             q += " AND procedurelog.PatNum NOT IN ( SELECT PatNum FROM appointment WHERE appointment.AptStatus=1 AND appointment.AptDateTime>=CURDATE())";
@@ -214,7 +224,10 @@ impl Session {
                 let fam = if fam_max_v <= 0.0 { String::new() } else { format!("F: {}", nums[i + 1]) };
                 ind + &fam
             };
-            let cells = vec![t(1), t(2), contact.clone(), pair(0), pair(2), pair(4), pair(6), nums[8].clone(), t(18)];
+            let mut cells = vec![t(1), t(2), contact.clone(), pair(0), pair(2), pair(4), pair(6), nums[8].clone(), t(18)];
+            if o.clinics.enabled {
+                cells.push(t(19));
+            }
             let mut rawv = vec![pat_num.to_string(), t(1), t(2), contact, address, t(10), t(11), t(12)];
             rawv.extend(nums.iter().cloned());
             rawv.push(t(18));

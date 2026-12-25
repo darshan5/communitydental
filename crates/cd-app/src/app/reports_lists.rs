@@ -56,11 +56,11 @@ enum Form {
     Birthdays { from: String, to: String },
     ProcCodes { scheds: Vec<FeeSched>, provs: Vec<Provider>, sched: usize, prov: usize, by_cat: bool, blanks: bool },
     NewPatients { from: String, to: String, provs: Vec<String>, pick: Pick, address: bool, prod: bool },
-    Active { start: String, end: String, types: Vec<Def>, provs: Vec<String>, bill: Pick, prov: Pick, status: Pick },
-    Appts { from: String, to: String, provs: Vec<String>, prov: Pick, created: bool, notes: bool, ws: [bool; 4] },
-    Broken { start: String, end: String, provs: Vec<String>, prov: Pick, by: u8, proc_opt: i64, proc_choice: usize, types: Vec<Def>, adj: Vec<usize> },
+    Active { start: String, end: String, types: Vec<Def>, provs: Vec<String>, bill: Pick, prov: Pick, status: Pick, clinics: cd_core::clinics_reports::ClinicPick },
+    Appts { from: String, to: String, provs: Vec<String>, prov: Pick, created: bool, notes: bool, ws: [bool; 4], clinics: cd_core::clinics_reports::ClinicPick },
+    Broken { start: String, end: String, provs: Vec<String>, prov: Pick, by: u8, proc_opt: i64, proc_choice: usize, types: Vec<Def>, adj: Vec<usize>, clinics: cd_core::clinics_reports::ClinicPick },
     RefAnalysis { from: String, to: String, provs: Vec<String>, pick: Pick, address: bool, landscape: bool, new_pats: bool },
-    Hidden { from: String, to: String, provs: Vec<Provider>, types: Vec<Def>, prov: Pick, typ: Pick },
+    Hidden { from: String, to: String, provs: Vec<Provider>, types: Vec<Def>, prov: Pick, typ: Pick, clinics: cd_core::clinics_reports::ClinicPick },
 }
 
 struct ListsDialog {
@@ -114,12 +114,20 @@ pub(super) fn open(name: &str, s: &mut Session) -> Option<Result<Box<dyn ReportD
             "ODActivePatients" => {
                 let (types, p) = s.rpt_active_lists().map_err(e)?;
                 let t = cd_core::format::short_date_raw(today);
-                ("Active Patients", Form::Active { start: t.clone(), end: t, types, provs: long(s, &p)?, bill: Pick::new_all(), prov: Pick::new_all(), status: Pick::new_all() })
+                {
+                    let user = s.user.clone();
+                    let clinics = cd_core::clinics_reports::ClinicPick::load(&mut s.db, &user).map_err(e)?;
+                    ("Active Patients", Form::Active { start: t.clone(), end: t, types, provs: long(s, &p)?, bill: Pick::new_all(), prov: Pick::new_all(), status: Pick::new_all(), clinics })
+                }
             }
             "ODAppointments" => {
                 let t = cd_core::format::short_date_raw(today + chrono::Duration::days(1));
                 let p = s.rl_providers().map_err(e)?;
-                ("Appointments", Form::Appts { from: t.clone(), to: t, provs: long(s, &p)?, prov: Pick::new_all(), created: false, notes: false, ws: [false; 4] })
+                {
+                    let user = s.user.clone();
+                    let clinics = cd_core::clinics_reports::ClinicPick::load_no_all(&mut s.db, &user).map_err(e)?;
+                    ("Appointments", Form::Appts { from: t.clone(), to: t, provs: long(s, &p)?, prov: Pick::new_all(), created: false, notes: false, ws: [false; 4], clinics })
+                }
             }
             "ODBrokenAppointments" => {
                 let (by, proc_opt, types, sel) = s.rpt_broken_defaults().map_err(e)?;
@@ -131,9 +139,11 @@ pub(super) fn open(name: &str, s: &mut Session) -> Option<Result<Box<dyn ReportD
                     BrokenBy::AptStatus => 2,
                 };
                 let choices = if proc_opt == 3 { 3 } else { 1 };
+                let user = s.user.clone();
+                let clinics = cd_core::clinics_reports::ClinicPick::load(&mut s.db, &user).map_err(e)?;
                 (
                     "Broken Appointments",
-                    Form::Broken { start: t.clone(), end: t, provs: long(s, &p)?, prov: Pick::new_all(), by, proc_opt, proc_choice: choices - 1, types, adj: sel.into_iter().collect() },
+                    Form::Broken { start: t.clone(), end: t, provs: long(s, &p)?, prov: Pick::new_all(), by, proc_opt, proc_choice: choices - 1, types, adj: sel.into_iter().collect(), clinics },
                 )
             }
             "ODReferralAnalysis" => {
@@ -144,7 +154,11 @@ pub(super) fn open(name: &str, s: &mut Session) -> Option<Result<Box<dyn ReportD
             "ODHiddenPaySplits" => {
                 let (provs, types) = s.rpt_hidden_lists().map_err(e)?;
                 let from = cd_core::format::short_date_raw(today.checked_sub_months(chrono::Months::new(1)).unwrap());
-                ("Hidden Payment Splits", Form::Hidden { from, to: cd_core::format::short_date_raw(today), provs, types, prov: Pick::new_all(), typ: Pick::new_all() })
+                {
+                    let user = s.user.clone();
+                    let clinics = cd_core::clinics_reports::ClinicPick::load_all_checked(&mut s.db, &user).map_err(e)?;
+                    ("Hidden Payment Splits", Form::Hidden { from, to: cd_core::format::short_date_raw(today), provs, types, prov: Pick::new_all(), typ: Pick::new_all(), clinics })
+                }
             }
             _ => return Err("not built".into()),
         };
@@ -206,17 +220,19 @@ impl ReportDialog for ListsDialog {
                 ui.checkbox(address, "Include address");
                 ui.checkbox(prod, "Exclude patients with no production");
             }
-            Form::Active { start, end, types, provs, bill, prov, status } => {
+            Form::Active { start, end, types, provs, bill, prov, status, clinics } => {
                 dates(ui, start, end);
                 ui.horizontal_top(|ui| {
                     prov.show(ui, "Providers", provs);
                     bill.show(ui, "Billing Types", &types.iter().map(|d| d.item_name.clone()).collect::<Vec<_>>());
                     status.show(ui, "Patient Status", &PATIENT_STATUSES.iter().map(|x| x.1.to_string()).collect::<Vec<_>>());
                 });
+                super::reports_daily::clinics(ui, clinics);
             }
-            Form::Appts { from, to, provs, prov, created, notes, ws } => {
+            Form::Appts { from, to, provs, prov, created, notes, ws, clinics } => {
                 dates(ui, from, to);
                 prov.show(ui, "Providers", provs);
+                super::reports_daily::clinics(ui, clinics);
                 ui.radio_value(created, false, "Appointment date");
                 ui.radio_value(created, true, "Date appointment created");
                 ui.checkbox(notes, "Show note appointments");
@@ -229,9 +245,10 @@ impl ReportDialog for ListsDialog {
                     }
                 });
             }
-            Form::Broken { start, end, provs, prov, by, proc_opt, proc_choice, types, adj } => {
+            Form::Broken { start, end, provs, prov, by, proc_opt, proc_choice, types, adj, clinics } => {
                 dates(ui, start, end);
                 prov.show(ui, "Providers", provs);
+                super::reports_daily::clinics(ui, clinics);
                 ui.horizontal(|ui| {
                     if *proc_opt != 0 {
                         ui.radio_value(by, 0, "By ADA procedure code");
@@ -270,12 +287,13 @@ impl ReportDialog for ListsDialog {
                 }
                 ui.checkbox(new_pats, "New patients only");
             }
-            Form::Hidden { from, to, provs, types, prov, typ } => {
+            Form::Hidden { from, to, provs, types, prov, typ, clinics } => {
                 dates(ui, from, to);
                 ui.horizontal_top(|ui| {
                     prov.show(ui, "Providers", &provs.iter().map(|p| p.abbr.clone()).collect::<Vec<_>>());
                     typ.show(ui, "Unearned Types", &types.iter().map(|d| d.item_name.clone()).collect::<Vec<_>>());
                 });
+                super::reports_daily::clinics(ui, clinics);
             }
         }
         ui.separator();
@@ -299,22 +317,22 @@ impl ReportDialog for ListsDialog {
                 Some(f) => s.rpt_proc_codes(f, if *prov == 0 { None } else { provs.get(prov - 1) }, *by_cat, *blanks).map_err(e),
             },
             Form::NewPatients { from, to, pick, address, prod, .. } => s.rpt_new_patients(from, to, pick.value().as_deref(), *address, *prod).map_err(e),
-            Form::Active { start, end, bill, prov, status, .. } => (|| {
+            Form::Active { start, end, bill, prov, status, clinics, .. } => (|| {
                 let st: Option<Vec<i64>> = status.value().map(|v| v.iter().map(|i| PATIENT_STATUSES[*i].0).collect());
-                s.rpt_active_patients(date_or_err(start)?, date_or_err(end)?, prov.value().as_deref(), bill.value().as_deref(), st.as_deref()).map_err(e)
+                s.rpt_active_patients(date_or_err(start)?, date_or_err(end)?, prov.value().as_deref(), bill.value().as_deref(), st.as_deref(), clinics).map_err(e)
             })(),
-            Form::Appts { from, to, prov, created, notes, ws, .. } => s.rpt_appointments(from, to, prov.value().as_deref(), *created, *notes, *ws).map_err(e),
-            Form::Broken { start, end, prov, by, proc_opt, proc_choice, types, adj, .. } => (|| {
+            Form::Appts { from, to, prov, created, notes, ws, clinics, .. } => s.rpt_appointments(from, to, prov.value().as_deref(), *created, *notes, *ws, clinics).map_err(e),
+            Form::Broken { start, end, prov, by, proc_opt, proc_choice, types, adj, clinics, .. } => (|| {
                 let basis = match by {
                     0 => BrokenBy::Procs(if *proc_opt == 3 { [1, 2, 3][*proc_choice] } else { *proc_opt }),
                     1 => BrokenBy::Adjustments,
                     _ => BrokenBy::AptStatus,
                 };
                 let adj: Vec<i64> = adj.iter().map(|i| types[*i].def_num).collect();
-                s.rpt_broken(date_or_err(start)?, date_or_err(end)?, prov.value().as_deref(), basis, &adj).map_err(e)
+                s.rpt_broken(date_or_err(start)?, date_or_err(end)?, prov.value().as_deref(), basis, &adj, clinics).map_err(e)
             })(),
             Form::RefAnalysis { from, to, pick, address, landscape, new_pats, .. } => s.rpt_referral_analysis(from, to, pick.value().as_deref(), *address, *landscape, *new_pats).map_err(e),
-            Form::Hidden { from, to, prov, typ, .. } => (|| s.rpt_hidden_splits(date_or_err(from)?, date_or_err(to)?, prov.value().as_deref(), typ.value().as_deref()).map_err(e))(),
+            Form::Hidden { from, to, prov, typ, clinics, .. } => (|| s.rpt_hidden_splits(date_or_err(from)?, date_or_err(to)?, prov.value().as_deref(), typ.value().as_deref(), clinics).map_err(e))(),
         };
         Some(r)
     }

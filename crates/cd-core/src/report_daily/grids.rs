@@ -20,12 +20,16 @@ pub struct ProcNoteOpts {
     pub provs: Vec<Provider>,
     /// None: All.
     pub prov_sel: Option<Vec<usize>>,
+    /// comboClinics (All with hidden, Unassigned), shown with clinics on.
+    pub clinics: crate::clinics_reports::ClinicCombo,
 }
 
 #[derive(Clone, Debug)]
 pub struct DateRangeOpts {
     pub from: String,
     pub to: String,
+    /// comboBoxClinicPicker (All with hidden, Unassigned), shown with clinics on.
+    pub clinics: crate::clinics_reports::ClinicCombo,
 }
 
 #[derive(Clone, Debug)]
@@ -33,6 +37,8 @@ pub struct UnfinalizedOpts {
     pub carrier: String,
     /// None: all types; else Partial Payment (0) and/or Unfinalized Payment (1).
     pub types: Option<Vec<u8>>,
+    /// comboClinics (All with hidden, Unassigned), shown with clinics on.
+    pub clinics: crate::clinics_reports::ClinicCombo,
 }
 
 fn dt(text: &str) -> Result<chrono::NaiveDate> {
@@ -47,6 +53,13 @@ fn sqld(x: chrono::NaiveDate) -> String {
 }
 
 impl Session {
+    /// The grid windows' clinic picker: All (includes hidden), Unassigned, the user's clinics; starts on Unassigned at
+    /// headquarters, else the current clinic.
+    fn grid_clinics(&mut self) -> Result<crate::clinics_reports::ClinicCombo> {
+        let user = self.user.clone();
+        crate::clinics_reports::ClinicCombo::load(&mut self.db, &user, true, true, true, "Unassigned")
+    }
+
     pub fn proc_note_open(&mut self) -> Result<ProcNoteOpts> {
         let today = short_date_raw(self.today());
         let provs = self.db.select::<Provider>("WHERE IsHidden = 0 AND IsHiddenReport = 0 AND ProvStatus != 2 ORDER BY ItemOrder", ())?;
@@ -59,6 +72,7 @@ impl Session {
             group_by: 0,
             provs,
             prov_sel: None,
+            clinics: self.grid_clinics()?,
         })
     }
 
@@ -128,6 +142,11 @@ impl Session {
         if !provs.is_empty() {
             q += &format!("AND procedurelog.ProvNum IN ({}) ", provs.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(","));
         }
+        let user = self.user.clone();
+        let clinic_nums = o.clinics.nums(&mut self.db, &user)?;
+        if !clinic_nums.is_empty() {
+            q += &format!("AND procedurelog.ClinicNum IN ({}) ", clinic_nums.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(","));
+        }
         q += match o.group_by {
             1 => "GROUP BY procedurelog.PatNum ",
             2 => "GROUP BY procedurelog.ProcDate,procedurelog.PatNum ",
@@ -181,7 +200,7 @@ impl Session {
 
     pub fn pat_portion_open(&mut self) -> Result<DateRangeOpts> {
         let today = short_date_raw(self.today());
-        Ok(DateRangeOpts { from: today.clone(), to: today })
+        Ok(DateRangeOpts { from: today.clone(), to: today, clinics: self.grid_clinics()? })
     }
 
     /// FormRpPatPortionUncollected.FillGrid (RpPatPortionUncollected.GetPatUncollected).
@@ -190,6 +209,13 @@ impl Session {
         let (fd, td) = (sqld(from), sqld(to));
         let hidden: Vec<String> = self.db.select::<Def>("WHERE Category = ? AND ItemValue != ''", (DefCat::PaySplitUnearnedType.0,))?.iter().map(|x| x.def_num.to_string()).collect();
         let not_hidden = if hidden.is_empty() { String::new() } else { format!("AND paysplit.UnearnedType NOT IN ({}) ", hidden.join(",")) };
+        let user = self.user.clone();
+        let clinic_nums = o.clinics.nums(&mut self.db, &user)?;
+        let where_clin = if o.clinics.enabled && !clinic_nums.is_empty() {
+            format!(" AND procedurelog.ClinicNum IN({})", clinic_nums.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(","))
+        } else {
+            String::new()
+        };
         let q = format!(
             "SELECT proc.PatNum, proc.ProcDate,CONCAT(patient.LName,', ',patient.FName) Patient,procedurecode.AbbrDesc,proc.Fee, proc.Fee-proc.InsEst PatPortion, \
             COALESCE(adj.adjAmt,0) Adjustment, COALESCE(pay.splitAmt,0) Payment, proc.Fee-proc.InsEst+COALESCE(adj.adjAmt,0)-COALESCE(pay.splitAmt,0) Uncollected \
@@ -197,7 +223,7 @@ impl Session {
             procedurelog.ProcFee*(procedurelog.BaseUnits+procedurelog.UnitQty) -SUM(IF(claimproc.Status=7,claimproc.WriteOff,0)) Fee, \
             SUM(IF(claimproc.Status=0,claimproc.InsPayEst, IF(claimproc.Status IN(1,4),claimproc.InsPayAmt,0))) +SUM(IF(claimproc.Status NOT IN(7,9),claimproc.WriteOff,0)) InsEst \
             FROM procedurelog LEFT JOIN claimproc ON claimproc.ProcNum=procedurelog.ProcNum AND claimproc.Status IN (0,1,4,7) \
-            WHERE procedurelog.ProcStatus=2 AND procedurelog.ProcDate BETWEEN {fd} AND {td} GROUP BY procedurelog.ProcNum ORDER BY NULL ) proc \
+            WHERE procedurelog.ProcStatus=2 AND procedurelog.ProcDate BETWEEN {fd} AND {td}{where_clin} GROUP BY procedurelog.ProcNum ORDER BY NULL ) proc \
             INNER JOIN patient ON patient.PatNum=proc.PatNum INNER JOIN procedurecode ON procedurecode.CodeNum=proc.CodeNum \
             LEFT JOIN ( SELECT adjustment.ProcNum,SUM(adjustment.AdjAmt) - COALESCE(SUM(paysplit.SplitAmt),0) adjAmt FROM adjustment \
             LEFT JOIN paysplit ON paysplit.AdjNum = adjustment.AdjNum AND paysplit.AdjNum != 0 {not_hidden}WHERE adjustment.ProcNum!=0 \
@@ -217,7 +243,7 @@ impl Session {
     }
 
     pub fn unfinalized_open(&mut self) -> Result<UnfinalizedOpts> {
-        Ok(UnfinalizedOpts { carrier: String::new(), types: None })
+        Ok(UnfinalizedOpts { carrier: String::new(), types: None, clinics: self.grid_clinics()? })
     }
 
     /// FormRpUnfinalizedInsPay (RpUnfinalizedInsPay.GetUnfinalizedInsPay and FillGrid).
@@ -238,14 +264,28 @@ impl Session {
             AND claimproc.IsTransfer=0 GROUP BY claimproc.ClaimNum ) partialpay"
         );
         let rows = super_rows(&mut self.db, &q)?;
+        let ce = o.clinics.enabled;
+        let user = self.user.clone();
+        let clinic_nums = o.clinics.nums(&mut self.db, &user)?;
+        let all_clinics: Vec<Clinic> = if ce { self.db.select::<Clinic>("", ())? } else { vec![] };
         let mut t = ReportTable { title: "Unfinalized Insurance Payments".into(), ..Default::default() };
-        t.columns = vec![col("Type", 120.0), col("Patient", 200.0), col("Carrier", 200.0), col("Date", 90.0), col("Date of Service", 100.0), col("Amount", 90.0)];
+        t.columns = vec![col("Type", 120.0), col("Patient", 200.0), col("Carrier", 200.0)];
+        if ce {
+            t.columns.push(col("Clinic", 160.0));
+        }
+        t.columns.extend([col("Date", 90.0), col("Date of Service", 100.0), col("Amount", 90.0)]);
         for r in &rows {
             let kind: u8 = if cell_text(&r[0]) == "PartialPayment" { 0 } else { 1 };
             if let Some(types) = &o.types {
                 if !types.contains(&kind) {
                     continue;
                 }
+            }
+            // Clinics.GetClinic, else "Unassigned" as clinic 0.
+            let clinic = all_clinics.iter().find(|c| c.clinic_num == cell_f64(&r[3]) as i64 && c.clinic_num != 0).cloned();
+            let clinic_num = clinic.as_ref().map_or(0, |c| c.clinic_num);
+            if ce && !clinic_nums.contains(&clinic_num) {
+                continue;
             }
             let pat = self.db.select_one::<Patient>(cell_f64(&r[1]) as i64)?.unwrap_or_default();
             let mut name = name_lf(&pat.l_name, &pat.f_name, "", &pat.middle_i);
@@ -254,14 +294,20 @@ impl Session {
             }
             let date = |v: &cd_model::table::Val| cell_date(v).unwrap_or(chrono::NaiveDate::from_ymd_opt(1, 1, 1).unwrap());
             let dos = date(&r[6]);
-            t.rows.push(vec![
-                if kind == 0 { "Partial Payment".into() } else { "Unfinalized Payment".into() },
-                name,
-                cell_text(&r[4]),
+            let mut row = vec![if kind == 0 { "Partial Payment".to_string() } else { "Unfinalized Payment".to_string() }, name, cell_text(&r[4])];
+            if ce {
+                row.push(match &clinic {
+                    None => "Unassigned".to_string(),
+                    Some(c) if c.is_hidden => format!("{} (Hidden)", c.abbr),
+                    Some(c) => c.abbr.clone(),
+                });
+            }
+            row.extend([
                 short_date_raw(date(&r[5])),
                 if dos.year() < 1880 { String::new() } else { short_date_raw(dos) },
                 super::num_fmt(cell_f64(&r[7]), 2).replace(',', ""),
             ]);
+            t.rows.push(row);
         }
 
         Ok(ReportOutput { title: "Unfinalized Insurance Payments".into(), tables: vec![t], ..Default::default() })

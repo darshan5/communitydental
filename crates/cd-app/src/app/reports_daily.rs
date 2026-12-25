@@ -375,6 +375,12 @@ impl ReportDialog for ProcNoteDialog {
             ui.radio_value(&mut o.group_by, 1, "Patient");
             ui.radio_value(&mut o.group_by, 2, "Date and patient");
         });
+        if o.clinics.enabled {
+            ui.horizontal(|ui| {
+                ui.label("Clinics");
+                clinic_combo(ui, "pn_clinics", &mut o.clinics);
+            });
+        }
         if buttons(ui, close) {
             return res(s.proc_note_run(&self.0));
         }
@@ -390,6 +396,12 @@ impl ReportDialog for PatPortionDialog {
     fn show(&mut self, ui: &mut egui::Ui, s: &mut Session, close: &mut bool) -> Option<Result<ReportOutput, String>> {
         let o = &mut self.0;
         dates(ui, &mut o.from, &mut o.to);
+        if o.clinics.enabled {
+            ui.horizontal(|ui| {
+                ui.label("Clinics");
+                clinic_combo(ui, "pp_clinics", &mut o.clinics);
+            });
+        }
         if buttons(ui, close) {
             return res(s.pat_portion_run(&self.0));
         }
@@ -407,6 +419,10 @@ impl ReportDialog for UnfinalizedDialog {
         ui.horizontal(|ui| {
             ui.label("Carrier");
             ui.add(TextEdit::singleline(&mut o.carrier).desired_width(160.0));
+            if o.clinics.enabled {
+                ui.label("Clinics");
+                clinic_combo(ui, "uf_clinics", &mut o.clinics);
+            }
         });
         let mut partial = o.types.as_ref().is_none_or(|t| t.contains(&0));
         let mut unfinal = o.types.as_ref().is_none_or(|t| t.contains(&1));

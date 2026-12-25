@@ -132,6 +132,7 @@ impl ReportDialog for PayrollDialog {
         }
         let enabled = self.o.all_provs_enabled;
         providers(ui, &mut self.o.all_provs, &mut self.o.prov_sel, &self.o.provs, enabled);
+        super::reports_daily::clinics(ui, &mut self.o.clinics);
         notice(ui, &mut self.notice);
         if ok_close(ui, close) {
             if parse_short_date(&self.from).is_none() || parse_short_date(&self.to).is_none() {
@@ -250,6 +251,10 @@ impl ReportDialog for ProdGoalDialog {
         });
         let enabled = self.o.all_provs_enabled;
         providers(ui, &mut self.o.all_provs, &mut self.o.prov_sel, &self.o.provs, enabled);
+        if self.o.clinics.enabled {
+            super::reports_daily::clinics(ui, &mut self.o.clinics);
+            ui.checkbox(&mut self.o.clinic_breakdown, "Show Clinic Breakdown");
+        }
         notice(ui, &mut self.notice);
         if ok_close(ui, close) {
             return Some(s.prod_goal_run(&self.o).map_err(|e| e.0));

@@ -123,6 +123,12 @@ impl ReportDialog for TreatFinderDialog {
                 }
             });
         });
+        if self.o.clinics.enabled {
+            ui.horizontal(|ui| {
+                ui.label("Clinics");
+                super::reports_daily::clinic_combo(ui, "tf_clinics", &mut self.o.clinics);
+            });
+        }
         ui.horizontal(|ui| {
             if ui.button("Refresh").clicked() {
                 if !self.o.over_amount.trim().is_empty() && self.o.over_amount.trim().parse::<f64>().is_err() {
@@ -153,6 +159,9 @@ impl ReportDialog for TreatFinderDialog {
             egui::Grid::new("tf_grid").striped(true).show(ui, |ui| {
                 for h in ["LName", "FName", "Contact", "Annual Max", "Amt Used", "Amt Pend", "Amt Rem", "Treat Plan", "Insurance Carrier"] {
                     ui.label(RichText::new(h).strong());
+                }
+                if self.o.clinics.enabled {
+                    ui.label(RichText::new("Clinic").strong());
                 }
                 ui.end_row();
                 // gridMain_CellClick: a click on a row goes to that patient's Chart.
@@ -262,6 +271,10 @@ impl ReportDialog for CustomAgingDialog {
             pick_list(ui, "ca_prov", "Providers", &mut o.all_provs, &mut o.prov_sel, &provs);
             let bills: Vec<String> = o.bill_types.iter().map(|d| d.item_name.clone()).collect();
             pick_list(ui, "ca_bill", "Billing Types", &mut o.all_bill, &mut o.bill_sel, &bills);
+            if o.clin_enabled {
+                let clins: Vec<String> = o.clinics.iter().map(|c| c.abbr.clone()).collect();
+                pick_list(ui, "ca_clin", "Clinics", &mut o.all_clin, &mut o.clin_sel, &clins);
+            }
         });
         let mut out = None;
         ui.horizontal(|ui| {

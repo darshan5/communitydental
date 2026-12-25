@@ -388,3 +388,44 @@ fn presented_dpp_and_ins_pay_plans_with_clinics() {
     let out = s.rpt_ins_pay_plans_past_due(&ip).unwrap();
     assert!(out.tables.iter().all(|t| !t.rows.iter().any(|r| r[0].starts_with("Zzrctkit"))));
 }
+
+#[test]
+fn broken_appointments_and_custom_aging_with_clinics() {
+    let _turn = crate::app::setup_prefs::prefs_test::TURN.lock().unwrap_or_else(|e| e.into_inner());
+    let _g = Guard::new();
+    let mut h = started();
+    let s = &mut main(&mut h).session;
+    let user = s.user.clone();
+    let day = chrono::NaiveDate::from_ymd_opt(2026, 12, 21).unwrap();
+    let by = cd_core::report_lists::BrokenBy::Adjustments;
+    // All: one table per clinic description (the hidden clinic too), the first with the query's date title above it.
+    let mut pick = cd_core::clinics_reports::ClinicPick::load(&mut s.db, &user).unwrap();
+    assert!(pick.enabled && pick.all, "at headquarters All starts checked");
+    let out = s.rpt_broken(day, day, None, by, &[2], &pick).unwrap();
+    assert_eq!(out.subtitles[2], "All Clinics");
+    let titles: Vec<String> = out.tables.iter().map(|t| t.title.rsplit('\n').next().unwrap().to_string()).collect();
+    assert!(titles.contains(&"Zzrct One".to_string()) && titles.contains(&"Zzrct Two".to_string()) && titles.contains(&"Unassigned".to_string()), "{titles:?}");
+    assert!(out.tables[0].title.starts_with("Date: "), "the first part keeps the query title");
+    // One clinic: its rows only, named in the subtitle.
+    let row = pick.items.iter().position(|x| x == "Zzrct1").unwrap();
+    pick.all = false;
+    pick.sel = vec![row];
+    let out = s.rpt_broken(day, day, None, by, &[2], &pick).unwrap();
+    assert_eq!(out.subtitles[2], "Zzrct1");
+    assert_eq!(out.tables.len(), 1);
+    assert!(out.tables[0].rows.iter().all(|r| r[4] == "Zzrct a"), "{:?}", out.tables[0].rows);
+    // Nothing picked.
+    pick.sel.clear();
+    assert_eq!(s.rpt_broken(day, day, None, by, &[2], &pick).unwrap_err().0, "At least one clinic must be selected.");
+    // Custom Aging: the patient's clinic filters the list; All Clinics lists the patient too.
+    let mut o = s.custom_aging_open().unwrap();
+    o.date = "12/31/2026".into();
+    assert!(o.clin_enabled && o.all_clin);
+    let all = s.custom_aging_run(&o).unwrap();
+    assert!(all.iter().any(|r| r.cells()[0].contains("Zzrctkit")));
+    o.all_clin = false;
+    o.clin_sel = vec![o.clinics.iter().position(|c| c.clinic_num == 9885).unwrap()];
+    let one = s.custom_aging_run(&o).unwrap();
+    assert_eq!(one.len(), 1, "only the clinic's patient");
+    assert!(one[0].cells()[0].contains("Zzrctkit"));
+}

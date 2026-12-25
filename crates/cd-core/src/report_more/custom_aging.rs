@@ -36,6 +36,13 @@ pub struct CustomAgingOpts {
     pub bill_types: Vec<Def>,
     pub all_bill: bool,
     pub bill_sel: Vec<usize>,
+    /// Clinics are on: the clinic list shows.
+    pub clin_enabled: bool,
+    /// Clinics.GetForUserod with headquarters, every row selected at load.
+    pub clinics: Vec<Clinic>,
+    /// checkAllClin (checked at load): no clinic filter.
+    pub all_clin: bool,
+    pub clin_sel: Vec<usize>,
 }
 
 /// One row: patient name, the four buckets and the total.
@@ -78,6 +85,9 @@ impl Session {
         let pp_charges = self.db.pref("PayPlansVersion")?.as_deref() == Some("2");
         let provs = self.daily_providers()?;
         let bill_types = self.db.select::<Def>("WHERE Category = ? AND IsHidden = 0 ORDER BY ItemOrder", (DefCat::BillingTypes.0,))?;
+        let clin_enabled = crate::clinics::enabled(&mut self.db)?;
+        let user = self.user.clone();
+        let clinics = if clin_enabled { crate::clinics::for_user(&mut self.db, &user, true)? } else { vec![] };
         Ok(CustomAgingOpts {
             date: short_date_raw(self.today()),
             procs: true,
@@ -103,6 +113,10 @@ impl Session {
             bill_sel: (0..bill_types.len()).collect(),
             bill_types,
             all_bill: true,
+            clin_enabled,
+            clin_sel: (0..clinics.len()).collect(),
+            clinics,
+            all_clin: true,
         })
     }
 
@@ -295,6 +309,9 @@ impl Session {
         if !o.all_provs && !o.prov_sel.is_empty() {
             c += &format!(" AND patient.PriProv IN ({}) ", o.prov_sel.iter().map(|i| o.provs[*i].prov_num.to_string()).collect::<Vec<_>>().join(","));
         }
+        if !o.all_clin && !o.clin_sel.is_empty() {
+            c += &format!(" AND patient.ClinicNum IN ({}) ", o.clin_sel.iter().map(|i| o.clinics[*i].clinic_num.to_string()).collect::<Vec<_>>().join(","));
+        }
         if o.exclude_inactive {
             c += " AND patient.PatStatus != 2 ";
         }
@@ -389,7 +406,7 @@ impl Session {
         let q = Query { title: format!("Date {}", short_date_raw(self.today())), names, rows: data, cols, group: 1, ..Default::default() };
         Ok(Layout {
             title: "Custom Aging of Accounts Receivable".into(),
-            subtitles: vec![practice, format!("As of {}", short_date_raw(date)), format!("For: {}", inc.join(", ")), balance.into(), bills, provs, "All Clinics".into()],
+            subtitles: vec![practice, format!("As of {}", short_date_raw(date)), format!("For: {}", inc.join(", ")), balance.into(), bills, provs, if o.all_clin { "All Clinics".into() } else { o.clin_sel.iter().map(|i| o.clinics[*i].abbr.clone()).collect::<Vec<_>>().join(", ") }],
             queries: vec![q],
         }
         .render())
