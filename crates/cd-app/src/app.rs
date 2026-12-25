@@ -44,6 +44,9 @@ mod setup_sheets;
 mod setup_misc;
 mod referrals;
 mod medical;
+mod ortho_chart;
+#[cfg(test)]
+mod ortho_chart_test;
 mod sheets_fill;
 mod printing;
 mod patient_add;

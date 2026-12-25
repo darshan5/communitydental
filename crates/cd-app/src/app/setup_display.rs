@@ -47,6 +47,8 @@ pub(super) struct ReqWin {
 
 #[derive(Default)]
 pub(super) struct State {
+    /// The ortho chart category was chosen: its own setup window opens (ortho_chart.rs).
+    pub(super) open_ortho: bool,
     pub(super) cats: Option<CatsWin>,
     pub(super) fields: Option<FieldsWin>,
     pub(super) field_edit: Option<FieldEdit>,
@@ -56,7 +58,7 @@ pub(super) struct State {
     ask_remove: bool,
     pub(super) notice: Option<String>,
     /// The display fields windows closed: the log entry is written and the module refreshed.
-    closed: bool,
+    pub(super) closed: bool,
 }
 
 fn multi_click(sel: &mut Vec<usize>, i: usize, ctrl: bool) {
@@ -214,8 +216,8 @@ fn show_cats(ctx: &egui::Context, st: &mut State, s: &mut Session) {
         let cat = c.cats[c.sel].0;
         st.cats = None;
         if cat == DisplayFieldCategory::OrthoChart {
-            st.notice = Some("The ortho chart's display fields window is not built yet in this program.".into());
-            st.closed = true;
+            // The log entry and refresh come when the ortho chart's own window closes.
+            st.open_ortho = true;
             return;
         }
         match s.display_fields_open(cat) {

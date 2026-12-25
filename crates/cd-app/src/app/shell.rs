@@ -104,6 +104,7 @@ pub(super) struct Main {
     pub sheets_fill: super::sheets_fill::State,
     pub referrals: super::referrals::State,
     pub medical: super::medical::State,
+    pub ortho_chart: super::ortho_chart::State,
     pub user_query: super::user_query::State,
     pub patient_add: super::patient_add::State,
     pub recall: Option<Box<super::recall::RecallState>>,
@@ -272,6 +273,7 @@ impl Main {
             sheets_fill: Default::default(),
             referrals: Default::default(),
             medical: Default::default(),
+            ortho_chart: Default::default(),
             user_query: Default::default(),
             patient_add: Default::default(),
             recall: None,
@@ -408,6 +410,7 @@ impl Main {
         result = result.and(self.setup_misc_show(ui.ctx()));
         result = result.and(self.referrals_show(ui.ctx()));
         result = result.and(self.medical_show(ui.ctx()));
+        result = result.and(self.ortho_chart_show(ui.ctx()));
         result = result.and(self.user_query_show(ui.ctx()));
         result = result.and(self.sheets_fill_show(ui.ctx()));
         match self.patient_add_show(ui.ctx()) {
@@ -574,6 +577,24 @@ impl Main {
                         if ui.add_enabled(!busy, Button::new("Perio Chart")).clicked() {
                             if let Err(e) = self.open_perio(p) {
                                 self.info = Some(e);
+                            }
+                        }
+                        // The ortho chart button (OrthoShowInChart), named after the first tab, with the other tabs in its menu.
+                        if let Some((caption, more)) = self.ortho_chart_button() {
+                            if ui.add_enabled(!busy, Button::new(&caption)).clicked() {
+                                self.ortho_chart_open(p, 0);
+                            }
+                            if !more.is_empty() {
+                                ui.add_enabled_ui(!busy, |ui| {
+                                    ui.menu_button("v", |ui| {
+                                        for (i, t) in more.iter().enumerate() {
+                                            if ui.button(t).clicked() {
+                                                self.ortho_chart_open(p, i + 1);
+                                                ui.close();
+                                            }
+                                        }
+                                    });
+                                });
                             }
                         }
                     }

@@ -94,7 +94,7 @@ fn not_authorized(perm: EnumPermType) -> Error {
 }
 
 /// Dates up to and including this one are locked. The most generous group counts.
-fn date_limit(rows: &[GroupPermission], today: NaiveDate) -> NaiveDate {
+pub(crate) fn date_limit(rows: &[GroupPermission], today: NaiveDate) -> NaiveDate {
     rows.iter()
         .map(|x| if x.newer_days != 0 { today - TimeDelta::days(x.newer_days as i64) } else { x.newer_date })
         .zip(rows)
