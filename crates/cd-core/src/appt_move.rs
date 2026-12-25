@@ -536,9 +536,6 @@ impl Session {
         if self.db.pref("ApptSchedEnforceSpecialty")?.and_then(|v| v.parse::<i64>().ok()).unwrap_or(0) != 0 {
             return not_built("Moving appointments when clinic specialties are enforced");
         }
-        if old_status != a.apt_status && matches!(a.apt_status, ApptStatus::Scheduled | ApptStatus::Complete) {
-            self.refuse_per_visit(a.pat_num)?;
-        }
         // The prospective operatory answer's writes (24.3 makes them right after the question).
         if let Some((status, dir)) = prospective {
             self.prospective_apply(&pat, status, dir)?;
@@ -550,6 +547,10 @@ impl Session {
         old_for_update.apt_status = old_status;
         if self.db.update(&a, &old_for_update)? {
             self.history_entry_for(a.apt_num, HistAppointmentAction::Changed)?;
+        }
+        // Appointments.TryAddPerVisitProcCodesToAppt, right after the update (it changes the appointment's description).
+        if !self.try_add_per_visit(&a, old_status)?.is_empty() {
+            self.refresh_descript(&mut a)?;
         }
         let declined: i64 = self.db.pref("ApptEConfirmStatusDeclined")?.and_then(|v| v.parse().ok()).unwrap_or(0);
         if (old.confirmed == declined && a.confirmed != declined) || a.apt_status != ApptStatus::Scheduled {
@@ -713,9 +714,6 @@ impl Session {
             return not_built("Scheduling appointments when clinic specialties are enforced");
         }
         let is_create = old.apt_status == ApptStatus::UnschedList || planned;
-        if old.apt_status != a.apt_status {
-            self.refuse_per_visit(a.pat_num)?;
-        }
         // Everything asked: now the writes.
         if let Some((status, dir)) = prospective {
             self.prospective_apply(&pat, status, dir)?;
@@ -738,6 +736,9 @@ impl Session {
         a.confirmed = first_confirmed;
         if self.db.update(&a, &old)? {
             self.history_entry_for(a.apt_num, HistAppointmentAction::Changed)?;
+        }
+        if !self.try_add_per_visit(&a, old.apt_status)?.is_empty() {
+            self.refresh_descript(&mut a)?;
         }
         let declined: i64 = self.db.pref("ApptEConfirmStatusDeclined")?.and_then(|v| v.parse().ok()).unwrap_or(0);
         if (old.confirmed == declined && a.confirmed != declined) || a.apt_status != ApptStatus::Scheduled {
@@ -794,6 +795,10 @@ impl Session {
                 self.db.execute("UPDATE procedurelog SET AptNum = ? WHERE ProcNum IN (?)", (n.apt_num, p.proc_num))?;
             }
         }
+        let mut n = n;
+        if !self.try_add_per_visit(&n, planned.apt_status)?.is_empty() {
+            self.refresh_descript(&mut n)?;
+        }
         let labs: Vec<String> = self.db.select::<LabCase>("WHERE PlannedAptNum = ?", (planned.apt_num,))?.iter().map(|l| l.lab_case_num.to_string()).collect();
         if !labs.is_empty() {
             self.db.execute(&format!("UPDATE labcase SET AptNum = ? WHERE LabCaseNum IN ({})", labs.join(",")), (n.apt_num,))?;
@@ -807,6 +812,15 @@ impl Session {
         security_log::write_full(&mut self.db, &user, EnumPermType::AppointmentCreate, n.pat_num, &text, n.apt_num, old.date_t_stamp)?;
         self.planned_after_edit(n.apt_num)?;
         Ok(MoveStep::Done)
+    }
+
+    /// The appointment's description as the per-visit codes left it (24.3 goes on with the object they changed).
+    fn refresh_descript(&mut self, a: &mut Appointment) -> Result<()> {
+        if let Some(fresh) = self.db.select_one::<Appointment>(a.apt_num)? {
+            a.proc_descript = fresh.proc_descript;
+            a.procs_colored = fresh.procs_colored;
+        }
+        Ok(())
     }
 
     /// The rest of the pinboard drop of a planned appointment (after Edit Appointment's OK when it had to open): the

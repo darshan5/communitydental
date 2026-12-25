@@ -18,6 +18,19 @@ pub(crate) fn dt(t: NaiveDateTime) -> String {
 /// How Break starts: a plain question, or FormApptBreak when a broken procedure is charted (BrokenApptProcedure).
 /// ProcedureL.DoRemoveCompletedProcs for Complete: what happens to completed procedures whose provider differs from
 /// the appointment's.
+/// Which of DoRemoveCompletedProcs' question or messages applies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProvsKind {
+    /// No completed procedure changes provider (or the global lock date stops it quietly): they keep theirs.
+    Keep,
+    /// The Yes/No question.
+    Ask,
+    /// A message, then they keep their providers.
+    OnClaim,
+    PaySplit,
+    NotAuthorized(EnumPermType),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CompleteProvs {
     /// None differ (or a global lock date covers them): they are left as they are.
@@ -230,40 +243,52 @@ impl Session {
     pub fn book_complete_provs(&mut self, apt_num: i64) -> Result<CompleteProvs> {
         let a = self.book_appt(apt_num)?;
         let procs = self.db.select::<Procedure>("WHERE AptNum = ? AND ProcStatus = ? ORDER BY ProcNum", (a.apt_num, ProcStat::C.0))?;
+        Ok(match self.complete_provs_kind(&a, &procs)? {
+            ProvsKind::Keep => CompleteProvs::Keep,
+            ProvsKind::Ask => CompleteProvs::Ask("The appointment provider does not match the provider on at least one completed procedure.\r\nChange the provider on the completed procedure(s) to match the provider on the appointment?".into()),
+            ProvsKind::OnClaim => CompleteProvs::Info("The appointment provider does not match the provider on at least one procedure that is attached to a claim.\r\nThe provider on the procedure(s) cannot be changed.".into()),
+            ProvsKind::PaySplit => CompleteProvs::Info("The appointment provider does not match the provider on at least one completed procedure.\r\nThe procedure provider cannot be changed to match the appointment provider because the paysplit provider would no longer match.  Any change to the provider on the completed procedure(s) or paysplit(s) will have to be made manually.".into()),
+            ProvsKind::NotAuthorized(perm) => CompleteProvs::Info(format!(
+                "The appointment provider does not match the provider on at least one completed procedure.\r\nNot authorized for: {}\r\nAny change to the provider on the completed procedure(s) will have to be made manually.",
+                crate::setup_security::tree::perm_desc(perm.0)
+            )),
+        })
+    }
+
+    /// ProcedureL.DoRemoveCompletedProcs for an appointment (with its new providers) and its completed procedures: which
+    /// of its question or messages applies.
+    pub(crate) fn complete_provs_kind(&mut self, a: &Appointment, completed: &[Procedure]) -> Result<ProvsKind> {
         let mut differ = vec![];
-        for p in procs {
+        for p in completed.iter().filter(|p| p.proc_status == ProcStat::C && p.apt_num == a.apt_num) {
             let code = self.db.select_one::<ProcedureCode>(p.code_num)?.unwrap_or_default();
-            if crate::appt_complete::prov_from_appt(&a, &code) != p.prov_num {
-                differ.push(p);
+            if crate::appt_complete::prov_from_appt(a, &code) != p.prov_num {
+                differ.push(p.clone());
             }
         }
         if differ.is_empty() {
-            return Ok(CompleteProvs::Keep);
+            return Ok(ProvsKind::Keep);
         }
         let nums = differ.iter().map(|p| p.proc_num.to_string()).collect::<Vec<_>>().join(",");
         if self.db.pref("ProcProvChangesClaimProcWithClaim")?.as_deref() == Some("1") {
             let cps = self.db.query::<ClaimProc>(&format!("SELECT * FROM claimproc WHERE ProcNum IN ({nums})"), ())?;
             if cps.iter().any(|c| matches!(c.status, ClaimProcStatus::Received | ClaimProcStatus::Supplemental | ClaimProcStatus::CapClaim)) {
-                return Ok(CompleteProvs::Info("The appointment provider does not match the provider on at least one procedure that is attached to a claim.\r\nThe provider on the procedure(s) cannot be changed.".into()));
+                return Ok(ProvsKind::OnClaim);
             }
         }
         if !self.db.query::<PaySplit>(&format!("SELECT * FROM paysplit WHERE ProcNum IN ({nums})"), ())?.is_empty() {
-            return Ok(CompleteProvs::Info("The appointment provider does not match the provider on at least one completed procedure.\r\nThe procedure provider cannot be changed to match the appointment provider because the paysplit provider would no longer match.  Any change to the provider on the completed procedure(s) or paysplit(s) will have to be made manually.".into()));
+            return Ok(ProvsKind::PaySplit);
         }
         for p in &differ {
             // GroupPermissions.SwitchExistingPermissionIfNeeded and Procedures.GetDateForPermCheck.
             let (perm, date) = if matches!(p.proc_status, ProcStat::EO | ProcStat::EC) { (EnumPermType::ProcExistingEdit, p.date_entry_c) } else { (EnumPermType::ProcCompleteEdit, p.proc_date) };
             if self.global_date_lock_with(perm, date, 0, -1.0).is_err() {
-                return Ok(CompleteProvs::Keep);
+                return Ok(ProvsKind::Keep);
             }
             if !self.proc_compl_edit_authorized(p)? {
-                return Ok(CompleteProvs::Info(format!(
-                    "The appointment provider does not match the provider on at least one completed procedure.\r\nNot authorized for: {}\r\nAny change to the provider on the completed procedure(s) will have to be made manually.",
-                    crate::setup_security::tree::perm_desc(perm.0)
-                )));
+                return Ok(ProvsKind::NotAuthorized(perm));
             }
         }
-        Ok(CompleteProvs::Ask("The appointment provider does not match the provider on at least one completed procedure.\r\nChange the provider on the completed procedure(s) to match the provider on the appointment?".into()))
+        Ok(ProvsKind::Ask)
     }
 
     /// Complete with DoRemoveCompletedProcs answered: `change_provs` true when completed procedures go through the
@@ -306,9 +331,6 @@ impl Session {
             return fail("Not allowed to set procedures complete with future dates.");
         }
         self.check_term_dates(&a, true)?;
-        if !is_note && a.apt_status != ApptStatus::Complete {
-            self.refuse_per_visit(a.pat_num)?;
-        }
         self.check_complete_late_with(&a, &procs, true)?;
         let previous = a.date_t_stamp;
         let user = self.user.clone();
@@ -326,9 +348,18 @@ impl Session {
             now.apt_status = ApptStatus::Complete;
             now.ins_plan1 = plan1;
             now.ins_plan2 = plan2;
+            // TryAddPerVisitProcCodesToAppt (it completes what is on the appointment when it adds codes), then
+            // SetCompleteInAppt.
+            if !self.try_add_per_visit(&now, a.apt_status)?.is_empty() {
+                // UpdateProcDescriptForAppts changed the appointment object 24.3 goes on with.
+                if let Some(fresh) = self.db.select_one::<Appointment>(a.apt_num)? {
+                    now.proc_descript = fresh.proc_descript;
+                    now.procs_colored = fresh.procs_colored;
+                }
+            }
             self.set_complete_in_appt_opt(&now, !change_provs)?;
             let perm = if a.apt_status == ApptStatus::Complete { EnumPermType::AppointmentCompleteEdit } else { EnumPermType::AppointmentEdit };
-            let text = format!("{}, {}, Set Complete", a.proc_descript, dt(a.apt_date_time));
+            let text = format!("{}, {}, Set Complete", now.proc_descript, dt(a.apt_date_time));
             security_log::write_full(&mut self.db, &user, perm, a.pat_num, &text, a.apt_num, previous)?;
         }
         self.recall_synch_scheduled(a.pat_num)?;
@@ -341,6 +372,8 @@ impl Session {
         let code_nums: Vec<i64> = procs.iter().map(|p| p.code_num).collect();
         let codes = self.automation_codes_of(&code_nums)?;
         self.automation_trigger(EnumAutomationTrigger::ProcedureComplete, Some(&codes), a.pat_num, 0, &none)?;
+        // Procedures.AfterProcsSetComplete with the appointment's procedures as they were read before (sales tax).
+        self.after_procs_set_complete(&procs)?;
         // Ledgers.ComputeAging, so the balances are current.
         let guarantor = self.db.select_one::<Patient>(a.pat_num)?.map_or(a.pat_num, |p| p.guarantor);
         self.compute_aging(guarantor)

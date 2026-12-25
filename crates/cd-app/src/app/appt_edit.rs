@@ -332,8 +332,14 @@ impl ApptEditForm {
             Question::KeepNote => (Session::delete_note_question(&self.changes.note, self.edit.appt.apt_status).replace("\r\n", "\n"), "Yes", "No"),
             Question::RecallDelete => ("Recall appointments cannot be sent to the Unscheduled List.\nDelete appointment instead?".to_string(), "Yes", "No"),
             Question::Save(ask) => {
-                let (yes, no) = if ask == cd_core::appt_edit::SaveAsk::PlansChanged { ("OK", "Cancel") } else { ("Yes", "No") };
-                (ask.text().to_string(), yes, no)
+                let (yes, no) = if ask == cd_core::appt_edit::SaveAsk::PlansChanged {
+                    ("OK", "Cancel")
+                } else if ask.is_message() {
+                    ("OK", "")
+                } else {
+                    ("Yes", "No")
+                };
+                (ask.text().replace("\r\n", "\n"), yes, no)
             }
             Question::FreqSave(_) | Question::FreqCancel => (self.freq_text.replace("\r\n", "\n"), "Yes", "No"),
         };
@@ -346,7 +352,7 @@ impl ApptEditForm {
                 if ui.button(yes).clicked() {
                     answer = Some(true);
                 }
-                if ui.button(no).clicked() {
+                if !no.is_empty() && ui.button(no).clicked() {
                     answer = Some(false);
                 }
             });
@@ -372,6 +378,11 @@ impl ApptEditForm {
             (Question::Save(cd_core::appt_edit::SaveAsk::PlansChanged), false) => (None, Ok(())),
             (Question::Save(cd_core::appt_edit::SaveAsk::PlansChanged), true) => {
                 self.changes.plans_ok = true;
+                done(self.save(session))
+            }
+            // DoRemoveCompletedProcs: Yes changes the completed procedures' provider; No, or OK on its messages, keeps it.
+            (Question::Save(ask @ (cd_core::appt_edit::SaveAsk::CompleteProvs | cd_core::appt_edit::SaveAsk::ProvsOnClaim | cd_core::appt_edit::SaveAsk::ProvsPaySplit | cd_core::appt_edit::SaveAsk::ProvsNotAuthorized(_))), yes) => {
+                self.changes.complete_provs = Some(yes && !ask.is_message());
                 done(self.save(session))
             }
             (Question::Save(_), yes) => {

@@ -351,6 +351,8 @@ mod claim_pay_more_test;
 #[cfg(test)]
 mod appt_more_test;
 #[cfg(test)]
+mod appt_complete_more_test;
+#[cfg(test)]
 mod appt_rules_test;
 #[cfg(test)]
 mod reports_raw_test;

@@ -748,9 +748,22 @@ impl Session {
 
     /// Appointments.Update for the automation's changes: the row, the appointment signals (Signalods.SetInvalidAppt),
     /// the history entry and callback alerts.
-    fn automation_appt_update(&mut self, n: &Appointment, old: &Appointment) -> Result<()> {
+    pub(crate) fn automation_appt_update(&mut self, n: &Appointment, old: &Appointment) -> Result<()> {
         let changed = self.db.update(n, old)?;
         if changed {
+            self.set_invalid_appt(n, old)?;
+            self.history_entry_for(n.apt_num, HistAppointmentAction::Changed)?;
+        }
+        let declined: i64 = self.db.pref("ApptEConfirmStatusDeclined")?.and_then(|x| x.parse().ok()).unwrap_or(0);
+        if (old.confirmed == declined && n.confirmed != declined) || n.apt_status != ApptStatus::Scheduled {
+            self.delete_callback_alerts(n.apt_num)?;
+        }
+        Ok(())
+    }
+
+    /// Signalods.SetInvalidAppt: the appointment signals for the new and the old appointment within the refresh range.
+    pub(crate) fn set_invalid_appt(&mut self, n: &Appointment, old: &Appointment) -> Result<()> {
+        {
             let days: i64 = self.db.pref("ApptAutoRefreshRange")?.and_then(|v| v.trim().parse().ok()).unwrap_or(0);
             let today = chrono::Local::now().date_naive();
             let in_range = |a: &Appointment| {
@@ -785,11 +798,6 @@ impl Session {
             for (d, k, t) in sigs {
                 self.db.insert(&mut Signalod { date_viewing: d.date(), i_type: InvalidType::Appointment, f_key: k, f_key_type: t.into(), ..Default::default() })?;
             }
-            self.history_entry_for(n.apt_num, HistAppointmentAction::Changed)?;
-        }
-        let declined: i64 = self.db.pref("ApptEConfirmStatusDeclined")?.and_then(|x| x.parse().ok()).unwrap_or(0);
-        if (old.confirmed == declined && n.confirmed != declined) || n.apt_status != ApptStatus::Scheduled {
-            self.delete_callback_alerts(n.apt_num)?;
         }
         Ok(())
     }

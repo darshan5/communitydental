@@ -79,11 +79,21 @@ pub struct ApptChanges {
     /// BrokenApptRequiredOnMove: a scheduled appointment sent to the unscheduled list was broken first
     /// (FrmApptBreakRequired); its code goes in `broken_code` (0 when the code is missing).
     pub break_required: bool,
+    /// The answer to DoRemoveCompletedProcs (completed procedures whose provider the appointment would change): Some(true)
+    /// Yes, they take the appointment's provider; Some(false) No, or OK on one of its messages.
+    pub complete_provs: Option<bool>,
 }
 
 /// A question Save asks before it writes anything; Save again with the answer in ApptChanges.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SaveAsk {
+    /// Yes/No: change the provider on completed procedures to the appointment's (ProcedureL.DoRemoveCompletedProcs).
+    CompleteProvs,
+    /// OK only (DoRemoveCompletedProcs' messages): the providers stay; `complete_provs` Some(false).
+    ProvsOnClaim,
+    ProvsPaySplit,
+    /// Not authorized for this permission (ProcCompleteEdit or ProcExistingEdit).
+    ProvsNotAuthorized(i64),
     /// OK/Cancel: the patient's insurance plans changed since the appointment was completed or broken.
     PlansChanged,
     /// Yes/No: the new provider changes the patient portion (ProcFeeUpdatePrompt 2).
@@ -93,11 +103,30 @@ pub enum SaveAsk {
 }
 
 impl SaveAsk {
-    pub fn text(self) -> &'static str {
+    /// Only OK is offered (a message, not a question).
+    pub fn is_message(self) -> bool {
+        matches!(self, SaveAsk::ProvsOnClaim | SaveAsk::ProvsPaySplit | SaveAsk::ProvsNotAuthorized(_))
+    }
+
+    pub fn text(self) -> String {
+        match self {
+            SaveAsk::CompleteProvs => "The appointment provider does not match the provider on at least one completed procedure.\r\nChange the provider on the completed procedure(s) to match the provider on the appointment?".into(),
+            SaveAsk::ProvsOnClaim => "The appointment provider does not match the provider on at least one procedure that is attached to a claim.\r\nThe provider on the procedure(s) cannot be changed.".into(),
+            SaveAsk::ProvsPaySplit => "The appointment provider does not match the provider on at least one completed procedure.\r\nThe procedure provider cannot be changed to match the appointment provider because the paysplit provider would no longer match.  Any change to the provider on the completed procedure(s) or paysplit(s) will have to be made manually.".into(),
+            SaveAsk::ProvsNotAuthorized(perm) => format!(
+                "The appointment provider does not match the provider on at least one completed procedure.\r\nNot authorized for: {}\r\nAny change to the provider on the completed procedure(s) will have to be made manually.",
+                crate::setup_security::tree::perm_desc(perm)
+            ),
+            _ => self.text_static().into(),
+        }
+    }
+
+    fn text_static(self) -> &'static str {
         match self {
             SaveAsk::PlansChanged => "The current insurance plans for this patient are different than the plans associated to this appointment.  They will be updated to the patient's current insurance plans.  Continue?",
             SaveAsk::FeesPatPortion => "The procedure's newly selected provider will change the fee.  Would you like to update the procedure's fee to the newly selected provider's fee?",
             SaveAsk::FeesAmount => "Would you like to update procedure fee amounts to the newly selected provider's fees?",
+            _ => "",
         }
     }
 }
@@ -144,6 +173,7 @@ impl ApptEdit {
             update_fees: None,
             frequency_ok: false,
             break_required: false,
+            complete_provs: None,
         }
     }
 }
@@ -696,6 +726,11 @@ impl Session {
             self.automation_trigger(EnumAutomationTrigger::ProcedureComplete, Some(&codes), appt.pat_num, 0, &none)?;
         }
         let old_status = if edit.is_new { ApptStatus::None } else { edit.appt.apt_status };
+        if appt.apt_status == ApptStatus::Complete {
+            // Procedures.AfterProcsSetComplete with the window's chosen procedures as they were before Save (sales tax).
+            let chosen: Vec<Procedure> = edit.procs.iter().filter(|p| c.attached.contains(&p.proc_num)).cloned().collect();
+            self.after_procs_set_complete(&chosen)?;
+        }
         if appt.apt_status == ApptStatus::Complete && old_status != ApptStatus::Complete {
             self.automation_trigger(EnumAutomationTrigger::ApptComplete, None, appt.pat_num, 0, &none)?;
         }
@@ -799,7 +834,8 @@ impl Session {
         }
         if c.status == ApptStatus::Complete {
             let check = Appointment { prov_num: c.prov_num, prov_hyg: c.prov_hyg, clinic_num: old.clinic_num, apt_status: ApptStatus::Complete, ..old.clone() };
-            self.check_complete_late(&check, &attached_procs)?;
+            // DoRemoveCompletedProcs' question is asked below, before anything is written.
+            self.check_complete_late_with(&check, &attached_procs, true)?;
         }
         let date = old.apt_date_time.date();
         let parse_time = |text: &str, label: &str| -> Result<NaiveDateTime> {
@@ -824,6 +860,27 @@ impl Session {
                 match c.update_fees {
                     None => return Ok(SaveOutcome { apt_num: old.apt_num, broken_proc: None, ask: Some(ask), freq: None }),
                     Some(yes) => update_fees = yes,
+                }
+            }
+        }
+        // ProcedureL.DoRemoveCompletedProcs (checkForAllProcCompl): when the appointment is set complete with some of its
+        // procedures not complete yet, completed ones whose provider the appointment would change ask first.
+        let mut remove_completed = true;
+        if c.status == ApptStatus::Complete && !attached_procs.is_empty() && !attached_procs.iter().all(|p| p.proc_status == ProcStat::C) {
+            let probe = Appointment { prov_num: c.prov_num, prov_hyg: c.prov_hyg, apt_status: ApptStatus::Complete, ..old.clone() };
+            let completed: Vec<Procedure> = attached_procs.iter().filter(|p| p.proc_status == ProcStat::C && p.apt_num == old.apt_num).cloned().collect();
+            use crate::appt_toolbar::ProvsKind;
+            let ask = match self.complete_provs_kind(&probe, &completed)? {
+                ProvsKind::Keep => None,
+                ProvsKind::Ask => Some(SaveAsk::CompleteProvs),
+                ProvsKind::OnClaim => Some(SaveAsk::ProvsOnClaim),
+                ProvsKind::PaySplit => Some(SaveAsk::ProvsPaySplit),
+                ProvsKind::NotAuthorized(perm) => Some(SaveAsk::ProvsNotAuthorized(perm.0)),
+            };
+            if let Some(ask) = ask {
+                match c.complete_provs {
+                    None => return Ok(SaveOutcome { apt_num: old.apt_num, broken_proc: None, ask: Some(ask), freq: None }),
+                    Some(yes) => remove_completed = !(yes && ask == SaveAsk::CompleteProvs),
                 }
             }
         }
@@ -957,7 +1014,7 @@ impl Session {
         // provider, clinic and date of the attached procedures follow it (ChangeProcInAppointment).
         let complete = appt.apt_status == ApptStatus::Complete;
         if complete && attached_procs.iter().any(|p| p.proc_status != ProcStat::C) {
-            self.complete_procs_in_appt(&appt, &old)?;
+            self.complete_procs_in_appt(&appt, &old, remove_completed)?;
             *run_proc_complete = true;
         }
         let fee_data = if update_fees && !complete {
@@ -979,6 +1036,14 @@ impl Session {
                 new.proc_fee = self.proc_fee(data, pat, &new)?;
             }
             self.db.update(&new, &p)?;
+        }
+        // Appointments.TryAddPerVisitProcCodesToAppt (ApptSaveHelper, after the procedures).
+        let status_before = if edit.is_new { ApptStatus::None } else { old.apt_status };
+        if !self.try_add_per_visit(&appt, status_before)?.is_empty() {
+            if let Some(a) = self.db.select_one::<Appointment>(appt.apt_num)? {
+                appt.proc_descript = a.proc_descript;
+                appt.procs_colored = a.procs_colored;
+            }
         }
         let user = self.user.clone();
         if edit.is_new {

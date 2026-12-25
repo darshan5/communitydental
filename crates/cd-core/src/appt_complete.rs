@@ -49,16 +49,11 @@ impl Session {
     }
 
     /// After the other checks: future-dated procedures, then everything completing them would touch that is not ported.
-    pub(crate) fn check_complete_late(&mut self, appt: &Appointment, attached: &[Procedure]) -> Result<()> {
-        self.check_complete_late_with(appt, attached, false)
-    }
-
-    /// The same; `provs_asked` when the caller has asked DoRemoveCompletedProcs' question itself (the toolbar).
+    /// `provs_asked` when the caller has asked DoRemoveCompletedProcs' question itself (the toolbar, the window).
     pub(crate) fn check_complete_late_with(&mut self, appt: &Appointment, attached: &[Procedure], provs_asked: bool) -> Result<()> {
         if !attached.is_empty() && appt.apt_date_time.date() > self.today() && !self.pref_on("FutureTransDatesAllowed")? {
             return fail("Not allowed to set procedures complete with future dates.");
         }
-        let pat = appt.pat_num;
         let to_complete: Vec<&Procedure> = attached.iter().filter(|p| p.proc_status != ProcStat::C).collect();
         if to_complete.is_empty() {
             return Ok(());
@@ -70,30 +65,10 @@ impl Session {
                 return not_built("Changing the provider of procedures already complete on the appointment");
             }
         }
-        if self.pref_on("SalesTaxDoAutomate")? {
-            return not_built("Completing procedures with automatic sales tax (Setup, Preferences)");
-        }
-        self.refuse_per_visit(pat)?;
-        let placement: Vec<i64> = self.db.pref("OrthoPlacementProcsList")?.unwrap_or_default().split(',').filter_map(|v| v.trim().parse().ok()).collect();
-        let debond = self.db.pref("OrthoDebondCodes")?.unwrap_or_default();
-        let debond_sets = self.pref_on("OrthoDebondProcCompletedSetsMonthsTreat")?;
+        // Ortho placement and debond procedures (SetOrthoProcComplete), multiple-visit groups, payment plan charges and
+        // prepayments (Procedures.Update) and sales tax (AfterProcsSetComplete) are handled as they complete.
         let transworld = self.db.select::<Program>("WHERE ProgName = 'Transworld' AND Enabled = 1", ())?.first().is_some();
         for p in &to_complete {
-            let code = self.db.select_one::<ProcedureCode>(p.code_num)?.unwrap_or_default();
-            let is_placement = if placement.is_empty() { code.proc_code.starts_with("D8080") || code.proc_code.starts_with("D8090") } else { placement.contains(&code.code_num) };
-            if is_placement || (debond_sets && !code.proc_code.is_empty() && debond.contains(&code.proc_code)) {
-                return not_built("Completing ortho placement or debond procedures");
-            }
-            let n = p.proc_num;
-            if !self.db.select::<ProcMultiVisit>("WHERE ProcNum = ?", (n,))?.is_empty() {
-                return not_built("Completing multiple-visit procedures");
-            }
-            if !self.db.select::<PayPlanCharge>("WHERE ProcNum = ?", (n,))?.is_empty() || !self.db.select::<PayPlanLink>("WHERE LinkType = ? AND FKey = ?", (PayPlanLinkType::Procedure.0, n))?.is_empty() {
-                return not_built("Completing procedures on a payment plan");
-            }
-            if !self.db.select::<PaySplit>("WHERE ProcNum = ? AND UnearnedType <> 0", (n,))?.is_empty() {
-                return not_built("Completing procedures with prepayments attached");
-            }
             if transworld && p.discount != 0.0 {
                 return not_built("Completing discounted procedures with Transworld collections turned on");
             }
@@ -101,23 +76,10 @@ impl Session {
         Ok(())
     }
 
-    /// Appointments.TryAddPerVisitProcCodesToAppt would add per-visit codes: not ported.
-    pub(crate) fn refuse_per_visit(&mut self, pat: i64) -> Result<()> {
-        let per_visit = !self.db.pref("PerVisitPatAmountProcCode")?.unwrap_or_default().is_empty() || !self.db.pref("PerVisitInsAmountProcCode")?.unwrap_or_default().is_empty();
-        if per_visit {
-            let data = self.ins_data(pat)?;
-            let primary = data.pat_plans.first().and_then(|pp| data.plan(data.sub(pp.ins_sub_num).plan_num));
-            if primary.is_some_and(|p| p.per_visit_pat_amount != 0.0 || p.per_visit_ins_amount != 0.0) {
-                return not_built("Per-visit procedure codes (Setup, Insurance)");
-            }
-        }
-        Ok(())
-    }
-
     /// Procedures.UpdateProcsInApptHelper for a completed appointment: when any attached procedure is not complete,
     /// SetCompleteInAppt and the audit entry. `old` is the appointment as it was.
-    pub(crate) fn complete_procs_in_appt(&mut self, appt: &Appointment, old: &Appointment) -> Result<()> {
-        if !self.set_complete_in_appt(appt)? {
+    pub(crate) fn complete_procs_in_appt(&mut self, appt: &Appointment, old: &Appointment, remove_completed: bool) -> Result<()> {
+        if !self.set_complete_in_appt_opt(appt, remove_completed)? {
             return Ok(());
         }
         let user = self.user.clone();
@@ -126,21 +88,21 @@ impl Session {
         security_log::write_full(&mut self.db, &user, perm, appt.pat_num, &text, appt.apt_num, old.date_t_stamp)
     }
 
-    /// Procedures.SetCompleteInAppt with the completed ones left out: each procedure on the appointment not yet complete
-    /// is completed, with its audit entry. False when there was none.
-    pub(crate) fn set_complete_in_appt(&mut self, appt: &Appointment) -> Result<bool> {
-        self.set_complete_in_appt_opt(appt, true)
-    }
-
     /// Procedures.SetCompleteInAppt: with `remove_completed` false the completed procedures go through it too, each
     /// with LogProcComplEdit's entry.
     pub(crate) fn set_complete_in_appt_opt(&mut self, appt: &Appointment, remove_completed: bool) -> Result<bool> {
-        let mut procs = self.db.select::<Procedure>("WHERE AptNum = ? ORDER BY ProcNum", (appt.apt_num,))?;
+        Ok(!self.set_complete_in_appt_procs(appt, remove_completed)?.is_empty())
+    }
+
+    /// Procedures.SetCompleteInAppt, returning the procedures it went through (as completed).
+    pub(crate) fn set_complete_in_appt_procs(&mut self, appt: &Appointment, remove_completed: bool) -> Result<Vec<Procedure>> {
+        // GetProcsForSingle: no ORDER BY, read as 24.3 reads it (a row in a freed slot comes where it lies).
+        let mut procs = self.db.query_text::<Procedure>(&format!("SELECT * from procedurelog WHERE AptNum = '{}'", appt.apt_num))?;
         if remove_completed {
             procs.retain(|p| p.proc_status != ProcStat::C);
         }
         if procs.is_empty() {
-            return Ok(false);
+            return Ok(procs);
         }
         let olds = procs.clone();
         self.set_complete_in_list(appt, &mut procs)?;
@@ -170,7 +132,7 @@ impl Session {
             }
             security_log::write_full(&mut self.db, &user, EnumPermType::ProcCompleteEdit, p.pat_num, &text, p.proc_num, o.date_t_stamp)?;
         }
-        Ok(true)
+        Ok(procs)
     }
 
     /// Procedures.SetCompleteInApptInList: each procedure complete, dated to the appointment, with the code's default
@@ -251,6 +213,7 @@ impl Session {
                 p.is_cpoe = true;
             }
             let linked = self.ortho_link_if_needed(&mut ortho, p, false)?.is_some();
+            self.set_ortho_proc_complete(p, &code)?;
             if p.proc_num_lab == 0 {
                 self.update_proc_completing(p, &old, &note, &note_old, linked)?;
             }
@@ -319,7 +282,9 @@ impl Session {
         } else if p.proc_status != ProcStat::C && p.date_complete == today {
             p.date_complete = cd_model::table::MIN_DATE;
         }
-        self.db.update(&*p, old)?;
+        let changed = self.db.update(&*p, old)?;
+        // After the row: payment plan charges, the prepayment transfer and the multi-visit group follow the status.
+        self.proc_status_followups(p, old, changed)?;
         if note.note != note_old.0 || note.user_num != note_old.1 || note.sig_is_topaz != note_old.2 || note.signature != note_old.3 {
             let mut n = ProcNote { pat_num: p.pat_num, proc_num: p.proc_num, user_num: note.user_num, note: note.note.clone(), sig_is_topaz: note.sig_is_topaz, signature: note.signature.clone(), ..Default::default() };
             self.db.insert(&mut n)?;
@@ -388,6 +353,233 @@ impl Session {
             fail(format!("The {who} selected for this appointment has a Term Date prior to the selected day and time. Please select another {who}{end}"))
         }
     }
+
+    /// Procedures.SetOrthoProcComplete: a debond code (when OrthoDebondProcCompletedSetsMonthsTreat) sets the months of
+    /// treatment; an ortho placement code (OrthoPlacementProcsList, or the D8 codes; D8080/D8090 when there are none)
+    /// sets the next ortho claim date on initial-plus-periodic plans and, the first time, the patient's months override.
+    pub(crate) fn set_ortho_proc_complete(&mut self, p: &Procedure, code: &ProcedureCode) -> Result<()> {
+        let debond = self.db.pref("OrthoDebondCodes")?.unwrap_or_default();
+        if debond.contains(&code.proc_code) && self.pref_on("OrthoDebondProcCompletedSetsMonthsTreat")? {
+            return self.set_auto_ortho_months_treat(p);
+        }
+        let banding = self.ortho_banding_code_nums()?;
+        if !banding.is_empty() {
+            if !banding.contains(&code.code_num) {
+                return Ok(());
+            }
+        } else if !code.proc_code.starts_with("D8080") && !code.proc_code.starts_with("D8090") {
+            return Ok(());
+        }
+        for pp in self.db.select::<PatPlan>("WHERE PatNum = ?", (p.pat_num,))? {
+            if pp.ortho_auto_next_claim_date.year() > 1 {
+                continue;
+            }
+            let plan_num = self.db.select_one::<InsSub>(pp.ins_sub_num)?.map_or(0, |s| s.plan_num);
+            let Some(plan) = self.db.select_one::<InsPlan>(plan_num)? else { continue };
+            if plan.ortho_type != OrthoClaimType::InitialPlusPeriodic {
+                continue;
+            }
+            let wait = p.proc_date + chrono::TimeDelta::days(plan.ortho_auto_claim_days_wait as i64);
+            let wait = wait.checked_add_months(chrono::Months::new(1)).unwrap_or(wait);
+            let mut n = pp.clone();
+            n.ortho_auto_next_claim_date = chrono::NaiveDate::from_ymd_opt(wait.year(), wait.month(), 1).unwrap_or(wait);
+            self.db.update(&n, &pp)?;
+        }
+        if p.proc_status == ProcStat::C {
+            let note = self.patient_note_refresh(p.pat_num)?;
+            if note.ortho_months_treat_override == -1 {
+                let months: i32 = self.db.pref("OrthoDefaultMonthsTreat")?.and_then(|v| v.parse().ok()).unwrap_or(0);
+                let mut n = note.clone();
+                n.ortho_months_treat_override = months;
+                self.patient_note_update(&n)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// ProcedureCodes.GetOrthoBandingCodeNums: OrthoPlacementProcsList, or every code starting with D8.
+    fn ortho_banding_code_nums(&mut self) -> Result<Vec<i64>> {
+        let list = self.db.pref("OrthoPlacementProcsList")?.unwrap_or_default();
+        if !list.is_empty() {
+            return Ok(list.split(',').map(|x| x.trim().parse().unwrap_or(0)).collect());
+        }
+        Ok(self.db.select::<ProcedureCode>("", ())?.into_iter().filter(|c| c.proc_code.to_uppercase().starts_with("D8")).map(|c| c.code_num).collect())
+    }
+
+    /// Procedures.SetAutoOrthoMonthsTreat: months from the first ortho placement (or the override date) to this procedure.
+    fn set_auto_ortho_months_treat(&mut self, p: &Procedure) -> Result<()> {
+        let note = self.patient_note_refresh(p.pat_num)?;
+        let mut first = if note.date_ortho_placement_override.year() > 1 {
+            note.date_ortho_placement_override
+        } else {
+            // GetFirstOrthoProcDate: the earliest completed banding procedure.
+            let banding = self.ortho_banding_code_nums()?;
+            let done = self.db.select::<Procedure>("WHERE PatNum = ? AND ProcStatus = ?", (p.pat_num, ProcStat::C.0))?;
+            done.iter().filter(|x| banding.contains(&x.code_num)).map(|x| x.proc_date).min().unwrap_or(cd_model::table::MIN_DATE)
+        };
+        if first.year() <= 1 {
+            first = p.proc_date;
+        }
+        let (years, months, days) = date_span(first, p.proc_date);
+        let mut n = note.clone();
+        n.ortho_months_treat_override = years * 12 + months + if days < 15 { 0 } else { 1 };
+        self.patient_note_update(&n)
+    }
+
+    /// PatientNotes.Refresh for the patient: the patient's and the guarantor's rows made when missing, then the patient's.
+    fn patient_note_refresh(&mut self, pat_num: i64) -> Result<PatientNote> {
+        let guarantor = self.db.select_one::<Patient>(pat_num)?.map_or(pat_num, |p| p.guarantor);
+        self.patient_note_rows(pat_num, guarantor)?;
+        Ok(self.db.select::<PatientNote>("WHERE PatNum = ?", (pat_num,))?.pop().unwrap_or(PatientNote { pat_num, ortho_months_treat_override: -1, ..Default::default() }))
+    }
+
+    /// PatientNotes.Update: the crud's whole-row update (FamFinancial, SecDateTEntry and SecDateTEdit left out); the
+    /// guarantor's FamFinancial written back as read changes nothing.
+    fn patient_note_update(&mut self, n: &PatientNote) -> Result<()> {
+        self.db.execute(
+            "UPDATE patientnote SET ApptPhone=?,Medical=?,Service=?,MedicalComp=?,Treatment=?,ICEName=?,ICEPhone=? WHERE PatNum=?",
+            (cd_db::scrub(&n.appt_phone), cd_db::clean_note(&n.medical), cd_db::clean_note(&n.service), cd_db::clean_note(&n.medical_comp), cd_db::clean_note(&n.treatment), n.ice_name.clone(), n.ice_phone.clone(), n.pat_num),
+        )?;
+        self.db.execute(
+            "UPDATE patientnote SET OrthoMonthsTreatOverride=?,DateOrthoPlacementOverride=?,Consent=?,UserNumOrthoLocked=?,Pronoun=? WHERE PatNum=?",
+            (n.ortho_months_treat_override, n.date_ortho_placement_override.format("%Y-%m-%d").to_string(), n.consent.0, n.user_num_ortho_locked, n.pronoun.0, n.pat_num),
+        )?;
+        Ok(())
+    }
+
+    /// Appointments.ConstructPerVisitProcForAppt: the treatment-planned per-visit procedure, and its note (ProcCodeNotes).
+    fn construct_per_visit_proc(&mut self, code_num: i64, appt: &Appointment, patient: &Patient, fee: f64) -> Result<(Procedure, String)> {
+        let code = self.db.select_one::<ProcedureCode>(code_num)?.unwrap_or_default();
+        let today = self.today();
+        let mut p = Procedure { pat_num: appt.pat_num, apt_num: appt.apt_num, code_num, unit_qty: 1, ..Default::default() };
+        p.icd_version = self.db.pref("DxIcdVersion")?.and_then(|v| v.parse().ok()).unwrap_or(0);
+        p.proc_date = today;
+        p.date_tp = today;
+        p.proc_fee = fee;
+        p.proc_status = ProcStat::TP;
+        p.prov_num = appt.prov_num;
+        if code.prov_num_default != 0 {
+            p.prov_num = code.prov_num_default;
+        } else if code.is_hygiene && appt.prov_hyg != 0 {
+            p.prov_num = appt.prov_hyg;
+        }
+        p.clinic_num = appt.clinic_num;
+        p.place_service = match self.db.select_one::<Clinic>(p.clinic_num)? {
+            Some(c) if p.clinic_num != 0 => c.default_place_service,
+            _ => PlaceOfService(self.db.pref("DefaultProcedurePlaceService")?.and_then(|v| v.parse().ok()).unwrap_or(0)),
+        };
+        p.medical_code = code.medical_code.clone();
+        if code.diagnostic_codes.is_empty() {
+            p.diagnostic_code = self.db.pref("ICD9DefaultForNewProcs")?.unwrap_or_default();
+        } else {
+            let list: Vec<&str> = code.diagnostic_codes.split(',').collect();
+            p.diagnostic_code = list[0].to_string();
+            p.diagnostic_code2 = list.get(1).map_or(String::new(), |x| x.to_string());
+            p.diagnostic_code3 = list.get(2).map_or(String::new(), |x| x.to_string());
+            p.diagnostic_code4 = list.get(3).map_or(String::new(), |x| x.to_string());
+        }
+        p.rev_code = code.revenue_code_default.clone();
+        p.base_units = code.base_units;
+        p.site_num = patient.site_num;
+        // ProcCodeNotes.GetNote for treatment planned.
+        let notes = self.db.select::<ProcCodeNote>("WHERE ProvNum = ? AND CodeNum = ?", (p.prov_num, p.code_num))?;
+        let note = notes.iter().find(|n| n.proc_status == ProcStat::TP).map(|n| n.note.clone()).unwrap_or_else(|| code.default_tp_note.clone());
+        if self.is_user_cpoe()? {
+            p.is_cpoe = true;
+        }
+        Ok((p, note))
+    }
+
+    /// Appointments.TryAddPerVisitProcCodesToAppt: when an appointment becomes scheduled or complete and the primary
+    /// plan has per-visit amounts, the per-visit codes are added to it (treatment planned, completed with the rest when
+    /// the appointment is complete). Returns the procedures added.
+    pub(crate) fn try_add_per_visit(&mut self, appt: &Appointment, old_status: ApptStatus) -> Result<Vec<Procedure>> {
+        let mut added: Vec<Procedure> = vec![];
+        if appt.apt_num == 0 || appt.pat_num == 0 {
+            return Ok(added);
+        }
+        if !matches!(appt.apt_status, ApptStatus::Scheduled | ApptStatus::Complete) {
+            return Ok(added);
+        }
+        if (old_status == ApptStatus::Complete && appt.apt_status == ApptStatus::Complete) || (old_status == ApptStatus::Scheduled && appt.apt_status == ApptStatus::Scheduled) {
+            return Ok(added);
+        }
+        let pat_code = self.db.pref("PerVisitPatAmountProcCode")?.unwrap_or_default();
+        let ins_code = self.db.pref("PerVisitInsAmountProcCode")?.unwrap_or_default();
+        if pat_code.is_empty() && ins_code.is_empty() {
+            return Ok(added);
+        }
+        let data = self.ins_data(appt.pat_num)?;
+        // PatPlans.GetOrdinal(Primary): the first dental plan by ordinal.
+        let mut pps = data.pat_plans.clone();
+        pps.sort_by_key(|pp| pp.ordinal);
+        let mut plan: Option<InsPlan> = None;
+        for pp in &pps {
+            let sub = data.sub(pp.ins_sub_num);
+            match data.plan(sub.plan_num) {
+                Some(pl) if !pl.is_medical => {
+                    plan = Some(pl.clone());
+                    break;
+                }
+                None => break,
+                _ => {}
+            }
+        }
+        let Some(plan) = plan else { return Ok(added) };
+        if plan.per_visit_ins_amount == 0.0 && plan.per_visit_pat_amount == 0.0 {
+            return Ok(added);
+        }
+        let patient = self.db.select_one::<Patient>(appt.pat_num)?.unwrap_or_default();
+        let on_appt = self.db.select::<Procedure>("WHERE AptNum = ?", (appt.apt_num,))?;
+        let user = self.user.clone();
+        let mut code_nums: Vec<i64> = vec![];
+        for (text, amount) in [(pat_code.clone(), plan.per_visit_pat_amount), (ins_code.clone(), plan.per_visit_ins_amount)] {
+            if amount <= 0.0 || text.is_empty() {
+                continue;
+            }
+            let code = self.db.select::<ProcedureCode>("WHERE ProcCode = ?", (text.clone(),))?.into_iter().next().unwrap_or_default();
+            code_nums.push(code.code_num);
+            if on_appt.iter().any(|p| p.code_num == code.code_num && p.apt_num == appt.apt_num) {
+                continue;
+            }
+            let (mut p, note) = self.construct_per_visit_proc(code.code_num, appt, &patient, amount)?;
+            // Procedures.Insert.
+            p.sec_user_num_entry = self.user.user_num;
+            p.date_complete = cd_model::table::MIN_DATE;
+            self.dp_before_insert(&mut p)?;
+            self.db.insert(&mut p)?;
+            self.dp_after_insert(&p)?;
+            if !note.is_empty() {
+                let mut n = ProcNote { pat_num: p.pat_num, proc_num: p.proc_num, user_num: 0, note, ..Default::default() };
+                self.db.insert(&mut n)?;
+            }
+            let saved = self.db.select_one::<Procedure>(p.proc_num)?.unwrap_or(p);
+            let mut cps = vec![];
+            self.compute_estimates(&saved, &mut cps, true, &data, None, true)?;
+            security_log::write(&mut self.db, &user, EnumPermType::ProcEdit, saved.pat_num, &format!("{text} treatment planned via per visit automation."), 0)?;
+            added.push(saved);
+        }
+        if added.is_empty() {
+            return Ok(added);
+        }
+        if appt.apt_status == ApptStatus::Complete {
+            let done = self.set_complete_in_appt_procs(appt, true)?;
+            self.after_procs_set_complete(&done)?;
+            added = done.into_iter().filter(|x| code_nums.contains(&x.code_num) && added.iter().any(|y| y.code_num == x.code_num)).collect();
+        }
+        // UpdateProcDescriptForAppts.
+        let old = self.db.select_one::<Appointment>(appt.apt_num)?.unwrap_or_else(|| appt.clone());
+        let attached = self.db.select::<Procedure>("WHERE AptNum = ?", (appt.apt_num,))?;
+        let mut new = old.clone();
+        self.set_proc_descript(&mut new, &attached)?;
+        let changed = new.proc_descript != old.proc_descript || new.procs_colored != old.procs_colored;
+        // Appointments.Update (its own signals, the history entry), then SetInvalidAppt again when it changed the row.
+        self.automation_appt_update(&new, &old)?;
+        if changed {
+            self.set_invalid_appt(&new, &old)?;
+        }
+        Ok(added)
+    }
 }
 
 /// Procedures.GetProvNumFromAppointment.
@@ -399,4 +591,25 @@ pub(crate) fn prov_from_appt(appt: &Appointment, code: &ProcedureCode) -> i64 {
     } else {
         appt.prov_hyg
     }
+}
+
+/// CodeBase.DateSpan: whole years, then whole months, then days (rounded up) between two dates.
+fn date_span(a: chrono::NaiveDate, b: chrono::NaiveDate) -> (i32, i32, i32) {
+    let (before, after) = if a <= b { (a, b) } else { (b, a) };
+    let add_years = |d: chrono::NaiveDate, y: i32| d.checked_add_months(chrono::Months::new(12 * y as u32)).unwrap_or(d);
+    let add_months = |d: chrono::NaiveDate, m: i32| d.checked_add_months(chrono::Months::new(m as u32)).unwrap_or(d);
+    let mut years = 0;
+    while after >= add_years(before, years) {
+        years += 1;
+    }
+    let years = years - 1;
+    let start = add_years(before, years);
+    let mut months = 0;
+    while after >= add_months(start, months) {
+        months += 1;
+    }
+    let months = months - 1;
+    let start = add_months(start, months);
+    let days = (after - start).num_days().max(0) as i32;
+    (years, months, days)
 }

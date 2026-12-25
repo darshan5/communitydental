@@ -1118,13 +1118,6 @@ impl Session {
         if heading.trim().is_empty() {
             return fail("Header name cannot be empty.");
         }
-        let groups = self.db.query::<ProcMultiVisit>(
-            &format!("SELECT * FROM procmultivisit WHERE PatNum = {}", e.plan.pat_num),
-            (),
-        )?;
-        if !groups.is_empty() {
-            return fail("Treatment plans with multiple-visit procedure groups are not built yet in this program.");
-        }
         let old = e.plan.clone();
         e.plan.heading = heading.to_string();
         e.plan.note = note.to_string();
@@ -1145,6 +1138,7 @@ impl Session {
                 wanted.push(TreatPlanAttach { treat_plan_num: plan_num, proc_num: *n, priority: 0, ..Default::default() });
             }
         }
+        let active_order: Vec<i64> = wanted.iter().map(|a| a.proc_num).collect();
         self.sync_attaches(plan_num, wanted)?;
         if e.make_active {
             // SetOtherActiveTPsToInactive.
@@ -1166,6 +1160,14 @@ impl Session {
                 let list = e.on_plan.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(",");
                 self.db.execute(&format!("UPDATE procedurelog SET ProcStatus = ? WHERE PatNum = ? AND ProcStatus = ? AND ProcNum NOT IN ({list})"), (ProcStat::TPi.0, pat, ProcStat::TP.0))?;
                 self.db.execute(&format!("UPDATE procedurelog SET ProcStatus = ? WHERE PatNum = ? AND ProcStatus = ? AND ProcNum IN ({list})"), (ProcStat::TP.0, pat, ProcStat::TPi.0))?;
+            }
+            // The multiple-visit groups follow: TP for the plan's procedures, TPi for every other attachment's.
+            for n in &active_order {
+                self.update_group_for_proc(*n, ProcStat::TP)?;
+            }
+            let inactive: Vec<i64> = e.attaches_all.iter().filter(|a| !active_order.contains(&a.proc_num)).map(|a| a.proc_num).collect();
+            for n in inactive {
+                self.update_group_for_proc(n, ProcStat::TPi)?;
             }
         }
         Ok(plan_num)
