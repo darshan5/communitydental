@@ -89,6 +89,14 @@ fn main() {
             o.is_receipt = a[7] == "Y";
             o.note = a[8].replace("\\n", "\r\n");
             o.note_bold = a[9].into();
+            if a.get(11) == Some(&"SUP") {
+                // "Send to super family" (the box shows only with ShowFeatureSuperfamilies, off in cdtest).
+                let pat = s.db.select_one::<Patient>(o.st.pat_num).unwrap().unwrap();
+                let g = s.db.select_one::<Patient>(pat.guarantor).unwrap().unwrap();
+                o.super_head = g.super_family;
+                o.is_super = true;
+                cd_core::Session::stmt_options_super_checked(&mut o);
+            }
             if a[10] == "P" {
                 s.statement_options_print(&mut o).unwrap();
             } else {
@@ -104,6 +112,117 @@ fn main() {
             let st = s.db.select_one::<Statement>(args[1].parse().unwrap()).unwrap().unwrap();
             for r in s.invoice_payments(&st).unwrap() {
                 println!("invpay|{}", r.iter().map(|c| esc(c)).collect::<Vec<_>>().join("|"));
+            }
+        }
+        "csv" => {
+            let st = s.db.select_one::<Statement>(args[1].parse().unwrap()).unwrap().unwrap();
+            std::fs::write(std::path::Path::new(&args[2]).join("stmt.csv"), s.statement_csv_text(&st).unwrap()).unwrap();
+        }
+        "custom" => {
+            // Limited (Custom), as StmtRef's custom mode: "pat|keys|actions|P/S/C".
+            use cd_core::statements::limited_custom::EntryKind;
+            let a: Vec<&str> = args[1].split('|').collect();
+            let pat: i64 = a[0].parse().unwrap();
+            let mut rows = vec![];
+            for k in a[1].split(',').filter(|x| !x.is_empty()) {
+                let f: Vec<&str> = k.split(':').collect();
+                let n: i64 = f[1].parse().unwrap();
+                let mut r = cd_core::account::AccountRow { pat_num: f[2].parse().unwrap(), ..Default::default() };
+                match f[0] {
+                    "p" => r.proc_num = n,
+                    "a" => r.adj_num = n,
+                    "y" => r.pay_num = n,
+                    _ => {
+                        r.claim_num = n;
+                        r.claim_payment = true;
+                    }
+                }
+                rows.push(r);
+            }
+            let mut sel: Vec<usize> = (0..rows.len()).collect();
+            let mut pick = match s.statement_limited_custom_open(pat, &rows, &mut sel) {
+                Ok(p) => p,
+                Err(e) => {
+                    println!("MSG {}", if e.0.contains("claim payments") { "claimpay" } else { &e.0 });
+                    return;
+                }
+            };
+            let today = s.today();
+            let dump = |pick: &cd_core::statements::limited_custom::LimitedPick, vis: &[usize], sel: &[usize]| {
+                println!("cols|{}", pick.columns.iter().map(|c| format!("{}:{}", c.1, c.2)).collect::<Vec<_>>().join("|"));
+                let name = |e: cd_model::EnumLimitedCustomFamily| match e.0 { 1 => "Patient", 2 => "Family", 3 => "SuperFamily", _ => "None" };
+                println!("show|{}|{}|{}|{}", pick.shows.iter().map(|e| name(*e)).collect::<Vec<_>>().join(","), name(pick.show), pick.from.format("%Y-%m-%d"), pick.to.format("%Y-%m-%d"));
+                for (j, &i) in vis.iter().enumerate() {
+                    let cells: Vec<String> = pick.cells(i).into_iter().map(|c| c.replace('\r', "\\r").replace('\n', "\\n")).collect();
+                    println!("{}{}|{}", if sel.contains(&j) { "* " } else { "  " }, cells.join("|"), pick.rows[i].color);
+                }
+            };
+            let mut vis = pick.visible();
+            let mut cur = pick.fill_selection(&vis);
+            println!("== load");
+            dump(&pick, &vis, &cur);
+            for act in a[2].split(';').filter(|x| !x.is_empty()) {
+                if let Some(v) = act.strip_prefix("show=") {
+                    pick.show = cd_model::EnumLimitedCustomFamily(match v { "P" => 1, "F" => 2, _ => 3 });
+                    vis = pick.visible();
+                    cur = pick.fill_selection(&vis);
+                } else if let Some(v) = act.strip_prefix("types=") {
+                    for (i, c) in v.chars().take(4).enumerate() {
+                        pick.types[i] = c == '1';
+                    }
+                    vis = pick.visible();
+                    cur = pick.fill_selection(&vis);
+                } else if let Some(v) = act.strip_prefix("from=") {
+                    pick.from = chrono::NaiveDate::parse_from_str(v, "%Y-%m-%d").unwrap();
+                    vis = pick.visible();
+                    cur = pick.fill_selection(&vis);
+                } else if let Some(v) = act.strip_prefix("to=") {
+                    pick.to = chrono::NaiveDate::parse_from_str(v, "%Y-%m-%d").unwrap();
+                    vis = pick.visible();
+                    cur = pick.fill_selection(&vis);
+                } else if let Some(v) = act.strip_prefix("sel=") {
+                    let chosen: Vec<usize> = v.split(',').filter(|x| !x.is_empty()).map(|x| x.parse().unwrap()).collect();
+                    cur = pick.select_associated(&vis, chosen);
+                } else if act == "all" {
+                    cur = pick.select_all(&vis);
+                } else if act == "none" {
+                    cur = pick.select_none();
+                } else if act == "today" {
+                    let (c, m) = pick.select_today(&vis, today);
+                    cur = c;
+                    if m.is_some() {
+                        println!("MSG today");
+                    }
+                }
+                println!("== {act}");
+                dump(&pick, &vis, &cur);
+            }
+            let _ = EntryKind::Claim;
+            if cur.is_empty() {
+                println!("MSG none");
+                return;
+            }
+            let mut o = s.statement_limited_custom_ok(&pick, &vis, &cur).unwrap();
+            let links = |s: &mut cd_core::Session, t: i64| -> String {
+                s.db.rows(&format!("SELECT FKey FROM stmtlink WHERE StatementNum={} AND StmtLinkType={t} ORDER BY StmtLinkNum", o.st.statement_num), ()).unwrap().iter().map(|r| r[0].as_i64().to_string()).collect::<Vec<_>>().join(",")
+            };
+            let _ = links;
+            let st0 = o.st.clone();
+            match a[3] {
+                "C" => {
+                    s.statement_options_cancel(&o, true).unwrap();
+                    s.statement_menu_closed(&st0, false).unwrap();
+                    println!("statement cancelled");
+                }
+                act => {
+                    if act == "P" {
+                        s.statement_options_print(&mut o).unwrap();
+                    } else {
+                        s.statement_options_save(&mut o).unwrap();
+                    }
+                    s.statement_menu_closed(&o.st, true).unwrap();
+                    println!("statement {} doc {}", o.st.statement_num, o.st.doc_num);
+                }
             }
         }
         "invoice" | "limited" => {

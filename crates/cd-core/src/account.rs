@@ -111,6 +111,8 @@ pub(crate) struct Opts {
     pub limited: bool,
     /// The statement's number (statementNum), for invoices.
     pub statement_num: i64,
+    /// doIncludePatLName: procedure, adjustment and insurance rows name the patient last name first.
+    pub lname: bool,
 }
 
 /// A limited statement's links (Statement.ListProcNums and the others), as comma lists for the queries.
@@ -160,6 +162,13 @@ impl Ctx<'_> {
     /// Family.GetNameInFamFirst: the first (or preferred) name.
     fn name_first(&self, pat_num: i64) -> String {
         self.family.iter().find(|p| p.pat_num == pat_num).map_or(String::new(), |p| crate::format::name_first(&p.f_name, &p.preferred))
+    }
+    /// GetPatName: Family.GetNameInFamLF when doIncludePatLName, else the first name.
+    fn pat_name(&self, pat_num: i64) -> String {
+        if !self.opts.lname {
+            return self.name_first(pat_num);
+        }
+        self.family.iter().find(|p| p.pat_num == pat_num).map_or(String::new(), crate::format::patient_lf)
     }
     /// Family.GetNameInFamFirstOrPreferredOrLast.
     fn name_first_or_last(&self, pat_num: i64) -> String {
@@ -423,7 +432,7 @@ impl Session {
                 date: date_text(date),
                 description: descript,
                 is_transfer,
-                patient: ctx.name_first(pat),
+                patient: ctx.pat_name(pat),
                 pat_num: pat,
                 proc_code: "InsPay".into(),
                 prov: ctx.prov(r[10].as_i64()),
@@ -573,7 +582,7 @@ impl Session {
                 date: date_text(date),
                 description: descript,
                 invoice_num: if stmt == 0 { String::new() } else { stmt.to_string() },
-                patient: ctx.name_first(pat),
+                patient: ctx.pat_name(pat),
                 pat_num: pat,
                 proc_code,
                 proc_num,
@@ -651,7 +660,7 @@ impl Session {
                 date_time: date,
                 date: date_text(date),
                 description: descript,
-                patient: ctx.name_first(pat),
+                patient: ctx.pat_name(pat),
                 pat_num: pat,
                 proc_code: "Adjust".into(),
                 procs_on_obj: proc_num.to_string(),
@@ -1068,7 +1077,7 @@ impl Session {
                 date_time: date,
                 date: date_text(date),
                 description: if plan_num == 0 { s(&r[5]) } else { format!("Expected payments from {}", s(&r[13])) },
-                patient: ctx.name_first(pat),
+                patient: ctx.pat_name(pat),
                 pat_num: if plan_num == 0 { guar } else { pat },
                 pay_plan_num: r[9].as_i64(),
                 pay_plan_charge_num: r[10].as_i64(),

@@ -86,7 +86,7 @@ impl StmtWindow {
                 }
             }
             ui.add_enabled(en, egui::Checkbox::new(&mut self.o.hide_payment, "Hide payment options"));
-            let single_enabled = en && !electronic && !self.o.limited;
+            let single_enabled = en && !electronic && !self.o.limited && !self.o.is_super;
             if ui.add_enabled(single_enabled, egui::Checkbox::new(&mut self.o.single_patient, "Single patient only")).clicked() {
                 // checkSinglePatient_Click.
                 if self.o.single_patient {
@@ -95,8 +95,14 @@ impl StmtWindow {
                     self.o.single_patient = true;
                 }
             }
-            if !self.o.is_invoice && ui.add_enabled(en && !electronic, egui::Checkbox::new(&mut self.o.intermingled, "Intermingle family members")).clicked() && self.o.intermingled {
+            if !self.o.is_invoice && ui.add_enabled(en && !electronic && !self.o.is_super, egui::Checkbox::new(&mut self.o.intermingled, "Intermingle family members")).clicked() && self.o.intermingled {
                 self.o.single_patient = false;
+            }
+            if self.o.super_visible && ui.add_enabled(en && self.o.super_enabled, egui::Checkbox::new(&mut self.o.is_super, "Send to super family")).clicked() {
+                Session::stmt_options_super_checked(&mut self.o);
+            }
+            if self.o.csv_visible {
+                ui.checkbox(&mut self.o.export_csv, "Export as CSV");
             }
             if !self.o.is_invoice && !self.o.limited {
                 ui.add_enabled(en, egui::Checkbox::new(&mut self.o.is_receipt, "Receipt"));
@@ -214,6 +220,7 @@ impl StmtWindow {
                         if ui.button("Cancel").clicked() {
                             closed = self.cancel(s);
                         }
+                        ui.add_enabled(false, egui::Button::new("Patient Portal")).on_disabled_hover_text("Sending statements to the patient portal is not built yet in this program.");
                     });
                 }
             }

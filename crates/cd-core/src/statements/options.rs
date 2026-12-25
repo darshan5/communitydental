@@ -35,6 +35,16 @@ pub struct StmtOptions {
     pub limited: bool,
     /// checkIsInvoiceCopy (hidden in en-US): set when an invoice is checked sent, cleared when unchecked.
     pub is_invoice_copy: bool,
+    /// checkSuperStatement: shown for statements that aren't limited when ShowFeatureSuperfamilies is on; enabled
+    /// for a new unsent statement of a super billing guarantor whose super family head bills that way too.
+    pub super_visible: bool,
+    pub super_enabled: bool,
+    pub is_super: bool,
+    /// _patientSuperHead.
+    pub super_head: i64,
+    /// checkExportCSV: shown with the StatementCSV permission; on Save or Print the statement is also written as CSV.
+    pub csv_visible: bool,
+    pub export_csv: bool,
 }
 
 /// What a print leaves for the printer.
@@ -152,8 +162,27 @@ impl Session {
             since_zero,
             limited: st.statement_type == "LimitedStatement",
             is_invoice_copy: st.is_invoice_copy,
+            super_visible: false,
+            super_enabled: false,
+            is_super: false,
+            super_head: 0,
+            csv_visible: false,
+            export_csv: false,
             st,
         };
+        o.csv_visible = self.has_permission(EnumPermType::StatementCSV)?;
+        if o.st.statement_type != "LimitedStatement" && self.db.pref("ShowFeatureSuperfamilies")?.as_deref() == Some("1") {
+            o.super_visible = true;
+            let guar_num = self.db.select_one::<Patient>(o.st.pat_num)?.map_or(0, |p| p.guarantor);
+            if let Some(g) = self.db.select_one::<Patient>(guar_num)? {
+                let head = self.db.select_one::<Patient>(g.super_family)?;
+                if let Some(h) = &head {
+                    o.super_head = h.pat_num;
+                    o.super_enabled = o.is_new && !o.st.is_sent && g.has_super_billing && g.super_family > 0 && h.has_super_billing;
+                    o.is_super = o.st.super_family != 0 && h.pat_num == o.st.super_family;
+                }
+            }
+        }
         // An invoice: the family intermingled, not a single patient.
         if o.st.is_invoice {
             o.single_patient = false;
@@ -186,6 +215,10 @@ impl Session {
         }
         if !o.date_end.trim().is_empty() && date_in(&o.date_end).is_none() {
             return fail("Please fix End Date.");
+        }
+        if o.is_super {
+            o.st.pat_num = o.super_head;
+            o.st.super_family = o.super_head;
         }
         let st = &mut o.st;
         st.date_sent = date_in(&o.date).unwrap_or(cd_model::table::MIN_DATE);
@@ -240,7 +273,58 @@ impl Session {
             let (st, ..) = self.statement_save_document(o.st.clone())?;
             o.st = st;
         }
+        if o.export_csv {
+            let st = o.st.clone();
+            self.statement_save_csv(&st)?;
+        }
         self.billing_list_signal()
+    }
+
+    /// Statements.SaveStatementAsCSV: the file name ("_<statement image category>_" first, then the patient's last
+    /// and first names and the statement's document number) in the patient's folder (with images in the database,
+    /// 24.3 gets no folder and writes the bare file name, so in the working folder). Gives the path.
+    pub fn statement_save_csv(&mut self, st: &Statement) -> Result<String> {
+        let cat = self
+            .db
+            .select::<Def>("WHERE Category = ? AND IsHidden = 0 ORDER BY ItemOrder", (DefCat::ImageCats.0,))?
+            .into_iter()
+            .find(|d| d.item_value.contains('S'))
+            .map_or(0, |d| d.def_num);
+        let prefix = if cat > 0 { format!("_{cat}_") } else { String::new() };
+        let Some(mut pat) = self.db.select_one::<Patient>(st.pat_num)? else { return fail("The patient no longer exists.") };
+        let storage = self.image_storage()?;
+        let folder = self.image_patient_folder(&mut pat, &storage)?;
+        let name = format!("{prefix}{}{}{}.csv", pat.l_name, pat.f_name, st.doc_num);
+        let path = if folder.is_empty() { name } else { std::path::Path::new(&folder).join(&name).to_string_lossy().into_owned() };
+        let text = self.statement_csv_text(st)?;
+        if std::fs::write(&path, text).is_err() {
+            return fail(format!("Could not write {path}"));
+        }
+        Ok(path)
+    }
+
+    /// WriteStatementToCSV's text: the statement's number, date and amounts (as .NET writes doubles), then the
+    /// statement's main grid rows, each line ended by CR LF.
+    pub fn statement_csv_text(&mut self, st: &Statement) -> Result<String> {
+        let data = self.statement_data(st, true)?;
+        let rows = self.statement_main_rows_pub(st, &data)?;
+        let q = |v: &str| format!("\"{v}\",");
+        let mut out = String::from("Invoice/Statement Number,Date Created,Procedure Total,Ins Estimate,Total Amount,\r\n");
+        out += &q(&st.statement_num.to_string());
+        out += &q(&crate::format::short_date_raw(st.date_sent));
+        out += &q(&net_double(st.bal_total));
+        out += &q(&net_double(st.ins_est));
+        out += &q(&net_double(st.bal_total - st.ins_est));
+        out += "\r\n\r\n\r\n";
+        out += "Date,Patient Number,Patient Name,Code,Description,Charges,Credits,Balance\r\n";
+        for r in rows {
+            let name = if r.pat_num == 0 { String::new() } else { self.db.select_one::<Patient>(r.pat_num)?.map(|p| crate::format::patient_fl(&p)).unwrap_or_default() };
+            for v in [r.date.as_str(), &r.pat_num.to_string(), &name, &r.proc_code, &r.description, &r.charges, &r.credits, &r.balance] {
+                out += &q(v);
+            }
+            out += "\r\n";
+        }
+        Ok(out)
     }
 
     /// butPrint_Click / butPrintSheets: a sent statement with its archived PDF gives that file back (Ok(None) with
@@ -258,10 +342,32 @@ impl Session {
         }
         o.is_sent = true;
         let pat = o.st.pat_num;
-        self.guarantor_bal(pat, &mut o.st)?;
+        let guar = self.db.select_one::<Patient>(pat)?.map(|p| p.guarantor);
+        let guar = match guar {
+            Some(g) => self.db.select_one::<Patient>(g)?,
+            None => None,
+        };
+        match guar {
+            Some(g) if o.is_super && g.super_family != 0 => {
+                // The super family's guarantors that bill that way, those with negative balances left out.
+                let mut gs: Vec<Patient> = self.db.query::<Patient>(&format!("SELECT DISTINCT * FROM patient WHERE SuperFamily={} AND PatStatus!=4 AND PatNum=Guarantor", g.super_family), ())?.into_iter().filter(|x| x.has_super_billing).collect();
+                if self.db.pref("BalancesDontSubtractIns")?.as_deref() == Some("1") {
+                    gs.retain(|x| x.bal_total > 0.0);
+                } else {
+                    gs.retain(|x| x.bal_total - x.ins_est >= 0.0);
+                    o.st.ins_est = gs.iter().map(|x| x.ins_est).sum();
+                }
+                o.st.bal_total = gs.iter().map(|x| x.bal_total).sum();
+                o.st.is_bal_valid = true;
+            }
+            _ => self.guarantor_bal(pat, &mut o.st)?,
+        }
         self.statement_options_to_db(o)?;
         let (st, sheet, data, pdf) = self.statement_save_document(o.st.clone())?;
         o.st = st.clone();
+        if o.export_csv {
+            self.statement_save_csv(&st)?;
+        }
         self.billing_list_signal()?;
         Ok((Some(Printed { st, sheet, data, pdf }), None, notice))
     }
@@ -305,6 +411,14 @@ impl Session {
     }
 
     /// checkIsSent_Click checking Sent on an invoice: it becomes a copy.
+    /// checkSuperStatement_CheckedChanged: a super statement is neither intermingled nor for one patient.
+    pub fn stmt_options_super_checked(o: &mut StmtOptions) {
+        if o.is_super {
+            o.intermingled = false;
+            o.single_patient = false;
+        }
+    }
+
     pub fn stmt_options_sent_checked(o: &mut StmtOptions) {
         if o.st.is_invoice && o.is_sent {
             o.is_invoice_copy = true;
@@ -606,4 +720,13 @@ impl Session {
         }
         Ok(())
     }
+}
+
+/// A double as .NET Framework's ToString() writes it (15 significant digits, no trailing zeros).
+fn net_double(x: f64) -> String {
+    if x == 0.0 {
+        return "0".into();
+    }
+    let g: f64 = format!("{x:.14e}").parse().unwrap_or(x);
+    format!("{g}")
 }

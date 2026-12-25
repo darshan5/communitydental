@@ -35,6 +35,8 @@ pub(super) struct AccountView {
     pub pat_info_waiting: bool,
     /// The statement window (More Options, or a statement double-clicked).
     pub stmt: Option<super::statement_options::StmtWindow>,
+    /// The Limited (Custom) picker, while open.
+    pub pick: Option<super::limited_custom::PickWindow>,
 }
 
 impl AccountView {
@@ -58,6 +60,7 @@ impl AccountView {
             pat_info: None,
             pat_info_waiting: false,
             stmt: None,
+            pick: None,
         };
         v.fill(s)?;
         // Opening the module is logged as 24.3 does when the patient changes.
@@ -107,6 +110,7 @@ enum StmtItem {
     Receipt,
     Invoice,
     Limited,
+    LimitedCustom,
     More,
 }
 
@@ -196,7 +200,10 @@ impl Main {
                     stmt_item = Some(StmtItem::Limited);
                     ui.close();
                 }
-                ui.add_enabled(false, Button::new("Limited (Custom)")).on_disabled_hover_text(NOT_BUILT);
+                if ui.button("Limited (Custom)").clicked() {
+                    stmt_item = Some(StmtItem::LimitedCustom);
+                    ui.close();
+                }
                 if ui.button("More Options").clicked() {
                     stmt_item = Some(StmtItem::More);
                     ui.close();
@@ -352,6 +359,21 @@ impl Main {
                 }
             }
         }
+        // The Limited (Custom) picker; OK makes the statement and opens its window (deleted unless saved or printed).
+        if let Some(w) = v.pick.as_mut() {
+            match w.show(ui.ctx(), session) {
+                super::limited_custom::Closed::Open => {
+                    if let Some(m) = w.message.take() {
+                        v.error = Some(m);
+                    }
+                }
+                super::limited_custom::Closed::Cancel => v.pick = None,
+                super::limited_custom::Closed::Ok(o) => {
+                    v.pick = None;
+                    v.stmt = Some(super::statement_options::StmtWindow::from_menu(*o));
+                }
+            }
+        }
         if let Some(e) = v.error.take() {
             return Err(e);
         }
@@ -389,6 +411,14 @@ impl Main {
                             Err(e.0)
                         }
                     }
+                }
+                StmtItem::LimitedCustom => {
+                    // menuItemLimitedCustom_Click: the selected rows (or today's procedures), then the picker.
+                    let rows = v.data.rows.clone();
+                    let mut sel = v.selected.clone();
+                    let r = session.statement_limited_custom_open(patient.pat_num, &rows, &mut sel);
+                    v.selected = sel;
+                    r.map(|p| v.pick = Some(super::limited_custom::PickWindow::new(p))).map_err(|e| e.0)
                 }
                 StmtItem::Walkout | StmtItem::Receipt => {
                     // menuItemStatementWalkout_Click / menuItemReceipt_Click: PrintStatement, then ModuleSelected.

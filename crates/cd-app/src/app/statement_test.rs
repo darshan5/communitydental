@@ -17,11 +17,13 @@ fn db() -> cd_db::Db {
     cd_db::Db::connect(&Settings { server: "127.0.0.1".into(), database: "cdtest".into(), user: "root".into(), password: String::new() }).unwrap()
 }
 
-struct Guard(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>, i64);
+struct Guard(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>, i64, #[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
 
 impl Guard {
     fn new() -> Guard {
         let turn = printing::TEST_TURN.lock().unwrap_or_else(|e| e.into_inner());
+        // The Preferences tests change IntermingleFamilyDefault and other preferences statements read.
+        let prefs = crate::app::setup_prefs::prefs_test::TURN.lock().unwrap_or_else(|e| e.into_inner());
         let mut d = db();
         let max_signal = d.rows("SELECT IFNULL(MAX(SignalNum),0) FROM signalod", ()).unwrap()[0][0].as_i64();
         Guard::clean(&mut d);
@@ -47,7 +49,7 @@ impl Guard {
         .unwrap();
         d.execute(&format!("INSERT INTO adjustment (AdjNum,AdjDate,AdjAmt,PatNum,AdjType,ProvNum,ProcDate,AdjNote,DateEntry) VALUES (99860,'{}',-20,{GUAR},8,1,'{}','','{}')", day(3), day(3), day(3)), ()).unwrap();
         *printing::HOOK.lock().unwrap() = Some(vec![]);
-        Guard(turn, max_signal)
+        Guard(turn, max_signal, prefs)
     }
 
     fn clean(d: &mut cd_db::Db) {
@@ -159,11 +161,12 @@ fn statement_drop_down_and_window() {
     press(&mut h, "More");
     press(&mut h, "More Options");
     assert!(main(&mut h).account.as_ref().unwrap().stmt.is_some(), "the statement window");
-    main(&mut h).account.as_mut().unwrap().stmt.as_mut().unwrap().o.note = "Zztest note".into();
+    // Not "Zztest...": the billing test deletes statements with such notes.
+    main(&mut h).account.as_mut().unwrap().stmt.as_mut().unwrap().o.note = "Stmttest note".into();
     press(&mut h, "Save");
     assert!(main(&mut h).account.as_ref().unwrap().stmt.is_none(), "{:?}", err(&mut h));
     let saved = one(&mut h, &format!("SELECT StatementNum FROM statement WHERE PatNum={GUAR} ORDER BY StatementNum DESC LIMIT 1"));
-    assert_eq!(one(&mut h, &format!("SELECT CONCAT(IsSent,'|',Note,'|',DocNum>0,'|',DateRangeTo) FROM statement WHERE StatementNum={saved}")), format!("0|Zztest note|1|{today}"));
+    assert_eq!(one(&mut h, &format!("SELECT CONCAT(IsSent,'|',Note,'|',DocNum>0,'|',DateRangeTo) FROM statement WHERE StatementNum={saved}")), format!("0|Stmttest note|1|{today}"));
     assert_eq!(printing::HOOK.lock().unwrap().as_ref().unwrap().len(), 2, "Save doesn't print");
     // The ledger lists the statements; double-clicking one opens the window (the grid's double-click target).
     let rows = main(&mut h).account.as_ref().unwrap().data.rows.clone();
@@ -248,4 +251,40 @@ fn statement_invoice_and_limited() {
     assert_eq!(one(&mut h, &format!("SELECT CONCAT(StmtLinkType,'|',FKey) FROM stmtlink WHERE StatementNum={lim}")), "0|998060");
     assert_eq!(one(&mut h, &format!("SELECT CONCAT(IsSent,'|',SinglePatient,'|',DocNum>0) FROM statement WHERE StatementNum={lim}")), "1|1|1");
     assert_eq!(printing::HOOK.lock().unwrap().as_ref().unwrap().len(), printed + 1, "printed once");
+}
+
+#[test]
+fn statement_limited_custom() {
+    let _g = Guard::new();
+    let mut h = started();
+    main(&mut h).select_patient_num(GUAR).unwrap();
+    press(&mut h, "Account");
+    let msg = |h: &mut Ui| {
+        let m = h.state_mut().message.take().map(|m| m.0);
+        h.run_steps(3);
+        m
+    };
+    // Nothing selected: the picker opens with nothing picked; OK asks for a pick.
+    press(&mut h, "More");
+    press(&mut h, "Limited (Custom)");
+    assert!(main(&mut h).account.as_ref().unwrap().pick.is_some(), "{:?}", msg(&mut h));
+    press(&mut h, "None");
+    press(&mut h, "OK");
+    assert_eq!(msg(&mut h).as_deref(), Some("Please select procedures, adjustments, payments, or claim payments first."));
+    // Pick the procedure (through the picker's own rule), OK: the limited statement with its link, then Save.
+    {
+        let a = main(&mut h).account.as_mut().unwrap();
+        let w = a.pick.as_mut().unwrap();
+        let j = w.visible.iter().position(|&i| w.pick.rows[i].key == 998060).expect("the procedure listed");
+        let vis = w.visible.clone();
+        w.selected = w.pick.select_associated(&vis, vec![j]);
+    }
+    press(&mut h, "OK");
+    assert!(main(&mut h).account.as_ref().unwrap().stmt.is_some(), "{:?}", msg(&mut h));
+    assert!(main(&mut h).account.as_ref().unwrap().pick.is_none());
+    press(&mut h, "Save");
+    assert!(main(&mut h).account.as_ref().unwrap().stmt.is_none(), "{:?}", msg(&mut h));
+    let lim = one(&mut h, &format!("SELECT StatementNum FROM statement WHERE PatNum={GUAR} AND StatementType='LimitedStatement' ORDER BY StatementNum DESC LIMIT 1"));
+    assert_eq!(one(&mut h, &format!("SELECT GROUP_CONCAT(CONCAT(StmtLinkType,'|',FKey) ORDER BY StmtLinkNum) FROM stmtlink WHERE StatementNum={lim}")), format!("0|998060,5|{GUAR}"));
+    assert_eq!(one(&mut h, &format!("SELECT CONCAT(LimitedCustomFamily,'|',SinglePatient,'|',DocNum>0) FROM statement WHERE StatementNum={lim}")), "1|1|1");
 }

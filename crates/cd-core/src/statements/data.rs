@@ -22,6 +22,8 @@ pub struct StmtData {
     pub appts: Vec<(String, i64)>,
     /// (descript, value).
     pub misc: Vec<(String, String)>,
+    /// Made by GetSuperFamAccount, which removes the account and payment plan tables and adds them again last.
+    pub super_order: bool,
 }
 
 impl StmtData {
@@ -65,9 +67,116 @@ impl Session {
     /// AccountModules.GetAccount(patNum, statement): ordinary statements (not invoices, receipts, limited or super
     /// family statements). Runs aging first when asked, as 24.3 does.
     pub fn statement_data(&mut self, st: &Statement, compute_aging: bool) -> Result<StmtData> {
+        // GetStatementDataSet: super family and Limited (Custom) statements go through GetSuperFamAccount.
         if st.super_family != 0 || st.limited_custom_family.0 != 0 {
-            return fail("Super family and Limited (Custom) statements are not built yet in this program.");
+            return self.statement_super_data(st, compute_aging, false, None);
         }
+        self.statement_data_one(st, compute_aging, false)
+    }
+
+    /// AccountModules.GetSuperFamAccount: GetAccount for each patient (Limited (Custom): the statement's linked
+    /// patients, each alone; else the super family's guarantors that allow super billing, intermingled), every row
+    /// given that patient's number, all the rows sorted together by patient and date with the balances run again.
+    pub(crate) fn statement_super_data(&mut self, st: &Statement, compute_aging: bool, lname: bool, list: Option<Vec<Patient>>) -> Result<StmtData> {
+        let custom = st.limited_custom_family.0 != 0;
+        let mut include_family_appts = false;
+        let pats: Vec<Patient> = match list {
+            Some(l) => l,
+            None if st.statement_num > 0 && custom => {
+                let nums: Vec<String> = self.db.rows(&format!("SELECT FKey FROM stmtlink WHERE StatementNum={} AND StmtLinkType=5", st.statement_num), ())?.iter().map(|r| r[0].as_i64().to_string()).collect();
+                if nums.is_empty() { vec![] } else { self.db.query::<Patient>(&format!("SELECT * FROM patient WHERE PatNum IN ({}) ", nums.join(",")), ())? }
+            }
+            None => {
+                include_family_appts = true;
+                let mut l = if st.is_invoice {
+                    self.db.select_one::<Patient>(st.super_family)?.into_iter().collect::<Vec<_>>()
+                } else if st.super_family == 0 {
+                    vec![]
+                } else {
+                    self.db.query::<Patient>(&format!("SELECT DISTINCT * FROM patient WHERE SuperFamily={} AND PatStatus!=4 AND PatNum=Guarantor", st.super_family), ())?
+                };
+                l.retain(|p| p.has_super_billing);
+                l
+            }
+        };
+        let mut out = StmtData::default();
+        let mut rows: Vec<AccountRow> = vec![];
+        for p in &pats {
+            let mut one = st.clone();
+            one.pat_num = p.pat_num;
+            one.super_family = 0;
+            one.limited_custom_family = cd_model::EnumLimitedCustomFamily(0);
+            if !custom {
+                one.intermingled = true;
+                one.single_patient = false;
+            } else {
+                one.intermingled = false;
+                one.single_patient = true;
+                one.is_invoice = false;
+            }
+            let _ = include_family_appts;
+            let d = self.statement_data_one(&one, compute_aging, lname)?;
+            for (_, rs) in d.accounts {
+                for mut r in rs {
+                    r.pat_num = p.pat_num;
+                    rows.push(r);
+                }
+            }
+            if out.family.is_empty() {
+                out.family = d.family;
+            }
+            out.patients.extend(d.patients);
+            out.pay_plans.extend(d.pay_plans);
+            out.dyn_pay_plans.extend(d.dyn_pay_plans);
+            out.appts.extend(d.appts);
+            out.misc.extend(d.misc);
+        }
+        crate::dotnet_sort::sort_by(&mut rows, statement_compare);
+        let mut bal = 0.0;
+        let mut prev = 0i64;
+        for r in rows.iter_mut() {
+            if r.pat_num != prev {
+                bal = 0.0;
+                prev = r.pat_num;
+                if r.description == "Balance Forward" {
+                    bal = r.balance_d;
+                }
+            }
+            bal += r.charges_d;
+            bal -= r.credits_d;
+            r.balance_d = bal;
+            if !r.claim_payment && r.claim_num != 0 {
+                r.balance = String::new();
+            } else if r.statement_num == 0 {
+                r.balance = account::n2(bal);
+            }
+        }
+        // The payment plan rows: by patient (as text) then date, the balance run over them all.
+        let mut idx: Vec<usize> = (0..out.pay_plans.len()).collect();
+        idx.sort_by(|a, b| {
+            let (x, y) = (&out.pay_plans[*a], &out.pay_plans[*b]);
+            x.pat_num.to_string().cmp(&y.pat_num.to_string()).then(x.date_time.cmp(&y.date_time))
+        });
+        let mut plans: Vec<AccountRow> = idx.into_iter().map(|i| out.pay_plans[i].clone()).collect();
+        let mut plan_bal = 0.0;
+        for r in plans.iter_mut() {
+            plan_bal += r.charges_d;
+            plan_bal -= r.credits_d;
+            if r.pay_num == 0 && r.pay_plan_charge_num == 0 {
+                r.balance_d = 0.0;
+                r.balance = String::new();
+            } else {
+                r.balance_d = plan_bal;
+                r.balance = account::n2(plan_bal);
+            }
+        }
+        out.pay_plans = plans;
+        out.accounts = vec![(None, rows)];
+        out.super_order = true;
+        Ok(out)
+    }
+
+    fn statement_data_one(&mut self, st: &Statement, compute_aging: bool, lname: bool) -> Result<StmtData> {
         let limited = st.statement_type == "LimitedStatement";
         // Statement.ListProcNums and the other lists (from the statement's links).
         let lim = if limited && st.statement_num > 0 {
@@ -103,6 +212,7 @@ impl Session {
             invoice: st.is_invoice,
             limited,
             statement_num: st.statement_num,
+            lname,
         };
         let (family, mut rows, labs) = self.account_rows(&pat, family, opts, compute_aging, pat.pat_num, &lim)?;
         // Invoices and limited statements have no payment plan tables (24.3 gives GetPayPlansForStatement no plans).
@@ -163,7 +273,7 @@ impl Session {
             None
         };
         let misc = self.statement_misc(&loaded, pat_num, pay_plan_due, dyn_due, balance_forward, limited_procs)?;
-        Ok(StmtData { family: loaded, accounts, patients, pay_plans, dyn_pay_plans, appts, misc })
+        Ok(StmtData { family: loaded, accounts, patients, pay_plans, dyn_pay_plans, appts, misc, super_order: false })
     }
 
     /// GetApptTable: the future appointments (not broken, notes or unscheduled), by patient and time.
@@ -400,9 +510,19 @@ pub fn dump(d: &StmtData) -> String {
         ];
         cols.iter().map(|(n, v)| format!("{n}={v}")).collect::<Vec<_>>().join("|")
     };
-    out += &format!("== payplan ({})\n", d.pay_plans.len());
+    let mut plans = format!("== payplan ({})\n", d.pay_plans.len());
     for r in &d.pay_plans {
-        out += &format!("{}\n", row_line(r));
+        plans += &format!("{}\n", row_line(r));
+    }
+    let mut accounts = String::new();
+    for (pat, rows) in &d.accounts {
+        accounts += &format!("== account{} ({})\n", pat.map(|n| n.to_string()).unwrap_or_default(), rows.len());
+        for r in rows {
+            accounts += &format!("{}\n", row_line(r));
+        }
+    }
+    if !d.super_order {
+        out += &plans;
     }
     out += &format!("== dynamicPayPlan ({})\n", d.dyn_pay_plans.len());
     for r in &d.dyn_pay_plans {
@@ -412,11 +532,8 @@ pub fn dump(d: &StmtData) -> String {
     for p in &d.patients {
         out += &format!("PatNum={}|balance={}|balanceDouble={}|name={}\n", p.pat_num, account::f2(p.balance), dec(p.balance), p.name);
     }
-    for (pat, rows) in &d.accounts {
-        out += &format!("== account{} ({})\n", pat.map(|n| n.to_string()).unwrap_or_default(), rows.len());
-        for r in rows {
-            out += &format!("{}\n", row_line(r));
-        }
+    if !d.super_order {
+        out += &accounts;
     }
     out += &format!("== appts ({})\n", d.appts.len());
     for (a, p) in &d.appts {
@@ -425,6 +542,10 @@ pub fn dump(d: &StmtData) -> String {
     out += &format!("== misc ({})\n", d.misc.len());
     for (a, v) in &d.misc {
         out += &format!("descript={a}|value={}\n", esc(v));
+    }
+    if d.super_order {
+        out += &accounts;
+        out += &plans;
     }
     out
 }

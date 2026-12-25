@@ -6,6 +6,7 @@
 //! payment plan grids, SheetDataTableUtil), the PDF made and saved to the patient's images as a document
 //! attached to the statement, and the statement production rows synced (StatementProds.SyncForStatement).
 pub mod data;
+pub mod limited_custom;
 pub mod options;
 
 use crate::account::AccountRow;
@@ -239,9 +240,6 @@ impl Session {
 
     /// totInsBalLabsHelper / totInsBalValsHelper (not super family statements).
     fn statement_totals(&mut self, st: &Statement, data: &StmtData, pat: &Patient, guar: &Patient) -> Result<([String; 6], [String; 6])> {
-        if st.super_family != 0 {
-            return fail("Super family statements are not built yet in this program.");
-        }
         let dont_subtract = self.db.pref("BalancesDontSubtractIns")?.as_deref() == Some("1");
         let mut labels: [String; 6] = Default::default();
         let mut values: [String; 6] = Default::default();
@@ -274,7 +272,11 @@ impl Session {
             return Ok((labels, values));
         }
         if dont_subtract {
-            labels[0] = "Balance:".into();
+            labels[0] = if st.super_family != 0 { "Sum of Balances:".into() } else { "Balance:".into() };
+        } else if st.super_family != 0 {
+            labels[0] = "Sum of Totals:".into();
+            labels[1] = "-Sum of Ins Estimates:".into();
+            labels[2] = "=Sum of Balances:".into();
         } else {
             labels[0] = "Total:".into();
             labels[1] = "-Ins Estimate:".into();
@@ -296,18 +298,44 @@ impl Session {
             }
             return Ok((labels, values));
         }
-        if dont_subtract {
-            labels[0] = "Balance:".into();
-            values[0] = currency(if st.single_patient { pat.est_balance } else { guar.bal_total });
+        // Super family statements: the super family's guarantors that allow super billing.
+        let super_guars = if st.super_family != 0 && !st.single_patient {
+            self.db.query::<Patient>(&format!("SELECT DISTINCT * FROM patient WHERE SuperFamily={} AND PatStatus!=4 AND PatNum=Guarantor", st.super_family), ())?
         } else {
-            labels[0] = "Total:".into();
-            labels[1] = "-Ins Estimate:".into();
-            labels[2] = "=Balance:".into();
+            vec![]
+        };
+        if dont_subtract {
+            labels[0] = if st.super_family != 0 { "Sum of Balances:".into() } else { "Balance:".into() };
+            values[0] = currency(if st.single_patient {
+                pat.est_balance
+            } else if st.super_family != 0 {
+                super_guars.iter().filter(|x| x.has_super_billing && x.bal_total > 0.0).map(|x| x.bal_total).sum()
+            } else {
+                guar.bal_total
+            });
+        } else {
+            if st.super_family != 0 {
+                labels[0] = "Sum of Totals:".into();
+                labels[1] = "-Sum of Ins Estimates:".into();
+                labels[2] = "=Sum of Balances:".into();
+            } else {
+                labels[0] = "Total:".into();
+                labels[1] = "-Ins Estimate:".into();
+                labels[2] = "=Balance:".into();
+            }
             if st.single_patient {
-                let ins: f64 = data.misc_value("patInsEst").parse().unwrap_or(0.0);
+                // The last patInsEst row (24.3 loops over them all).
+                let ins: f64 = data.misc.iter().filter(|(d, _)| d == "patInsEst").last().map(|(_, v)| v.parse().unwrap_or(0.0)).unwrap_or(0.0);
                 values[0] = currency(pat.est_balance);
                 values[1] = currency(ins);
                 values[2] = currency(pat.est_balance - ins);
+            } else if st.super_family != 0 {
+                let guars: Vec<&Patient> = super_guars.iter().filter(|x| x.has_super_billing && x.bal_total - x.ins_est >= 0.0).collect();
+                let bal: f64 = guars.iter().map(|x| x.bal_total).sum();
+                let ins: f64 = guars.iter().map(|x| x.ins_est).sum();
+                values[0] = currency(bal);
+                values[1] = currency(ins);
+                values[2] = currency(bal - ins);
             } else {
                 values[0] = currency(guar.bal_total);
                 values[1] = currency(guar.ins_est);
@@ -320,17 +348,55 @@ impl Session {
     /// SheetDataTableUtil.GetTable_StatementEnclosed: (amount due, date due, "").
     fn statement_enclosed(&mut self, st: &Statement, data: &StmtData, guar: &Patient) -> Result<(String, String, String)> {
         let version: i64 = self.db.pref("PayPlansVersion")?.and_then(|v| v.trim().parse().ok()).unwrap_or(1);
-        let mut bal = guar.bal_total;
-        if self.db.pref("BalancesDontSubtractIns")?.as_deref() != Some("1") {
-            bal -= guar.ins_est;
+        let subtract = self.db.pref("BalancesDontSubtractIns")?.as_deref() != Some("1");
+        let mut bal = 0.0;
+        if st.super_family != 0 {
+            // Each super billing guarantor's balance, those at or below zero left out.
+            let head_guar = self.db.select_one::<Patient>(st.super_family)?.map(|p| p.guarantor).unwrap_or(0);
+            let sf = self.db.select_one::<Patient>(head_guar)?.map(|p| p.super_family).unwrap_or(0);
+            for g in self.db.query::<Patient>(&format!("SELECT DISTINCT * FROM patient WHERE SuperFamily={sf} AND PatStatus!=4 AND PatNum=Guarantor"), ())?.iter().filter(|g| g.has_super_billing) {
+                let cur = if subtract { g.bal_total - g.ins_est } else { g.bal_total };
+                if cur > 0.0 {
+                    bal += cur;
+                }
+            }
+        } else {
+            bal = guar.bal_total;
+            if subtract {
+                bal -= guar.ins_est;
+            }
         }
         if version == 1 {
-            bal += data.misc_value("payPlanDue").parse::<f64>().unwrap_or(0.0);
+            bal += data.misc.iter().filter(|(d, _)| d == "payPlanDue").map(|(_, v)| v.parse::<f64>().unwrap_or(0.0)).sum::<f64>();
         }
-        let plan = self.db.select::<InstallmentPlan>("WHERE PatNum = ? LIMIT 1", (guar.pat_num,))?.into_iter().next();
-        let amount = match plan {
-            Some(p) if p.monthly_payment < bal => f2(p.monthly_payment),
-            _ => f2(bal),
+        let amount = if st.statement_type == "LimitedStatement" {
+            // The statement's own rows: adjustments, procedures, payments, claim payments, and payment plan charges
+            // when they're all there is; less the insurance estimates unless BalancesDontSubtractIns.
+            let rows: Vec<&AccountRow> = data.accounts.iter().flat_map(|(_, rs)| rs.iter()).collect();
+            let only_charges = rows.iter().filter(|x| x.pay_plan_charge_num != 0).count() == rows.len();
+            let total: f64 = rows
+                .iter()
+                .filter(|x| x.adj_num != 0 || x.proc_num != 0 || x.pay_num != 0 || x.claim_payment || (x.pay_plan_charge_num != 0 && only_charges))
+                .map(|x| x.charges_d - x.credits_d)
+                .sum();
+            if !subtract {
+                currency(total)
+            } else {
+                let ins: f64 = data.misc.iter().filter(|(d, _)| d == "patInsEst").map(|(_, v)| v.parse::<f64>().unwrap_or(0.0)).sum();
+                currency(total - ins)
+            }
+        } else if st.super_family != 0 {
+            let head_guar = self.db.select_one::<Patient>(st.super_family)?.map(|p| p.guarantor).unwrap_or(0);
+            let sf = self.db.select_one::<Patient>(head_guar)?.map(|p| p.super_family).unwrap_or(0);
+            let plans = self.db.query::<InstallmentPlan>(&format!("SELECT installmentplan.* FROM installmentplan INNER JOIN patient ON installmentplan.PatNum=patient.PatNum WHERE patient.SuperFamily IN({sf})"), ())?;
+            let total: f64 = plans.iter().map(|p| p.monthly_payment).sum();
+            if !plans.is_empty() && total < bal { f2(total) } else { f2(bal) }
+        } else {
+            let plan = self.db.select::<InstallmentPlan>("WHERE PatNum = ? LIMIT 1", (guar.pat_num,))?.into_iter().next();
+            match plan {
+                Some(p) if p.monthly_payment < bal => f2(p.monthly_payment),
+                _ => f2(bal),
+            }
         };
         let due_days: i64 = self.db.pref("StatementsCalcDueDate")?.and_then(|v| v.trim().parse().ok()).unwrap_or(-1);
         let date = if due_days == -1 { "Upon Receipt".to_string() } else { short_date(self.today() + chrono::Duration::days(due_days)) };
@@ -359,13 +425,26 @@ impl Session {
                 let mut names = vec![];
                 for r in self.statement_main_rows(st, data)? {
                     let p = data.family.iter().find(|p| p.pat_num == r.pat_num).cloned().or(self.db.select_one::<Patient>(r.pat_num)?);
-                    names.push(p.map(|p| name_fl_no_pref(&p)).unwrap_or_default());
+                    // The patient number is added on super family statements.
+                    names.push(p.map(|p| if st.super_family != 0 { format!("{} - {}", name_fl_no_pref(&p), p.pat_num) } else { name_fl_no_pref(&p) }).unwrap_or_default());
                     grid.rows.push(Row { cells: cols.iter().map(|(n, _)| main_cell(&r, n)).collect(), tag: r.pat_num.to_string(), ..Default::default() });
                 }
                 grid.cols = cols.into_iter().map(|(_, c)| c).collect();
                 grid.title_kind = Title::Patient(names);
             }
             "StatementAging" => {
+                // Super family statements: a row for each super billing guarantor with any balance over zero (24.3 also
+                // measures it on limited statements, which only skip drawing it).
+                if st.super_family != 0 {
+                    for (h, _) in [("0-30", 0), ("31-60", 1), ("61-90", 2), ("over 90", 3)] {
+                        grid.cols.push(Col { heading: h.into(), width: 75, align: ColAlign::Center });
+                    }
+                    let guars = self.db.query::<Patient>(&format!("SELECT DISTINCT * FROM patient WHERE SuperFamily={} AND PatStatus!=4 AND PatNum=Guarantor", st.super_family), ())?;
+                    for g in guars.iter().filter(|g| g.has_super_billing && [g.bal_0_30, g.bal_31_60, g.bal_61_90, g.bal_over90, g.bal_total].iter().any(|y| *y > 0.0)) {
+                        grid.rows.push(Row { cells: vec![f2(g.bal_0_30), f2(g.bal_31_60), f2(g.bal_61_90), f2(g.bal_over90)], ..Default::default() });
+                    }
+                    return Ok(Some(grid));
+                }
                 if st.statement_type == "LimitedStatement" {
                     return Ok(None);
                 }
@@ -480,6 +559,10 @@ impl Session {
 
     /// GetTable_StatementMain: the account tables one after another (receipts keep only payments), a table with no
     /// rows shown as "No Account Activity".
+    pub(crate) fn statement_main_rows_pub(&mut self, st: &Statement, data: &StmtData) -> Result<Vec<AccountRow>> {
+        self.statement_main_rows(st, data)
+    }
+
     fn statement_main_rows(&mut self, st: &Statement, data: &StmtData) -> Result<Vec<AccountRow>> {
         let mut out = vec![];
         for (pat, rows) in &data.accounts {
@@ -532,7 +615,13 @@ impl Session {
         let fields: Vec<PField> = f.fields.iter().map(|x| PField { f: x.clone(), strokes: vec![] }).collect();
         let image = self.sheet_image_loader();
         let find = |x: &SheetField| grids.iter().find(|(n, _)| *n == x.field_name).map(|(_, g)| g.clone());
-        Ok(sheets_print::layout_with(&f.sheet, fields, mode, &*image, &find))
+        // SheetDrawingJob doesn't draw the aging grid of a limited statement (it's still measured).
+        let limited = st.statement_type == "LimitedStatement";
+        let draw = |x: &SheetField| if limited && x.field_name.starts_with("StatementAging") { None } else { find(x) };
+        let no_x = |_: &SheetField| None;
+        let no_special = |_: &SheetField, _: &mut Vec<sheets_print::Op>, _: i32| {};
+        let ex = sheets_print::Extras { heights: &find, draw: &draw, grid_x: &no_x, special: &no_special };
+        Ok(sheets_print::layout_ex(&f.sheet, fields, mode, &*image, &ex))
     }
 
     /// The statement as a PDF file.
