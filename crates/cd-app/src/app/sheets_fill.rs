@@ -20,6 +20,9 @@ mod sheets_fill_test;
 #[cfg(test)]
 #[path = "sheets_fill/print_test.rs"]
 mod print_test;
+#[cfg(test)]
+#[path = "sheets_fill/rx_routing_test.rs"]
+mod rx_routing_test;
 
 #[path = "sheets_fill/import.rs"]
 pub mod import;
@@ -518,19 +521,45 @@ fn make_pdf(s: &mut Session, f: &Filled) -> Result<bool, String> {
 
 /// SheetPrinting.Print: the printer for the sheet's situation, the Printing log entry once it's chosen.
 fn print_sheet(s: &mut Session, f: &Filled) -> Result<bool, String> {
-    use cd_core::sheets_print::{self, Mode};
+    let sit = cd_core::sheets_print::print_situation(f.sheet.sheet_type, false);
+    print_sheets(s, std::slice::from_ref(f), sit, &Session::sheet_print_text(&f.sheet), f.sheet.pat_num)
+}
+
+/// Prints sheets as one job (SheetPrintingJob.TryPrint for one, PrintBatch for several): every sheet's pages in
+/// turn, the printer for the situation (PrintSituation's value), the Printing log entry `title` for `pat` once the
+/// printer is chosen. Ok(false) when the print dialog was cancelled.
+pub(super) fn print_sheets(s: &mut Session, sheets: &[Filled], situation: i32, title: &str, pat: i64) -> Result<bool, String> {
+    use cd_core::sheets_print::{self, Doc, Mode};
     super::printing::check()?;
-    let doc = s.sheet_layout(f, Mode::Print);
-    let target = s.print_target(sheets_print::print_situation(f.sheet.sheet_type, false), &super::printing::installed()).map_err(|e| e.0)?;
-    let paper = super::printing::Paper { size: sheets_print::paper_size(&f.sheet), landscape: f.sheet.is_landscape };
-    let text = Session::sheet_print_text(&f.sheet);
-    let pat = f.sheet.pat_num;
-    let title = text.clone();
+    let Some(first) = sheets.first() else { return Ok(false) };
+    let mut doc = Doc { pages: vec![] };
+    for f in sheets {
+        doc.pages.extend(s.sheet_layout(f, Mode::Print).pages);
+    }
+    let target = s.print_target(situation, &super::printing::installed()).map_err(|e| e.0)?;
+    let paper = super::printing::Paper { size: sheets_print::paper_size(&first.sheet), landscape: first.sheet.is_landscape };
+    let text = title.to_string();
     let mut log = || s.print_log(pat, &text).map_err(|e| e.0);
-    match super::printing::print(&doc, &title, 1, &target, paper, &mut log)? {
+    match super::printing::print(&doc, title, 1, &target, paper, &mut log)? {
         super::printing::Outcome::Printed => Ok(true),
         super::printing::Outcome::Cancelled => Ok(false),
     }
+}
+
+/// FormRpRouting.PrintRoutingSlips: one slip per appointment that still exists, on the given custom sheet (0 for
+/// the internal one), printed as one batch (SheetPrinting.PrintBatch, "Batch of ... printed", no patient).
+pub(super) fn print_routing_slips(s: &mut Session, apt_nums: &[i64], sheet_def_num: i64) -> Result<(), String> {
+    let def = s.routing_slip_def(Some(sheet_def_num)).map_err(|e| e.0)?;
+    let sheets = s.routing_slips(&def, apt_nums).map_err(|e| e.0)?;
+    let Some(first) = sheets.first() else { return Err("There are no routing slips to print.".into()) };
+    // PrintBatch's situation: label sheets on the label printer, everything else the default one.
+    let sit = match first.sheet.sheet_type {
+        SheetTypeEnum::LabelPatient | SheetTypeEnum::LabelCarrier | SheetTypeEnum::LabelReferral => 2,
+        _ => 0,
+    };
+    let title = format!("Batch of {} printed", first.sheet.description);
+    print_sheets(s, &sheets, sit, &title, 0)?;
+    Ok(())
 }
 
 fn color(argb: i32) -> Color32 {

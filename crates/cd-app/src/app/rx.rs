@@ -1,6 +1,6 @@
 //! Prescriptions: the Rx list from the Chart's Rx button (filters, Blank, the drug alerts) and the Rx window (new or
 //! from the progress notes: date, drug, controlled, sig, disp, refills, provider, procedure when required, pharmacy,
-//! send status, notes, patient instructions, Save, Delete). Printing needs sheets and is greyed out.
+//! send status, notes, patient instructions, Save, Delete, Print and Print Patient Instructions through the Rx sheets).
 use super::shell::Main;
 use super::widgets;
 use super::Outcome;
@@ -145,6 +145,7 @@ impl Main {
         if let Some(e) = &mut st.edit {
             let mut open = true;
             let (mut save, mut cancel, mut delete, mut pick) = (false, false, false, false);
+            let mut print: Option<bool> = None;
             let enabled = e.can_edit;
             egui::Window::new("Rx").id(egui::Id::unique("rx_edit")).default_size([560.0, 600.0]).open(&mut open).show(ctx, |ui| {
                 ui.add_enabled_ui(enabled, |ui| {
@@ -219,13 +220,14 @@ impl Main {
                 ui.separator();
                 ui.horizontal(|ui| {
                     delete = ui.add_enabled(enabled, Button::new("Delete")).clicked();
-                    let why = "Printing prescriptions needs sheets, which are not built yet in this program.";
                     if e.has_sheet {
-                        ui.add_enabled(false, Button::new("View")).on_disabled_hover_text(why);
-                    } else {
-                        ui.add_enabled(false, Button::new("Print")).on_disabled_hover_text(why);
+                        ui.add_enabled(false, Button::new("View")).on_disabled_hover_text("Viewing a prescription's saved sheet is not built yet in this program.");
+                    } else if ui.add_enabled(enabled, Button::new("Print")).clicked() {
+                        print = Some(false);
                     }
-                    ui.add_enabled(false, Button::new("Print Patient Instructions")).on_disabled_hover_text(why);
+                    if ui.add_enabled(enabled, Button::new("Print Patient Instructions")).clicked() {
+                        print = Some(true);
+                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         cancel = ui.add(Button::new("Cancel").min_size(vec2(80.0, 26.0))).clicked();
                         save = ui.add_enabled(enabled, Button::new(RichText::new("Save").strong()).min_size(vec2(90.0, 26.0))).clicked();
@@ -248,6 +250,27 @@ impl Main {
                 }
                 st.ask_delete = true;
             }
+            if let Some(instructions) = print {
+                // FormRxEdit.butPrint_Click / butPrintPatInstructions_Click. 24.3 goes on as printed even when the
+                // printer reports a problem (PrintRx ignores the print's result), so a printer error is shown and
+                // the log entry and close still follow.
+                match s.rx_print_prepare(e, st.proc_index, instructions) {
+                    Ok(f) => {
+                        let sit = cd_core::sheets_print::print_situation(f.sheet.sheet_type, e.rx.is_controlled);
+                        let title = cd_core::Session::sheet_print_text(&f.sheet);
+                        if let Err(m) = super::sheets_fill::print_sheets(s, std::slice::from_ref(&f), sit, &title, f.sheet.pat_num) {
+                            st.notice = Some(m);
+                        }
+                        if !instructions {
+                            if let Err(err) = s.rx_printed_log(&e.rx) {
+                                st.notice = Some(err.0);
+                            }
+                            done = true;
+                        }
+                    }
+                    Err(err) => st.notice = Some(err.0),
+                }
+            }
             if save {
                 match s.rx_save(e, st.proc_index) {
                     Ok(()) => done = true,
@@ -262,8 +285,13 @@ impl Main {
                 return Ok(());
             }
             if done {
+                // A printer problem reported on the way out stays on screen after the window closes.
+                let left = st.notice.take();
                 self.rx = None;
                 self.chart = None;
+                if left.is_some() {
+                    self.info = left;
+                }
             }
             return Ok(());
         }

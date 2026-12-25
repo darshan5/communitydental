@@ -54,6 +54,7 @@ pub(super) enum MenuAction {
     Complete,
     Delete,
     PatAppts,
+    RoutingSlip,
 }
 
 /// What a pinboard item carries while dragged.
@@ -466,9 +467,14 @@ fn draw_day(ui: &mut egui::Ui, day: &Day, selected: i64, scroll_to: Option<f32>)
                     }
                 }
                 ui.separator();
-                for label in ["Mark as ASAP", "Copy Appointment Structure", "Print Label", "Print Card", "Routing Slip", "Show eClipboard QR"] {
+                for label in ["Mark as ASAP", "Copy Appointment Structure", "Print Label", "Print Card"] {
                     ui.add_enabled(false, egui::Button::new(label)).on_disabled_hover_text("Not built yet in this program.");
                 }
+                if ui.button("Routing Slip").clicked() {
+                    picked = Some(Picked::Menu(apt_num, MenuAction::RoutingSlip));
+                    ui.close();
+                }
+                ui.add_enabled(false, egui::Button::new("Show eClipboard QR")).on_disabled_hover_text("Not built yet in this program.");
             });
             if picked.is_some() {
             } else if let Some((b, _)) = hovered {

@@ -2983,7 +2983,8 @@ fn reports_daily_windows() {
         assert_eq!(out.title, "Daily Adjustments");
         assert_eq!(out.subtitles[2], "All Providers");
     }
-    assert!(super::reports_daily::open("ODRoutingSlips", &mut main(&mut h).session).unwrap().is_err(), "routing slips need sheets");
+    // Routing slips have their own window now (reports_routing.rs; covered by sheets_fill's rx_routing_test).
+    assert!(super::reports_daily::open("ODRoutingSlips", &mut main(&mut h).session).is_none(), "routing slips aren't a daily options window");
     let db = &mut main(&mut h).session.db;
     db.execute("DELETE h FROM securityloghash h JOIN securitylog l ON l.SecurityLogNum=h.SecurityLogNum WHERE l.SecurityLogNum>? AND l.PermType=22 AND l.LogText IN ('Adjustments report run.','Production and Income report run for today.')", (max,)).unwrap();
     db.execute("DELETE l, h FROM securitylog l LEFT JOIN securityloghash h ON h.SecurityLogNum=l.SecurityLogNum WHERE l.SecurityLogNum>? AND l.PermType=22 AND l.LogText IN ('Adjustments report run.','Production and Income report run for today.')", (max,)).unwrap();

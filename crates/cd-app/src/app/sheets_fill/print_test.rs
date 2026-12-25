@@ -16,10 +16,11 @@ fn db() -> cd_db::Db {
     cd_db::Db::connect(&Settings { server: "127.0.0.1".into(), database: "cdtest".into(), user: "root".into(), password: String::new() }).unwrap()
 }
 
-struct Guard;
+struct Guard(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
 
 impl Guard {
     fn new() -> Guard {
+        let turn = printing::TEST_TURN.lock().unwrap_or_else(|e| e.into_inner());
         let mut d = db();
         Guard::clean(&mut d);
         d.execute("CREATE TEMPORARY TABLE t9921 AS SELECT * FROM patient WHERE PatNum=21", ()).unwrap();
@@ -27,7 +28,7 @@ impl Guard {
         d.execute("INSERT INTO patient SELECT * FROM t9921", ()).unwrap();
         *printing::HOOK.lock().unwrap() = Some(vec![]);
         printing::OPENED.lock().unwrap().clear();
-        Guard
+        Guard(turn)
     }
 
     fn clean(d: &mut cd_db::Db) {

@@ -236,6 +236,22 @@ impl Session {
         Ok(())
     }
 
+    /// FormRxEdit.PrintRx up to the printer: Print (not the instructions) marks the prescription Printed unless it
+    /// is queued or sent electronically; the prescription is saved (SaveRx); its sheet made and filled; then
+    /// SheetPrintingJob.PrintRx's check ("Cannot print until missing info is fixed: ...", after the save, as in 24.3).
+    pub fn rx_print_prepare(&mut self, e: &mut crate::rx::RxEdit, proc_index: usize, instructions: bool) -> Result<Filled> {
+        if !instructions && e.rx.send_status != RxSendStatus::InElectQueue && e.rx.send_status != RxSendStatus::SentElect {
+            e.rx.send_status = RxSendStatus::Printed;
+        }
+        self.rx_save(e, proc_index)?;
+        let f = self.rx_sheet(e.rx.rx_num, instructions)?;
+        let missing = self.rx_print_missing(&e.rx)?;
+        if !missing.is_empty() {
+            return fail(format!("Cannot print until missing info is fixed: {missing}"));
+        }
+        Ok(f)
+    }
+
     /// SheetPrinting.ValidateRxForSheet: what an Rx needing a procedure still lacks ("" when it may print).
     pub fn rx_print_missing(&mut self, rx: &RxPat) -> Result<String> {
         if self.sp_pref("RxHasProc")? != "1" || !rx.is_proc_required {

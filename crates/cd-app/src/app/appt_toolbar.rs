@@ -404,6 +404,15 @@ impl Main {
                 self.book_question = Some(BookQuestion { text: text.into(), ok_cancel: true, yes: BookAction::DeleteConfirmed(apt_num), no: BookAction::Nothing });
                 Ok(())
             }
+            M::RoutingSlip => {
+                // ControlAppt's Routing Slip: the first custom routing slip (or the internal one) for this appointment.
+                if self.session.db.select_one::<cd_model::Appointment>(apt_num).map_err(|e| e.to_string())?.is_none() {
+                    self.after_change()?;
+                    return Err("Selected appointment no longer exists.".into());
+                }
+                let def = self.session.routing_slip_menu_def().map_err(|e| e.to_string())?;
+                super::sheets_fill::print_routing_slips(&mut self.session, &[apt_num], def)
+            }
             M::PatAppts => {
                 let Some(a) = self.session.db.select_one::<cd_model::Appointment>(apt_num).map_err(|e| e.to_string())? else { return Ok(()) };
                 let form = super::appts_other::OthersForm::open(&mut self.session, a.pat_num, None).map_err(|e| e.to_string())?;

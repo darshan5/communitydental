@@ -44,6 +44,7 @@ mod sheets_fill;
 mod printing;
 mod patient_add;
 mod reports_daily;
+mod reports_routing;
 mod reports_monthly;
 mod reports_lists;
 mod recall;

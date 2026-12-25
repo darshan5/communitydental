@@ -18,6 +18,10 @@ pub struct Recorded {
 /// While Some, jobs are recorded here and nothing is sent to a printer (and files aren't opened).
 pub static HOOK: Mutex<Option<Vec<Recorded>>> = Mutex::new(None);
 
+/// Tests that set the hook take turns on this, so one test clearing the hook can't let another's job reach a real
+/// printer.
+pub static TEST_TURN: Mutex<()> = Mutex::new(());
+
 /// Files the test hook would have opened.
 pub static OPENED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 

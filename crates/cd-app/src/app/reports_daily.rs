@@ -1,6 +1,6 @@
 //! Options windows for the Production and Income and Daily reports (see reports.rs for how they plug in): Production
 //! and Income (daily), Adjustments, Write-offs, Procedures, Payments, Incomplete Procedure Notes, Patient Portion
-//! Uncollected and Unfinalized Insurance Payments. Routing slips need sheets; the other P&I reports are not built yet.
+//! Uncollected and Unfinalized Insurance Payments (Routing Slips: reports_routing.rs); the other P&I reports are not built yet.
 use super::reports::ReportDialog;
 use cd_core::report::ReportOutput;
 use cd_core::report_daily::grids::{DateRangeOpts, ProcNoteOpts, UnfinalizedOpts};
@@ -37,7 +37,6 @@ pub(super) fn open(name: &str, s: &mut Session) -> Option<Result<Box<dyn ReportD
             let _ = log(s, "Unfinalized Insurance Payment report run.");
             s.unfinalized_open().map(|o| Box::new(UnfinalizedDialog(o)) as Box<dyn ReportDialog>).map_err(|e| e.0)
         }
-        "ODRoutingSlips" => Err("Routing slips print sheets, which are not built yet in this program.".into()),
         "ODMonthlyProductionGoal" | "ODNetProdDetailDaily" | "ODProviderPayrollSummary" | "ODProviderPayrollDetailed" | "ODProductionByProcedure" => {
             Err("This report is not built yet in this program.".into())
         }

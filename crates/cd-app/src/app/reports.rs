@@ -28,6 +28,7 @@ impl Main {
     }
 
     pub(super) fn show_reports(&mut self, ctx: &egui::Context) -> Outcome<()> {
+        let shown = self.schedule.date;
         let Some(st) = &mut self.reports else { return Ok(()) };
         let s = &mut self.session;
         if let Some(m) = st.notice.clone() {
@@ -164,7 +165,8 @@ impl Main {
                 Err(e) => st.notice = Some(e.0),
                 Ok(()) => {
                     let name = r.internal_name.as_str();
-                    let d = super::reports_daily::open(name, s).or_else(|| super::reports_monthly::open(name, s)).or_else(|| super::reports_lists::open(name, s));
+                    let d = if name == "ODRoutingSlips" { Some(super::reports_routing::open(s, shown)) } else { None };
+                    let d = d.or_else(|| super::reports_daily::open(name, s)).or_else(|| super::reports_monthly::open(name, s)).or_else(|| super::reports_lists::open(name, s));
                     match d {
                         Some(Ok(d)) => st.dialog = Some(d),
                         Some(Err(e)) => st.notice = Some(e),
