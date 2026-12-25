@@ -105,10 +105,37 @@ pub(crate) struct Opts {
     pub exclude_statement: i64,
     /// doShowHiddenPaySplits (receipts): splits of hidden unearned types are shown too.
     pub show_hidden_splits: bool,
+    /// isInvoice: only the procedures, adjustments and payment plan charges attached to the statement (StatementNum).
+    pub invoice: bool,
+    /// StatementType LimitedStatement: only the rows in the statement's links (Ctx.lim).
+    pub limited: bool,
+    /// The statement's number (statementNum), for invoices.
+    pub statement_num: i64,
+}
+
+/// A limited statement's links (Statement.ListProcNums and the others), as comma lists for the queries.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Limited {
+    pub procs: String,
+    pub adjs: String,
+    pub splits: String,
+    pub claims: String,
+    /// The payment plan charges: 24.3 limits its version-2 query to them, but skips every charge row of a limited
+    /// statement anyway, so nothing reads them.
+    #[allow(dead_code)]
+    pub charges: String,
+}
+
+impl Limited {
+    pub(crate) fn of(procs: &[i64], adjs: &[i64], splits: &[i64], claims: &[i64], charges: &[i64]) -> Limited {
+        let j = |v: &[i64]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(",");
+        Limited { procs: j(procs), adjs: j(adjs), splits: j(splits), claims: j(claims), charges: j(charges) }
+    }
 }
 
 pub(crate) struct Ctx<'a> {
     opts: Opts,
+    lim: &'a Limited,
     family: &'a [Patient],
     providers: HashMap<i64, String>,
     clinics: HashMap<i64, String>,
@@ -228,9 +255,9 @@ impl Session {
         if self.db.pref("UseInternationalToothNumbers")?.and_then(|v| v.parse::<i64>().ok()).unwrap_or(0) != 0 {
             return fail("The Account module with international tooth numbers is not built yet in this program.");
         }
-        let opts = Opts { statement: false, proc_breakdown: show_detail, adj_pat_paid: show_detail, adj_notes: true, pay_notes: true, exclude_statement: 0, show_hidden_splits: false };
+        let opts = Opts { statement: false, proc_breakdown: show_detail, adj_pat_paid: show_detail, adj_notes: true, pay_notes: true, exclude_statement: 0, show_hidden_splits: false, ..Default::default() };
         let notes_pat = if intermingled { family[0].pat_num } else { p0.pat_num };
-        let (family, mut rows, labs) = self.account_rows(&p0, family, opts, true, notes_pat)?;
+        let (family, mut rows, labs) = self.account_rows(&p0, family, opts, true, notes_pat, &Limited::default())?;
         crate::dotnet_sort::sort_by(&mut rows, compare_rows);
         for lab in labs {
             if let Some(i) = rows.iter().position(|r| r.proc_num == lab.proc_num_lab) {
@@ -255,7 +282,7 @@ impl Session {
 
     /// The family's ledger rows, unsorted, and Canadian lab rows to place after their procedures (GetAccount up to the
     /// sorting). Runs aging first when asked; the module also makes the patient note rows.
-    pub(crate) fn account_rows(&mut self, p0: &Patient, family: Vec<Patient>, opts: Opts, compute_aging: bool, pat_for_notes: i64) -> Result<(Vec<Patient>, Vec<AccountRow>, Vec<AccountRow>)> {
+    pub(crate) fn account_rows(&mut self, p0: &Patient, family: Vec<Patient>, opts: Opts, compute_aging: bool, pat_for_notes: i64, lim: &Limited) -> Result<(Vec<Patient>, Vec<AccountRow>, Vec<AccountRow>)> {
         let fam_nums: Vec<String> = family.iter().map(|p| p.pat_num.to_string()).collect();
         let fam = fam_nums.join(",");
         let pay_plan_version: i64 = self.db.pref("PayPlansVersion")?.and_then(|v| v.parse().ok()).unwrap_or(1);
@@ -284,6 +311,7 @@ impl Session {
         }
         let ctx = Ctx {
             opts,
+            lim,
             family: &family,
             providers: self.db.select::<Provider>("", ())?.into_iter().map(|p| (p.prov_num, p.abbr)).collect(),
             clinics: self.db.select::<Clinic>("", ())?.into_iter().map(|c| (c.clinic_num, c.description)).collect(),
@@ -323,6 +351,20 @@ impl Session {
     }
 
     fn claim_pay_rows(&mut self, ctx: &Ctx, fam: &str, wo: &str, rows: &mut Vec<AccountRow>) -> Result<()> {
+        // Not for invoices, nor limited statements with no procedures.
+        if ctx.opts.invoice || (ctx.opts.limited && ctx.lim.procs.is_empty()) {
+            return Ok(());
+        }
+        let mut wheres = vec![];
+        if ctx.opts.limited {
+            if !ctx.lim.procs.is_empty() {
+                wheres.push(format!("claimproc.ProcNum IN ({})", ctx.lim.procs));
+            }
+            if !ctx.lim.claims.is_empty() {
+                wheres.push(format!("claimproc.ClaimNum IN ({})", ctx.lim.claims));
+            }
+        }
+        let limited = if wheres.is_empty() { String::new() } else { format!("AND ({}) ", wheres.join(" OR ")) };
         let sql = format!(
             "SELECT ClaimNum,MAX(ClaimPaymentNum) ClaimPaymentNum,MAX(claimproc.ClinicNum) ClinicNum,DateCP,\
              SUM(CASE WHEN claimproc.PayPlanNum=0 THEN InsPayAmt ELSE 0 END) InsPayAmt_,\
@@ -330,7 +372,7 @@ impl Session {
              MAX(claimproc.PatNum) PatNum,MAX(claimproc.ProcDate) ProcDate,SUM(WriteOff) WriteOff_,IsTransfer,\
              (SELECT ProvTreat FROM claim WHERE claimproc.ClaimNum=claim.ClaimNum) provNum_,MAX(claimproc.PayPlanNum) PayPlanNum,\
              MAX(claimproc.SecDateTEdit) SecDateTEdit,MAX(claimproc.ProcNum) HasProc,IsOverpay,SUM(InsEstTotalOverride) InsEstTotalOverride_ \
-             FROM claimproc WHERE (claimproc.IsOverpay=1 OR (Status IN (1,4,5)) AND (WriteOff!=0 OR InsPayAmt!=0)) AND PatNum IN ({fam}) \
+             FROM claimproc WHERE (claimproc.IsOverpay=1 OR (Status IN (1,4,5)) AND (WriteOff!=0 OR InsPayAmt!=0)) AND PatNum IN ({fam}) {limited}\
              GROUP BY claimproc.ClaimNum,claimproc.DateCP,claimproc.Status,claimproc.IsOverpay,CASE WHEN claimproc.Status=4 THEN claimproc.ClaimPaymentNum ELSE 0 END"
         );
         let has_overpay = self.db.has_column("claimproc", "IsOverpay");
@@ -409,9 +451,25 @@ impl Session {
              procedurelog.StatementNum,procedurecode.TreatArea \
              FROM procedurelog INNER JOIN procedurecode ON procedurelog.CodeNum=procedurecode.CodeNum \
              LEFT JOIN claimproc ON procedurelog.ProcNum=claimproc.ProcNum LEFT JOIN insplan ON insplan.PlanNum=claimproc.PlanNum \
-             WHERE ProcStatus=2 AND procedurelog.PatNum IN ({fam}) GROUP BY procedurelog.ProcNum"
+             WHERE ProcStatus=2 AND procedurelog.PatNum IN ({fam}) {limited}GROUP BY procedurelog.ProcNum",
+            limited = if ctx.opts.limited && !ctx.lim.procs.is_empty() { format!("AND procedurelog.ProcNum IN ({}) ", ctx.lim.procs) } else { String::new() }
         );
-        let raw = self.db.rows(&sql, ())?;
+        // Invoices: the procedures attached to the statement, whatever their status, without the insurance and payment columns.
+        let sql = if ctx.opts.invoice {
+            format!(
+                "SELECT '' AS adj_,procedurelog.BaseUnits,procedurelog.BillingNote,procedurelog.ClinicNum,procedurecode.CodeNum,procedurecode.AbbrDesc,procedurecode.Descript,\
+                 '' AS insPayAmt_,'' AS insPayEst_,procedurecode.LaymanTerm,procedurelog.MedicalCode,'' AS noBillIns_,procedurelog.PatNum,\
+                 '' AS patPay_,procedurecode.ProcCode,DATE(procedurelog.ProcDate) procDate_,procedurelog.ProcFee,procedurelog.ProcNum,procedurelog.ProcNumLab,\
+                 procedurelog.ProvNum,procedurelog.Surf,procedurelog.ToothNum,procedurelog.ToothRange,procedurelog.UnitQty,\
+                 '' AS writeOff_,'' AS unsent_,'' AS writeOffCap_,procedurelog.StatementNum,procedurecode.TreatArea \
+                 FROM procedurelog LEFT JOIN procedurecode ON procedurelog.CodeNum=procedurecode.CodeNum WHERE StatementNum={}",
+                ctx.opts.statement_num
+            )
+        } else {
+            sql
+        };
+        // A limited statement with no procedures has none.
+        let raw = if ctx.opts.limited && ctx.lim.procs.is_empty() { vec![] } else { self.db.rows(&sql, ())? };
         let in_process: Vec<i64> = self.db.select::<ProcMultiVisit>(&format!("WHERE IsInProcess = 1 AND PatNum IN ({fam})"), ())?.into_iter().map(|m| m.proc_num).collect();
         let show_signed = (!ctx.opts.statement && !self.db.select::<DisplayField>("WHERE Category = ? AND InternalName = 'Signed'", (DisplayFieldCategory::AccountModule.0,))?.is_empty())
             || !self.db.select::<DisplayField>("WHERE Category = ? AND InternalName = 'Signed'", (DisplayFieldCategory::LimitedCustomStatement.0,))?.is_empty();
@@ -548,9 +606,24 @@ impl Session {
              adjustment.ProcNum,adjustment.ProvNum,adjustment.AdjNote,adjustment.SecDateTEdit,\
              SUM(IF(paysplit.PatNum IN ({fam}),paysplit.SplitAmt,0)) SumAmt \
              FROM adjustment LEFT JOIN paysplit ON paysplit.AdjNum>0 AND adjustment.AdjNum=paysplit.AdjNum \
-             WHERE adjustment.PatNum IN ({fam}) GROUP BY adjustment.AdjNum"
+             {where_}GROUP BY adjustment.AdjNum",
+            where_ = if ctx.opts.invoice {
+                format!("WHERE adjustment.StatementNum={} ", ctx.opts.statement_num)
+            } else if ctx.opts.limited {
+                let mut ors = vec![];
+                if !ctx.lim.adjs.is_empty() {
+                    ors.push(format!("adjustment.AdjNum IN ({})", ctx.lim.adjs));
+                }
+                if !ctx.lim.procs.is_empty() {
+                    ors.push(format!("adjustment.ProcNum IN ({})", ctx.lim.procs));
+                }
+                if ors.is_empty() { String::new() } else { format!("WHERE ({}) ", ors.join(" OR ")) }
+            } else {
+                format!("WHERE adjustment.PatNum IN ({fam}) ")
+            }
         );
-        for r in self.db.rows(&sql, ())? {
+        let raw = if ctx.opts.limited && ctx.lim.adjs.is_empty() && ctx.lim.procs.is_empty() { vec![] } else { self.db.rows(&sql, ())? };
+        for r in raw {
             let amt = r[0].as_f64();
             let date = r[1].as_date_time();
             let clinic = r[4].as_i64();
@@ -607,6 +680,18 @@ impl Session {
         }
         fam_where += ")";
         wheres.push(fam_where);
+        if ctx.opts.limited {
+            let mut ors = vec![];
+            if !ctx.lim.splits.is_empty() {
+                ors.push(format!("paysplit.SplitNum IN ({})", ctx.lim.splits));
+            }
+            if !ctx.lim.procs.is_empty() {
+                ors.push(format!("paysplit.ProcNum IN ({})", ctx.lim.procs));
+            }
+            if !ors.is_empty() {
+                wheres.push(format!("({})", ors.join(" OR ")));
+            }
+        }
         if !hidden.is_empty() && !ctx.opts.show_hidden_splits {
             let list: Vec<String> = hidden.iter().map(|x| x.to_string()).collect();
             wheres.push(format!("paysplit.UnearnedType NOT IN ({}) ", list.join(",")));
@@ -619,6 +704,8 @@ impl Session {
              0 isOutOfFamily_ FROM paysplit LEFT JOIN payment ON paysplit.PayNum=payment.PayNum {where_clause} \
              GROUP BY paysplit.DatePay,paysplit.PayPlanNum,paysplit.PayNum,paysplit.PatNum,paysplit.ClinicNum "
         );
+        // Payments split outside the family: not on limited statements.
+        if !ctx.opts.limited {
         sql += &format!(
             "UNION ALL SELECT MAX(CheckNum) CheckNum,paysplit.ClinicNum,MAX(DatePay) DatePay,payment.PatNum,MAX(payment.PatNum) patNumPayment_,\
              MAX(payment.PayAmt) PayAmt,paysplit.PayNum,MAX(paysplit.PayPlanNum),MAX(PayType) PayType,MAX(paysplit.ProcDate) ProcDate,MAX(paysplit.ProvNum) ProvNum,\
@@ -627,8 +714,11 @@ impl Session {
              WHERE payment.PatNum={pat_num} {}GROUP BY payment.PayNum ",
             if plans.is_empty() { String::new() } else { format!("AND paysplit.PayPlanNum NOT IN ({plans}) ") }
         );
-        let raw = self.db.rows(&sql, ())?;
-        let splits = self.db.select::<PaySplit>(&where_clause, ())?;
+        }
+        // None for invoices, nor for limited statements with no splits or procedures.
+        let skip = ctx.opts.invoice || (ctx.opts.limited && ctx.lim.splits.is_empty() && ctx.lim.procs.is_empty());
+        let raw = if skip { vec![] } else { self.db.rows(&sql, ())? };
+        let splits = if skip { vec![] } else { self.db.select::<PaySplit>(&where_clause, ())? };
         let super_nums: Vec<i64> = if raw.is_empty() || family[0].super_family == 0 {
             vec![]
         } else {
@@ -726,6 +816,9 @@ impl Session {
     }
 
     fn claim_rows(&mut self, ctx: &Ctx, fam: &str, wo: &str, rows: &mut Vec<AccountRow>) -> Result<()> {
+        if ctx.opts.invoice || ctx.opts.limited {
+            return Ok(());
+        }
         let sql = format!(
             "SELECT CarrierName,ClaimFee,claim.ClaimNum,ClaimStatus,ClaimType,claim.ClinicNum,DateReceived,DateService,\
              claim.DedApplied,claim.InsPayEst,claim.InsPayAmt,claim.PatNum,ProvTreat,claim.ReasonUnderPaid,claim.WriteOff,\
@@ -847,6 +940,9 @@ impl Session {
     }
 
     fn statement_rows(&mut self, ctx: &Ctx, family: &[Patient], rows: &mut Vec<AccountRow>) -> Result<()> {
+        if ctx.opts.invoice || ctx.opts.limited {
+            return Ok(());
+        }
         let nums: Vec<String> = family.iter().map(|p| p.pat_num.to_string()).collect();
         let mut sql = format!("SELECT DateSent,IsSent,Mode_,StatementNum,PatNum,Note,NoteBold,IsInvoice,SuperFamily,DateTStamp FROM statement WHERE (PatNum IN ({}) ", nums.join(","));
         if family[0].super_family > 0 {
@@ -881,6 +977,11 @@ impl Session {
     }
 
     fn pay_plan_rows(&mut self, ctx: &Ctx, fam: &str, family: &[Patient], v: i64, rows: &mut Vec<AccountRow>) -> Result<()> {
+        // Limited statements show no payment plan rows (their debits and credits are both skipped); invoices only the
+        // charges attached to them (version 2).
+        if ctx.opts.limited || (ctx.opts.invoice && v != 2) {
+            return Ok(());
+        }
         if v == 1 || v == 4 {
             let sql = format!(
                 "SELECT payplan.CompletedAmt,payplan.PatNum,payplan.PayPlanDate,payplan.PayPlanNum,payplan.PlanNum,MAX(carrier.CarrierName) CarrierName,\
@@ -926,8 +1027,13 @@ impl Session {
              payplancharge.PayPlanChargeNum,payplancharge.ProcNum,payplan.PlanNum,carrier.CarrierName FROM payplancharge \
              INNER JOIN payplan ON payplan.PayPlanNum = payplancharge.PayPlanNum LEFT JOIN insplan ON insplan.PlanNum = payplan.PlanNum \
              LEFT JOIN carrier ON carrier.CarrierNum = insplan.CarrierNum \
-             WHERE (payplancharge.Guarantor IN ({fam}) OR payplancharge.PatNum IN ({fam})) {}AND payplancharge.ChargeDate<=CURDATE()",
-            if credits_only { "AND payplancharge.ChargeType = 1 " } else { "" }
+             WHERE (payplancharge.Guarantor IN ({fam}) OR payplancharge.PatNum IN ({fam})) {}{}",
+            if credits_only { "AND payplancharge.ChargeType = 1 " } else { "" },
+            if ctx.opts.invoice {
+                format!("AND payplancharge.ChargeDate<=DATE_ADD(CURDATE(),INTERVAL 3 MONTH) AND payplancharge.StatementNum={} ", ctx.opts.statement_num)
+            } else {
+                "AND payplancharge.ChargeDate<=CURDATE()".to_string()
+            }
         );
         for r in self.db.rows(&sql, ())? {
             let credit = r[7].as_i64() == 1;

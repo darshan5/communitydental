@@ -7,6 +7,8 @@
 //!   walkout <patNum> / receipt <patNum>        the Statement drop-down's Walkout / Receipt (writes rows)
 //!   opts "pat|from|to|mode|hide|single|inter|receipt|note|bold|P/S"   More Options, then Print or Save (writes rows)
 //!   del <statementNum>             the statement window's Delete
+//!   invoice|limited "pat|keys|P/S/C"   the drop-down's Invoice / Limited with rows picked by key (p proc, a adj,
+//!                                  c payplancharge, y payment, k claim payment; "type:num:patNum"), then Print, Save or Cancel
 use cd_core::sheets_print::{self, PField};
 use cd_core::Session;
 use cd_db::{Db, Settings};
@@ -97,6 +99,59 @@ fn main() {
         "del" => {
             let o = s.statement_options_for(args[1].parse().unwrap()).unwrap();
             s.statement_options_delete(&o).unwrap();
+        }
+        "invpay" => {
+            let st = s.db.select_one::<Statement>(args[1].parse().unwrap()).unwrap().unwrap();
+            for r in s.invoice_payments(&st).unwrap() {
+                println!("invpay|{}", r.iter().map(|c| esc(c)).collect::<Vec<_>>().join("|"));
+            }
+        }
+        "invoice" | "limited" => {
+            let a: Vec<&str> = args[1].split('|').collect();
+            let pat: i64 = a[0].parse().unwrap();
+            let mut rows = vec![];
+            for k in a[1].split(',').filter(|x| !x.is_empty()) {
+                let f: Vec<&str> = k.split(':').collect();
+                let n: i64 = f[1].parse().unwrap();
+                let mut r = cd_core::account::AccountRow { pat_num: f[2].parse().unwrap(), ..Default::default() };
+                match f[0] {
+                    "p" => r.proc_num = n,
+                    "a" => r.adj_num = n,
+                    "c" => r.pay_plan_charge_num = n,
+                    "y" => r.pay_num = n,
+                    _ => {
+                        r.claim_num = n;
+                        r.claim_payment = true;
+                    }
+                }
+                rows.push(r);
+            }
+            let mut sel: Vec<usize> = (0..rows.len()).collect();
+            let made = if args[0] == "invoice" { s.statement_invoice_new(pat, &rows, &mut sel) } else { s.statement_limited_new(pat, &rows, &mut sel) };
+            let mut o = match made {
+                Ok(o) => o,
+                Err(e) => {
+                    println!("MSG {}", e.0);
+                    return;
+                }
+            };
+            let st0 = o.st.clone();
+            match a[2] {
+                "C" => {
+                    s.statement_options_cancel(&o, true).unwrap();
+                    s.statement_menu_closed(&st0, false).unwrap();
+                    println!("statement cancelled");
+                }
+                act => {
+                    if act == "P" {
+                        s.statement_options_print(&mut o).unwrap();
+                    } else {
+                        s.statement_options_save(&mut o).unwrap();
+                    }
+                    s.statement_menu_closed(&o.st, true).unwrap();
+                    println!("statement {} doc {}", o.st.statement_num, o.st.doc_num);
+                }
+            }
         }
         _ => eprintln!("unknown mode"),
     }

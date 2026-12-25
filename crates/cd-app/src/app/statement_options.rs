@@ -14,6 +14,10 @@ pub(super) struct StmtWindow {
     enabled: bool,
     ask: Option<Ask>,
     error: Option<String>,
+    /// Opened by the Invoice or Limited item, which made the statement: it is deleted unless saved or printed.
+    pub from_menu: Option<Statement>,
+    /// Closed by Save or Print (DialogResult.OK).
+    pub ok: bool,
 }
 
 enum Ask {
@@ -32,7 +36,16 @@ pub(super) enum Closed {
 impl StmtWindow {
     pub fn new(o: StmtOptions) -> StmtWindow {
         let enabled = !o.was_sent;
-        StmtWindow { was_new: o.is_new, enabled, o, ask: None, error: None }
+        StmtWindow { was_new: o.is_new, enabled, o, ask: None, error: None, from_menu: None, ok: false }
+    }
+
+    /// For a statement the Invoice or Limited item just inserted (StatementCur.IsNew for an invoice).
+    pub fn from_menu(o: StmtOptions) -> StmtWindow {
+        let st = o.st.clone();
+        let mut w = StmtWindow::new(o);
+        w.was_new = st.is_invoice;
+        w.from_menu = Some(st);
+        w
     }
 
     pub fn show(&mut self, ctx: &egui::Context, s: &mut Session) -> Closed {
@@ -69,6 +82,7 @@ impl StmtWindow {
                     self.ask = Some(Ask::Unsend);
                 } else {
                     self.o.is_sent = !self.o.is_sent;
+                    Session::stmt_options_sent_checked(&mut self.o);
                 }
             }
             ui.add_enabled(en, egui::Checkbox::new(&mut self.o.hide_payment, "Hide payment options"));
@@ -181,13 +195,19 @@ impl StmtWindow {
                         ui.add_enabled(false, egui::Button::new("Email")).on_disabled_hover_text("Emailing statements is not built yet in this program.");
                         if ui.button("Print").clicked() {
                             match print(s, &mut self.o) {
-                                Ok(notice) => closed = Closed::Done(notice),
+                                Ok(notice) => {
+                                    self.ok = true;
+                                    closed = Closed::Done(notice);
+                                }
                                 Err(e) => self.error = Some(e),
                             }
                         }
                         if ui.button("Save").clicked() {
                             match s.statement_options_save(&mut self.o) {
-                                Ok(()) => closed = Closed::Done(None),
+                                Ok(()) => {
+                                    self.ok = true;
+                                    closed = Closed::Done(None);
+                                }
                                 Err(e) => self.error = Some(e.0),
                             }
                         }

@@ -3,6 +3,7 @@
 //! makes, the window's boxes as 24.3 loads them, Save (SaveToDb then SaveAsDocument), Print (butPrintSheets),
 //! Delete (Statements.DeleteStatements) and closing.
 use super::StmtData;
+use crate::account::AccountRow;
 use crate::format::short_date;
 use crate::sheets_fill::Filled;
 use crate::{fail, Result, Session};
@@ -32,6 +33,8 @@ pub struct StmtOptions {
     /// checkBoxBillShowTransSinceZero (BillingShowTransSinceBalZero): the date boxes give way to the last zero balance.
     pub since_zero: bool,
     pub limited: bool,
+    /// checkIsInvoiceCopy (hidden in en-US): set when an invoice is checked sent, cleared when unchecked.
+    pub is_invoice_copy: bool,
 }
 
 /// What a print leaves for the printer.
@@ -148,8 +151,14 @@ impl Session {
             note_bold: st.note_bold.clone(),
             since_zero,
             limited: st.statement_type == "LimitedStatement",
+            is_invoice_copy: st.is_invoice_copy,
             st,
         };
+        // An invoice: the family intermingled, not a single patient.
+        if o.st.is_invoice {
+            o.single_patient = false;
+            o.intermingled = true;
+        }
         if o.st.mode == StatementMode::Electronic {
             o.single_patient = false;
             o.intermingled = true;
@@ -203,6 +212,7 @@ impl Session {
         st.date_range_to = date_in(&o.date_end).unwrap_or(NaiveDate::from_ymd_opt(2200, 1, 1).unwrap());
         st.note = o.note.clone();
         st.note_bold = o.note_bold.clone();
+        st.is_invoice_copy = o.is_invoice_copy;
         // checkSendSms is disabled outside billing: unchecked unless the text was already sent.
         if st.sms_send_status != AutoCommStatus::SendSuccessful {
             st.sms_send_status = AutoCommStatus::DoNotSend;
@@ -294,8 +304,19 @@ impl Session {
         self.billing_list_signal()
     }
 
-    /// checkIsSent_Click after OK on a sent statement: its archived PDF deleted at once and detached.
+    /// checkIsSent_Click checking Sent on an invoice: it becomes a copy.
+    pub fn stmt_options_sent_checked(o: &mut StmtOptions) {
+        if o.st.is_invoice && o.is_sent {
+            o.is_invoice_copy = true;
+        }
+    }
+
+    /// checkIsSent_Click after OK on a sent statement: its archived PDF deleted at once and detached (an invoice is
+    /// no longer a copy).
     pub fn stmt_options_unsend(&mut self, o: &mut StmtOptions) -> Result<()> {
+        if o.st.is_invoice {
+            o.is_invoice_copy = false;
+        }
         if o.st.doc_num == 0 {
             return Ok(());
         }
@@ -306,6 +327,283 @@ impl Session {
         }
         self.db.execute("UPDATE statement SET DocNum=0 WHERE DocNum=?", (o.st.doc_num,))?;
         o.st.doc_num = 0;
+        Ok(())
+    }
+}
+
+/// A row of the account grid as the Invoice and Limited items read it.
+fn picked(rows: &[AccountRow], selected: &[usize]) -> Vec<AccountRow> {
+    selected.iter().filter_map(|&i| rows.get(i).cloned()).collect()
+}
+
+impl Session {
+    fn future_allowed(&mut self) -> Result<bool> {
+        Ok(self.db.pref("FutureTransDatesAllowed")?.as_deref() == Some("1"))
+    }
+
+    /// menuItemInvoice_Click (not super billing): with nothing selected, today's procedures, adjustments and
+    /// payment plan debits of the patient not on an invoice yet; the checks on what is selected; then the invoice
+    /// inserted and its rows attached (StatementNum), for the statement window. `selected` may be changed (the
+    /// rows picked automatically).
+    pub fn statement_invoice_new(&mut self, pat_num: i64, rows: &[AccountRow], selected: &mut Vec<usize>) -> Result<StmtOptions> {
+        let Some(pat) = self.db.select_one::<Patient>(pat_num)? else { return fail("The patient no longer exists.") };
+        let Some(guar) = self.db.select_one::<Patient>(pat.guarantor)? else { return fail("The patient no longer exists.") };
+        let today = self.today();
+        if selected.is_empty() {
+            for (i, r) in rows.iter().enumerate() {
+                if r.proc_num == 0 && r.adj_num == 0 && r.pay_plan_charge_num == 0 {
+                    continue;
+                }
+                if r.date_time.date() != today {
+                    continue;
+                }
+                if r.proc_num != 0 {
+                    let Some(p) = self.db.select_one::<Procedure>(r.proc_num)? else { continue };
+                    if p.statement_num != 0 || p.pat_num != pat_num {
+                        continue;
+                    }
+                } else if r.pay_plan_charge_num != 0 {
+                    let Some(c) = self.db.select_one::<PayPlanCharge>(r.pay_plan_charge_num)? else { continue };
+                    if c.pat_num != pat_num || c.charge_type != PayPlanChargeType::Debit || c.statement_num != 0 {
+                        continue;
+                    }
+                } else {
+                    let Some(a) = self.db.select_one::<Adjustment>(r.adj_num)? else { continue };
+                    if a.statement_num != 0 || a.pat_num != pat_num {
+                        continue;
+                    }
+                }
+                selected.push(i);
+            }
+            if selected.is_empty() {
+                return fail("Please select procedures, adjustments or payment plan charges first.");
+            }
+        }
+        let future = self.future_allowed()?;
+        let chosen = picked(rows, selected);
+        for r in &chosen {
+            if r.proc_num == 0 && r.adj_num == 0 && r.pay_plan_charge_num == 0 {
+                selected.clear();
+                return fail("You can only select procedures, payment plan charges or adjustments.");
+            }
+            if r.proc_num != 0 {
+                let p = self.db.select_one::<Procedure>(r.proc_num)?.unwrap_or_default();
+                if p.pat_num != pat_num {
+                    selected.clear();
+                    return fail("You can only select procedures, payment plan charges or adjustments for the current patient on an invoice.");
+                }
+                if p.statement_num != 0 {
+                    selected.clear();
+                    return fail("Selected procedure(s) are already attached to an invoice.");
+                }
+            } else if r.pay_plan_charge_num != 0 {
+                let c = self.db.select_one::<PayPlanCharge>(r.pay_plan_charge_num)?.unwrap_or_default();
+                if c.pat_num != pat_num {
+                    selected.clear();
+                    return fail("You can only select procedures, payment plan charges or adjustments for a single patient on an invoice.");
+                }
+                if c.charge_type != PayPlanChargeType::Debit {
+                    selected.clear();
+                    return fail("You can only select payment plan Charges.");
+                }
+                if c.statement_num != 0 {
+                    selected.clear();
+                    return fail("Selected payment plan charges(s) are already attached to an invoice.");
+                }
+            } else {
+                let a = self.db.select_one::<Adjustment>(r.adj_num)?.unwrap_or_default();
+                if a.adj_date > today && !future {
+                    return fail("Adjustments cannot be made for future dates");
+                }
+                if a.pat_num != pat_num {
+                    selected.clear();
+                    return fail("You can only select procedures, payment plan charges or adjustments for a single patient on an invoice.");
+                }
+                if a.statement_num != 0 {
+                    selected.clear();
+                    return fail("Selected adjustment(s) are already attached to an invoice.");
+                }
+            }
+        }
+        let mut st = Statement {
+            pat_num,
+            date_sent: today,
+            is_sent: false,
+            mode: StatementMode::InPerson,
+            hide_payment: true,
+            single_patient: true,
+            intermingled: false,
+            is_receipt: false,
+            is_invoice: true,
+            statement_type: "NotSet".into(),
+            date_range_from: cd_model::table::MIN_DATE,
+            date_range_to: today,
+            note: self.db.pref("BillingDefaultsInvoiceNote")?.unwrap_or_default(),
+            note_bold: String::new(),
+            is_bal_valid: true,
+            bal_total: guar.bal_total,
+            ins_est: guar.ins_est,
+            ..Default::default()
+        };
+        self.db.insert(&mut st)?;
+        for r in &chosen {
+            if r.proc_num != 0 {
+                let Some(old) = self.db.select_one::<Procedure>(r.proc_num)? else { continue };
+                let mut p = old.clone();
+                p.statement_num = st.statement_num;
+                // 24.3 stops here with the invoice already saved and the earlier rows attached.
+                if p.proc_status == ProcStat::C && p.proc_date > today && !future {
+                    return fail("Completed procedures cannot be set for future dates.");
+                }
+                self.db.update(&p, &old)?;
+            } else if r.pay_plan_charge_num != 0 {
+                let Some(old) = self.db.select_one::<PayPlanCharge>(r.pay_plan_charge_num)? else { continue };
+                let mut c = old.clone();
+                c.statement_num = st.statement_num;
+                self.db.update(&c, &old)?;
+            } else {
+                let Some(old) = self.db.select_one::<Adjustment>(r.adj_num)? else { continue };
+                let mut a = old.clone();
+                a.statement_num = st.statement_num;
+                self.db.update(&a, &old)?;
+            }
+        }
+        self.statement_options_open(st, false)
+    }
+
+    /// menuItemLimited_Click: with nothing selected, today's procedures of the patient; the checks (no statements,
+    /// no payment plan credits, claim payments only for selected procedures); then Statements.CreateLimitedStatement.
+    pub fn statement_limited_new(&mut self, pat_num: i64, rows: &[AccountRow], selected: &mut Vec<usize>) -> Result<StmtOptions> {
+        let Some(pat) = self.db.select_one::<Patient>(pat_num)? else { return fail("The patient no longer exists.") };
+        let today = self.today();
+        if selected.is_empty() {
+            for (i, r) in rows.iter().enumerate() {
+                if r.proc_num == 0 || r.date_time.date() != today || r.pat_num != pat_num {
+                    continue;
+                }
+                selected.push(i);
+            }
+            if selected.is_empty() {
+                return fail("Please select procedures, adjustments, payments, or claims first.");
+            }
+        }
+        let version: i64 = self.db.pref("PayPlansVersion")?.and_then(|v| v.trim().parse().ok()).unwrap_or(1);
+        let chosen = picked(rows, selected);
+        let statements = chosen.iter().any(|r| r.statement_num != 0);
+        let plan_credits = match version {
+            2 | 3 => chosen.iter().any(|r| r.pay_plan_charge_num != 0 && r.charges.is_empty()),
+            1 => chosen.iter().any(|r| r.pay_plan_num != 0 && r.charges.is_empty()),
+            _ => false,
+        };
+        if statements || plan_credits {
+            selected.clear();
+            return fail("You can only select procedures, adjustments, payments, or claims.");
+        }
+        let procs: Vec<i64> = chosen.iter().filter(|r| r.proc_num != 0).map(|r| r.proc_num).collect();
+        let proc_claims: Vec<i64> = if procs.is_empty() {
+            vec![]
+        } else {
+            let list = procs.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(",");
+            self.db.rows(&format!("SELECT ClaimNum FROM claimproc WHERE ProcNum IN ({list})"), ())?.iter().map(|r| r[0].as_i64()).filter(|n| *n != 0).collect()
+        };
+        let pay_claims: Vec<i64> = chosen.iter().filter(|r| r.claim_num != 0 && r.claim_payment).map(|r| r.claim_num).collect();
+        if pay_claims.iter().any(|c| !proc_claims.contains(c)) {
+            selected.clear();
+            return fail("You can only select claim payments for the selected procedures.");
+        }
+        let mut pats: Vec<i64> = vec![];
+        for r in &chosen {
+            if !pats.contains(&r.pat_num) {
+                pats.push(r.pat_num);
+            }
+        }
+        let adjs: Vec<i64> = chosen.iter().filter(|r| r.adj_num != 0).map(|r| r.adj_num).collect();
+        let pays: Vec<i64> = chosen.iter().filter(|r| r.pay_num != 0).map(|r| r.pay_num).collect();
+        let stmt_pat = if pats.len() == 1 { pat_num } else { pat.guarantor };
+        let st = self.statement_limited_create(&pats, stmt_pat, &pay_claims, &adjs, &pays, &procs, 0, EnumLimitedCustomFamily(0))?;
+        self.statement_options_open(st, false)
+    }
+
+    /// Statements.CreateLimitedStatement: the statement, then its links (adjustments, every split of each payment,
+    /// procedures, claim payments, and the patients when they aren't just the statement's).
+    #[allow(clippy::too_many_arguments)]
+    pub fn statement_limited_create(
+        &mut self,
+        pats: &[i64],
+        pat_num: i64,
+        pay_claims: &[i64],
+        adjs: &[i64],
+        pays: &[i64],
+        procs: &[i64],
+        super_family: i64,
+        custom: EnumLimitedCustomFamily,
+    ) -> Result<Statement> {
+        let today = self.today();
+        let intermingle = self.intermingle_default()?;
+        let mut st = Statement {
+            pat_num,
+            date_sent: today,
+            is_sent: false,
+            mode: StatementMode::InPerson,
+            hide_payment: false,
+            single_patient: pats.len() == 1,
+            intermingled: pats.len() > 1 && intermingle,
+            is_receipt: false,
+            is_invoice: false,
+            statement_type: "LimitedStatement".into(),
+            date_range_from: cd_model::table::MIN_DATE,
+            date_range_to: today,
+            note: String::new(),
+            note_bold: String::new(),
+            is_bal_valid: true,
+            bal_total: 0.0,
+            ins_est: 0.0,
+            super_family,
+            limited_custom_family: custom,
+            ..Default::default()
+        };
+        self.db.insert(&mut st)?;
+        let link = |s: &mut Session, fkey: i64, t: i64| -> Result<()> {
+            let mut l = StmtLink { f_key: fkey, statement_num: st.statement_num, stmt_link_type: StmtLinkTypes(t), ..Default::default() };
+            s.db.insert(&mut l)?;
+            Ok(())
+        };
+        for a in adjs {
+            link(self, *a, 2)?;
+        }
+        for p in pays {
+            // PaySplits.GetForPayment, in the order 24.3's text query returns them (SplitNum is the first column).
+            for sp in self.db.rows_text(&format!("SELECT * FROM paysplit WHERE PayNum={p}"))? {
+                link(self, sp[0].as_i64(), 1)?;
+            }
+        }
+        for p in procs {
+            link(self, *p, 0)?;
+        }
+        for c in pay_claims {
+            link(self, *c, 3)?;
+        }
+        if custom.0 != 0 || pats.iter().any(|p| *p != pat_num) {
+            for p in pats {
+                link(self, *p, 5)?;
+            }
+        }
+        Ok(st)
+    }
+
+    /// After the statement window an Invoice or Limited item opened: a statement not saved or printed is deleted
+    /// (Statements.DeleteStatements); the Invoice item also sends the BillingList signal.
+    pub fn statement_menu_closed(&mut self, st: &Statement, ok: bool) -> Result<()> {
+        if !ok {
+            if let Some(cur) = self.db.select_one::<Statement>(st.statement_num)? {
+                self.statements_delete(&[cur], false)?;
+            } else {
+                self.statements_delete(&[st.clone()], false)?;
+            }
+        }
+        if st.is_invoice {
+            self.billing_list_signal()?;
+        }
         Ok(())
     }
 }

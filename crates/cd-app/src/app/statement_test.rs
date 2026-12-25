@@ -53,6 +53,7 @@ impl Guard {
     fn clean(d: &mut cd_db::Db) {
         let pats = format!("{GUAR},{KID}");
         d.execute(&format!("DELETE FROM statementprod WHERE StatementNum IN (SELECT StatementNum FROM statement WHERE PatNum IN ({pats}))"), ()).unwrap();
+        d.execute(&format!("DELETE FROM stmtlink WHERE StatementNum IN (SELECT StatementNum FROM statement WHERE PatNum IN ({pats}))"), ()).unwrap();
         d.execute(&format!("DELETE FROM document WHERE PatNum IN ({pats})"), ()).unwrap();
         d.execute(&format!("DELETE FROM statement WHERE PatNum IN ({pats})"), ()).unwrap();
         d.execute(&format!("DELETE l,h FROM securitylog l LEFT JOIN securityloghash h ON h.SecurityLogNum=l.SecurityLogNum WHERE l.PatNum IN ({pats})"), ()).unwrap();
@@ -187,4 +188,64 @@ fn statement_drop_down_and_window() {
     for p in printing::OPENED.lock().unwrap().drain(..) {
         let _ = std::fs::remove_file(p);
     }
+}
+
+/// Invoice and Limited from the drop-down: with nothing selected and nothing from today, 24.3's message; with a row
+/// selected, the statement window on the new statement, which Cancel deletes (detaching its rows) and Save or Print keep.
+#[test]
+fn statement_invoice_and_limited() {
+    let _g = Guard::new();
+    let mut h = started();
+    main(&mut h).select_patient_num(GUAR).unwrap();
+    press(&mut h, "Account");
+    let msg = |h: &mut Ui| {
+        let m = h.state_mut().message.take().map(|m| m.0);
+        h.run_steps(3);
+        m
+    };
+    let pick = |h: &mut Ui, f: &dyn Fn(&cd_core::account::AccountRow) -> bool| {
+        let a = main(h).account.as_mut().unwrap();
+        let i = a.data.rows.iter().position(|r| f(r)).expect("the row");
+        a.selected = vec![i];
+    };
+    let window = |h: &mut Ui| main(h).account.as_ref().unwrap().stmt.is_some();
+    // Nothing selected, nothing today.
+    press(&mut h, "More");
+    press(&mut h, "Invoice");
+    assert_eq!(msg(&mut h).as_deref(), Some("Please select procedures, adjustments or payment plan charges first."));
+    // The adjustment: the invoice made and the adjustment attached; Cancel deletes it again.
+    pick(&mut h, &|r| r.adj_num == 99860);
+    press(&mut h, "More");
+    press(&mut h, "Invoice");
+    assert!(window(&mut h), "{:?}", msg(&mut h));
+    let inv = one(&mut h, "SELECT StatementNum FROM adjustment WHERE AdjNum=99860");
+    assert_eq!(one(&mut h, &format!("SELECT CONCAT(IsInvoice,'|',HidePayment,'|',SinglePatient) FROM statement WHERE StatementNum={inv}")), "1|1|1");
+    press(&mut h, "Cancel");
+    assert!(!window(&mut h));
+    assert_eq!(one(&mut h, &format!("SELECT COUNT(*) FROM statement WHERE StatementNum={inv}")), "0");
+    assert_eq!(one(&mut h, "SELECT StatementNum FROM adjustment WHERE AdjNum=99860"), "0");
+    // Again, saved: kept as an intermingled family invoice with its PDF; the adjustment can't go on another.
+    pick(&mut h, &|r| r.adj_num == 99860);
+    press(&mut h, "More");
+    press(&mut h, "Invoice");
+    press(&mut h, "Save");
+    assert!(!window(&mut h), "{:?}", msg(&mut h));
+    let inv = one(&mut h, "SELECT StatementNum FROM adjustment WHERE AdjNum=99860");
+    assert_eq!(one(&mut h, &format!("SELECT CONCAT(IsInvoice,'|',SinglePatient,'|',Intermingled,'|',DocNum>0) FROM statement WHERE StatementNum={inv}")), "1|0|1|1");
+    pick(&mut h, &|r| r.adj_num == 99860);
+    press(&mut h, "More");
+    press(&mut h, "Invoice");
+    assert_eq!(msg(&mut h).as_deref(), Some("Selected adjustment(s) are already attached to an invoice."));
+    // Limited: a procedure, printed (through the test hook), its link kept.
+    let printed = printing::HOOK.lock().unwrap().as_ref().unwrap().len();
+    pick(&mut h, &|r| r.proc_num == 998060);
+    press(&mut h, "More");
+    press(&mut h, "Limited");
+    assert!(window(&mut h), "{:?}", msg(&mut h));
+    press(&mut h, "Print");
+    assert!(!window(&mut h), "{:?}", msg(&mut h));
+    let lim = one(&mut h, &format!("SELECT StatementNum FROM statement WHERE PatNum={GUAR} AND StatementType='LimitedStatement' ORDER BY StatementNum DESC LIMIT 1"));
+    assert_eq!(one(&mut h, &format!("SELECT CONCAT(StmtLinkType,'|',FKey) FROM stmtlink WHERE StatementNum={lim}")), "0|998060");
+    assert_eq!(one(&mut h, &format!("SELECT CONCAT(IsSent,'|',SinglePatient,'|',DocNum>0) FROM statement WHERE StatementNum={lim}")), "1|1|1");
+    assert_eq!(printing::HOOK.lock().unwrap().as_ref().unwrap().len(), printed + 1, "printed once");
 }

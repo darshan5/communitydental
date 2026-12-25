@@ -65,9 +65,24 @@ impl Session {
     /// AccountModules.GetAccount(patNum, statement): ordinary statements (not invoices, receipts, limited or super
     /// family statements). Runs aging first when asked, as 24.3 does.
     pub fn statement_data(&mut self, st: &Statement, compute_aging: bool) -> Result<StmtData> {
-        if st.is_invoice || st.super_family != 0 || st.statement_type == "LimitedStatement" || st.limited_custom_family.0 != 0 {
-            return fail("Invoices, receipts, limited statements and super family statements are not built yet in this program.");
+        if st.super_family != 0 || st.limited_custom_family.0 != 0 {
+            return fail("Super family and Limited (Custom) statements are not built yet in this program.");
         }
+        let limited = st.statement_type == "LimitedStatement";
+        // Statement.ListProcNums and the other lists (from the statement's links).
+        let lim = if limited && st.statement_num > 0 {
+            let links = |s: &mut Session, t: i64| -> Result<Vec<i64>> {
+                Ok(s.db.rows(&format!("SELECT FKey FROM stmtlink WHERE StatementNum={} AND StmtLinkType={t}", st.statement_num), ())?.iter().map(|r| r[0].as_i64()).collect())
+            };
+            let procs = links(self, 0)?;
+            let splits = links(self, 1)?;
+            let adjs = links(self, 2)?;
+            let claims = links(self, 3)?;
+            let charges = links(self, 4)?;
+            account::Limited::of(&procs, &adjs, &splits, &claims, &charges)
+        } else {
+            account::Limited::default()
+        };
         let pat_num = if !st.single_patient && st.intermingled { self.db.select_one::<Patient>(st.pat_num)?.map_or(st.pat_num, |p| p.guarantor) } else { st.pat_num };
         let Some(pat) = self.db.select_one::<Patient>(pat_num)? else { return fail("The patient no longer exists.") };
         let mut family = self.db.select::<Patient>("WHERE Guarantor = ? ORDER BY CASE WHEN PatNum = Guarantor THEN 0 ELSE 1 END, Birthdate", (pat.guarantor,))?;
@@ -76,7 +91,7 @@ impl Session {
         }
         let loaded = family.clone();
         let pref = |s: &mut Session, n: &str| -> Result<bool> { Ok(s.db.pref(n)?.as_deref() == Some("1")) };
-        let breakdown = pref(self, "StatementShowProcBreakdown")?;
+        let breakdown = !st.is_invoice && pref(self, "StatementShowProcBreakdown")?;
         let opts = Opts {
             statement: true,
             proc_breakdown: breakdown,
@@ -85,9 +100,13 @@ impl Session {
             pay_notes: pref(self, "StatementShowNotes")?,
             exclude_statement: st.statement_num,
             show_hidden_splits: st.is_receipt,
+            invoice: st.is_invoice,
+            limited,
+            statement_num: st.statement_num,
         };
-        let (family, mut rows, labs) = self.account_rows(&pat, family, opts, compute_aging, pat.pat_num)?;
-        let (pay_plans, pay_plan_due, dyn_pay_plans, dyn_due) = self.statement_pay_plans(st, &pat, &family)?;
+        let (family, mut rows, labs) = self.account_rows(&pat, family, opts, compute_aging, pat.pat_num, &lim)?;
+        // Invoices and limited statements have no payment plan tables (24.3 gives GetPayPlansForStatement no plans).
+        let (pay_plans, pay_plan_due, dyn_pay_plans, dyn_due) = if st.is_invoice || limited { (vec![], 0.0, vec![], 0.0) } else { self.statement_pay_plans(st, &pat, &family)? };
         if !st.intermingled {
             crate::dotnet_sort::sort_by(&mut rows, statement_compare);
         } else {
@@ -98,7 +117,8 @@ impl Session {
                 rows.insert(i + 1, lab);
             }
         }
-        let patients = self.patient_balances(&family, &rows, true)?;
+        // Invoices and limited statements don't have all the rows, so the balances aren't saved.
+        let patients = self.patient_balances(&family, &rows, !st.is_invoice && !limited)?;
         let from = st.date_range_from.and_time(NaiveTime::MIN);
         let to = st.date_range_to.and_time(NaiveTime::MIN);
         let mut accounts = vec![];
@@ -110,7 +130,9 @@ impl Session {
                 rows.retain(|r| !(r.super_family == 0 && r.pat_num != pat_num));
             }
             account::running_balances(&mut rows);
-            if let Some((f, _)) = range(&mut rows, from, to) {
+            // Limited statements have no balance forward (nor any rows dropped by date).
+            if limited {
+            } else if let Some((f, _)) = range(&mut rows, from, to) {
                 balance_forward = f;
                 if !rows.is_empty() || crate::format::round_money(f) != 0.0 {
                     rows.insert(0, forward_row(f, pat.guarantor));
@@ -121,7 +143,8 @@ impl Session {
             for (p, member) in loaded.iter().enumerate() {
                 let mut mine: Vec<AccountRow> = rows.iter().filter(|r| r.pat_num == member.pat_num).cloned().collect();
                 account::running_balances(&mut mine);
-                if let Some((f, pnum)) = range(&mut mine, from, to) {
+                if limited {
+                } else if let Some((f, pnum)) = range(&mut mine, from, to) {
                     balance_forward = f;
                     if !mine.is_empty() || crate::format::round_money(f) != 0.0 {
                         mine.insert(0, forward_row(f, pnum));
@@ -134,7 +157,12 @@ impl Session {
             }
         }
         let appts = self.statement_appts(&loaded, st.single_patient, pat_num)?;
-        let misc = self.statement_misc(&loaded, pat_num, pay_plan_due, dyn_due, balance_forward)?;
+        let limited_procs: Option<String> = if limited {
+            Some(accounts.iter().flat_map(|(_, rs)| rs.iter()).map(|r| r.proc_num).filter(|n| *n != 0).map(|n| n.to_string()).collect::<Vec<_>>().join(","))
+        } else {
+            None
+        };
+        let misc = self.statement_misc(&loaded, pat_num, pay_plan_due, dyn_due, balance_forward, limited_procs)?;
         Ok(StmtData { family: loaded, accounts, patients, pay_plans, dyn_pay_plans, appts, misc })
     }
 
@@ -157,11 +185,21 @@ impl Session {
     }
 
     /// GetMisc.
-    fn statement_misc(&mut self, family: &[Patient], pat_num: i64, pay_plan_due: f64, dyn_due: f64, forward: f64) -> Result<Vec<(String, String)>> {
+    fn statement_misc(&mut self, family: &[Patient], pat_num: i64, pay_plan_due: f64, dyn_due: f64, forward: f64, limited_procs: Option<String>) -> Result<Vec<(String, String)>> {
         let fam_fin = self.db.rows("SELECT FamFinancial FROM patientnote WHERE patnum = ?", (family[0].pat_num,))?;
         let fam_fin = if fam_fin.len() == 1 { fam_fin[0][0].as_str() } else { String::new() };
-        let ins = self.db.rows_text(&format!("SELECT COALESCE(SUM(inspayest+writeoff),0) FROM claimproc WHERE status = 0 AND PatNum={pat_num}"))?;
-        let ins = ins.first().map(|r| r[0].as_str()).unwrap_or_default();
+        // patInsEst: the patient's, or a limited statement's procedures' (a row with no name when it has none).
+        let (ins_name, ins) = match &limited_procs {
+            Some(p) if p.is_empty() => (String::new(), String::new()),
+            Some(p) => {
+                let r = self.db.rows_text(&format!("SELECT COALESCE(SUM(inspayest+writeoff),0) FROM claimproc WHERE status = 0 AND ProcNum IN ({p})"))?;
+                ("patInsEst".to_string(), r.first().map(|r| r[0].as_str()).unwrap_or_default())
+            }
+            None => {
+                let r = self.db.rows_text(&format!("SELECT COALESCE(SUM(inspayest+writeoff),0) FROM claimproc WHERE status = 0 AND PatNum={pat_num}"))?;
+                ("patInsEst".to_string(), r.first().map(|r| r[0].as_str()).unwrap_or_default())
+            }
+        };
         let who = family.iter().map(|p| format!("PatNum= {}", p.pat_num)).collect::<Vec<_>>().join(" OR ");
         let unearned = self.db.rows(&format!("SELECT SUM(SplitAmt) FROM paysplit WHERE UnearnedType>0 AND ({who})"), ())?;
         let unearned = unearned.first().map(|r| r[0].as_f64()).unwrap_or(0.0);
@@ -171,7 +209,7 @@ impl Session {
             ("dynamicPayPlanDue".into(), account::f2(dyn_due)),
             ("payPlanDue".into(), account::f2(dyn_due + pay_plan_due)),
             ("balanceForward".into(), account::f2(forward)),
-            ("patInsEst".into(), ins),
+            (ins_name, ins),
             ("unearnedIncome".into(), dotnet_double(unearned)),
         ])
     }

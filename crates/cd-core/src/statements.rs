@@ -174,6 +174,8 @@ impl Session {
                 "payPlanAmtDueValue" => Some(if st.statement_type == "LimitedStatement" { "N/A".into() } else { currency(pay_plan_due) }),
                 "invoicePaymentValue" => Some(values[3].clone()),
                 "invoiceTotalValue" => Some(values[4].clone()),
+                "invoicePayPlanValue" => Some(values[5].clone()),
+                "invoicePayPlanLabel" => Some(labels[5].clone()),
                 "statementReceiptInvoice" => Some(if st.is_invoice {
                     format!("INVOICE #{}", st.statement_num)
                 } else if st.is_receipt {
@@ -235,14 +237,65 @@ impl Session {
         Ok(())
     }
 
-    /// totInsBalLabsHelper / totInsBalValsHelper for a statement (not an invoice or limited statement).
+    /// totInsBalLabsHelper / totInsBalValsHelper (not super family statements).
     fn statement_totals(&mut self, st: &Statement, data: &StmtData, pat: &Patient, guar: &Patient) -> Result<([String; 6], [String; 6])> {
-        if st.is_invoice || st.statement_type == "LimitedStatement" || st.super_family != 0 {
-            return fail("Invoices, limited statements and super family statements are not built yet in this program.");
+        if st.super_family != 0 {
+            return fail("Super family statements are not built yet in this program.");
         }
         let dont_subtract = self.db.pref("BalancesDontSubtractIns")?.as_deref() == Some("1");
         let mut labels: [String; 6] = Default::default();
         let mut values: [String; 6] = Default::default();
+        let all_rows = || data.accounts.iter().flat_map(|(_, rs)| rs.iter());
+        if st.is_invoice {
+            labels[0] = "Procedures:".into();
+            labels[1] = "Adjustments:".into();
+            labels[5] = "Pay Plan Charges:".into();
+            labels[2] = "Total:".into();
+            labels[3] = if self.db.pref("InvoicePaymentsGridShowNetProd")?.as_deref() == Some("1") { "Payments & WriteOffs".into() } else { "Payments:".into() };
+            labels[4] = "Balance Remaining:".into();
+            let (mut adj, mut procs, mut plan) = (0.0, 0.0, 0.0);
+            for r in all_rows() {
+                if r.adj_num != 0 {
+                    adj -= r.credits_d;
+                    adj += r.charges_d;
+                } else if r.pay_plan_charge_num != 0 {
+                    plan += r.charges_d;
+                } else {
+                    procs += r.charges_d;
+                }
+            }
+            let payments: f64 = self.invoice_payments(st)?.iter().map(|r| r[6].parse::<f64>().unwrap_or(0.0)).sum();
+            values[0] = currency(procs);
+            values[1] = currency(adj);
+            values[2] = currency(procs + adj + plan);
+            values[3] = currency(payments);
+            values[4] = currency(payments + procs + adj + plan);
+            values[5] = currency(plan);
+            return Ok((labels, values));
+        }
+        if dont_subtract {
+            labels[0] = "Balance:".into();
+        } else {
+            labels[0] = "Total:".into();
+            labels[1] = "-Ins Estimate:".into();
+            labels[2] = "=Balance:".into();
+        }
+        if st.statement_type == "LimitedStatement" {
+            let rows: Vec<&AccountRow> = all_rows().collect();
+            let only_charges = rows.iter().filter(|r| r.pay_plan_charge_num != 0).count() == rows.len();
+            let total: f64 = rows
+                .iter()
+                .filter(|r| r.adj_num != 0 || r.proc_num != 0 || r.pay_num != 0 || r.claim_payment || (r.pay_plan_charge_num != 0 && only_charges))
+                .map(|r| r.charges_d - r.credits_d)
+                .sum();
+            values[0] = currency(total);
+            if !dont_subtract {
+                let ins: f64 = data.misc.iter().filter(|(d, _)| d == "patInsEst").map(|(_, v)| v.parse::<f64>().unwrap_or(0.0)).sum();
+                values[1] = currency(ins);
+                values[2] = currency(total - ins);
+            }
+            return Ok((labels, values));
+        }
         if dont_subtract {
             labels[0] = "Balance:".into();
             values[0] = currency(if st.single_patient { pat.est_balance } else { guar.bal_total });
@@ -349,9 +402,80 @@ impl Session {
                 let due: f64 = data.misc_value(if dynamic { "dynamicPayPlanDue" } else { "patientPayPlanDue" }).parse().unwrap_or(0.0);
                 grid.footer = Some(format!("{}{}", if dynamic { "Payment Plan Amount Due:" } else { "Payment Plan Amount Due: " }, currency(due)));
             }
+            "StatementInvoicePayment" => {
+                let names = ["date", "prov", "patient", "type", "ProcCode", "description", "amt"];
+                let heads = [("Date", 80), ("Prov", 60), ("Patient", 60), ("Type", 60), ("Proc", 60), ("Description", 250), ("Amt", 60)];
+                grid.cols = heads.iter().zip(names).map(|((h, w), n)| Col { heading: (*h).into(), width: *w, align: if n == "amt" { ColAlign::Right } else { ColAlign::Left } }).collect();
+                let rows = self.invoice_payments(st)?;
+                let total: f64 = rows.iter().map(|r| r[6].parse::<f64>().unwrap_or(0.0)).sum();
+                for r in rows {
+                    grid.rows.push(Row { cells: r.to_vec(), ..Default::default() });
+                }
+                grid.title_kind = Title::Centered("Payments".into());
+                let net = self.db.pref("InvoicePaymentsGridShowNetProd")?.as_deref() == Some("1");
+                grid.footer = Some(format!("{}{}", if net { "Total Payments & WriteOffs: " } else { "Total Payments: " }, currency(total)));
+            }
             _ => return Ok(None),
         }
         Ok(Some(grid))
+    }
+
+    /// GetTable_StatementInvoicePayment (AccountModules.GetPaymentsForInvoice): the family's patient and insurance
+    /// payments (and write-offs, by InvoicePaymentsGridShowNetProd) made on the invoice's date and not on a procedure, or
+    /// on the invoice's procedures: date, prov, patient, type, ProcCode, description, amt.
+    pub fn invoice_payments(&mut self, st: &Statement) -> Result<Vec<[String; 7]>> {
+        if !st.is_invoice {
+            return Ok(vec![]);
+        }
+        let Some(pat) = self.db.select_one::<Patient>(st.pat_num)? else { return Ok(vec![]) };
+        let fam: Vec<String> = self.db.rows("SELECT PatNum FROM patient WHERE Guarantor = ?", (pat.guarantor,))?.iter().map(|r| r[0].as_i64().to_string()).collect();
+        if fam.is_empty() {
+            return Ok(vec![]);
+        }
+        let fam = fam.join(",");
+        let procs: Vec<String> = if st.statement_num == 0 {
+            vec![]
+        } else {
+            self.db.rows(&format!("SELECT ProcNum FROM procedurelog WHERE procedurelog.StatementNum = {}", st.statement_num), ())?.iter().map(|r| r[0].as_i64().to_string()).collect()
+        };
+        let mut sql = format!(
+            "SELECT tran.PriKey, patient.LName, patient.FName, tran.Date, tran.Amt, COALESCE(provider.Abbr,'') Provider, procedurecode.ProcCode, \
+             CONCAT(definition.ItemName,': ',tran.CheckNum,'   ',tran.Note) Descript, tran.TranType FROM (\
+             SELECT paysplit.SplitNum PriKey, paysplit.PatNum, paysplit.DatePay Date, -paysplit.SplitAmt Amt, paysplit.ProvNum, paysplit.ProcNum, payment.PayType, \
+             payment.PayNote Note, payment.CheckNum, 'PAT' TranType FROM paysplit INNER JOIN payment ON payment.PayNum = paysplit.PayNum \
+             WHERE paysplit.PatNum IN ({fam}) UNION ALL \
+             SELECT claimproc.ClaimProcNum PriKey, claimproc.PatNum, claimproc.DateCP Date, -claimproc.InsPayAmt Amt, claimproc.ProvNum, claimproc.ProcNum, \
+             claimpayment.PayType, claimpayment.Note, claimpayment.CheckNum, 'INS' TranType FROM claimproc \
+             INNER JOIN claimpayment ON claimpayment.ClaimPaymentNum = claimproc.ClaimPaymentNum WHERE claimproc.PatNum IN ({fam}) "
+        );
+        if self.db.pref("InvoicePaymentsGridShowNetProd")?.as_deref() == Some("1") {
+            sql += &format!(
+                "UNION ALL SELECT claimproc.ClaimProcNum PriKey, claimproc.PatNum, claimproc.DateCP Date, -claimproc.WriteOff Amt, claimproc.ProvNum, claimproc.ProcNum, \
+                 '', claimproc.Remarks, '', 'WO' TranType FROM claimproc WHERE claimproc.Status IN(0,1,4,7) AND PatNum IN ({fam}) "
+            );
+        }
+        sql += &format!(
+            ") tran LEFT JOIN definition ON definition.DefNum = tran.PayType LEFT JOIN provider ON provider.ProvNum = tran.ProvNum \
+             INNER JOIN patient ON patient.PatNum = tran.PatNum LEFT JOIN procedurelog ON procedurelog.ProcNum = tran.ProcNum \
+             LEFT JOIN procedurecode ON procedurecode.CodeNum = procedurelog.CodeNum WHERE ((tran.Date = '{}' AND tran.ProcNum = 0) ",
+            st.date_sent.format("%Y-%m-%d")
+        );
+        if !procs.is_empty() {
+            sql += &format!("OR tran.ProcNum IN ({}) ", procs.join(","));
+        }
+        sql += ")";
+        Ok(self
+            .db
+            .rows_text(&sql)?
+            .iter()
+            .map(|r| {
+                // The text protocol gives the date as text (DatePay and DateCP are dates).
+                let t = r[3].as_str();
+                let d = chrono::NaiveDate::parse_from_str(t.get(..10).unwrap_or(""), "%Y-%m-%d").unwrap_or(cd_model::table::MIN_DATE);
+                let date = crate::format::short_date_raw(d);
+                [date, r[5].as_str(), r[2].as_str(), r[8].as_str(), r[6].as_str(), r[7].as_str(), f2(r[4].as_f64())]
+            })
+            .collect())
     }
 
     /// GetTable_StatementMain: the account tables one after another (receipts keep only payments), a table with no

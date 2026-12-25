@@ -105,6 +105,8 @@ impl AccountView {
 enum StmtItem {
     Walkout,
     Receipt,
+    Invoice,
+    Limited,
     More,
 }
 
@@ -186,9 +188,15 @@ impl Main {
                     stmt_item = Some(StmtItem::Receipt);
                     ui.close();
                 }
-                for name in ["Invoice", "Limited", "Limited (Custom)"] {
-                    ui.add_enabled(false, Button::new(name)).on_disabled_hover_text(NOT_BUILT);
+                if ui.button("Invoice").clicked() {
+                    stmt_item = Some(StmtItem::Invoice);
+                    ui.close();
                 }
+                if ui.button("Limited").clicked() {
+                    stmt_item = Some(StmtItem::Limited);
+                    ui.close();
+                }
+                ui.add_enabled(false, Button::new("Limited (Custom)")).on_disabled_hover_text(NOT_BUILT);
                 if ui.button("More Options").clicked() {
                     stmt_item = Some(StmtItem::More);
                     ui.close();
@@ -331,6 +339,12 @@ impl Main {
         // The statement window, while open.
         if let Some(w) = v.stmt.as_mut() {
             if let super::statement_options::Closed::Done(msg) = w.show(ui.ctx(), session) {
+                // The Invoice and Limited items: a statement not saved or printed is deleted.
+                if let Some(st) = w.from_menu.clone() {
+                    if let Err(e) = session.statement_menu_closed(&st, w.ok) {
+                        v.error = Some(e.0);
+                    }
+                }
                 v.stmt = None;
                 v.fill(session).map_err(|e| e.to_string())?;
                 if let Some(m) = msg {
@@ -358,6 +372,24 @@ impl Main {
                 StmtItem::More => session.statement_more_new(patient.pat_num, date(&v.date_start), date(&v.date_end)).map(|o| {
                     v.stmt = Some(super::statement_options::StmtWindow::new(o));
                 }).map_err(|e| e.0),
+                StmtItem::Invoice | StmtItem::Limited => {
+                    // menuItemInvoice_Click / menuItemLimited_Click: the selected rows (or today's), then the window.
+                    let rows = v.data.rows.clone();
+                    let mut sel = v.selected.clone();
+                    let made = if matches!(item, StmtItem::Invoice) { session.statement_invoice_new(patient.pat_num, &rows, &mut sel) } else { session.statement_limited_new(patient.pat_num, &rows, &mut sel) };
+                    v.selected = sel;
+                    match made {
+                        Ok(o) => {
+                            v.stmt = Some(super::statement_options::StmtWindow::from_menu(o));
+                            Ok(())
+                        }
+                        Err(e) => {
+                            // A failure after the invoice was made (a future procedure) leaves it, as 24.3 does.
+                            v.fill(session).map_err(|e| e.to_string())?;
+                            Err(e.0)
+                        }
+                    }
+                }
                 StmtItem::Walkout | StmtItem::Receipt => {
                     // menuItemStatementWalkout_Click / menuItemReceipt_Click: PrintStatement, then ModuleSelected.
                     let st = if matches!(item, StmtItem::Walkout) { session.statement_walkout_new(patient.pat_num) } else { session.statement_receipt_new(patient.pat_num) };
