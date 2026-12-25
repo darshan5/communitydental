@@ -94,6 +94,7 @@ impl Guard {
             "DELETE FROM etrans835attach WHERE ClaimNum IN (SELECT ClaimNum FROM claim WHERE PatNum=9845)",
             "DELETE FROM claimtracking WHERE ClaimNum IN (SELECT ClaimNum FROM claim WHERE PatNum=9845)",
             "DELETE FROM claimsnapshot WHERE ProcNum BETWEEN 995944 AND 995946",
+            "DELETE FROM procmultivisit WHERE PatNum=9845",
             "DELETE FROM claimproc WHERE PatNum=9845",
             "DELETE FROM claim WHERE PatNum=9845",
             "DELETE FROM procedurelog WHERE PatNum=9845",
@@ -172,4 +173,41 @@ fn claim_notice_zero_question_and_era_delete() {
     assert!(claims(&mut h).iter().all(|c| c.0 != primary), "deleted");
     let left = main(&mut h).session.db.rows("SELECT COUNT(*) FROM etrans835attach WHERE ClaimNum=?", (primary,)).unwrap()[0][0].as_i64();
     assert_eq!(left, 0, "the ERA attachment went with it");
+}
+
+#[test]
+fn claim_place_of_service_and_multi_visit_in_process() {
+    // Changes preferences: take turns with the Preferences tests, which compare the whole table.
+    let _prefs_turn = crate::app::setup_prefs::prefs_test::TURN.lock().unwrap_or_else(|e| e.into_inner());
+    let _g = Guard::new();
+    let mut h = started();
+    // 995944 is complete and 995945 treatment planned in one multi-visit group, so the group is in process.
+    main(&mut h).session.db.execute("UPDATE procedurelog SET ProcStatus=1, PlaceService=3 WHERE ProcNum=995945", ()).unwrap();
+    main(&mut h).session.db.execute("UPDATE procedurelog SET PlaceService=3 WHERE ProcNum=995944", ()).unwrap();
+    main(&mut h)
+        .session
+        .db
+        .execute("INSERT INTO procmultivisit (GroupProcMultiVisitNum,ProcNum,ProcStatus,IsInProcess,PatNum) VALUES (0,995944,2,1,9845),(0,995945,1,1,9845)", ())
+        .unwrap();
+    main(&mut h).session.db.execute("UPDATE procmultivisit SET GroupProcMultiVisitNum=(SELECT n FROM (SELECT MIN(ProcMultiVisitNum) n FROM procmultivisit WHERE PatNum=9845) x) WHERE PatNum=9845", ()).unwrap();
+    // A claim for the complete one: made (no longer refused), and In Process as 24.3's UpdateGroupForProc leaves it.
+    main(&mut h).select_patient_num(PAT).unwrap();
+    main(&mut h).new_claim(PAT, vec![995944]).unwrap();
+    h.run_steps(3);
+    if main(&mut h).claim_create.is_some() {
+        press(&mut h, "OK");
+    }
+    let made = claims(&mut h);
+    assert_eq!(made.len(), 1, "{made:?} {:?}", main(&mut h).info);
+    let status = main(&mut h).session.db.rows("SELECT ClaimStatus FROM claim WHERE ClaimNum=?", (made[0].0,)).unwrap()[0][0].as_str().to_string();
+    assert_eq!(status, "I");
+    // The window's Place of Service box: Save moves the claim's procedures to it.
+    assert!(main(&mut h).claim.is_some(), "the claim window");
+    main(&mut h).claim.as_mut().unwrap().fields.place_service = 2;
+    press(&mut h, "Save");
+    h.run_steps(4);
+    let place = main(&mut h).session.db.rows("SELECT PlaceService FROM procedurelog WHERE ProcNum=995944", ()).unwrap()[0][0].as_i64();
+    assert_eq!(place, 2, "{:?}", main(&mut h).info);
+    let other = main(&mut h).session.db.rows("SELECT PlaceService FROM procedurelog WHERE ProcNum=995945", ()).unwrap()[0][0].as_i64();
+    assert_eq!(other, 3, "a procedure not on the claim keeps its place");
 }

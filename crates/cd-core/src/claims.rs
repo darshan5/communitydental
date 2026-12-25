@@ -101,9 +101,6 @@ impl Session {
         if data.pat_plans.iter().any(|pp| data.plan(data.sub(pp.ins_sub_num).plan_num).is_some_and(|p| p.is_medical)) {
             return not_built("Claims for patients with medical insurance");
         }
-        if self.db.pref("OrthoClaimMarkAsOrtho")?.as_deref() == Some("1") {
-            return not_built("Marking ortho claims automatically");
-        }
         let mut claim_procs = self.db.select::<ClaimProc>("WHERE PatNum = ?", (pat_num,))?;
         let procs = self.db.select::<Procedure>("WHERE PatNum = ? AND ProcStatus != 6 ORDER BY ProcDate", (pat_num,))?;
         // The procedures picked, or (none picked) those of the ledger with a charge that still need sending.
@@ -137,9 +134,6 @@ impl Session {
             }
             if by_sub.values().any(|v| *v > 1) {
                 return fail("The selected procedures have more than one estimate for the same insurance. Delete the duplicates before creating a claim.");
-            }
-            if !self.db.select::<ProcMultiVisit>("WHERE ProcNum = ?", (*n,))?.is_empty() {
-                return not_built("Claims for procedures in a multi-visit group");
             }
         }
         // The questions 24.3 asks for each claim, asked before anything is written.
@@ -571,6 +565,11 @@ impl Session {
                 }
             }
         }
+        // ProcMultiVisits.UpdateGroupForProc(listProcs[0]): a multi-visit group's claims take In Process or Waiting, with
+        // the group's dates (nothing for a procedure in no group).
+        if let Some(first) = list.first() {
+            self.update_group_for_proc(first.proc_num, first.proc_status)?;
+        }
         // ClaimEditRequireNoMissingData: the new claim checked as the send queue checks it (Eclaims.GetMissingData with
         // the claim's clearinghouse, UB04 skipped); a claim with missing data is deleted again (not preauthorizations).
         if self.db.pref("ClaimEditRequireNoMissingData")?.as_deref() == Some("1") {
@@ -747,6 +746,8 @@ pub struct ClaimFields {
     pub prov_treat: i64,
     pub prov_bill: i64,
     pub pat_relat: i64,
+    /// The Place of Service box (PlaceOfService).
+    pub place_service: i64,
     pub note: String,
     pub claim_identifier: String,
     pub prior_auth: String,
@@ -828,6 +829,7 @@ impl Session {
             prov_treat: c.prov_treat,
             prov_bill: c.prov_bill,
             pat_relat: c.pat_relat.0,
+            place_service: c.place_service.0,
             note: c.claim_note.clone(),
             claim_identifier: c.claim_identifier.clone(),
             prior_auth: c.prior_authorization_number.clone(),
@@ -866,9 +868,7 @@ impl Session {
         if sent_or_rec && dsent.is_none() {
             return fail("Please enter date sent.");
         }
-        if self.db.pref("ClaimsValidateACN")?.as_deref() == Some("1") {
-            return not_built("Checking ADDP claims for an ACN number");
-        }
+        self.claim_acn_check(v.claim.plan_num, &f.note)?;
         if f.status == "I" && v.old.claim_status != "I" {
             return fail("Cannot change status to Hold for In Process.");
         }
@@ -945,6 +945,7 @@ impl Session {
         }
         c.date_received = drec.unwrap_or(cd_model::table::MIN_DATE);
         c.pat_relat = Relat(f.pat_relat);
+        c.place_service = PlaceOfService(f.place_service);
         c.prov_treat = f.prov_treat;
         c.prov_bill = f.prov_bill;
         c.prior_authorization_number = f.prior_auth.clone();
@@ -957,14 +958,16 @@ impl Session {
         };
         self.db.update(&c, &before)?;
         self.db.execute("DELETE FROM claimattach WHERE ClaimNum = ?", (c.claim_num,))?;
-        // Procedures take the claim's place of service.
+        // ClaimEdit.UpdateClaim: the procedures take the claim's place of service (Procedures.Update, changed columns).
         for cp in &v.claim_procs {
             if cp.proc_num == 0 {
                 continue;
             }
             if let Some(p) = self.db.select_one::<Procedure>(cp.proc_num)? {
                 if p.place_service != c.place_service {
-                    return not_built("Changing the procedures' place of service from the claim");
+                    let mut n = p.clone();
+                    n.place_service = c.place_service;
+                    self.db.update(&n, &p)?;
                 }
             }
         }
@@ -972,7 +975,9 @@ impl Session {
         let pat = v.patient.clone();
         if sent_or_rec {
             let text = format!("{}, Date of service: {}", crate::format::name_lf(&pat.l_name, &pat.f_name, &pat.preferred, &pat.middle_i), crate::format::short_date_raw(c.date_service));
-            security_log::write(&mut self.db, &user, EnumPermType::ClaimEdit, c.pat_num, &text, 0)?;
+            // PermissionClaimEdit: the claim's status when the window opened.
+            let perm = if v.old.claim_status == "S" || v.old.claim_status == "R" { EnumPermType::ClaimSentEdit } else { EnumPermType::ClaimEdit };
+            security_log::write(&mut self.db, &user, perm, c.pat_num, &text, 0)?;
         }
         if v.claim_procs.iter().any(|x| x.clinic_num != c.clinic_num) {
             self.db.execute("UPDATE claimproc SET ClinicNum = ? WHERE ClaimNum = ?", (c.clinic_num, c.claim_num))?;
@@ -1008,9 +1013,7 @@ impl Session {
         if preauth {
             self.preauth_lines_back(v)?;
         }
-        if self.db.pref("ClaimsValidateACN")?.as_deref() == Some("1") {
-            return not_built("Checking ADDP claims for an ACN number");
-        }
+        self.claim_acn_check(v.claim.plan_num, &f.note)?;
         let stamp = v.claim.sec_date_t_edit;
         v.claim_procs = self.db.select::<ClaimProc>("WHERE ClaimNum = ? ORDER BY LineNumber", (v.claim.claim_num,))?;
         let c = self.claim_update_from_fields(v, f, ds, dsent, drec)?;
@@ -1424,9 +1427,6 @@ impl Session {
         if v.claim.claim_status == "I" {
             return fail("Cannot receive a claim with a status of 'Hold for In Process'.");
         }
-        if self.db.pref("OrthoInsPayConsolidated")?.as_deref() == Some("1") {
-            return not_built("Consolidated ortho insurance payments");
-        }
         let cps = &v.claim_procs;
         let mut sel: Vec<usize> = selected.to_vec();
         if sel.is_empty() {
@@ -1447,6 +1447,16 @@ impl Session {
         }
         if sel.iter().any(|i| matches!(cps[*i].status, ClaimProcStatus::Received | ClaimProcStatus::Supplemental | ClaimProcStatus::CapComplete)) {
             return fail("Procedures that are already received cannot be included.");
+        }
+        // OrthoInsPayConsolidated: payments for ortho auto procedures belong on the banding claim; 24.3 offers to open
+        // that claim's window and then zeroes these lines.
+        if self.consolidate_ortho(v.claim.plan_num)? {
+            let auto = self.ortho_auto_code(v.claim.plan_num)?;
+            for i in &sel {
+                if self.db.select_one::<Procedure>(cps[*i].proc_num)?.is_some_and(|p| p.code_num == auto) {
+                    return not_built("Receiving an ortho auto procedure with consolidated ortho insurance payments");
+                }
+            }
         }
         let now = self.db.now()?;
         let today = self.today();
@@ -1506,8 +1516,9 @@ impl Session {
         if v.claim.claim_status == "I" {
             return fail("Cannot receive a claim with a status of 'Hold for In Process'.");
         }
-        if self.db.pref("OrthoInsPayConsolidated")?.as_deref() == Some("1") {
-            return not_built("Consolidated ortho insurance payments");
+        // OrthoInsPayConsolidated (Carriers.DoConsolidateOrthoPayments): no payments on a claim of only ortho auto procedures.
+        if self.consolidate_ortho(v.claim.plan_num)? && self.claim_all_ortho_auto(v)? {
+            return fail("You may not attach payments to this claim. Please attach this payment to the claim with the original banding procedure.");
         }
         let mut ded = 0.0;
         let mut pay = 0.0;
@@ -1633,8 +1644,9 @@ impl Session {
         if v.claim.claim_status == "I" {
             return fail("Cannot receive a claim with a status of 'Hold for In Process'.");
         }
-        if self.db.pref("OrthoInsPayConsolidated")?.as_deref() == Some("1") {
-            return not_built("Consolidated ortho insurance payments");
+        // OrthoInsPayConsolidated (Carriers.DoConsolidateOrthoPayments): no payments on a claim of only ortho auto procedures.
+        if self.consolidate_ortho(v.claim.plan_num)? && self.claim_all_ortho_auto(v)? {
+            return fail("You may not attach payments to this claim. Please attach this payment to the claim with the original banding procedure.");
         }
         let cps = &v.claim_procs;
         if !self.claim_pay_total_splits(v)? {
@@ -1685,8 +1697,9 @@ impl Session {
     /// Supplemental (MakeSuppPayment): a new supplemental line inserted for each selected received procedure
     /// (ClaimProcs.CreateSuppClaimProcs), then the payment window. Cancel deletes them (claim_pay_supp_cancel).
     pub fn claim_pay_supp(&mut self, v: &ClaimView, selected: &[usize]) -> Result<Vec<PayLine>> {
-        if self.db.pref("OrthoInsPayConsolidated")?.as_deref() == Some("1") {
-            return not_built("Consolidated ortho insurance payments");
+        // OrthoInsPayConsolidated (Carriers.DoConsolidateOrthoPayments): no payments on a claim of only ortho auto procedures.
+        if self.consolidate_ortho(v.claim.plan_num)? && self.claim_all_ortho_auto(v)? {
+            return fail("You may not attach supplemental payments to this claim. Please attach this payment to the claim with the original banding procedure.");
         }
         self.require(EnumPermType::InsPayCreate)?;
         if selected.is_empty() {
@@ -2026,12 +2039,17 @@ impl Session {
         if self.income_transfer_on_receive()? {
             self.income_transfer_refusal(v.claim.pat_num)?;
         }
-        // Snapshots on insurance payment.
-        if self.db.pref("ClaimSnapshotEnabled")?.as_deref() == Some("1") && self.db.pref("ClaimSnapshotTriggerType")?.as_deref() == Some("InsPayment") {
-            return not_built("Claim snapshots taken on insurance payment");
-        }
         if save_allowed {
             self.save_allowed_fees(&plan, lines)?;
+        }
+        // ClaimSnapshots.CreateClaimSnapshot(_listClaimProcsOld, InsPayment, claim.ClaimType): the lines as they were
+        // before this payment, for claims (not preauthorizations).
+        if self.db.pref("ClaimSnapshotEnabled")?.as_deref() == Some("1") && self.db.pref("ClaimSnapshotTriggerType")?.as_deref() == Some("InsPayment") {
+            let claim_type = self.db.select_one::<Claim>(lines[0].old.claim_num)?.map(|c| c.claim_type).unwrap_or_default();
+            if claim_type != "PreAuth" {
+                let olds: Vec<ClaimProc> = lines.iter().map(|l| l.old.clone()).collect();
+                self.claim_snapshots_write(&olds, ClaimSnapshotTrigger::InsPayment, &claim_type)?;
+            }
         }
         // ClaimTrackings.InsertClaimProcReceived.
         let user = self.user.clone();
@@ -2710,11 +2728,6 @@ impl Session {
         if cps.iter().all(|c| nums.contains(&c.proc_num)) {
             return fail("At least one procedure needs to remain on this claim in order to split it.");
         }
-        for c in &cps {
-            if c.proc_num != 0 && !self.db.select::<ProcMultiVisit>("WHERE ProcNum = ?", (c.proc_num,))?.is_empty() {
-                return not_built("Splitting claims with multiple-visit procedures");
-            }
-        }
         // Claims.InsertSplitClaim.
         let orig = self.db.select_one::<Claim>(v.claim.claim_num)?.unwrap_or_else(|| v.claim.clone());
         let mut n = orig.clone();
@@ -2761,7 +2774,32 @@ impl Session {
         self.db.update(&o, &orig)?;
         self.db.execute("DELETE FROM claimproc WHERE ClaimNum = ? AND IsTransfer != 0", (o.claim_num,))?;
         self.blue_book_sync(&[o.claim_num, n.claim_num])?;
+        // The multi-visit groups: UpdateGroupForProc for every line of the patient's claims, then each claim goes back to
+        // Waiting when none of its lines is in process. The window keeps its own claim (only the status may change); the
+        // split claim is written whole from the copy made by InsertSplitClaim (Claims.Update).
+        let win_status = v.claim.claim_status.clone();
+        let all = self.db.select::<ClaimProc>("WHERE PatNum = ?", (v.patient.pat_num,))?;
+        for c in all.iter().filter(|c| c.proc_num != 0) {
+            if let Some(p) = self.db.select_one::<Procedure>(c.proc_num)? {
+                self.update_group_for_proc(p.proc_num, p.proc_status)?;
+            }
+        }
+        let mut orig_in_process = false;
+        for c in all.iter().filter(|c| c.claim_num == o.claim_num) {
+            orig_in_process |= self.pmv_proc_in_process(c.proc_num)?;
+        }
+        let mut split_in_process = false;
+        for c in &sel {
+            split_in_process |= self.pmv_proc_in_process(c.proc_num)?;
+        }
+        if !split_in_process && n.claim_status == "I" {
+            n.claim_status = "W".into();
+        }
+        if let Some(db_now) = self.db.select_one::<Claim>(n.claim_num)? {
+            self.db.update(&n, &db_now)?;
+        }
         v.claim = self.db.select_one::<Claim>(o.claim_num)?.unwrap_or(o);
+        v.claim.claim_status = if !orig_in_process && win_status == "I" { "W".into() } else { win_status };
         v.claim_procs = self.db.select::<ClaimProc>("WHERE ClaimNum = ? ORDER BY LineNumber", (v.claim.claim_num,))?;
         self.refresh_claim_rows(v)?;
         Ok(n.claim_num)
@@ -2874,8 +2912,17 @@ impl Session {
             if !is_sec(p.prov_num) {
                 claim.prov_treat = p.prov_num;
             }
-            if self.db.pref("OrthoClaimMarkAsOrtho")?.as_deref() == Some("1") {
-                return not_built("Marking ortho claims automatically");
+            // OrthoClaimMarkAsOrtho: a procedure whose code is in the first visible Orthodontics category's spans marks
+            // the preauthorization as ortho.
+            if !claim.is_ortho && self.db.pref("OrthoClaimMarkAsOrtho")?.as_deref() == Some("1") {
+                let cat = self.db.select::<CovCat>("WHERE EbenefitCat = ? AND IsHidden = 0 ORDER BY CovOrder", (EbenefitCategory::Orthodontics.0,))?.into_iter().next();
+                if let Some(cat) = cat {
+                    let code = self.db.select_one::<ProcedureCode>(p.code_num)?.map(|c| c.proc_code).unwrap_or_default();
+                    let spans = self.db.select::<CovSpan>("WHERE CovCatNum = ?", (cat.cov_cat_num,))?;
+                    if spans.iter().any(|s| crate::format::compare_codes(&code, &s.from_code) != std::cmp::Ordering::Less && crate::format::compare_codes(&code, &s.to_code) != std::cmp::Ordering::Greater) {
+                        claim.is_ortho = true;
+                    }
+                }
             }
             list.push(p);
         }
@@ -2995,6 +3042,79 @@ impl Session {
     }
 
     /// UpdateClaim alone (as Finalize Payment runs it before attaching), with its entry for sent or received claims.
+    /// ClaimSnapshots.CreateClaimSnapshot (not the Service trigger): a snapshot per claim line (preauths, adjustments and
+    /// estimates skipped) with its procedure's fee; one already made today for the same line and claim type is updated.
+    fn claim_snapshots_write(&mut self, cps: &[ClaimProc], trigger: ClaimSnapshotTrigger, claim_type: &str) -> Result<()> {
+        let today = self.today();
+        for c in cps {
+            if matches!(c.status, ClaimProcStatus::Preauth | ClaimProcStatus::Adjustment | ClaimProcStatus::Estimate | ClaimProcStatus::CapEstimate) {
+                continue;
+            }
+            let fee = if c.proc_num == 0 { 0.0 } else { self.db.select_one::<Procedure>(c.proc_num)?.map_or(0.0, |p| p.proc_fee) };
+            let existing = self.db.select::<ClaimSnapshot>("WHERE ClaimProcNum = ? AND ProcNum = ? AND ClaimType = ? AND SnapshotTrigger != ?", (c.claim_proc_num, c.proc_num, claim_type, ClaimSnapshotTrigger::Service.0))?;
+            let mut snap = existing.into_iter().find(|s| s.date_t_entry.date() == today).unwrap_or_default();
+            let old = snap.clone();
+            snap.proc_num = c.proc_num;
+            snap.writeoff = c.write_off;
+            snap.ins_pay_est = c.ins_est_total;
+            snap.fee = fee;
+            snap.claim_proc_num = c.claim_proc_num;
+            snap.snapshot_trigger = trigger;
+            snap.claim_type = claim_type.into();
+            if old.claim_snapshot_num == 0 {
+                self.db.insert(&mut snap)?;
+            } else {
+                self.db.update(&snap, &old)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Carriers.DoConsolidateOrthoPayments: the carrier's setting, or the global OrthoInsPayConsolidated when it uses Global.
+    fn consolidate_ortho(&mut self, plan_num: i64) -> Result<bool> {
+        let Some(plan) = self.db.select_one::<InsPlan>(plan_num)? else { return Ok(false) };
+        let carrier = self.db.select_one::<Carrier>(plan.carrier_num)?.unwrap_or_default();
+        match carrier.ortho_ins_pay_consolidate.0 {
+            0 => Ok(self.db.pref("OrthoInsPayConsolidated")?.as_deref() == Some("1")),
+            v => Ok(v == 1),
+        }
+    }
+
+    /// InsPlans.GetOrthoAutoProc: the plan's override, else OrthoAutoProcCodeNum.
+    fn ortho_auto_code(&mut self, plan_num: i64) -> Result<i64> {
+        let plan = self.db.select_one::<InsPlan>(plan_num)?.unwrap_or_default();
+        if plan.ortho_auto_proc_code_num_override != 0 {
+            return Ok(plan.ortho_auto_proc_code_num_override);
+        }
+        Ok(self.db.pref("OrthoAutoProcCodeNum")?.and_then(|x| x.parse().ok()).unwrap_or(0))
+    }
+
+    /// Every line of the claim is an ortho auto procedure (lines without a procedure count as code 0).
+    fn claim_all_ortho_auto(&mut self, v: &ClaimView) -> Result<bool> {
+        let auto = self.ortho_auto_code(v.claim.plan_num)?;
+        for c in &v.claim_procs {
+            let code = if c.proc_num == 0 { 0 } else { self.db.select_one::<Procedure>(c.proc_num)?.map_or(0, |p| p.code_num) };
+            if code != auto {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// ClaimL.ClaimIsValid's ADDP check: with ClaimsValidateACN on, a claim on a plan whose group name contains "ADDP" must
+    /// have an ACN number (ACN and at least five digits) in the window's note.
+    fn claim_acn_check(&mut self, plan_num: i64, note: &str) -> Result<()> {
+        if self.db.pref("ClaimsValidateACN")?.as_deref() != Some("1") {
+            return Ok(());
+        }
+        if let Some(plan) = self.db.select_one::<InsPlan>(plan_num)? {
+            if plan.group_name.contains("ADDP") && !regex::Regex::new("ACN[0-9]{5,}").unwrap().is_match(note) {
+                return fail("For an ADDP claim, there must be an ACN number in the note.  Example format: ACN12345");
+            }
+        }
+        Ok(())
+    }
+
     fn claim_update_only(&mut self, v: &mut ClaimView, f: &ClaimFields) -> Result<()> {
         let parse = |t: &str| -> Result<Option<chrono::NaiveDate>> {
             if t.trim().is_empty() {
@@ -3013,9 +3133,7 @@ impl Session {
             return fail("Please enter date sent.");
         }
         let drec = parse(&f.date_received)?;
-        if self.db.pref("ClaimsValidateACN")?.as_deref() == Some("1") {
-            return not_built("Checking ADDP claims for an ACN number");
-        }
+        self.claim_acn_check(v.claim.plan_num, &f.note)?;
         let mut c = self.db.select_one::<Claim>(v.claim.claim_num)?.unwrap_or_else(|| v.claim.clone());
         let before = c.clone();
         c.date_service = ds;
@@ -3026,6 +3144,7 @@ impl Session {
         }
         c.date_received = drec.unwrap_or(cd_model::table::MIN_DATE);
         c.pat_relat = Relat(f.pat_relat);
+        c.place_service = PlaceOfService(f.place_service);
         c.prov_treat = f.prov_treat;
         c.prov_bill = f.prov_bill;
         c.prior_authorization_number = f.prior_auth.clone();
@@ -3038,11 +3157,26 @@ impl Session {
         }
         self.db.update(&c, &before)?;
         self.db.execute("DELETE FROM claimattach WHERE ClaimNum = ?", (c.claim_num,))?;
+        // ClaimEdit.UpdateClaim: the procedures take the claim's place of service.
+        let lines = self.db.select::<ClaimProc>("WHERE ClaimNum = ?", (c.claim_num,))?;
+        for cp in &lines {
+            if cp.proc_num == 0 {
+                continue;
+            }
+            if let Some(p) = self.db.select_one::<Procedure>(cp.proc_num)? {
+                if p.place_service != c.place_service {
+                    let mut n = p.clone();
+                    n.place_service = c.place_service;
+                    self.db.update(&n, &p)?;
+                }
+            }
+        }
         if sent_or_rec {
             let pat = v.patient.clone();
             let user = self.user.clone();
             let text = format!("{}, Date of service: {}", crate::format::name_lf(&pat.l_name, &pat.f_name, &pat.preferred, &pat.middle_i), crate::format::short_date_raw(c.date_service));
-            security_log::write(&mut self.db, &user, EnumPermType::ClaimEdit, c.pat_num, &text, 0)?;
+            let perm = if v.old.claim_status == "S" || v.old.claim_status == "R" { EnumPermType::ClaimSentEdit } else { EnumPermType::ClaimEdit };
+            security_log::write(&mut self.db, &user, perm, c.pat_num, &text, 0)?;
         }
         v.claim = c;
         Ok(())

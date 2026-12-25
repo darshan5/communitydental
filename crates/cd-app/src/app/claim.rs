@@ -724,6 +724,13 @@ impl Main {
                             }
                         });
                         ui.end_row();
+                        ui.label("Place of Service");
+                        ComboBox::from_id_salt("claim_pos").width(160.0).selected_text(cd_model::PlaceOfService(f.place_service).name()).show_ui(ui, |ui| {
+                            for i in 0..18 {
+                                ui.selectable_value(&mut f.place_service, i, cd_model::PlaceOfService(i).name());
+                            }
+                        });
+                        ui.end_row();
                         for (label, value) in [("Claim Identifier", &mut f.claim_identifier), ("Prior Auth", &mut f.prior_auth), ("Ref Num", &mut f.ref_num)] {
                             ui.label(label);
                             ui.add(TextEdit::singleline(value).desired_width(180.0));

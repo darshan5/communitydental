@@ -24,7 +24,7 @@ impl Session {
     }
 
     /// ProcMultiVisits.IsProcInProcess: the procedure's row says its group is in process and it is complete.
-    fn pmv_proc_in_process(&mut self, proc_num: i64) -> Result<bool> {
+    pub(crate) fn pmv_proc_in_process(&mut self, proc_num: i64) -> Result<bool> {
         Ok(self.db.select::<ProcMultiVisit>("WHERE ProcNum = ? ORDER BY ProcMultiVisitNum LIMIT 1", (proc_num,))?.first().is_some_and(|p| p.is_in_process && p.proc_status == ProcStat::C))
     }
 

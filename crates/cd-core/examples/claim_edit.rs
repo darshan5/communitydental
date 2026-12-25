@@ -26,6 +26,7 @@ fn main() {
                 "daterec" => fl.date_received = val.into(),
                 "note" => fl.note = val.into(),
                 "provtreat" => fl.prov_treat = val.parse().unwrap(),
+                "place" => fl.place_service = val.parse().unwrap(),
                 _ => panic!("{k}"),
             }
         }
