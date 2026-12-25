@@ -1,7 +1,7 @@
 //! Lists > Recall (FormRecallList): the recall list (Recalls.GetRecallList with its filters, reminder counting and
 //! sort, the display fields, conflicting recall types), Set Status and the commlog it makes, the commlog after a
 //! recall is edited from the list, the Commlog button, the Recently Contacted tab (Recalls.GetRecentRecalls) and the
-//! undo tool (FormRecallListUndo). Printing, e-mailing, texting, Web Sched and scheduling appointments are not built.
+//! undo tool (FormRecallListUndo). Scheduling (recall_sched.rs) and postcards and labels (recall_print.rs) are built; the recall report, single labels, e-mailing, texting and Web Sched are not.
 use crate::format::{name_lf, parse_short_date, short_date_raw};
 use crate::recall_edit::interval_text;
 use crate::{fail, security_log, Result, Session};
@@ -48,6 +48,8 @@ pub struct RecallListRow {
     pub guarantor: i64,
     pub num_reminders: i32,
     pub date_due: NaiveDate,
+    /// The patient's PreferRecallMethod (ContactMethod), for picking whom to mail.
+    pub contact_method: i64,
     pub cells: Vec<String>,
 }
 
@@ -104,7 +106,7 @@ impl Session {
     }
 
     /// Commlogs.GetTypeAuto.
-    fn comm_type_auto(&mut self, value: &str) -> Result<i64> {
+    pub(crate) fn comm_type_auto(&mut self, value: &str) -> Result<i64> {
         let defs = self.db.select::<Def>("WHERE Category = ? AND IsHidden = 0 ORDER BY ItemOrder", (DefCat::CommLogTypes.0,))?;
         Ok(defs.iter().find(|d| d.item_value == value).or(defs.first()).map_or(0, |d| d.def_num))
     }
@@ -195,6 +197,7 @@ impl Session {
                 guarantor: r.guarantor,
                 num_reminders: r.num_reminders,
                 date_due: r.date_due,
+                contact_method: r.contact_method,
                 cells,
             });
         }
@@ -357,6 +360,7 @@ impl Session {
                     }
                 };
                 rows.push(TableRow {
+                    contact_method: method,
                     age: age(dv(&pat[16]), today),
                     billing_type: def_name(DefCat::BillingTypes, pat[23].as_i64()),
                     carrier_name: r[30].as_str(),
@@ -753,6 +757,7 @@ fn age(b: NaiveDate, today: NaiveDate) -> i32 {
 /// A row of GetRecallList's table.
 #[derive(Clone, Debug, Default)]
 struct TableRow {
+    contact_method: i64,
     age: i32,
     billing_type: String,
     carrier_name: String,

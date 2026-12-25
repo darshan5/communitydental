@@ -37,7 +37,17 @@ pub(super) struct RecallListState {
     /// The Edit Recall window, with the recall as it was.
     edit: Option<(RecallEdit, Recall)>,
     undo: Option<Undo>,
-    notice: Option<String>,
+    pub(super) notice: Option<String>,
+    /// Postcards or labels: the question being asked (preview first, then whether they printed correctly).
+    pub(super) mail: Option<Mail>,
+}
+
+/// Postcards (true) or labels (false), and where in 24.3's two questions the flow is.
+pub(super) struct Mail {
+    pub(super) postcards: bool,
+    /// 0: "Preview ... for all of the selected patients?" (OK/Cancel); 1: the after-print question (Yes/No).
+    pub(super) step: u8,
+    pub(super) question: String,
 }
 
 impl Main {
@@ -47,7 +57,7 @@ impl Main {
         }
         self.session.db.ensure_connected().map_err(|e| e.to_string())?;
         let v = self.session.recall_list_open().map_err(|e| e.0)?;
-        self.recall_list = Some(Box::new(RecallListState { v, tab: Tab::Recalls, selected: vec![], commlog: None, edit: None, undo: None, notice: None }));
+        self.recall_list = Some(Box::new(RecallListState { v, tab: Tab::Recalls, selected: vec![], commlog: None, edit: None, undo: None, notice: None, mail: None }));
         Ok(())
     }
 
@@ -62,6 +72,43 @@ impl Main {
                     st.notice = None;
                 }
             });
+            return Ok(());
+        }
+        // Postcards and labels: 24.3's questions.
+        if let Some(m) = &st.mail {
+            let (q, step, postcards) = (m.question.clone(), m.step, m.postcards);
+            let mut answer = None;
+            egui::Modal::new(egui::Id::unique("rl_mail")).show(ctx, |ui| {
+                ui.set_max_width(460.0);
+                ui.label(&q);
+                ui.horizontal(|ui| {
+                    let (yes, no) = if step == 0 { ("OK", "Cancel") } else { ("Yes", "No") };
+                    if ui.button(yes).clicked() {
+                        answer = Some(true);
+                    }
+                    if ui.button(no).clicked() {
+                        answer = Some(false);
+                    }
+                });
+            });
+            let Some(yes) = answer else { return Ok(()) };
+            st.mail = None;
+            if step == 0 {
+                if yes {
+                    mail_print(s, st, postcards);
+                }
+            } else {
+                if yes {
+                    let rows: Vec<cd_core::recall_list::RecallListRow> = st.selected.iter().filter_map(|i| st.v.rows.get(*i).cloned()).collect();
+                    if let Err(e) = s.recall_process_comms(&rows) {
+                        st.notice = Some(e.0);
+                    }
+                }
+                if let Err(e) = s.recall_list_fill(&mut st.v) {
+                    st.notice = Some(e.0);
+                }
+                st.selected.clear();
+            }
             return Ok(());
         }
         // The commlog window (FrmCommItem for the commlog the list made).
@@ -420,15 +467,22 @@ impl Main {
                         act = Act::GoTo(Module::Account);
                     }
                     ui.add_space(6.0);
-                    let sched = "Making recall appointments (AppointmentL.CreateRecallApt) is not built yet in this program.";
-                    off(ui, "Sched Patient", sched);
-                    off(ui, "Sched Family", sched);
+                    if ui.add(Button::new("Sched Patient").min_size(vec2(180.0, 24.0))).clicked() {
+                        act = Act::Sched(false);
+                    }
+                    if ui.add(Button::new("Sched Family").min_size(vec2(180.0, 24.0))).clicked() {
+                        act = Act::Sched(true);
+                    }
                     ui.add_space(6.0);
-                    let print = "Printing needs sheets and printers, which are not built yet in this program.";
+                    let print = "The recall report (FormRpRecall) and single labels are not built yet in this program.";
                     off(ui, "Print List", print);
-                    off(ui, "Labels", print);
+                    if ui.add(Button::new("Labels").min_size(vec2(180.0, 24.0))).clicked() {
+                        act = Act::Mail(false);
+                    }
                     off(ui, "Single Labels", print);
-                    off(ui, "Postcards", print);
+                    if ui.add(Button::new("Postcards").min_size(vec2(180.0, 24.0))).clicked() {
+                        act = Act::Mail(true);
+                    }
                     let live = "Sending needs a live e-mail, text or Web Sched connection, which is not built in this program.";
                     off(ui, "E-Mail", live);
                     off(ui, "Text", live);
@@ -454,6 +508,7 @@ impl Main {
             }
         };
         let mut goto: Option<(i64, Module)> = None;
+        let mut pinned: Option<(Vec<i64>, chrono::NaiveDate, i64)> = None;
         match act {
             Act::None => {}
             Act::Fill | Act::Refresh => {
@@ -503,9 +558,52 @@ impl Main {
                 }
             }
             Act::Undo => st.undo = Some(Undo { date: cd_core::format::short_date_raw(s.today()), step: 0 }),
+            Act::Mail(postcards) => {
+                let mut sel = st.selected.clone();
+                match s.recall_mail_pick(&st.v, &mut sel, if postcards { "postcards" } else { "labels" }) {
+                    Err(e) => st.notice = Some(e.0),
+                    Ok(q) => {
+                        st.selected = sel;
+                        match q {
+                            Some(question) => st.mail = Some(Mail { postcards, step: 0, question }),
+                            None => mail_print(s, st, postcards),
+                        }
+                    }
+                }
+            }
+            Act::Sched(family) => {
+                let pat = st.selected.first().and_then(|i| st.v.rows.get(*i)).map_or(0, |r| r.pat_num);
+                match s.recall_sched(&st.v, &st.selected, family) {
+                    Ok(r) => {
+                        st.notice = r.notice.clone();
+                        if !r.apt_nums.is_empty() {
+                            // The appointments go to the pinboard and the book shows the recall's day (or today, when overdue).
+                            pinned = Some((r.apt_nums.clone(), r.date.unwrap_or_else(|| s.today()), pat));
+                            st.selected.clear();
+                        }
+                        if r.refill {
+                            if let Err(e) = s.recall_list_fill(&mut st.v) {
+                                st.notice = Some(e.0);
+                            }
+                            st.selected.clear();
+                        }
+                    }
+                    Err(e) => st.notice = Some(e.0),
+                }
+            }
         }
         if !open {
             self.recall_list = None;
+        }
+        if let Some((nums, date, pat)) = pinned {
+            for n in nums {
+                self.add_to_pinboard(n)?;
+            }
+            self.schedule.date = date;
+            if pat != 0 {
+                self.select_patient_num(pat)?;
+            }
+            self.switch_module(Module::Appointments)?;
         }
         if let Some((p, m)) = goto {
             self.select_patient_num(p)?;
@@ -526,4 +624,40 @@ enum Act {
     GoTo(Module),
     Edit(usize),
     Undo,
+    /// Sched Patient (false) or Sched Family (true).
+    Sched(bool),
+    /// Postcards (true) or Labels (false).
+    Mail(bool),
+}
+
+/// Prints the postcards or labels for the chosen rows (PrinterL.TryPreview with its "printed" log entry), then asks
+/// 24.3's after-print question.
+fn mail_print(s: &mut cd_core::Session, st: &mut RecallListState, postcards: bool) {
+    let rows: Vec<cd_core::recall_list::RecallListRow> = st.selected.iter().filter_map(|i| st.v.rows.get(*i).cloned()).collect();
+    let recalls: Vec<i64> = rows.iter().map(|r| r.recall_num).collect();
+    let group = st.v.filter.group_families;
+    let result = (|| -> Result<(), String> {
+        super::printing::check()?;
+        let addr = s.recall_addr_table(&recalls, group, st.v.filter.sort as i64).map_err(|e| e.0)?;
+        let (doc, paper, landscape, situation, title) = if postcards {
+            let (doc, paper, landscape) = s.recall_postcards(&addr, group).map_err(|e| e.0)?;
+            (doc, paper, landscape, 7, "Recall list postcards printed")
+        } else {
+            (s.recall_labels(&addr, group), (850, 1100), false, 6, "Recall list labels printed")
+        };
+        let target = s.print_target(situation, &super::printing::installed()).map_err(|e| e.0)?;
+        let mut log = || s.print_log(0, title).map_err(|e| e.0);
+        super::printing::print(&doc, title, 1, &target, super::printing::Paper { size: Some(paper), landscape }, &mut log)?;
+        Ok(())
+    })();
+    if let Err(e) = result {
+        st.notice = Some(e);
+        return;
+    }
+    let question = if postcards {
+        "Did all the postcards finish printing correctly?  Statuses will be changed and commlog entries made for all of the selected patients.  Click Yes only if postcards printed successfully."
+    } else {
+        "Change statuses and make commlog entries for all of the selected patients?"
+    };
+    st.mail = Some(Mail { postcards, step: 1, question: question.into() });
 }

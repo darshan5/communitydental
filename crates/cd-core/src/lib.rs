@@ -28,6 +28,8 @@ pub mod perio;
 pub mod rx;
 pub mod recall_edit;
 pub mod recall_list;
+pub mod recall_sched;
+pub mod recall_print;
 pub mod signals;
 pub mod report;
 pub mod report_daily;

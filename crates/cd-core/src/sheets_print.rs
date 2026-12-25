@@ -75,7 +75,7 @@ pub struct PField {
 }
 
 /// GraphicsHelper.PixelsToPoints: the sheet's 100 dpi pixels in points.
-pub(crate) fn p(px: f32) -> f32 {
+pub fn p(px: f32) -> f32 {
     (px as f64 * 0.72) as f32
 }
 
@@ -420,7 +420,7 @@ fn font_of(name: &str) -> String {
 
 /// GraphicsHelper.DrawStringX (PDF) or DrawString (printer): `rect` in the sheet's pixels.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn draw_text(ops: &mut Vec<Op>, mode: Mode, text: &str, font: &str, size: f32, bold: bool, c: Rgb, rect: (f32, f32, f32, f32), align: Align) {
+pub fn draw_text(ops: &mut Vec<Op>, mode: Mode, text: &str, font: &str, size: f32, bold: bool, c: Rgb, rect: (f32, f32, f32, f32), align: Align) {
     if text.trim().is_empty() {
         return;
     }

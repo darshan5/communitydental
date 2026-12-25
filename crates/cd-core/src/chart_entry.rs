@@ -503,7 +503,7 @@ impl Session {
     }
 
     /// Userods.IsUserCpoe.
-    fn user_is_cpoe(&mut self) -> Result<bool> {
+    pub(crate) fn user_is_cpoe(&mut self) -> Result<bool> {
         if self.user.prov_num == 0 {
             return Ok(false);
         }
