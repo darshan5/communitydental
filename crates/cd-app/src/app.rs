@@ -38,6 +38,7 @@ mod setup_prefs;
 mod setup_display;
 mod setup_sheets;
 mod setup_misc;
+mod patient_add;
 mod reports_daily;
 mod reports_monthly;
 mod reports_lists;
@@ -290,5 +291,7 @@ mod tests;
 mod display_grids_test;
 #[cfg(test)]
 mod patsel_display_test;
+#[cfg(test)]
+mod add_patient_test;
 #[cfg(test)]
 mod patsel_search_test;

@@ -101,6 +101,7 @@ pub(super) struct Main {
     pub setup_display: super::setup_display::State,
     pub setup_sheets: super::setup_sheets::State,
     pub setup_misc: super::setup_misc::State,
+    pub patient_add: super::patient_add::State,
     pub recall: Option<Box<super::recall::RecallState>>,
     pub recall_list: Option<Box<super::recall_list::RecallListState>>,
     pub rx_setup: Option<Box<super::rx::RxSetupState>>,
@@ -264,6 +265,7 @@ impl Main {
             setup_display: Default::default(),
             setup_sheets: Default::default(),
             setup_misc: Default::default(),
+            patient_add: Default::default(),
             recall: None,
             recall_list: None,
             rx_setup: None,
@@ -310,6 +312,16 @@ impl Main {
         }
         self.patient = Some(patient);
         Ok(())
+    }
+
+    /// A patient added from Select Patient (Add Pt or Add Many) is picked, as if chosen in the list.
+    fn patient_add_finish(&mut self, pat_num: i64) -> Outcome<()> {
+        self.find = None;
+        self.select_patient_num(pat_num)?;
+        match self.pending_slot.take() {
+            Some((op, at)) => self.continue_appointment(pat_num, op, at),
+            None => Ok(()),
+        }
     }
 
     pub fn select_patient_num(&mut self, pat_num: i64) -> Outcome<()> {
@@ -386,6 +398,11 @@ impl Main {
         result = result.and(self.setup_display_show(ui.ctx()));
         result = result.and(self.setup_sheets_show(ui.ctx()));
         result = result.and(self.setup_misc_show(ui.ctx()));
+        match self.patient_add_show(ui.ctx()) {
+            Ok(Some(n)) => result = result.and(self.patient_add_finish(n)),
+            Ok(None) => {}
+            Err(e) => result = result.and(Err(e)),
+        }
         result = result.and(self.show_recalls(ui.ctx()));
         result = result.and(self.show_recall_list(ui.ctx()));
         result = result.and(self.show_rx_setup(ui.ctx()));
@@ -670,6 +687,10 @@ impl Main {
 
     /// The Select Patient window (FrmPatientSelect).
     fn show_find(&mut self, ctx: &egui::Context) -> Outcome<()> {
+        if self.patient_add.edit.is_some() || self.patient_add.family.is_some() {
+            // Add Pt's edit window or Add Family is open over it; this window waits, hidden, until it closes.
+            return Ok(());
+        }
         let Some(find) = &mut self.find else { return Ok(()) };
         let now = ctx.input(|i| i.time);
         // What happens this frame: a search (ignoring the refresh box or not), the computer's search mode saved, a patient picked.
@@ -678,6 +699,8 @@ impl Main {
         let mut chosen: Option<usize> = None;
         let mut ok_clicked = false;
         let mut close = false;
+        // Add Pt (false) or Add Many (true), after the window is drawn.
+        let mut add: Option<bool> = None;
         if find.setup.is_none() {
             self.session.db.ensure_connected().map_err(|e| e.to_string())?;
             let setup = self.session.patient_select_setup().map_err(|e| e.to_string())?;
@@ -871,8 +894,12 @@ impl Main {
                             ui.set_width(250.0);
                             ui.label(RichText::new("Add New Family:").strong());
                             ui.horizontal(|ui| {
-                                ui.add_enabled(false, Button::new("Add Pt")).on_disabled_hover_text("Not built yet in this program.");
-                                ui.add_enabled(false, Button::new("Add Many")).on_disabled_hover_text("Not built yet in this program.");
+                                if ui.button("Add Pt").clicked() {
+                                    add = Some(false);
+                                }
+                                if ui.button("Add Many").clicked() {
+                                    add = Some(true);
+                                }
                             });
                         });
                     }
@@ -936,6 +963,9 @@ impl Main {
                 find.do_limit = true;
                 find.is_grid_refreshed = true;
             }
+        }
+        if let Some(many) = add {
+            return if many { self.add_many_click() } else { self.add_pt_click() };
         }
         if ok_clicked {
             if find.selected.is_none() {

@@ -557,7 +557,7 @@ fn is_surgical(code: &str) -> bool {
 }
 
 /// Referral.GetNameFL.
-fn referral_name_fl(r: &Referral) -> String {
+pub(crate) fn referral_name_fl(r: &Referral) -> String {
     let mut s = String::new();
     if !r.f_name.is_empty() {
         s += &r.f_name;

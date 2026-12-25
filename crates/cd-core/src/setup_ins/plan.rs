@@ -771,6 +771,22 @@ impl Session {
         Ok(!self.db.rows("SELECT COUNT(*) FROM carrier WHERE ElectID=?", (elect_id.to_string(),))?[0][0].as_i64() == 0)
     }
 
+    /// Employers.GetEmployerNum, for the other windows that add plans and patients.
+    pub(crate) fn employer_num_pub(&mut self, name: &str) -> Result<i64> {
+        self.employer_num(name)
+    }
+
+    /// InsEditLogs.MakeLogEntry with its values, for the other windows that add plans.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn ins_edit_log_pub(&mut self, field: &str, old: &str, new: &str, log_type: InsEditLogType, f_key: i64, parent: i64, descript: &str) -> Result<()> {
+        self.ins_edit_log(field, old, new, log_type, f_key, parent, descript)
+    }
+
+    /// Benefits.GetCategoryString, for the other windows that add benefits.
+    pub(crate) fn benefit_category_pub(&mut self, b: &Benefit) -> Result<String> {
+        Ok(self.plan_lists()?.category(b))
+    }
+
     /// Employers.GetEmployerNum: the employer with this name, added (with its edit log entry and signal) if new.
     fn employer_num(&mut self, name: &str) -> Result<i64> {
         if name.is_empty() {
