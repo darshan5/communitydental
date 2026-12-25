@@ -1,11 +1,14 @@
 //! The smaller Setup windows on cdtest, running the same fixed scenarios as the reference program SetupMiscRef:
 //! `pf` (Patient Field Defs), `qd` (Questionnaire), `comp` (Computers, fixture ZZTESTPC), `cf` (Claim Forms) and
 //! `ppt` (Pay Plan Templates), `ch` (Clearinghouses, fixture 9801), `let` (Letters) and `pl` (Program Links, fixture
-//! 9801). Prints the grids along the way.
+//! 9801), and `cfx copy|import|edit <folder>` (claim forms: the internal grid, Copy, Import/Export, the editor). Prints
+//! the grids along the way.
 use cd_core::setup_misc::patfields::{type_description, DefEdit};
 use cd_core::setup_misc::clearinghouses::{ChEdit, ClearinghousesWindow};
 use cd_core::setup_misc::links::{LinkEdit, LinksWindow};
-use cd_core::setup_misc::{template_rows, TemplateEdit};
+use cd_core::setup_misc::claimform_fields::FIELD_NAMES;
+use cd_core::setup_misc::claimforms::{internal_claim_forms, ClaimFormEdit};
+use cd_core::setup_misc::{template_rows, ClaimFormsWindow, TemplateEdit};
 use cd_core::{auth, open, Session};
 use cd_db::Settings;
 use cd_model::{DynamicPayPlanTPOptions, PatFieldType, PayPlanFrequency, QuestionType};
@@ -367,6 +370,155 @@ fn pl(s: &mut Session) {
     s.links_close(&w).unwrap();
 }
 
+fn g(f: f32) -> String {
+    cd_core::setup_prefs::imaging_manage::g7(f)
+}
+
+fn cf_items(label: &str, e: &ClaimFormEdit) {
+    let f = &e.def.form;
+    println!("[{label}] {} {} {}x{} sel={}", f.font_name, g(f.font_size), f.width, f.height, e.selected.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(","));
+    let texts = e.list_texts();
+    for (i, it) in e.def.items.iter().enumerate() {
+        println!("  {i}|{}|{}|{}|{}|{}|{}", texts[i], g(it.x_pos), g(it.y_pos), g(it.width), g(it.height), it.format_string);
+    }
+    println!("  boxes {}|{}|{}|{}", e.x_text, e.y_text, e.w_text, e.h_text);
+}
+
+fn cf_add_item(s: &mut Session, e: &mut ClaimFormEdit, field: Option<&str>, format: &str, image: &str) {
+    let mut ie = e.item_add();
+    ie.field = field.and_then(|f| FIELD_NAMES.iter().position(|n| *n == f));
+    ie.format_string = format.into();
+    ie.image_file_name = image.into();
+    s.claim_form_item_save(e, &ie).unwrap();
+}
+
+fn cf_edit_item(s: &mut Session, e: &mut ClaimFormEdit, row: usize, field: Option<&str>, format: &str, delete: bool) {
+    e.select(vec![row]);
+    let mut ie = e.item_open().unwrap();
+    if delete {
+        s.claim_form_item_delete(e, &ie);
+        return;
+    }
+    ie.field = field.and_then(|f| FIELD_NAMES.iter().position(|n| *n == f));
+    ie.format_string = format.into();
+    s.claim_form_item_save(e, &ie).unwrap();
+}
+
+fn cf_save(s: &mut Session, e: &mut ClaimFormEdit) -> bool {
+    match s.claim_form_edit_save(e) {
+        Ok(()) => true,
+        Err(m) => {
+            println!("msg {}", m.0);
+            false
+        }
+    }
+}
+
+fn newest(w: &ClaimFormsWindow, d: &str) -> Option<usize> {
+    w.forms.iter().enumerate().filter(|(_, f)| f.description == d).max_by_key(|(_, f)| f.claim_form_num).map(|(i, _)| i)
+}
+
+fn cfx(s: &mut Session, mode: &str, dir: &str) {
+    let dir = std::path::Path::new(dir);
+    s.require(cd_model::EnumPermType::Setup).unwrap();
+    let mut w = ClaimFormsWindow::default();
+    s.claim_forms_fill(&mut w).unwrap();
+    let internal = internal_claim_forms();
+    let show = |w: &ClaimFormsWindow, label: &str| grid(label, w.rows().into_iter().map(|r| r.to_vec()).collect());
+    show(&w, "start");
+    let today = chrono::Local::now().date_naive();
+    match mode {
+        "copy" => {
+            grid("internal", internal.iter().map(|d| vec![d.form.description.clone()]).collect());
+            for d in ["ADA 2024", "UB04"] {
+                let k = internal.iter().position(|x| x.form.description == d);
+                s.claim_forms_copy_internal(&mut w, &internal, k).unwrap();
+            }
+            show(&w, "copied");
+            s.claim_forms_export(&w, newest(&w, "ADA 2024"), &dir.join("e1.xml")).unwrap();
+            s.claim_forms_export(&w, newest(&w, "UB04"), &dir.join("e2.xml")).unwrap();
+        }
+        "import" => {
+            for name in ["imp_ok.xml", "imp_odd.xml", "imp_badfloat.xml", "imp_root.xml", "imp_missing.xml", "imp_empty.xml"] {
+                match s.claim_forms_import(&mut w, &dir.join(name)) {
+                    Ok(m) => println!("{name}: {m}"),
+                    Err(m) => println!("{name}: {}", m.0),
+                }
+            }
+            show(&w, "imported");
+            s.claim_forms_export(&w, newest(&w, "Zztest Odd & Co <x> caf\u{e9}"), &dir.join("e3.xml")).unwrap();
+            s.claim_forms_export(&w, newest(&w, ""), &dir.join("e4.xml")).unwrap();
+        }
+        "edit" => {
+            let mut e = s.claim_forms_add().unwrap();
+            cf_items("new", &e);
+            e.description = "Zztest & <Add>".into();
+            e.is_hidden = true;
+            e.print_images = true;
+            e.offset_x = "300".into();
+            e.offset_y = "-3".into();
+            cf_add_item(s, &mut e, Some("PatientLastFirst"), "", "");
+            cf_add_item(s, &mut e, Some("P1Fee"), "", "");
+            cf_add_item(s, &mut e, Some("FixedText"), "Hi & <there>", "");
+            cf_add_item(s, &mut e, None, "", "1500_02_12.gif");
+            cf_add_item(s, &mut e, Some("PatientDOB"), "MM/dd/yyyy", "");
+            cf_items("added", &e);
+            e.set_box(0, "100.5");
+            e.select(vec![0, 1]);
+            cf_items("two", &e);
+            e.set_box(1, "");
+            e.set_box(2, "abc");
+            e.arrow(1, 0, true);
+            e.arrow(0, 1, false);
+            e.arrow(-1, 0, false);
+            cf_items("moved", &e);
+            e.select(vec![1]);
+            e.set_box(0, "5");
+            e.arrow(-1, 0, true);
+            e.select(vec![2]);
+            e.set_box(3, "1,234.5");
+            e.form_width = "900".into();
+            e.form_size_validated();
+            e.form_height = "50".into();
+            e.form_size_validated();
+            cf_edit_item(s, &mut e, 0, Some("SubscrID"), "x", false);
+            cf_edit_item(s, &mut e, 2, None, "", true);
+            cf_items("edited", &e);
+            println!("[display] {}", e.display_strings(today).join("|"));
+            cf_save(s, &mut e);
+            e.offset_x = "12".into();
+            e.description = String::new();
+            cf_save(s, &mut e);
+            e.description = "Zztest & <Add>".into();
+            println!("saved {}", if cf_save(s, &mut e) { "True" } else { "False" });
+            s.claim_forms_edit_done(&mut w).unwrap();
+            show(&w, "after save");
+            let mut e2 = s.claim_forms_add().unwrap();
+            cf_add_item(s, &mut e2, Some("GroupNum"), "", "");
+            s.claim_form_edit_cancel(&e2).unwrap();
+            s.claim_forms_fill(&mut w).unwrap();
+            let k = newest(&w, "Zztest & <Add>").unwrap();
+            let d = s.claim_form_def(&w, k).unwrap().unwrap();
+            let mut e3 = ClaimFormEdit::open(&d, false);
+            cf_items("reopened", &e3);
+            cf_add_item(s, &mut e3, Some("GroupName"), "", "");
+            e3.select(vec![0]);
+            e3.arrow(0, -1, true);
+            cf_edit_item(s, &mut e3, 1, Some("PatientChartNum"), "", false);
+            s.claim_form_edit_cancel(&e3).unwrap();
+            s.claim_forms_fill(&mut w).unwrap();
+            s.claim_forms_export(&w, newest(&w, "Zztest & <Add>"), &dir.join("e5.xml")).unwrap();
+            let ub = internal.iter().position(|x| x.form.description == "UB04").unwrap();
+            let mut e4 = ClaimFormEdit::open(&internal[ub], false);
+            e4.select(vec![3, 4]);
+            println!("[internal] {} {}|{}|{}|{}", e4.def.items.len(), e4.x_text, e4.y_text, e4.w_text, e4.h_text);
+        }
+        _ => panic!("copy | import | edit"),
+    }
+    show(&w, "end");
+    s.claim_forms_close(&w).unwrap();
+}
+
 fn main() {
     let settings = Settings { server: "127.0.0.1".into(), database: "cdtest".into(), user: "root".into(), password: String::new() };
     let mut s = auth::log_on(open(&settings).unwrap(), "admin", "").map_err(|e| e.1).unwrap();
@@ -379,6 +531,7 @@ fn main() {
         "ch" => ch(&mut s),
         "let" => letters(&mut s),
         "pl" => pl(&mut s),
+        "cfx" => cfx(&mut s, &std::env::args().nth(2).unwrap(), &std::env::args().nth(3).unwrap_or(".".into())),
         _ => panic!("pf | qd | comp | cf | ppt | ch | let | pl"),
     }
 }

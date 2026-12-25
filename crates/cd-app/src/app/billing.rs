@@ -31,7 +31,7 @@ pub(super) struct BillingState {
     pub(super) stmt: Option<StatementEdit>,
     ask: Option<Ask>,
     pub(super) error: Option<String>,
-    notice: Option<String>,
+    pub(crate) notice: Option<String>,
     show_since_zero: bool,
 }
 

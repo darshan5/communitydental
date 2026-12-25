@@ -97,6 +97,7 @@ struct MonthlyDialog {
 pub(super) fn open(name: &str, s: &mut Session) -> Option<Result<Box<dyn ReportDialog>, String>> {
     let log = monthly_log_text(name)?;
     if matches!(name, "ODCustomAging" | "ODOutstandingInsClaims") {
+        // Built in reports_more.
         return None;
     }
     let r = (|| -> Result<Box<dyn ReportDialog>, String> {

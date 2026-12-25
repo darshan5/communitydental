@@ -2368,7 +2368,7 @@ fn billing_window() {
     {
         let m = main(&mut h);
         let b = m.billing.as_ref().unwrap();
-        assert!(b.options.is_none(), "the options window closed");
+        assert!(b.options.is_none(), "the options window closed: {:?}", b.notice);
         let made = m.session.db.rows("SELECT COUNT(*) FROM statement WHERE Note LIKE 'Zztest message%' AND IsSent=0", ()).unwrap()[0][0].as_i64();
         assert!(made > 0, "statements were made");
         assert!(b.list.as_ref().unwrap().rows.len() as i64 >= made);

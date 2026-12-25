@@ -50,6 +50,7 @@ mod patient_add;
 mod reports_daily;
 mod reports_routing;
 mod reports_monthly;
+mod reports_more;
 mod reports_lists;
 mod recall;
 mod recall_list;
@@ -302,6 +303,8 @@ mod display_grids_test;
 mod patsel_display_test;
 #[cfg(test)]
 mod pt_info_test;
+#[cfg(test)]
+mod reports_more_test;
 #[cfg(test)]
 mod add_patient_test;
 #[cfg(test)]

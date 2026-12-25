@@ -166,7 +166,7 @@ impl Main {
                 Ok(()) => {
                     let name = r.internal_name.as_str();
                     let d = if name == "ODRoutingSlips" { Some(super::reports_routing::open(s, shown)) } else { None };
-                    let d = d.or_else(|| super::reports_daily::open(name, s)).or_else(|| super::reports_monthly::open(name, s)).or_else(|| super::reports_lists::open(name, s));
+                    let d = d.or_else(|| super::reports_daily::open(name, s)).or_else(|| super::reports_monthly::open(name, s)).or_else(|| super::reports_lists::open(name, s)).or_else(|| super::reports_more::open(name, s));
                     match d {
                         Some(Ok(d)) => st.dialog = Some(d),
                         Some(Err(e)) => st.notice = Some(e),

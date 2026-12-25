@@ -33,6 +33,7 @@ pub mod report;
 pub mod report_daily;
 pub mod report_monthly;
 pub mod report_lists;
+pub mod report_more;
 pub mod setup_core;
 pub mod setup_ins;
 pub mod setup_provs;

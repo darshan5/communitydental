@@ -141,6 +141,7 @@ fn main() {
                     "radioDaily" if yes(v) => o.mode = ProdIncMode::Daily,
                     "radioMonthly" if yes(v) => o.mode = ProdIncMode::Monthly,
                     "radioAnnual" if yes(v) => o.mode = ProdIncMode::Annual,
+                    "radioProvider" if yes(v) => o.mode = ProdIncMode::Provider,
                     _ => {}
                 }
             }
@@ -188,6 +189,96 @@ fn main() {
             }
             grid = true;
             s.unfinalized_run(&o)
+        }
+        "FormRpCustomAging" => {
+            let mut o = s.custom_aging_open().unwrap();
+            for (k, v) in &spec {
+                let y = yes(v);
+                match k.as_str() {
+                    "textDate" => o.date = v.clone(),
+                    "checkAgeProcedures" => o.procs = y,
+                    "checkAgeAdjustments" => o.adjustments = y,
+                    "checkAgePayPlanCharges" => o.pp_charges = y,
+                    "checkAgePayPlanProduction" => o.pp_production = y,
+                    "checkAgePatPayments" => o.pat_payments = y,
+                    "checkAgeInsPayments" => o.ins_payments = y,
+                    "checkAgeInsEsts" => o.ins_ests = y,
+                    "checkAgeWriteoffs" => o.writeoffs = y,
+                    "checkAgeWriteoffEsts" => o.writeoff_ests = y,
+                    "radioWriteoffInsPayDate" if y => o.writeoff = 0,
+                    "radioWriteoffProcDate" if y => o.writeoff = 1,
+                    "radioWriteoffClaimDate" if y => o.writeoff = 2,
+                    "radioGroupByPat" if y => o.by_family = false,
+                    "radio30" if y => o.age = 30,
+                    "radio60" if y => o.age = 60,
+                    "radio90" if y => o.age = 90,
+                    "radioIncludeNeg" if y => o.negative = 1,
+                    "radioShowOnlyNeg" if y => o.negative = 2,
+                    "checkExcludeInactive" => o.exclude_inactive = y,
+                    "checkExcludeArchive" => o.exclude_archive = y,
+                    "checkExcludeBadAddresses" => o.exclude_bad_address = y,
+                    "checkAgeCredits" => o.age_credits = y,
+                    "checkAllProv" => o.all_provs = y,
+                    "listBoxProvs" => o.prov_sel = sel(v),
+                    "checkAllBillType" => o.all_bill = y,
+                    "listBoxBillTypes" => o.bill_sel = sel(v),
+                    _ => {}
+                }
+            }
+            println!("C|Patient|0-30 Days|31-60 Days|61-90 Days|> 90 Days|Total");
+            match s.custom_aging_run(&o) {
+                Ok(rows) => {
+                    for r in &rows {
+                        println!("R|{}", r.cells().join("|"));
+                    }
+                }
+                Err(e) => println!("ERR|{e}"),
+            }
+            return;
+        }
+        "FormRpTreatmentFinder" => {
+            let mut o = s.treat_finder_open().unwrap();
+            for (k, v) in &spec {
+                let y = yes(v);
+                match k.as_str() {
+                    "checkIncludeNoIns" => o.include_no_ins = y,
+                    "checkIncludePatsWithApts" => o.include_with_appts = y,
+                    "checkBenefitAssumeGeneral" => o.assume_general = y,
+                    "checkUseTreatingProvider" => o.treating_prov = y,
+                    "textOverAmount" => o.over_amount = v.clone(),
+                    "comboMonthStart" => o.month_start = v.trim_start_matches("idx:").parse().unwrap(),
+                    _ => panic!("{k}"),
+                }
+            }
+            println!("C|LName|FName|Contact|Annual Max|Amt Used|Amt Pend|Amt Rem|Treat Plan|Insurance Carrier");
+            for r in s.treat_finder_run(&o).unwrap() {
+                println!("R|{}", r.cells.iter().map(|c| c.replace("\r\n", "~")).collect::<Vec<_>>().join("|"));
+            }
+            return;
+        }
+        "FormRpOutstandingIns" => {
+            let mut o = s.out_ins_open().unwrap();
+            let mut g = s.out_ins_fill(&mut o, true).unwrap();
+            if !spec.is_empty() {
+                for (k, v) in &spec {
+                    let idx = || v.trim_start_matches("idx:").parse::<usize>().unwrap();
+                    match k.as_str() {
+                        "textDaysOldMin" => o.days_min = v.clone(),
+                        "textDaysOldMax" => o.days_max = v.clone(),
+                        "textCarrier" => o.carrier = v.clone(),
+                        "checkIgnoreCustom" => o.ignore_custom = yes(v),
+                        "comboPreauthOptions" => o.preauth = idx() as u8,
+                        "comboDateFilterBy" => o.filter_by = idx() as u8,
+                        _ => panic!("{k}"),
+                    }
+                }
+                g = s.out_ins_fill(&mut o, false).unwrap();
+            }
+            println!("C|{}", g.columns.iter().map(|c| c.0.clone()).collect::<Vec<_>>().join("|"));
+            for r in &g.rows {
+                println!("R|{}", r.join("|"));
+            }
+            return;
         }
         x => panic!("{x}"),
     };

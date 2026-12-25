@@ -5,6 +5,7 @@ use super::widgets;
 use super::Outcome;
 use cd_core::grid::{cells, Grid};
 use cd_core::setup_misc::patfields::{is_care_credit, type_description, DefEdit, DefsWindow, PickEdit, FIELD_TYPES};
+use cd_core::setup_misc::claimforms::{internal_claim_forms, ClaimFormEdit, FormDef};
 use cd_core::setup_misc::{template_rows, ClaimFormsWindow, ComputersWindow, QuestionEdit, TemplateEdit};
 use cd_core::Session;
 use cd_model::{DynamicPayPlanTPOptions, PayPlanFrequency, PayPlanTemplate, QuestionDef, QuestionType};
@@ -20,6 +21,13 @@ mod misc2_test;
 
 #[path = "setup_misc/misc2.rs"]
 pub(super) mod misc2;
+
+#[path = "setup_misc/claimform_edit.rs"]
+pub(super) mod claimform_edit;
+
+#[cfg(test)]
+#[path = "setup_misc/claimform_test.rs"]
+mod claimform_test;
 
 pub(super) struct DefsWin {
     pub(super) w: DefsWindow,
@@ -45,6 +53,18 @@ pub(super) struct CfWin {
     pub(super) w: ClaimFormsWindow,
     pub(super) sel: Option<usize>,
     pub(super) reassign: Option<usize>,
+    /// The internal forms (24.3's own) and the internal grid's selection.
+    pub(super) internal: Vec<FormDef>,
+    pub(super) isel: Option<usize>,
+    pub(super) edit: Option<claimform_edit::EditWin>,
+    /// Tests: the file Import reads or Export writes, in place of the file windows.
+    pub(super) test_path: Option<std::path::PathBuf>,
+}
+
+impl CfWin {
+    pub(super) fn new(w: ClaimFormsWindow) -> CfWin {
+        CfWin { w, sel: None, reassign: None, internal: internal_claim_forms(), isel: None, edit: None, test_path: None }
+    }
 }
 
 pub(super) struct TplWin {
@@ -146,7 +166,7 @@ impl Main {
         if ui.button("Claim Forms").clicked() {
             ui.close();
             match s.claim_forms_open() {
-                Ok(w) => st.claim_forms = Some(CfWin { w, sel: None, reassign: None }),
+                Ok(w) => st.claim_forms = Some(CfWin::new(w)),
                 Err(e) => err = Some(e.0),
             }
         }
@@ -659,39 +679,127 @@ fn show_comp(ctx: &egui::Context, st: &mut State, s: &mut Session) {
 
 fn show_claim_forms(ctx: &egui::Context, st: &mut State, s: &mut Session) {
     let Some(c) = &mut st.claim_forms else { return };
+    let mut msg = None;
+    // The editor, when open, is the window in front.
+    if let Some(ew) = &mut c.edit {
+        if let Some(closed) = claimform_edit::show(ctx, ew, s, &mut msg) {
+            let ew = c.edit.take().unwrap();
+            let r = match closed {
+                claimform_edit::Closed::Saved => s.claim_forms_edit_done(&mut c.w),
+                claimform_edit::Closed::Cancelled => s.claim_form_edit_cancel(&ew.e),
+            };
+            if let Err(e) = r {
+                msg = Some(e.0);
+            }
+        }
+        if msg.is_some() {
+            st.notice = msg;
+        }
+        return;
+    }
     let mut open = true;
     let mut close = false;
-    let mut msg = None;
     let mut ask = None;
+    let mut edit = None;
     window("Claim Forms", "sm_cf").open(&mut open).show(ctx, |ui| {
-        let mut g = Grid::new("Custom Claim Forms", &[("ClaimForm", 200.0), ("Default", 60.0), ("Hidden", 60.0)]);
-        for r in c.w.rows() {
-            g.add(cells(r));
-        }
-        let r = grid_box(ui, "sm_cf_g", &g, vec2(360.0, 240.0), |i| c.sel == Some(i));
-        if let Some(i) = r.clicked {
-            c.sel = Some(i);
-        }
-        if r.double_clicked.is_some() {
-            msg = Some("The claim form editor is not built yet in this program.".to_string());
-        }
-        ui.horizontal(|ui| {
-            if btn(ui, "Duplicate", 90.0) {
-                if let Err(e) = s.claim_forms_duplicate(&mut c.w, c.sel) {
-                    msg = Some(e.0);
+        ui.horizontal_top(|ui| {
+            ui.vertical(|ui| {
+                let mut g = Grid::new("Internal", &[("ClaimForm", 180.0)]);
+                for d in &c.internal {
+                    g.add(cells([d.form.description.clone()]));
                 }
-            }
-            if btn(ui, "Delete", 80.0) {
-                match s.claim_forms_delete_check(&c.w, c.sel) {
-                    Ok(()) => ask = Some(Ask::DeleteClaimForm),
-                    Err(e) => msg = Some(e.0),
+                let r = grid_box(ui, "sm_cf_gi", &g, vec2(220.0, 300.0), |i| c.isel == Some(i));
+                if let Some(i) = r.clicked {
+                    c.isel = Some(i);
                 }
-            }
-            if btn(ui, "Set Default", 100.0) {
-                if let Err(e) = s.claim_forms_set_default(&mut c.w, c.sel) {
-                    msg = Some(e.0);
+                if let Some(i) = r.double_clicked {
+                    edit = Some(ClaimFormEdit::open(&c.internal[i], false));
                 }
-            }
+                if btn(ui, "Copy", 90.0) {
+                    if let Err(e) = s.claim_forms_copy_internal(&mut c.w, &c.internal, c.isel) {
+                        msg = Some(e.0);
+                    }
+                }
+            });
+            ui.vertical(|ui| {
+                let mut g = Grid::new("Custom", &[("ClaimForm", 200.0), ("Default", 60.0), ("Hidden", 60.0)]);
+                for r in c.w.rows() {
+                    g.add(cells(r));
+                }
+                let r = grid_box(ui, "sm_cf_g", &g, vec2(360.0, 300.0), |i| c.sel == Some(i));
+                if let Some(i) = r.clicked {
+                    c.sel = Some(i);
+                }
+                if let Some(i) = r.double_clicked {
+                    match s.claim_form_def(&c.w, i) {
+                        Ok(Some(d)) => edit = Some(ClaimFormEdit::open(&d, false)),
+                        Ok(None) => {}
+                        Err(e) => msg = Some(e.0),
+                    }
+                }
+                ui.horizontal(|ui| {
+                    if btn(ui, "Add", 70.0) {
+                        match s.claim_forms_add() {
+                            Ok(e) => edit = Some(e),
+                            Err(e) => msg = Some(e.0),
+                        }
+                    }
+                    if btn(ui, "Duplicate", 90.0) {
+                        if let Err(e) = s.claim_forms_duplicate(&mut c.w, c.sel) {
+                            msg = Some(e.0);
+                        }
+                    }
+                    if btn(ui, "Delete", 80.0) {
+                        match s.claim_forms_delete_check(&c.w, c.sel) {
+                            Ok(()) => ask = Some(Ask::DeleteClaimForm),
+                            Err(e) => msg = Some(e.0),
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    if btn(ui, "Import", 70.0) {
+                        let path = match c.test_path.clone() {
+                            Some(p) => Some(p),
+                            None => {
+                                let folder = s.db.pref("ExportPath").ok().flatten().unwrap_or_default();
+                                let mut d = rfd::FileDialog::new();
+                                if !folder.is_empty() {
+                                    d = d.set_directory(&folder);
+                                }
+                                d.pick_file()
+                            }
+                        };
+                        if let Some(p) = path {
+                            msg = Some(s.claim_forms_import(&mut c.w, &p).unwrap_or_else(|e| e.0));
+                        }
+                    }
+                    if btn(ui, "Export", 70.0) {
+                        match s.claim_forms_export_name(&c.w, c.sel) {
+                            Err(e) => msg = Some(e.0),
+                            Ok((folder, name)) => {
+                                let path = match c.test_path.clone() {
+                                    Some(p) => Some(p),
+                                    None => {
+                                        let mut d = rfd::FileDialog::new().set_file_name(&name);
+                                        if !folder.is_empty() {
+                                            d = d.set_directory(&folder);
+                                        }
+                                        d.save_file()
+                                    }
+                                };
+                                if let Some(p) = path {
+                                    msg = Some(s.claim_forms_export(&c.w, c.sel, &p).unwrap_or_else(|e| e.0));
+                                }
+                            }
+                        }
+                    }
+                    if btn(ui, "Set Default", 100.0) {
+                        if let Err(e) = s.claim_forms_set_default(&mut c.w, c.sel) {
+                            msg = Some(e.0);
+                        }
+                    }
+                });
+            });
         });
         ui.separator();
         ui.label("Reassign all plans using the selected claim form to:");
@@ -706,14 +814,16 @@ fn show_claim_forms(ctx: &egui::Context, st: &mut State, s: &mut Session) {
                 msg = Some(s.claim_forms_reassign(&c.w, c.sel, c.reassign).unwrap_or_else(|e| e.0));
             }
         });
-        ui.label(egui::RichText::new("Internal claim forms, Add, Import and Export are not built yet in this program.").small().weak());
         ui.horizontal(|ui| {
-            ui.add_space(270.0);
+            ui.add_space(500.0);
             if btn(ui, "Close", 80.0) {
                 close = true;
             }
         });
     });
+    if let Some(e) = edit {
+        c.edit = Some(claimform_edit::EditWin::new(e));
+    }
     if msg.is_some() {
         st.notice = msg;
     }

@@ -151,12 +151,18 @@ impl ReportDialog for ProdIncDialog {
                 return res(s.prod_inc_run(&self.o));
             }
         }
-        let o = &mut self.o;
+        let mut picked = None;
         ui.horizontal(|ui| {
             for (m, label) in [(ProdIncMode::Daily, "Daily"), (ProdIncMode::Monthly, "Monthly"), (ProdIncMode::Annual, "Annual"), (ProdIncMode::Provider, "Provider")] {
-                ui.radio_value(&mut o.mode, m, label);
+                if ui.radio(self.o.mode == m, label).clicked() {
+                    picked = Some(m);
+                }
             }
         });
+        if let Some(m) = picked {
+            s.prod_inc_set_mode(&mut self.o, m);
+        }
+        let o = &mut self.o;
         dates(ui, &mut o.from, &mut o.to);
         let enabled = o.provs.len() > 1 || o.all_provs;
         providers(ui, &mut o.all_provs, &mut o.prov_sel, &o.provs, enabled);

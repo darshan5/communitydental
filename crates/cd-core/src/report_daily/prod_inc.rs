@@ -122,23 +122,33 @@ impl Session {
         crate::security_log::write(&mut self.db, &user, EnumPermType::Reports, 0, text, 0)
     }
 
-    /// Run (butOK_Click): the daily report; the others are not built yet.
+    /// Run (butOK_Click): the daily, monthly and annual reports (report_more has the monthly and annual).
     pub fn prod_inc_run(&mut self, o: &ProdIncOpts) -> Result<ReportOutput> {
         let from = parse_short_date(&o.from).ok_or_else(|| crate::Error("Please fix data entry errors first.".into()))?;
         let to = parse_short_date(&o.to).ok_or_else(|| crate::Error("Please fix data entry errors first.".into()))?;
         if !o.all_provs && o.prov_sel.is_empty() {
             return fail("At least one provider must be selected.");
         }
+        if to < from {
+            return fail("To date cannot be before From date.");
+        }
         match o.mode {
             ProdIncMode::Daily => self.prod_inc_daily(o, from, to),
-            ProdIncMode::Monthly => fail("The monthly Production and Income report is not built yet in this program."),
-            ProdIncMode::Annual => fail("The annual Production and Income report is not built yet in this program."),
-            ProdIncMode::Provider => fail("The provider Production and Income report is not built yet in this program."),
+            ProdIncMode::Monthly | ProdIncMode::Annual => self.prod_inc_monthly_annual(o, from, to),
+            ProdIncMode::Provider => self.prod_inc_provider(o, from, to),
         }
     }
 
     /// RunDaily with RpProdInc.GetDailyData and GetDailyProdIncDataSet (clinics off).
-    fn prod_inc_daily(&mut self, o: &ProdIncOpts, from: NaiveDate, to: NaiveDate) -> Result<ReportOutput> {
+    /// GetDailyProdIncDataSet (clinics off): procedures, adjustments, write-offs, patient income, insurance income and
+    /// (for "both") the write-off adjustments, as the queries return them.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn prod_inc_daily_tables(
+        &mut self,
+        o: &ProdIncOpts,
+        from: NaiveDate,
+        to: NaiveDate,
+    ) -> Result<(Vec<Vec<Val>>, Vec<Vec<Val>>, Vec<Vec<Val>>, Vec<Vec<Val>>, Vec<Vec<Val>>, Vec<Vec<Val>>)> {
         let provs: Vec<i64> = if o.all_provs { o.provs_all.iter().map(|p| p.prov_num).collect() } else { o.prov_sel.iter().map(|i| o.provs[*i].prov_num).collect() };
         let list = provs.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(",");
         let has_all = o.all_provs;
@@ -235,6 +245,11 @@ impl Session {
             );
             woadj = text_rows(&mut self.db, &q)?;
         }
+        Ok((prod, adj, wo, pay, ins, woadj))
+    }
+
+    fn prod_inc_daily(&mut self, o: &ProdIncOpts, from: NaiveDate, to: NaiveDate) -> Result<ReportOutput> {
+        let (prod, adj, wo, pay, ins, woadj) = self.prod_inc_daily_tables(o, from, to)?;
         // GetDailyData: one table, each source in its columns (Date, Name, Description, Provider, Production, Adjust,
         // Write-off(s), Pt Income, Ins Income, ClinicSplit), then sorted.
         let both = o.writeoff == 2;
