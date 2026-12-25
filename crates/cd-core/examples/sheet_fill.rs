@@ -83,6 +83,14 @@ fn window(s: &mut Session, mut f: Filled, steps: &[String], copy_of: Option<Shee
                 let i = idx();
                 f.sign(i, vec![]);
             }
+            "draw" => {
+                let pts: Vec<(i32, i32)> = p[1].split(';').map(|xy| {
+                    let mut it = xy.split(',');
+                    (it.next().unwrap().parse().unwrap(), it.next().unwrap().parse().unwrap())
+                }).collect();
+                f.add_drawing(&pts);
+            }
+            "erase" => println!("ERASED|{}", f.erase_at(p[1].parse().unwrap(), p[2].parse().unwrap())),
             "date" => f.date_text = p[1].into(),
             "desc" => f.description = p[1].into(),
             "note" => f.note = p[1].into(),

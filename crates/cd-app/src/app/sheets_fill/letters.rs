@@ -79,7 +79,7 @@ pub(super) fn letter_picked(st: &mut State, s: &mut Session, pick: PickDef, pat_
 
 fn create_letter(st: &mut State, s: &mut Session, pick: &PickDef, pat_num: i64, apt: Option<i64>) {
     match s.letter_create(pick, pat_num, apt) {
-        Ok(f) => st.fill = Some(FillWin { f, editing: None, drawing: None, copy_of: None, saved_label: false }),
+        Ok(f) => st.fill = Some(FillWin { f, editing: None, drawing: None, copy_of: None, saved_label: false, pen: None, erase: false, compose: None, compose_signal: None }),
         Err(e) => st.notice = Some(e.0),
     }
 }
@@ -97,7 +97,7 @@ pub(super) fn exams_picked(st: &mut State, s: &mut Session, picks: &[PickDef], p
         }
     }
     if let Some(f) = last {
-        st.fill = Some(FillWin { f, editing: None, drawing: None, copy_of: None, saved_label: false });
+        st.fill = Some(FillWin { f, editing: None, drawing: None, copy_of: None, saved_label: false, pen: None, erase: false, compose: None, compose_signal: None });
     }
 }
 
@@ -210,7 +210,7 @@ pub(super) fn show_exams(ctx: &egui::Context, st: &mut State, s: &mut Session) {
     }
     if let Some(n) = edit {
         match s.sheet_open(n) {
-            Ok(Some(f)) => st.fill = Some(FillWin { f, editing: None, drawing: None, copy_of: None, saved_label: false }),
+            Ok(Some(f)) => st.fill = Some(FillWin { f, editing: None, drawing: None, copy_of: None, saved_label: false, pen: None, erase: false, compose: None, compose_signal: None }),
             Ok(None) => refresh_exams(st, s),
             Err(e) => st.notice = Some(e.0),
         }

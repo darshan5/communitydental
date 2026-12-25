@@ -688,12 +688,41 @@ impl Session {
         })
     }
 
+    /// The patient image fields' files (SheetDrawingJob's PatImage path): a document's file in the patient's A to Z
+    /// folder. With images in the database 24.3 finds no file and draws nothing, and mounts aren't drawn here.
+    pub fn sheet_pat_image_paths(&mut self, fields: &[SheetField]) -> Vec<(i64, String)> {
+        let atoz = match self.image_storage() {
+            Ok(crate::images::Storage::LocalAtoZ(Some(p))) => p,
+            _ => return vec![],
+        };
+        let mut out = vec![];
+        for x in fields.iter().filter(|x| x.field_type == SheetFieldType::PatImage) {
+            let Ok(n) = x.field_value.trim().parse::<i64>() else { continue };
+            let rows = self.db.rows("SELECT document.FileName, patient.ImageFolder FROM document LEFT JOIN patient ON patient.PatNum=document.PatNum WHERE document.DocNum = ?", (n,)).unwrap_or_default();
+            if let Some(r) = rows.first() {
+                let (file, folder) = (r[0].as_str().to_string(), r[1].as_str().to_string());
+                let letter = folder.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default();
+                out.push((n, crate::images::combine(&[&atoz, &letter, &folder, &file])));
+            }
+        }
+        out
+    }
+
     /// A loaded sheet's pages for the PDF or the printer.
     pub fn sheet_layout(&mut self, f: &Filled, mode: Mode) -> Doc {
-        let loader = self.sheet_image_loader();
+        let base = self.sheet_image_loader();
+        let paths = self.sheet_pat_image_paths(&f.fields);
+        let loader = move |x: &SheetField| -> Option<Arc<image::RgbaImage>> {
+            if x.field_type == SheetFieldType::PatImage {
+                let n: i64 = x.field_value.trim().parse().ok()?;
+                let path = &paths.iter().find(|(d, _)| *d == n)?.1;
+                return image::open(path).ok().map(|i| Arc::new(i.to_rgba8()));
+            }
+            base(x)
+        };
         // The sheet's grids (its procedure grids), measured and drawn as DrawFieldGridHelper draws them.
         let grids = |fld: &SheetField| f.grids.iter().find(|(n, _)| *n == fld.field_name).map(|(_, g)| g.clone());
-        layout_with(&f.sheet, Self::sheet_print_fields(f), mode, &*loader, &grids)
+        layout_with(&f.sheet, Self::sheet_print_fields(f), mode, &loader, &grids)
     }
 
     /// The PDF button's file (SheetPrinting.CreatePdf) for a saved sheet as reloaded after saving.

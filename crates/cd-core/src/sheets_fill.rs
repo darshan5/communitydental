@@ -136,10 +136,7 @@ pub fn unsupported(def: &setup_sheets::Sheet, in_db_images: bool) -> Option<Stri
             SheetFieldType::Grid if !grids::PROC_GRIDS.contains(&f.field_name.as_str()) => Some("grids"),
             SheetFieldType::Special => Some("special fields"),
             SheetFieldType::ScreenChart => Some("screening charts"),
-            SheetFieldType::Drawing => Some("drawings"),
-            SheetFieldType::PatImage => Some("patient images"),
             SheetFieldType::Image if f.field_name != "Patient Info.gif" && in_db_images => Some("images while images are stored in the database"),
-            SheetFieldType::InputField if f.field_value.contains("[Prompt:") => Some("auto note prompts"),
             _ => None,
         };
         if let Some(w) = why {
@@ -696,7 +693,32 @@ impl Session {
             }
             _ => {}
         }
-        self.replace_static(f, pat)
+        self.replace_static(f, pat)?;
+        self.fill_patient_images(f, pat)
+    }
+
+    /// FillPatientImages: each patient image field gets the newest unmounted document of its category (FieldName) or
+    /// the newest mount of it ("MountNum:n"), whichever was made later; blank when the patient has neither.
+    fn fill_patient_images(&mut self, f: &mut Filled, pat: &Patient) -> Result<()> {
+        if !f.fields.iter().any(|x| x.field_type == SheetFieldType::PatImage) {
+            return Ok(());
+        }
+        let docs = self.db.select::<Document>("WHERE PatNum = ? ORDER BY DateCreated", (pat.pat_num,))?;
+        let mounts = self.db.select::<Mount>("WHERE PatNum = ? ORDER BY DateCreated", (pat.pat_num,))?;
+        for x in f.fields.iter_mut().filter(|x| x.field_type == SheetFieldType::PatImage) {
+            x.field_value.clear();
+            let cat: i64 = x.field_name.trim().parse().unwrap_or(0);
+            let doc = docs.iter().filter(|d| d.doc_category == cat && d.mount_item_num == 0).last();
+            let mount = mounts.iter().filter(|m| m.doc_category == cat).last();
+            x.field_value = match (doc, mount) {
+                (Some(d), Some(m)) if d.date_created > m.date_created => d.doc_num.to_string(),
+                (Some(_), Some(m)) => format!("MountNum:{}", m.mount_num),
+                (Some(d), None) => d.doc_num.to_string(),
+                (None, Some(m)) => format!("MountNum:{}", m.mount_num),
+                (None, None) => String::new(),
+            };
+        }
+        Ok(())
     }
 
     /// PatientRaces.GetPatientRaceOldFromPatientRaces: the old single race from the patient's race rows (by the
@@ -1314,6 +1336,42 @@ impl Filled {
             resize_text(&mut self.fields, i);
         }
         self.clear_sigs();
+    }
+
+    /// panelMain_MouseUp: a pen drawing (sheet points) kept as a Drawing field ("x,y;x,y"), which clears the
+    /// signatures.
+    pub fn add_drawing(&mut self, points: &[(i32, i32)]) {
+        if points.is_empty() {
+            return;
+        }
+        let value = points.iter().map(|(x, y)| format!("{x},{y}")).collect::<Vec<_>>().join(";");
+        self.fields.push(SheetField { field_type: SheetFieldType::Drawing, field_value: value, sheet_num: self.sheet.sheet_num, ..Default::default() });
+        self.clear_sigs();
+    }
+
+    /// The eraser at sheet point (x, y) (panelMain_MouseMove with Erase checked): the first drawing with a point within
+    /// 8 of the eraser's centre (8.49 right and down of the pointer) is removed. True when one was.
+    pub fn erase_at(&mut self, x: i32, y: i32) -> bool {
+        let (ex, ey) = (x as f32 + 8.49, y as f32 + 8.49);
+        let hit = self.fields.iter().position(|f| {
+            f.field_type == SheetFieldType::Drawing
+                && f.field_value.split(';').any(|p| {
+                    let xy: Vec<&str> = p.split(',').collect();
+                    if xy.len() != 2 {
+                        return false;
+                    }
+                    let (px, py) = (xy[0].trim().parse::<f32>().unwrap_or(0.0), xy[1].trim().parse::<f32>().unwrap_or(0.0));
+                    ((px - ex).powi(2) + (py - ey).powi(2)).sqrt() <= 8.0
+                })
+        });
+        let Some(i) = hit else { return false };
+        self.fields.remove(i);
+        for s in self.sigs.iter_mut() {
+            if s.field > i {
+                s.field -= 1;
+            }
+        }
+        true
     }
 
     /// A signature drawn (or cleared, with no strokes) in the box of field `i`.

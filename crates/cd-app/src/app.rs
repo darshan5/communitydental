@@ -74,6 +74,7 @@ mod ortho_case_test;
 #[cfg(test)]
 mod ortho_chart_test;
 mod sheets_fill;
+mod auto_note_compose;
 mod printing;
 mod patient_add;
 mod reports_daily;

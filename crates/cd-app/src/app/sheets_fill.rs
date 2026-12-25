@@ -30,6 +30,9 @@ pub mod import;
 #[cfg(test)]
 #[path = "sheets_fill/sheets_grid_test.rs"]
 mod sheets_grid_test;
+#[cfg(test)]
+#[path = "sheets_fill/sheets_special_test.rs"]
+mod sheets_special_test;
 
 #[cfg(test)]
 #[path = "sheets_fill/import_test.rs"]
@@ -100,6 +103,14 @@ pub struct FillWin {
     /// A copy: the sheet it came from, for the Copy log entry.
     pub copy_of: Option<Sheet>,
     pub saved_label: bool,
+    /// A pen drawing in progress (sheet points), saved as a Drawing field on mouse up.
+    pub pen: Option<Vec<(i32, i32)>>,
+    /// The Erase box: dragging removes drawings instead of drawing.
+    pub erase: bool,
+    /// An input field's auto note prompts being answered (the field, its text before, the compose window).
+    pub compose: Option<(usize, String, super::auto_note_compose::ComposeWin)>,
+    /// The signal the last compose window's close wrote (for tests to remove exactly what they made).
+    pub compose_signal: Option<i64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -157,7 +168,7 @@ impl Main {
         match self.session.sheet_open(sheet_num) {
             Ok(Some(f)) => {
                 self.sheets_fill.closed_ok = false;
-                self.sheets_fill.fill = Some(FillWin { f, editing: None, drawing: None, copy_of: None, saved_label: false });
+                self.sheets_fill.fill = Some(FillWin { f, editing: None, drawing: None, copy_of: None, saved_label: false, pen: None, erase: false, compose: None, compose_signal: None });
                 Ok(())
             }
             Ok(None) => Err("The sheet has been deleted.".into()),
@@ -168,7 +179,7 @@ impl Main {
     /// A new sheet an automation made (FormSheetFillEdit for it).
     pub(super) fn sheets_fill_show_new(&mut self, f: cd_core::sheets_fill::Filled) {
         self.sheets_fill.closed_ok = false;
-        self.sheets_fill.fill = Some(FillWin { f, editing: None, drawing: None, copy_of: None, saved_label: false });
+        self.sheets_fill.fill = Some(FillWin { f, editing: None, drawing: None, copy_of: None, saved_label: false, pen: None, erase: false, compose: None, compose_signal: None });
     }
 
     /// The fill window is open.
@@ -226,6 +237,7 @@ impl Main {
         }
         if st.fill.is_some() {
             show_fill(ctx, st, s);
+            show_compose(ctx, st, s);
             return Ok(());
         }
         if st.appt_choice.is_some() {
@@ -316,7 +328,7 @@ fn show_forms(ctx: &egui::Context, st: &mut State, s: &mut Session) {
                 st.notice = Some("Documents open in the Images module.".into());
             } else if r.sheet_num != 0 {
                 match s.sheet_open(r.sheet_num) {
-                    Ok(Some(f)) => st.fill = Some(FillWin { f, editing: None, drawing: None, copy_of: None, saved_label: false }),
+                    Ok(Some(f)) => st.fill = Some(FillWin { f, editing: None, drawing: None, copy_of: None, saved_label: false, pen: None, erase: false, compose: None, compose_signal: None }),
                     Ok(None) => st.notice = Some("The selected sheet has been deleted by another workstation.".into()),
                     Err(e) => st.notice = Some(e.0),
                 }
@@ -335,7 +347,7 @@ fn show_forms(ctx: &egui::Context, st: &mut State, s: &mut Session) {
             }
             let orig = s.db.select_one::<Sheet>(r.sheet_num).ok().flatten();
             match s.sheet_copy(r.sheet_num) {
-                Ok(f) => st.fill = Some(FillWin { f, editing: None, drawing: None, copy_of: orig, saved_label: false }),
+                Ok(f) => st.fill = Some(FillWin { f, editing: None, drawing: None, copy_of: orig, saved_label: false, pen: None, erase: false, compose: None, compose_signal: None }),
                 Err(e) => st.notice = Some(e.0),
             }
         }
@@ -451,7 +463,7 @@ fn make_sheets(st: &mut State, s: &mut Session, pat: i64, mut pending: Vec<PickD
         }
     }
     if let Some(f) = last {
-        st.fill = Some(FillWin { f, editing: None, drawing: None, copy_of: None, saved_label: false });
+        st.fill = Some(FillWin { f, editing: None, drawing: None, copy_of: None, saved_label: false, pen: None, erase: false, compose: None, compose_signal: None });
     }
 }
 
@@ -694,6 +706,40 @@ fn color(argb: i32) -> Color32 {
     Color32::from_rgb((u >> 16) as u8, (u >> 8) as u8, u as u8)
 }
 
+/// FrmAutoNoteCompose over the fill window (drawn after it, on top): its Load, then the window until Save or Cancel;
+/// either way the floating text box opens on the field with the result (or the text as it was) and the signatures clear.
+fn show_compose(ctx: &egui::Context, st: &mut State, s: &mut Session) {
+    let Some(w) = st.fill.as_mut() else { return };
+    if let Some((i, before, cw)) = w.compose.as_mut() {
+        if !cw.started {
+            cw.started = true;
+            match s.auto_note_compose_open(before) {
+                Ok(c) => cw.c = c,
+                Err(e) => {
+                    st.notice = Some(e.0);
+                    w.compose = None;
+                    return;
+                }
+            }
+        }
+        let done = match super::auto_note_compose::show(ctx, cw) {
+            super::auto_note_compose::Closed::Open => None,
+            super::auto_note_compose::Closed::Saved(t) => Some(t),
+            super::auto_note_compose::Closed::Cancelled => Some(before.clone()),
+        };
+        if let Some(text) = done {
+            let i = *i;
+            match s.auto_note_compose_close(&cw.c) {
+                Ok(sig) => w.compose_signal = sig,
+                Err(e) => st.notice = Some(e.0),
+            }
+            w.compose = None;
+            w.f.clear_sigs();
+            w.editing = Some((i, text.replace("\r\n", "\n")));
+        }
+    }
+}
+
 fn show_fill(ctx: &egui::Context, st: &mut State, s: &mut Session) {
     let Some(w) = st.fill.as_mut() else { return };
     let mut open = true;
@@ -721,10 +767,13 @@ fn show_fill(ctx: &egui::Context, st: &mut State, s: &mut Session) {
         ui.allocate_ui(vec2(cw, ch), |ui| {
             ui.set_min_size(vec2(cw, ch));
             egui::ScrollArea::both().id_salt("sf_canvas").auto_shrink([false, false]).max_height(ch).max_width(cw).show(ui, |ui| {
-                canvas(ui, w, editable);
+                // The compose window is modal: the sheet takes no clicks while it is open.
+                let live = editable && w.compose.is_none();
+                canvas(ui, w, live);
             });
         });
         ui.horizontal_wrapped(|ui| {
+            ui.add_enabled(editable, egui::Checkbox::new(&mut w.erase, "Erase"));
             for k in 0..w.f.sigs.len() {
                 let sg = &w.f.sigs[k];
                 let name = w.f.fields[sg.field].ui_label_mobile.clone();
@@ -916,10 +965,30 @@ fn canvas(ui: &mut egui::Ui, w: &mut FillWin, editable: bool) {
                     }
                 }
             }
+            T::Drawing => {
+                // DrawFieldDrawing: lines through the points, a 2 pixel black pen.
+                let pts: Vec<Pos2> = f
+                    .field_value
+                    .split(';')
+                    .filter(|p| !p.is_empty())
+                    .filter_map(|p| {
+                        let mut it = p.split(',');
+                        Some(at(it.next()?.trim().parse::<f32>().ok()?, it.next()?.trim().parse::<f32>().ok()?))
+                    })
+                    .collect();
+                for pair in pts.windows(2) {
+                    painter.line_segment([pair[0], pair[1]], Stroke::new(2.0, Color32::BLACK));
+                }
+            }
             T::MobileHeader | T::Parameter => {}
             _ => {
                 painter.rect_stroke(r, 0.0, Stroke::new(1.0, Color32::from_gray(200)), StrokeKind::Inside);
             }
+        }
+    }
+    if let Some(pts) = &w.pen {
+        for pair in pts.windows(2) {
+            painter.line_segment([at(pair[0].0 as f32, pair[0].1 as f32), at(pair[1].0 as f32, pair[1].1 as f32)], Stroke::new(2.0, Color32::BLACK));
         }
     }
     // The floating text box over the field being typed in.
@@ -959,15 +1028,39 @@ fn canvas(ui: &mut egui::Ui, w: &mut FillWin, editable: bool) {
             w.drawing = Some((fi, vec![((x - f.x_pos) as f32, (y - f.y_pos) as f32)]));
             return;
         }
-        let Some(i) = sheets_fill::hit_test(&w.f.fields, x, y) else { return };
+        if w.erase {
+            w.f.erase_at(x, y);
+            return;
+        }
+        let Some(i) = sheets_fill::hit_test(&w.f.fields, x, y) else {
+            // Can draw everywhere else, unless a signature was started (it would be invalidated).
+            if !w.f.sigs.iter().any(|s| s.changed && !s.strokes.is_empty()) {
+                w.pen = Some(vec![(x, y)]);
+            }
+            return;
+        };
         match w.f.fields[i].field_type {
             T::CheckBox => w.f.check(i),
+            T::InputField if cd_core::auto_note_compose::has_prompt(&w.f.fields[i].field_value) => {
+                // CreateFloatingTextBox: an input field with auto note prompts opens FrmAutoNoteCompose first.
+                let value = w.f.fields[i].field_value.clone();
+                w.compose = Some((i, value, super::auto_note_compose::ComposeWin::new(Default::default())));
+            }
             T::InputField | T::StaticText | T::OutputText => {
                 w.f.clear_sigs();
                 let text = w.f.fields[i].field_value.replace("\r\n", "\n").replace('\n', "\r\n").replace("\r\n", "\n");
                 w.editing = Some((i, text));
             }
             _ => {}
+        }
+    } else if down && w.erase {
+        if let Some(p) = latest {
+            let (x, y) = to_doc(p);
+            w.f.erase_at(x, y);
+        }
+    } else if down && w.pen.is_some() {
+        if let (Some(pts), Some(p)) = (w.pen.as_mut(), latest) {
+            pts.push(to_doc(p));
         }
     } else if down {
         if let (Some((fi, cur)), Some(p)) = (w.drawing.as_mut(), latest) {
@@ -980,6 +1073,9 @@ fn canvas(ui: &mut egui::Ui, w: &mut FillWin, editable: bool) {
         }
     }
     if released {
+        if let Some(pts) = w.pen.take() {
+            w.f.add_drawing(&pts);
+        }
         if let Some((fi, cur)) = w.drawing.take() {
             let mut strokes = w.f.sigs.iter().find(|x| x.field == fi).map(|x| if x.changed || !x.invalid { x.strokes.clone() } else { vec![] }).unwrap_or_default();
             strokes.push(cur);

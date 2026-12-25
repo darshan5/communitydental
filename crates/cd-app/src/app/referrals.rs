@@ -194,7 +194,7 @@ impl Main {
         }
         // Slip: the referral slip opens in the fill window.
         if let Some(f) = slip {
-            self.sheets_fill.fill = Some(super::sheets_fill::FillWin { f, editing: None, drawing: None, copy_of: None, saved_label: false });
+            self.sheets_fill.fill = Some(super::sheets_fill::FillWin { f, editing: None, drawing: None, copy_of: None, saved_label: false, pen: None, erase: false, compose: None, compose_signal: None });
         }
         Ok(())
     }

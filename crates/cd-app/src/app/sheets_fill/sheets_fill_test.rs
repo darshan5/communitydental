@@ -119,7 +119,7 @@ fn patient_forms_add_fill_sign_copy_delete() {
     assert_eq!(st(&mut h).forms.as_ref().unwrap().rows.len(), 1);
 
     // Opened again it is signed, so locked; the signature checks out against what it signed.
-    st(&mut h).fill = Some(FillWin { f: main(&mut h).session.sheet_open(num).unwrap().unwrap(), editing: None, drawing: None, copy_of: None, saved_label: false });
+    st(&mut h).fill = Some(FillWin { f: main(&mut h).session.sheet_open(num).unwrap().unwrap(), editing: None, drawing: None, copy_of: None, saved_label: false, pen: None, erase: false, compose: None, compose_signal: None });
     h.run_steps(3);
     let w = st(&mut h).fill.as_ref().unwrap();
     assert!(w.f.locked && !w.f.sigs[0].invalid && w.f.sigs[0].strokes == vec![vec![(10.0, 10.0), (40.0, 30.0)]]);
@@ -135,7 +135,7 @@ fn patient_forms_add_fill_sign_copy_delete() {
     assert_eq!(one(&mut h, &format!("SELECT COUNT(*) FROM securitylog WHERE PatNum={PAT} AND PermType=68 AND LogText LIKE 'Patient form HIPAA from %copied'")), "1");
 
     // Delete, after its question.
-    st(&mut h).fill = Some(FillWin { f: main(&mut h).session.sheet_open(num).unwrap().unwrap(), editing: None, drawing: None, copy_of: None, saved_label: false });
+    st(&mut h).fill = Some(FillWin { f: main(&mut h).session.sheet_open(num).unwrap().unwrap(), editing: None, drawing: None, copy_of: None, saved_label: false, pen: None, erase: false, compose: None, compose_signal: None });
     h.run_steps(3);
     press(&mut h, "Delete");
     assert_eq!(st(&mut h).ask, Some(Ask::Delete));

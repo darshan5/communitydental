@@ -175,7 +175,7 @@ const TYPE_LABELS: &[(T, &str)] = &[
 
 /// The field types this part of the port adds and edits.
 fn editable(t: T) -> bool {
-    matches!(t, T::OutputText | T::InputField | T::StaticText | T::CheckBox | T::Image | T::Line | T::Rectangle | T::SigBox | T::SigBoxPractice | T::ComboBox | T::PatImage | T::Grid)
+    matches!(t, T::OutputText | T::InputField | T::StaticText | T::CheckBox | T::Image | T::Line | T::Rectangle | T::SigBox | T::SigBoxPractice | T::ComboBox | T::PatImage | T::Grid | T::Special)
 }
 
 pub(super) fn show(ctx: &egui::Context, st: &mut State, s: &mut Session) -> Result<(), String> {
@@ -881,6 +881,7 @@ fn show_field_win(ctx: &egui::Context, st: &mut State, s: &mut Session) -> Resul
         FieldWin::Combo(_) => "Edit ComboBox",
         FieldWin::PatImage(_) => "Edit Patient Image",
         FieldWin::Grid(_) => "Edit Grid",
+        FieldWin::Special(_) => "Edit Special Field",
         FieldWin::Other(_) => "Field",
     };
     let mut open = true;
@@ -1266,6 +1267,41 @@ fn show_field_win(ctx: &egui::Context, st: &mut State, s: &mut Session) -> Resul
                         });
                     });
                 }
+                FieldWin::Special(w) => {
+                    ui.label("Available Fields");
+                    let mut pick = None;
+                    ui.add_enabled_ui(w.is_new, |ui| {
+                        egui::ScrollArea::vertical().id_salt("sheets_special_list").max_height(120.0).show(ui, |ui| {
+                            for (i, a) in w.avail.iter().enumerate() {
+                                if ui.selectable_label(w.sel == i, &a.field_name).clicked() {
+                                    pick = Some(i);
+                                }
+                            }
+                        });
+                    });
+                    if let Some(i) = pick {
+                        w.select(i);
+                    }
+                    ui.horizontal(|ui| {
+                        ui.label("X Pos");
+                        ui.add(egui::TextEdit::singleline(&mut w.pos.x).desired_width(50.0));
+                        ui.label("Y Pos");
+                        ui.add(egui::TextEdit::singleline(&mut w.pos.y).desired_width(50.0));
+                    });
+                    ui.add_enabled_ui(w.size_enabled, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label("Width");
+                            if ui.add(egui::TextEdit::singleline(&mut w.pos.w).desired_width(50.0)).changed() {
+                                w.width_changed();
+                            }
+                            ui.label("Height");
+                            ui.add(egui::TextEdit::singleline(&mut w.pos.h).desired_width(50.0).interactive(!w.height_readonly));
+                        });
+                    });
+                    if !w.info.is_empty() {
+                        ui.label(&w.info);
+                    }
+                }
                 FieldWin::Other(f) => {
                     ui.label(format!("{} ({})", f.field_name, sh::field_type_description(f.field_type)));
                     ui.label("Editing this kind of field is not built yet in this program.");
@@ -1339,6 +1375,10 @@ fn show_field_win(ctx: &egui::Context, st: &mut State, s: &mut Session) -> Resul
             }
         }
         None => match edit::field_save(&win, &mut ew.e.sheet) {
+            // butSpecial_Click: the chart module takes each special field once.
+            Ok(f) if target.is_none() && f.field_type == T::Special && sh::is_chart_module(ew.e.sheet.def.sheet_type) && ew.e.sheet.fields.iter().any(|x| x.field_name == f.field_name) => {
+                st.notice = Some("Field already exists.".into());
+            }
             Ok(f) => match target {
                 Some(i) => ew.e.apply_edit(i, Some(f)),
                 None => ew.e.add_from_window(f),

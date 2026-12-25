@@ -924,6 +924,7 @@ pub enum FieldWin {
     Combo(ComboWin),
     PatImage(PatImageWin),
     Grid(GridWin),
+    Special(SpecialWin),
     /// A field type not editable yet: shown read only.
     Other(SheetFieldDef),
 }
@@ -978,6 +979,115 @@ pub fn grid_window(sheet: &Sheet, f: &mut SheetFieldDef, width: i32) -> GridWin 
     }
     let tp_benefits = f.field_name == "TreatPlanBenefitsFamily" || f.field_name == "TreatPlanBenefitsIndividual";
     GridWin { field: f.clone(), pos: Pos::of(f), chart, tp_benefits, growth_enabled: chart, growth: f.growth_behavior }
+}
+
+/// SheetFieldsAvailable.GetSpecial for the default layout: the special fields a sheet type offers, at their default
+/// sizes (SheetFieldDef.NewSpecial).
+pub fn specials_available(t: SheetTypeEnum) -> Vec<SheetFieldDef> {
+    let sp = |name: &str, w: i32, h: i32| new_field(SheetFieldType::Special, name, "", 0.0, "Calibri", 0, 0, w, h);
+    match t {
+        SheetTypeEnum::PatientDashboardWidget => vec![sp("familyInsurance", 193, 80), sp("individualInsurance", 193, 160), sp("toothChart", 500, 370), sp("toothChartLegend", 640, 14)],
+        SheetTypeEnum::TreatmentPlan | SheetTypeEnum::ReferralLetter => vec![sp("toothChart", 500, 370), sp("toothChartLegend", 640, 14)],
+        SheetTypeEnum::ChartModule => vec![sp("ChartModuleTabs", 524, 259), sp("TreatmentNotes", 412, 69), sp("toothChart", 410, 307), sp("TrackToothProcDates", 329, 27)],
+        _ => vec![],
+    }
+}
+
+/// The special field window (FormSheetFieldSpecial): which special field (new ones only), its position and size, by
+/// each special's rules (the tooth chart legend's fixed size outside dashboards; the chart module's tooth chart keeps
+/// 410:307 from its width).
+#[derive(Clone, Debug)]
+pub struct SpecialWin {
+    pub field: SheetFieldDef,
+    pub pos: Pos,
+    pub avail: Vec<SheetFieldDef>,
+    pub sel: usize,
+    pub is_new: bool,
+    /// The help text under the boxes (labelSpecialInfo).
+    pub info: String,
+    /// Width and height can be typed (off for the legend outside dashboards).
+    pub size_enabled: bool,
+    /// The height box is read only (the chart module's tooth chart).
+    pub height_readonly: bool,
+    /// The chart module's tooth chart (minimum 410 by 307).
+    pub chart_tooth: bool,
+    pub growth: GrowthBehaviorEnum,
+    dashboard: bool,
+    chart: bool,
+}
+
+impl SpecialWin {
+    /// FillFields for the selected special.
+    fn fill(&mut self) {
+        self.pos = Pos::of(&self.field);
+        self.info.clear();
+        self.size_enabled = true;
+        self.height_readonly = false;
+        self.chart_tooth = false;
+        match self.avail.get(self.sel).map(|f| f.field_name.as_str()).unwrap_or("") {
+            "toothChart" => {
+                self.info = "The tooth chart will display a graphical toothchart based on which patient and treatment plan is selected. Fixed aspect ratio of 410/307".into();
+                if self.chart {
+                    self.height_readonly = true;
+                    self.chart_tooth = true;
+                }
+            }
+            "toothChartLegend" => {
+                self.info = "The tooth chart legend shows what the colors on the tooth chart mean.".into();
+                self.pos.w = "600".into();
+                self.pos.h = "14".into();
+                if !self.dashboard {
+                    self.size_enabled = false;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// listBoxAvailable_SelectedIndexChanged: a new field takes the picked special's defaults.
+    pub fn select(&mut self, i: usize) {
+        if !self.is_new || i >= self.avail.len() {
+            return;
+        }
+        self.sel = i;
+        self.field = self.avail[i].clone();
+        self.fill();
+    }
+
+    /// SheetFilterChanged: the chart module's tooth chart height follows its width ((int)Math.Round(w*307)/410).
+    pub fn width_changed(&mut self) {
+        if self.chart && self.field.field_name == "toothChart" {
+            let w: f64 = self.pos.w.trim().parse().unwrap_or(0.0);
+            self.pos.h = ((w * 307.0).round_ties_even() as i64 / 410).to_string();
+        }
+    }
+}
+
+/// FormSheetFieldSpecial's Load for a new special field (the first available selected) or an existing one.
+pub fn special_window(sheet: &Sheet, f: &SheetFieldDef, is_new: bool) -> SpecialWin {
+    let t = sheet.def.sheet_type;
+    let avail = specials_available(t);
+    let (field, sel) = if is_new {
+        (avail.first().cloned().unwrap_or_else(|| f.clone()), 0)
+    } else {
+        (f.clone(), avail.iter().position(|x| x.field_name == f.field_name).unwrap_or(0))
+    };
+    let mut w = SpecialWin {
+        pos: Pos::of(&field),
+        growth: field.growth_behavior,
+        field,
+        avail,
+        sel,
+        is_new,
+        info: String::new(),
+        size_enabled: true,
+        height_readonly: false,
+        chart_tooth: false,
+        dashboard: super::is_dashboard(t),
+        chart: is_chart_module(t),
+    };
+    w.fill();
+    w
 }
 
 /// The patient image window (FormSheetFieldPatImage): which image category's picture the sheet shows.
@@ -1339,6 +1449,7 @@ impl FieldWin {
                     sel: None,
                 })
             }
+            T::Special => FieldWin::Special(special_window(sheet, f, is_new)),
             _ => FieldWin::Other(f.clone()),
         }
     }
@@ -1603,6 +1714,17 @@ pub fn field_save(win: &FieldWin, sheet: &mut Sheet) -> std::result::Result<Shee
             if w.tp_benefits {
                 f.growth_behavior = w.growth;
             }
+            Ok(f)
+        }
+        FieldWin::Special(w) => {
+            // SaveAndClose: the four boxes valid (the chart module's tooth chart at least 410 by 307), nothing else.
+            let (wmin, hmin) = if w.chart_tooth { (410, 307) } else { (1, 1) };
+            if !(valid_num(&w.pos.x, -100, 2000) && valid_num(&w.pos.y, -100, y_max) && valid_num(&w.pos.w, wmin, 2000) && valid_num(&w.pos.h, hmin, 2000)) {
+                return fix();
+            }
+            let mut f = w.field.clone();
+            w.pos.put(&mut f);
+            f.growth_behavior = w.growth;
             Ok(f)
         }
         FieldWin::PatImage(w) => {
