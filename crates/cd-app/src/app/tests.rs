@@ -2219,8 +2219,10 @@ fn accounting_window() {
         // Lock: with a lock date after today, a new transaction is refused; the lock date is put back after.
         let before = m.session.db.pref("AccountingLockDate").unwrap().unwrap_or_default();
         m.session.accounting_lock_save("12/31/2099").unwrap();
-        assert_eq!(m.session.transaction_new(&checking).err().map(|e| e.0).as_deref(), Some("Locked by Administrator."));
+        let refused = m.session.transaction_new(&checking).err().map(|e| e.0);
+        // Put the lock date back before checking, so a failure doesn't leave the books locked for the other tests.
         m.session.db.execute("UPDATE preference SET ValueString = ? WHERE PrefName = 'AccountingLockDate'", (before,)).unwrap();
+        assert_eq!(refused.as_deref(), Some("Locked by Administrator."));
     }
 }
 

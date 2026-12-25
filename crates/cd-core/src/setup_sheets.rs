@@ -4,6 +4,7 @@
 pub mod avail;
 pub mod edit;
 pub mod fonts;
+pub mod mobile;
 pub mod xml;
 
 use crate::{dotnet_sort, fail, security_log, Result, Session};

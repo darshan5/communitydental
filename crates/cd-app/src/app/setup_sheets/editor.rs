@@ -14,10 +14,10 @@ pub(in crate::app) struct EditorWin {
     /// An open field window: the field's index (None for a new field) and its boxes.
     pub(in crate::app) field_win: Option<(Option<usize>, FieldWin)>,
     drag: Option<Drag>,
-    ask: Option<Ask>,
+    pub(super) ask: Option<Ask>,
     lists: MedicalLists,
     cat_names: Vec<(i64, String)>,
-    images_in_db: bool,
+    pub(super) images_in_db: bool,
     image_folder: Option<String>,
     textures: std::collections::HashMap<String, Option<egui::TextureHandle>>,
     /// The canvas's visible center, in sheet units (where Paste puts fields).
@@ -25,14 +25,25 @@ pub(in crate::app) struct EditorWin {
 }
 
 #[derive(Clone, Debug)]
-enum Ask {
+pub(super) enum Ask {
     DeleteSheet,
     DeleteFields,
     Copy(String),
+    /// Save's eClipboard question (the box checked or not).
+    EClipboard(bool),
+    /// "Are you sure...?" after the box was checked.
+    EClipboardSure,
+    /// The Auto Snap box (its text).
+    Snap(String),
+    /// A mobile header's box: the field (None for a new one) and its text.
+    MobileHeader(Option<usize>, String),
 }
 
 impl EditorWin {
-    pub(in crate::app) fn new(s: &mut Session, e: Editor) -> Result<EditorWin, String> {
+    pub(in crate::app) fn new(s: &mut Session, mut e: Editor) -> Result<EditorWin, String> {
+        if e.sheet.def.sheet_def_num > 0 {
+            e.eclipboard_uses = s.sheet_eclipboard_in_use(e.sheet.def.sheet_def_num).map_err(|x| x.0)?;
+        }
         let lists = s.sheet_medical_lists().map_err(|x| x.0)?;
         let cat_names = s.sheet_image_cat_names().map_err(|x| x.0)?;
         let images_in_db = s.sheet_images_in_db().unwrap_or(true);
@@ -47,10 +58,19 @@ impl EditorWin {
     /// Opens the window for an existing field (a double click or the field list).
     pub(in crate::app) fn edit_field(&mut self, field: usize, s: &mut Session) {
         let f = self.e.sheet.fields[field].clone();
+        if f.field_type == T::MobileHeader {
+            if !self.e.is_internal {
+                self.ask = Some(Ask::MobileHeader(Some(field), f.ui_label_mobile.clone()));
+            }
+            return;
+        }
         let mut w = FieldWin::open(&self.e.sheet, &f, false, &self.lists);
         if let FieldWin::Image(iw) = &mut w {
             iw.files = s.sheet_image_files().unwrap_or_default();
             iw.image_size = self.image_size(&iw.file);
+        }
+        if let FieldWin::PatImage(pw) = &mut w {
+            pw.set_cats(s.sheet_props_lists().map(|l| l.image_cats).unwrap_or_default());
         }
         self.field_win = Some((Some(field), w));
     }
@@ -60,13 +80,16 @@ impl EditorWin {
         if let Some(m) = edit::add_refusal(self.e.sheet.def.sheet_type, t) {
             return Some(m.into());
         }
-        if t == T::Image && self.images_in_db {
+        if (t == T::Image || t == T::PatImage) && self.images_in_db {
             return Some("Not allowed because not using AtoZ folder".into());
         }
         let f = edit::new_for_button(&self.e.sheet.def, t);
         let mut w = FieldWin::open(&self.e.sheet, &f, true, &self.lists);
         if let FieldWin::Image(iw) = &mut w {
             iw.files = s.sheet_image_files().unwrap_or_default();
+        }
+        if let FieldWin::PatImage(pw) = &mut w {
+            pw.set_cats(s.sheet_props_lists().map(|l| l.image_cats).unwrap_or_default());
         }
         self.field_win = Some((None, w));
         None
@@ -132,16 +155,120 @@ const TYPE_LABELS: &[(T, &str)] = &[
 
 /// The field types this part of the port adds and edits.
 fn editable(t: T) -> bool {
-    matches!(t, T::OutputText | T::InputField | T::StaticText | T::CheckBox | T::Image | T::Line | T::Rectangle)
+    matches!(t, T::OutputText | T::InputField | T::StaticText | T::CheckBox | T::Image | T::Line | T::Rectangle | T::SigBox | T::SigBoxPractice | T::ComboBox | T::PatImage)
 }
 
 pub(super) fn show(ctx: &egui::Context, st: &mut State, s: &mut Session) -> Result<(), String> {
     let Some(ew) = &mut st.editor else { return Ok(()) };
+    if let Some(Ask::EClipboard(mut checked)) = ew.ask.clone() {
+        let mut answer = None;
+        egui::Modal::new(egui::Id::unique("sheets_eclip")).show(ctx, |ui| {
+            ui.set_max_width(420.0);
+            ui.label(edit::ECLIPBOARD_QUESTION);
+            ui.checkbox(&mut checked, edit::ECLIPBOARD_CHECK);
+            ui.horizontal(|ui| {
+                if btn(ui, "OK", 80.0) {
+                    answer = Some(true);
+                }
+                if btn(ui, "Cancel", 80.0) {
+                    answer = Some(false);
+                }
+            });
+        });
+        ew.ask = Some(Ask::EClipboard(checked));
+        match answer {
+            Some(false) => ew.ask = None,
+            Some(true) if checked => ew.ask = Some(Ask::EClipboardSure),
+            Some(true) => {
+                ew.ask = None;
+                return finish_save(st, s, false);
+            }
+            None => {}
+        }
+        return Ok(());
+    }
+    if let Some(Ask::Snap(mut text)) = ew.ask.clone() {
+        let mut answer = None;
+        egui::Modal::new(egui::Id::unique("sheets_snap")).show(ctx, |ui| {
+            ui.set_max_width(380.0);
+            ui.label("Please enter auto snap column width between 10 and 100, or 0 to disable.");
+            ui.text_edit_singleline(&mut text);
+            ui.horizontal(|ui| {
+                if btn(ui, "OK", 80.0) {
+                    answer = Some(true);
+                }
+                if btn(ui, "Cancel", 80.0) {
+                    answer = Some(false);
+                }
+            });
+        });
+        ew.ask = Some(Ask::Snap(text.clone()));
+        match answer {
+            Some(true) => match ew.e.set_snap(&text) {
+                Ok(()) => ew.ask = None,
+                Err(m) => st.notice = Some(m),
+            },
+            Some(false) => ew.ask = None,
+            None => {}
+        }
+        return Ok(());
+    }
+    if let Some(Ask::MobileHeader(field, mut text)) = ew.ask.clone() {
+        let mut answer: Option<Option<bool>> = None;
+        egui::Modal::new(egui::Id::unique("sheets_mobile_header")).show(ctx, |ui| {
+            ui.set_max_width(380.0);
+            ui.label("Mobile Header");
+            ui.add(egui::TextEdit::singleline(&mut text).char_limit(255).desired_width(340.0));
+            ui.horizontal(|ui| {
+                if field.is_some() && btn(ui, "Delete", 80.0) {
+                    answer = Some(None);
+                }
+                if btn(ui, "OK", 80.0) {
+                    answer = Some(Some(true));
+                }
+                if btn(ui, "Cancel", 80.0) {
+                    answer = Some(Some(false));
+                }
+            });
+        });
+        ew.ask = Some(Ask::MobileHeader(field, text.clone()));
+        if let Some(a) = answer {
+            ew.ask = None;
+            match (a, field) {
+                (None, Some(i)) => ew.e.edit_mobile_header(i, None),
+                (Some(true), Some(i)) => ew.e.edit_mobile_header(i, Some(&text)),
+                (Some(true), None) => ew.e.add_mobile_header(&text),
+                _ => {}
+            }
+        }
+        return Ok(());
+    }
+    if let Some(Ask::EClipboardSure) = ew.ask {
+        let mut answer = None;
+        egui::Modal::new(egui::Id::unique("sheets_eclip_sure")).show(ctx, |ui| {
+            ui.set_max_width(420.0);
+            ui.label(edit::ECLIPBOARD_SURE);
+            ui.horizontal(|ui| {
+                if btn(ui, "Yes", 80.0) {
+                    answer = Some(true);
+                }
+                if btn(ui, "No", 80.0) {
+                    answer = Some(false);
+                }
+            });
+        });
+        if let Some(force) = answer {
+            ew.ask = None;
+            return finish_save(st, s, force);
+        }
+        return Ok(());
+    }
     if let Some(a) = ew.ask.clone() {
         let text = match &a {
             Ask::DeleteSheet => "Delete entire sheet?".to_string(),
             Ask::DeleteFields => "Delete selected fields?".to_string(),
             Ask::Copy(m) => m.clone(),
+            Ask::EClipboard(_) | Ask::EClipboardSure | Ask::Snap(_) | Ask::MobileHeader(..) => String::new(),
         };
         let mut answer = None;
         egui::Modal::new(egui::Id::unique("sheets_ask")).show(ctx, |ui| {
@@ -173,6 +300,7 @@ pub(super) fn show(ctx: &egui::Context, st: &mut State, s: &mut Session) -> Resu
                         }
                     }
                     Ask::Copy(_) => ew.e.copy(),
+                    Ask::EClipboard(_) | Ask::EClipboardSure | Ask::Snap(_) | Ask::MobileHeader(..) => {}
                 }
             }
         }
@@ -205,16 +333,41 @@ pub(super) fn show(ctx: &egui::Context, st: &mut State, s: &mut Session) -> Resu
             });
             ui.vertical(|ui| {
                 ui.set_width(270.0);
-                egui::ScrollArea::vertical().id_salt("sheets_side").auto_shrink([false, false]).max_height(size.y - 10.0).show(ui, |ui| {
+                egui::ScrollArea::vertical().id_salt("sheets_side").auto_shrink([false, false]).max_height(size.y - 50.0).show(ui, |ui| {
                     ui.label(RichText::new(&ew.e.sheet.def.description).strong().size(15.0));
                     if internal {
                         ui.label(RichText::new("This is an internal sheet, so it may not be edited.  Make a copy instead.").color(Color32::from_rgb(160, 30, 30)));
                     }
-                    if btn(ui, "Edit Properties", 130.0) {
-                        action = Some("props");
+                    let tab = ew.e.tab_mode;
+                    ui.horizontal(|ui| {
+                        if btn_on(ui, !tab, "Edit Properties", 130.0) {
+                            action = Some("props");
+                        }
+                        if !internal {
+                            let label = if tab { RichText::new("Tab Order").strong().color(Color32::from_rgb(30, 60, 200)) } else { RichText::new("Tab Order") };
+                            if ui.add(Button::new(label).selected(tab).min_size(vec2(90.0, 24.0))).clicked() {
+                                action = Some("tab");
+                            }
+                        }
+                    });
+                    if !internal {
+                        ui.horizontal(|ui| {
+                            if btn_on(ui, !tab, "Auto Snap", 90.0) {
+                                action = Some("snap");
+                            }
+                            if ew.e.snap > 0 {
+                                ui.label(format!("every {}", ew.e.snap));
+                            }
+                        });
+                    }
+                    if !internal && sh::is_mobile_allowed(t) && btn_on(ui, !tab, "Add Mobile Header", 150.0) {
+                        action = Some("mobileheader");
+                    }
+                    if tab {
+                        ui.label(RichText::new("Click input fields, check boxes and combo boxes in the order the Tab key should visit them. Click one again to take it out.").color(Color32::from_rgb(30, 60, 200)));
                     }
                     if !internal {
-                        ui.group(|ui| {
+                        ui.add_enabled_ui(!tab, |ui| ui.group(|ui| {
                             ui.label(RichText::new("Add Field").strong());
                             ui.horizontal_wrapped(|ui| {
                                 for (ty, label) in TYPE_LABELS {
@@ -231,8 +384,8 @@ pub(super) fn show(ctx: &egui::Context, st: &mut State, s: &mut Session) -> Resu
                                     }
                                 }
                             });
-                        });
-                        ui.group(|ui| {
+                        }));
+                        ui.add_enabled_ui(!tab, |ui| ui.group(|ui| {
                             ui.horizontal(|ui| {
                                 ui.label(RichText::new("Show").strong());
                                 if btn(ui, "All", 50.0) {
@@ -252,10 +405,11 @@ pub(super) fn show(ctx: &egui::Context, st: &mut State, s: &mut Session) -> Resu
                                     if ui.checkbox(&mut v, *label).changed() {
                                         ew.e.show[i] = v;
                                         ew.e.selected.clear();
+                                        ew.e.show_changed();
                                     }
                                 }
                             });
-                        });
+                        }));
                     }
                     ui.label("Fields");
                     let showing = ew.e.showing();
@@ -285,13 +439,15 @@ pub(super) fn show(ctx: &egui::Context, st: &mut State, s: &mut Session) -> Resu
                         });
                     });
                     if !internal {
-                        ui.horizontal(|ui| {
-                            ui.label("Align");
-                            for (k, l) in [("left", "Left"), ("center", "Center"), ("right", "Right"), ("top", "Top")] {
-                                if btn(ui, l, 52.0) {
-                                    action = Some(k);
+                        ui.add_enabled_ui(!tab, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label("Align");
+                                for (k, l) in [("left", "Left"), ("center", "Center"), ("right", "Right"), ("top", "Top")] {
+                                    if btn(ui, l, 52.0) {
+                                        action = Some(k);
+                                    }
                                 }
-                            }
+                            });
                         });
                         if !sh::is_single_page(t) && !sh::is_chart_module(t) {
                             ui.horizontal(|ui| {
@@ -304,6 +460,7 @@ pub(super) fn show(ctx: &egui::Context, st: &mut State, s: &mut Session) -> Resu
                                 }
                             });
                         }
+                        ui.add_enabled_ui(!tab, |ui| {
                         ui.horizontal(|ui| {
                             if btn(ui, "Copy Ctrl-C", 120.0) {
                                 action = Some("copy");
@@ -320,22 +477,27 @@ pub(super) fn show(ctx: &egui::Context, st: &mut State, s: &mut Session) -> Resu
                                 action = Some("redo");
                             }
                         });
-                        ui.add_space(8.0);
-                        ui.horizontal(|ui| {
-                            if btn(ui, "Delete", 80.0) {
-                                action = Some("delete");
-                            }
-                            if ui.add(Button::new(RichText::new("Save").strong()).min_size(vec2(80.0, 26.0))).clicked() {
-                                action = Some("save");
-                            }
-                            if btn(ui, "Cancel", 80.0) {
-                                action = Some("cancel");
-                            }
                         });
-                    } else if btn(ui, "Close", 80.0) {
-                        action = Some("cancel");
                     }
                 });
+                // The window's buttons stay in view below the scrolling side panel.
+                ui.add_space(6.0);
+                let tab = ew.e.tab_mode;
+                if !internal {
+                    ui.horizontal(|ui| {
+                        if btn_on(ui, !tab, "Delete", 80.0) {
+                            action = Some("delete");
+                        }
+                        if ui.add_enabled(!tab, Button::new(RichText::new("Save").strong()).min_size(vec2(80.0, 26.0))).clicked() {
+                            action = Some("save");
+                        }
+                        if btn(ui, "Cancel", 80.0) {
+                            action = Some("cancel");
+                        }
+                    });
+                } else if btn(ui, "Close", 80.0) {
+                    action = Some("cancel");
+                }
             });
         });
     });
@@ -353,8 +515,8 @@ pub(super) fn show(ctx: &egui::Context, st: &mut State, s: &mut Session) -> Resu
                 egui::Key::ArrowLeft if !ew.e.selected.is_empty() => ew.e.nudge(-step, 0),
                 egui::Key::ArrowRight if !ew.e.selected.is_empty() => ew.e.nudge(step, 0),
                 egui::Key::Delete | egui::Key::Backspace if !ew.e.selected.is_empty() => ew.ask = Some(Ask::DeleteFields),
-                egui::Key::C if ctrl => action = Some("copy"),
-                egui::Key::V if ctrl => action = Some("paste"),
+                egui::Key::C if ctrl && !ew.e.tab_mode => action = Some("copy"),
+                egui::Key::V if ctrl && !ew.e.tab_mode => action = Some("paste"),
                 egui::Key::Z if ctrl => action = Some("undo"),
                 egui::Key::Y if ctrl => action = Some("redo"),
                 _ => {}
@@ -389,13 +551,18 @@ pub(super) fn show(ctx: &egui::Context, st: &mut State, s: &mut Session) -> Resu
             st.props = Some(PropsWin { p, lists, def: ew.e.sheet.def.clone(), from_editor: true });
             return Ok(());
         }
+        Some("tab") => ew.e.toggle_tab_mode(),
+        Some("mobileheader") => ew.ask = Some(Ask::MobileHeader(None, String::new())),
+        Some("snap") => ew.ask = Some(Ask::Snap(ew.e.snap.to_string())),
         Some("all") => {
             ew.e.show = [true; 17];
             ew.e.selected.clear();
+            ew.e.show_changed();
         }
         Some("none") => {
             ew.e.show = [false; 17];
             ew.e.selected.clear();
+            ew.e.show_changed();
         }
         Some("left") => msg = ew.e.align(Align::Left).err(),
         Some("center") => msg = ew.e.align(Align::Center).err(),
@@ -419,16 +586,15 @@ pub(super) fn show(ctx: &egui::Context, st: &mut State, s: &mut Session) -> Resu
             ew.ask = Some(Ask::DeleteSheet);
         }
         Some("save") => match s.sheet_editor_save(&mut ew.e) {
+            Ok(edit::SaveOutcome::AskEClipboard(removed)) => {
+                msg = removed;
+                ew.ask = Some(Ask::EClipboard(false));
+            }
             Ok(out) => {
-                let num = ew.e.sheet.def.sheet_def_num;
                 if let edit::SaveOutcome::SavedRemoved(m) = out {
                     st.notice = Some(m);
                 }
-                st.editor = None;
-                refresh_list(st, s)?;
-                if let Some(l) = &mut st.list {
-                    l.sel_custom = l.w.custom.iter().position(|d| d.sheet_def_num == num);
-                }
+                return saved(st, s);
             }
             Err(e) => msg = Some(e.0),
         },
@@ -436,6 +602,11 @@ pub(super) fn show(ctx: &egui::Context, st: &mut State, s: &mut Session) -> Resu
     }
     if let Some(m) = msg {
         st.notice = Some(m);
+    }
+    if let Some(ew) = &mut st.editor {
+        if let Some(m) = ew.e.message.take() {
+            st.notice = Some(m);
+        }
     }
     Ok(())
 }
@@ -460,6 +631,14 @@ fn canvas(ui: &mut egui::Ui, ew: &mut EditorWin, ctrl: bool, edit_field: &mut Op
     painter.rect_stroke(Rect::from_min_size(origin, vec2(w as f32, h as f32)), 0.0, Stroke::new(1.0, Color32::from_gray(170)), StrokeKind::Outside);
     let to_doc = |p: Pos2| ((p.x - origin.x).round() as i32, (p.y - origin.y).round() as i32);
     let at = |x: i32, y: i32| origin + vec2(x as f32, y as f32);
+    // The auto snap grid (light gray).
+    let (sx, sy) = ew.e.snap_lines();
+    for x in &sx {
+        painter.line_segment([at(*x, 0), at(*x, h)], Stroke::new(1.0, Color32::from_gray(235)));
+    }
+    for y in &sy {
+        painter.line_segment([at(0, *y), at(w, *y)], Stroke::new(1.0, Color32::from_gray(235)));
+    }
     // Page breaks (dashed green), as panelMain_Paint draws them.
     let hp = edit::height_page(&d);
     let wp = edit::width_page(&d);
@@ -520,6 +699,14 @@ fn canvas(ui: &mut egui::Ui, ew: &mut EditorWin, ctrl: bool, edit_field: &mut Op
             T::Rectangle => {
                 painter.rect_stroke(r, 0.0, Stroke::new(1.0, c), StrokeKind::Inside);
             }
+            T::ComboBox => {
+                painter.rect_stroke(r, 0.0, Stroke::new(1.0, if sel { Color32::RED } else { Color32::from_gray(120) }), StrokeKind::Inside);
+                let shown = f.field_value.split(';').next().unwrap_or("").to_string();
+                text_at(&painter, &shown, if sel { Color32::RED } else { Color32::BLACK }, 8.5, false, 0);
+                let a = r.right_center() + vec2(-8.0, -2.0);
+                painter.line_segment([a + vec2(-3.0, 0.0), a + vec2(0.0, 3.0)], Stroke::new(1.0, Color32::DARK_GRAY));
+                painter.line_segment([a + vec2(0.0, 3.0), a + vec2(3.0, 0.0)], Stroke::new(1.0, Color32::DARK_GRAY));
+            }
             T::Image => match ew.texture(ui.ctx(), &f.field_name) {
                 Some(tex) => {
                     painter.image(tex.id(), r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
@@ -534,6 +721,18 @@ fn canvas(ui: &mut egui::Ui, ew: &mut EditorWin, ctrl: bool, edit_field: &mut Op
                 let cat = |n: i64| ew.cat_name(n);
                 text_at(&painter, &edit::list_text(&f, &cat), if sel { Color32::RED } else { Color32::from_gray(90) }, 8.0, false, 0);
             }
+        }
+        if let Some((n, clicked)) = ew.e.tab_badge(*fi) {
+            let fid = FontId::proportional(9.0);
+            let galley = painter.layout_no_wrap(n.to_string(), fid, if clicked { Color32::BLUE } else { Color32::WHITE });
+            let b = Rect::from_min_size(at(f.x_pos - 1, f.y_pos - 1), vec2(galley.size().x + 2.0, 12.0));
+            if clicked {
+                painter.rect_filled(b, 0.0, Color32::WHITE);
+                painter.rect_stroke(b, 0.0, Stroke::new(1.0, Color32::BLUE), StrokeKind::Inside);
+            } else {
+                painter.rect_filled(b, 0.0, Color32::BLUE);
+            }
+            painter.galley(b.min + vec2(1.0, 0.0), galley, Color32::BLUE);
         }
         if sel && selected.len() == 1 && !matches!(f.field_type, T::Image | T::Line) {
             // The resize handle.
@@ -598,12 +797,16 @@ fn show_field_win(ctx: &egui::Context, st: &mut State, s: &mut Session) -> Resul
         FieldWin::Line(_) => "Edit Line",
         FieldWin::Rect(_) => "Edit Rectangle",
         FieldWin::Image(_) => "Edit Image",
+        FieldWin::Sig(_) => "Edit Signature Box Field",
+        FieldWin::Combo(_) => "Edit ComboBox",
+        FieldWin::PatImage(_) => "Edit Patient Image",
         FieldWin::Other(_) => "Field",
     };
     let mut open = true;
     let sheet_snapshot = ew.e.sheet.clone();
     let mut check_reselect = false;
     let mut image_changed = false;
+    let mut preset: Option<&'static str> = None;
     egui::Window::new(title).id(egui::Id::unique("sheets_field_win")).open(&mut open).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_TOP, vec2(0.0, 40.0)).max_width(700.0).max_height(ctx.content_rect().height() - 60.0).show(ctx, |ui| {
         egui::ScrollArea::vertical().max_height(ctx.content_rect().height() - 140.0).show(ui, |ui| {
             ui.add_enabled_ui(!read_only, |ui| match win {
@@ -844,6 +1047,97 @@ fn show_field_win(ctx: &egui::Context, st: &mut State, s: &mut Session) -> Resul
                         });
                     });
                 }
+                FieldWin::PatImage(w) => {
+                    ui.horizontal(|ui| {
+                        ui.label("Image Category");
+                        let shown = w.sel.map(|i| w.cats[i].1.clone()).unwrap_or_default();
+                        egui::ComboBox::from_id_salt("sheets_patimage_cat").selected_text(shown).width(200.0).show_ui(ui, |ui| {
+                            for (i, c) in w.cats.clone().iter().enumerate() {
+                                if ui.selectable_label(w.sel == Some(i), &c.1).clicked() {
+                                    w.sel = Some(i);
+                                }
+                            }
+                        });
+                    });
+                    pos_boxes(ui, &mut w.pos);
+                }
+                FieldWin::Sig(w) => {
+                    ui.horizontal(|ui| {
+                        ui.label("Name");
+                        ui.text_edit_singleline(&mut w.name);
+                    });
+                    pos_boxes(ui, &mut w.pos);
+                    if mobile {
+                        ui.horizontal(|ui| {
+                            ui.label("Mobile Caption");
+                            ui.text_edit_singleline(&mut w.ui_label);
+                        });
+                    }
+                    ui.checkbox(&mut w.required, "Required");
+                    ui.checkbox(&mut w.allow_electronic, "Allow Electronic Signatures");
+                    ui.checkbox(&mut w.restrict_to_providers, "Restrict Signatures to Providers");
+                }
+                FieldWin::Combo(w) => {
+                    ui.horizontal_top(|ui| {
+                        ui.vertical(|ui| {
+                            pos_boxes(ui, &mut w.pos);
+                            ui.horizontal(|ui| {
+                                ui.label("Tab Order");
+                                ui.add(egui::TextEdit::singleline(&mut w.tab_order).desired_width(50.0));
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label("Reportable Name");
+                                ui.text_edit_singleline(&mut w.reportable);
+                            });
+                            if mobile {
+                                ui.horizontal(|ui| {
+                                    ui.label("Mobile Caption");
+                                    ui.text_edit_singleline(&mut w.ui_label);
+                                });
+                            }
+                            ui.horizontal(|ui| {
+                                ui.label("Option");
+                                let r = ui.add(egui::TextEdit::singleline(&mut w.option).desired_width(150.0));
+                                if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                                    w.add();
+                                }
+                                if btn(ui, "Add", 60.0) {
+                                    w.add();
+                                }
+                            });
+                            ui.label("Pre-set options");
+                            card(ui, vec2(160.0, 110.0), |ui| {
+                                for p in edit::COMBO_PRESETS {
+                                    if ui.selectable_label(false, p).clicked() {
+                                        preset = Some(p);
+                                    }
+                                }
+                            });
+                        });
+                        ui.vertical(|ui| {
+                            card(ui, vec2(220.0, 300.0), |ui| {
+                                egui::ScrollArea::vertical().id_salt("sheets_combo_opts").auto_shrink([false, false]).show(ui, |ui| {
+                                    for (i, o) in w.options.clone().iter().enumerate() {
+                                        if ui.selectable_label(w.sel == Some(i), o).clicked() {
+                                            w.sel = Some(i);
+                                        }
+                                    }
+                                });
+                            });
+                            ui.horizontal(|ui| {
+                                if btn(ui, "Up", 50.0) {
+                                    w.up();
+                                }
+                                if btn(ui, "Down", 50.0) {
+                                    w.down();
+                                }
+                                if btn(ui, "Remove", 70.0) {
+                                    w.remove();
+                                }
+                            });
+                        });
+                    });
+                }
                 FieldWin::Other(f) => {
                     ui.label(format!("{} ({})", f.field_name, sh::field_type_description(f.field_type)));
                     ui.label("Editing this kind of field is not built yet in this program.");
@@ -862,6 +1156,15 @@ fn show_field_win(ctx: &egui::Context, st: &mut State, s: &mut Session) -> Resul
             }
         });
     });
+    if let Some(p) = preset {
+        let (hide, snomed) = s.sheet_combo_preset_checks().map_err(|e| e.0)?;
+        if let Some((_, FieldWin::Combo(w))) = &mut st.editor.as_mut().unwrap().field_win {
+            if let Err(m) = w.preset(p, hide, snomed) {
+                st.notice = Some(m);
+            }
+        }
+        return Ok(());
+    }
     if let Some(p) = auto_note_pick {
         if let FieldWin::Input(w) = win {
             edit::input_auto_note(w, p.0, &p.1);
@@ -993,4 +1296,27 @@ fn color_box(ui: &mut egui::Ui, c: &mut i32) {
             *c = argb(col);
         }
     });
+}
+
+/// The window closes after a save, and the list selects the saved sheet.
+fn saved(st: &mut State, s: &mut Session) -> Result<(), String> {
+    let num = st.editor.as_ref().map_or(0, |ew| ew.e.sheet.def.sheet_def_num);
+    st.editor = None;
+    refresh_list(st, s)?;
+    if let Some(l) = &mut st.list {
+        l.sel_custom = l.w.custom.iter().position(|d| d.sheet_def_num == num);
+    }
+    Ok(())
+}
+
+/// Save after the eClipboard question.
+fn finish_save(st: &mut State, s: &mut Session, force: bool) -> Result<(), String> {
+    let Some(ew) = &mut st.editor else { return Ok(()) };
+    match s.sheet_editor_save_eclipboard(&mut ew.e, force) {
+        Ok(()) => saved(st, s),
+        Err(e) => {
+            st.notice = Some(e.0);
+            Ok(())
+        }
+    }
 }

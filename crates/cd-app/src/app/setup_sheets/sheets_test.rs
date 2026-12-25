@@ -10,6 +10,12 @@ use egui_kittest::{kittest::Queryable, Harness};
 
 type Ui = Harness<'static, App>;
 
+/// The sheet tests take turns: each one's clean-up removes the "ZZ" sheets it finds.
+static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+fn turn() -> std::sync::MutexGuard<'static, ()> {
+    TURN.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn started() -> Ui {
     let mut app = App::new(None);
     app.folder = std::env::temp_dir().join("cd-test-sheets");
@@ -60,6 +66,7 @@ struct Restore {
     max_field: i64,
     max_log: i64,
     max_sig: i64,
+    max_eclip: i64,
 }
 
 impl Restore {
@@ -71,6 +78,7 @@ impl Restore {
             max_field: n(&mut db, "SELECT IFNULL(MAX(SheetFieldDefNum),0) FROM sheetfielddef"),
             max_log: n(&mut db, "SELECT IFNULL(MAX(SecurityLogNum),0) FROM securitylog"),
             max_sig: n(&mut db, "SELECT IFNULL(MAX(SignalNum),0) FROM signalod"),
+            max_eclip: n(&mut db, "SELECT IFNULL(MAX(EClipboardSheetDefNum),0) FROM eclipboardsheetdef"),
         }
     }
 }
@@ -86,11 +94,13 @@ impl Drop for Restore {
             (),
         );
         let _ = db.execute(&format!("DELETE FROM signalod WHERE SignalNum>{} AND IType=31 AND FKeyType='Undefined'", self.max_sig), ());
+        let _ = db.execute(&format!("DELETE FROM eclipboardsheetdef WHERE EClipboardSheetDefNum>{}", self.max_eclip), ());
     }
 }
 
 #[test]
 fn sheets_window_copy_new_edit_delete() {
+    let _turn = turn();
     let guard = Restore::new();
     let max_def = guard.max_def;
     let mut h = started();
@@ -243,6 +253,7 @@ fn sheets_window_copy_new_edit_delete() {
 
 #[test]
 fn sheet_editor_canvas_moves_and_resizes() {
+    let _turn = turn();
     let mut sheet = sh::Sheet { def: sh::new_sheet(), fields: vec![] };
     sheet.def.sheet_type = cd_model::SheetTypeEnum::PatientLetter;
     let mut e = Editor::new(sheet, true, false);
@@ -278,4 +289,233 @@ fn sheet_editor_canvas_moves_and_resizes() {
     assert_eq!(e.page_remove().unwrap_err(), "Already at one page minimum.");
     e.page_add().unwrap();
     assert_eq!(e.sheet.def.page_count, 2);
+}
+
+/// A medical history (a sheet with a mobile layout) used by eClipboard: an input without a mobile caption stops Save,
+/// turning the mobile layout off is refused, and Save asks whether patients fill the sheet out again.
+#[test]
+fn sheet_editor_mobile_layout_and_eclipboard() {
+    let _turn = turn();
+    let guard = Restore::new();
+    let mut h = started();
+    let new = {
+        let m = main(&mut h);
+        let w = m.session.sheets_window().unwrap();
+        let i = w.internal.iter().position(|x| x.def.description == "Medical History").unwrap();
+        let a = m.session.sheets_copy_internal(&w, i).unwrap();
+        a.sheet_def_num
+    };
+    {
+        let db = &mut main(&mut h).session.db;
+        db.execute("UPDATE sheetdef SET Description='ZZ Mobile' WHERE SheetDefNum=?", (new,)).unwrap();
+        db.execute("INSERT INTO eclipboardsheetdef (SheetDefNum,IgnoreSheetDefNums,Frequency,SheetDefNumsConsidered) VALUES (?,'',0,'')", (new,)).unwrap();
+        let m = main(&mut h);
+        let w = m.session.sheets_window().unwrap();
+        m.setup_sheets.list = Some(ListWin { w, filter: vec![], sel_internal: None, sel_custom: None });
+        let sheet = m.session.sheet_load(new).unwrap().unwrap();
+        m.setup_sheets.editor = Some(EditorWin::new(&mut m.session, Editor::new(sheet, false, false)).unwrap());
+    }
+    h.run_steps(3);
+    {
+        let e = &main(&mut h).setup_sheets.editor.as_ref().unwrap().e;
+        assert!(e.eclipboard_uses && e.mobile.visible, "eClipboard uses it; the mobile designer opens with it");
+    }
+    // A new input field: after the list is refilled it is in the designer, without a mobile caption.
+    {
+        let ew = main(&mut h).setup_sheets.editor.as_mut().unwrap();
+        let d = ew.e.sheet.def.clone();
+        let mut f = cd_core::setup_sheets::edit::new_for_button(&d, cd_model::SheetFieldType::InputField);
+        f.field_name = "misc".into();
+        f.x_pos = 300;
+        f.y_pos = 1050;
+        f.width = 100;
+        f.height = 20;
+        ew.e.add_from_window(f);
+        ew.e.show_changed();
+    }
+    press(&mut h, "Save");
+    assert_eq!(
+        notice(&mut h).as_deref(),
+        Some("All mobile fields must have a valid Mobile Caption. Turn off 'Use Mobile Layout' for this Sheet or set all Mobile Captions.")
+    );
+    ok_notice(&mut h);
+    // Turning the mobile layout off is refused while eClipboard uses the sheet.
+    {
+        let ew = main(&mut h).setup_sheets.editor.as_mut().unwrap();
+        let mut d = ew.e.sheet.def.clone();
+        d.has_mobile_layout = false;
+        ew.e.apply_properties(d, None);
+    }
+    h.run_steps(2);
+    assert!(notice(&mut h).unwrap_or_default().starts_with("This sheet is currently being used by eClipboard"));
+    assert!(main(&mut h).setup_sheets.editor.as_ref().unwrap().e.sheet.def.has_mobile_layout, "the mobile layout stays on");
+    ok_notice(&mut h);
+    // Give the input its caption (the field window's OK refills the list).
+    {
+        let ew = main(&mut h).setup_sheets.editor.as_mut().unwrap();
+        let i = ew.e.sheet.fields.iter().position(|f| f.field_type == cd_model::SheetFieldType::InputField && f.y_pos == 1050).unwrap();
+        let mut f = ew.e.sheet.fields[i].clone();
+        f.ui_label_mobile = "Note:".into();
+        ew.e.apply_edit(i, Some(f));
+    }
+    press(&mut h, "Save");
+    assert!(h.query_by_label(cd_core::setup_sheets::edit::ECLIPBOARD_QUESTION).is_some(), "the eClipboard question");
+    h.get_by_label(cd_core::setup_sheets::edit::ECLIPBOARD_CHECK).click();
+    h.run_steps(2);
+    press(&mut h, "OK");
+    assert!(h.query_by_label(cd_core::setup_sheets::edit::ECLIPBOARD_SURE).is_some(), "are you sure");
+    press(&mut h, "Yes");
+    assert!(main(&mut h).setup_sheets.editor.is_none(), "saved and closed");
+    assert_eq!(one(&mut h, &format!("SELECT RevID FROM sheetdef WHERE SheetDefNum={new}")), "2");
+    assert_eq!(one(&mut h, &format!("SELECT PrefillStatusOverride FROM eclipboardsheetdef WHERE SheetDefNum={new}")), "2", "patients fill it out again");
+    let tom: i64 = one(&mut h, &format!("SELECT TabOrderMobile FROM sheetfielddef WHERE SheetDefNum={new} AND FieldType=1 AND YPos=1050")).parse().unwrap();
+    assert!(tom > 0, "the new input has a mobile place");
+    drop(h);
+    let mut db = db().unwrap();
+    db.execute(&format!("DELETE FROM sheetfielddef WHERE SheetDefNum={new}"), ()).unwrap();
+    db.execute(&format!("DELETE FROM sheetdef WHERE SheetDefNum={new}"), ()).unwrap();
+    drop(guard);
+}
+
+/// The signature box and combo box windows, Tab Order mode and Auto Snap on a copied patient form.
+#[test]
+fn sheet_editor_sig_combo_tab_snap() {
+    let _turn = turn();
+    let guard = Restore::new();
+    let mut h = started();
+    let new = {
+        let m = main(&mut h);
+        let w = m.session.sheets_window().unwrap();
+        let i = w.internal.iter().position(|x| x.def.description == "Registration Form").unwrap();
+        m.session.sheets_copy_internal(&w, i).unwrap().sheet_def_num
+    };
+    {
+        let m = main(&mut h);
+        m.session.db.execute("UPDATE sheetdef SET Description='ZZ Tab' WHERE SheetDefNum=?", (new,)).unwrap();
+        let w = m.session.sheets_window().unwrap();
+        m.setup_sheets.list = Some(ListWin { w, filter: vec![], sel_internal: None, sel_custom: None });
+        let sheet = m.session.sheet_load(new).unwrap().unwrap();
+        m.setup_sheets.editor = Some(EditorWin::new(&mut m.session, Editor::new(sheet, false, false)).unwrap());
+    }
+    h.run_steps(3);
+    let count = |h: &mut Ui| main(h).setup_sheets.editor.as_ref().unwrap().e.sheet.fields.len();
+    let before = count(&mut h);
+
+    // Signature box: required and restricted to providers is refused.
+    press(&mut h, "Signature");
+    assert!(h.query_by_label("Edit Signature Box Field").is_some());
+    if let Some((_, FieldWin::Sig(w))) = &mut main(&mut h).setup_sheets.editor.as_mut().unwrap().field_win {
+        w.required = true;
+        w.restrict_to_providers = true;
+        w.ui_label = "Sign here".into();
+    }
+    press(&mut h, "Save");
+    assert_eq!(notice(&mut h).as_deref(), Some("You may not require signature boxes that are restricted to providers."));
+    ok_notice(&mut h);
+    if let Some((_, FieldWin::Sig(w))) = &mut main(&mut h).setup_sheets.editor.as_mut().unwrap().field_win {
+        w.restrict_to_providers = false;
+    }
+    press(&mut h, "Save");
+    assert_eq!(count(&mut h), before + 1, "the signature box is added");
+
+    // Combo box: an option typed, then a pre-set list replaces the options.
+    press(&mut h, "Combo Box");
+    assert!(h.query_by_label("Edit ComboBox").is_some());
+    if let Some((_, FieldWin::Combo(w))) = &mut main(&mut h).setup_sheets.editor.as_mut().unwrap().field_win {
+        w.option = "Typed".into();
+    }
+    h.run_steps(1);
+    press(&mut h, "Add");
+    pick(&mut h, "Urgency");
+    {
+        let ew = main(&mut h).setup_sheets.editor.as_ref().unwrap();
+        let Some((_, FieldWin::Combo(w))) = &ew.field_win else { panic!("combo window") };
+        assert_eq!(w.options, vec!["Unknown", "NoProblems", "NeedsCare", "Urgent"]);
+    }
+    press(&mut h, "Save");
+    {
+        let e = &main(&mut h).setup_sheets.editor.as_ref().unwrap().e;
+        let f = e.sheet.fields.iter().find(|f| f.field_type == cd_model::SheetFieldType::ComboBox).unwrap();
+        assert_eq!((f.field_name.as_str(), f.field_value.as_str(), f.width, f.height), ("", ";Unknown|NoProblems|NeedsCare|Urgent", 155, 19));
+    }
+
+    // A mobile header: added from its box, renamed, then deleted (no undo step either time).
+    let undo_before = main(&mut h).setup_sheets.editor.as_ref().unwrap().e.undo_text().map(|x| x.to_string());
+    press(&mut h, "Add Mobile Header");
+    main(&mut h).setup_sheets.editor.as_mut().unwrap().ask = Some(super::editor::Ask::MobileHeader(None, "About you".into()));
+    h.run_steps(2);
+    press(&mut h, "OK");
+    let mh = {
+        let e = &main(&mut h).setup_sheets.editor.as_ref().unwrap().e;
+        e.sheet.fields.iter().position(|f| f.field_type == cd_model::SheetFieldType::MobileHeader && f.ui_label_mobile == "About you").expect("header added")
+    };
+    {
+        let m = main(&mut h);
+        let ew = m.setup_sheets.editor.as_mut().unwrap();
+        ew.edit_field(mh, &mut m.session);
+    }
+    main(&mut h).setup_sheets.editor.as_mut().unwrap().ask = Some(super::editor::Ask::MobileHeader(Some(mh), "About".into()));
+    h.run_steps(2);
+    press(&mut h, "OK");
+    assert!(main(&mut h).setup_sheets.editor.as_ref().unwrap().e.sheet.fields.iter().any(|f| f.ui_label_mobile == "About" && f.field_type == cd_model::SheetFieldType::MobileHeader));
+    let mh = main(&mut h).setup_sheets.editor.as_ref().unwrap().e.sheet.fields.iter().position(|f| f.ui_label_mobile == "About").unwrap();
+    main(&mut h).setup_sheets.editor.as_mut().unwrap().ask = Some(super::editor::Ask::MobileHeader(Some(mh), "About".into()));
+    h.run_steps(2);
+    press(&mut h, "Delete");
+    assert!(!main(&mut h).setup_sheets.editor.as_ref().unwrap().e.sheet.fields.iter().any(|f| f.ui_label_mobile == "About"));
+    assert_eq!(main(&mut h).setup_sheets.editor.as_ref().unwrap().e.undo_text().map(|x| x.to_string()), undo_before);
+
+    // Patient image: a category must be picked (when the images are kept in a folder).
+    if !main(&mut h).setup_sheets.editor.as_ref().unwrap().images_in_db {
+        press(&mut h, "Pat Image");
+        assert!(h.query_by_label("Edit Patient Image").is_some());
+        press(&mut h, "Save");
+        assert_eq!(notice(&mut h).as_deref(), Some("Please select an image category first."));
+        ok_notice(&mut h);
+        press(&mut h, "Cancel");
+    }
+
+    // Tab Order mode: a click numbers an input field 1; clicking it again takes it out (0).
+    press(&mut h, "Tab Order");
+    let fi = {
+        let e = &mut main(&mut h).setup_sheets.editor.as_mut().unwrap().e;
+        assert!(e.tab_mode);
+        let fi = e.sheet.fields.iter().position(|f| f.field_type == cd_model::SheetFieldType::InputField && f.field_name == "LName").unwrap();
+        e.tab_click(fi);
+        let fi = e.sheet.fields.iter().position(|f| f.field_name == "LName").unwrap();
+        assert_eq!((e.sheet.fields[fi].tab_order, e.tab_badge(fi)), (1, Some((1, true))));
+        e.tab_click(fi);
+        e.sheet.fields.iter().position(|f| f.field_name == "LName").unwrap()
+    };
+    assert_eq!(main(&mut h).setup_sheets.editor.as_ref().unwrap().e.sheet.fields[fi].tab_order, 0);
+    press(&mut h, "Tab Order");
+
+    // Auto Snap: 5 is refused; 20 snaps a moved field to the grid corner above and left of it.
+    press(&mut h, "Auto Snap");
+    main(&mut h).setup_sheets.editor.as_mut().unwrap().ask = Some(super::editor::Ask::Snap("5".into()));
+    h.run_steps(2);
+    press(&mut h, "OK");
+    assert_eq!(notice(&mut h).as_deref(), Some("Please enter a value between 10 and 100, or 0 to disable."));
+    ok_notice(&mut h);
+    main(&mut h).setup_sheets.editor.as_mut().unwrap().ask = Some(super::editor::Ask::Snap("20".into()));
+    h.run_steps(2);
+    press(&mut h, "OK");
+    {
+        let e = &mut main(&mut h).setup_sheets.editor.as_mut().unwrap().e;
+        assert_eq!(e.snap, 20);
+        let fi = e.sheet.fields.iter().position(|f| f.field_name == "FName").unwrap();
+        let (x, y) = (e.sheet.fields[fi].x_pos + 2, e.sheet.fields[fi].y_pos + 2);
+        let d = e.mouse_down(x, y, false);
+        let mut d = d;
+        e.mouse_drag(&mut d, x + 13, y + 27);
+        e.mouse_up(d, x + 13, y + 27);
+        let fi = e.sheet.fields.iter().position(|f| f.field_name == "FName").unwrap();
+        let f = &e.sheet.fields[fi];
+        assert_eq!((f.x_pos % 20, f.y_pos % 20), (0, 0), "snapped to the grid");
+    }
+    drop(h);
+    let mut db = db().unwrap();
+    db.execute(&format!("DELETE FROM sheetfielddef WHERE SheetDefNum={new}"), ()).unwrap();
+    db.execute(&format!("DELETE FROM sheetdef WHERE SheetDefNum={new}"), ()).unwrap();
+    drop(guard);
 }

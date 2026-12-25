@@ -2,7 +2,7 @@
 //! resizing, alignment, copy and paste, pages, undo, the field windows (static text, input, output, check box, line,
 //! rectangle, image) and Save with its checks and revision number.
 use super::{avail, field_type_description, fonts, is_chart_module, is_mobile_allowed, new_field, Sheet, BLACK};
-use crate::{fail, Result, Session};
+use crate::{Result, Session};
 use cd_model::{GrowthBehaviorEnum, SheetDef, SheetFieldDef, SheetFieldType, SheetTypeEnum};
 use std::cmp::Ordering;
 
@@ -138,15 +138,85 @@ pub struct Editor {
     rng: u64,
     /// Set by any change since the window opened (for the caller's "changed" flag).
     pub dirty: bool,
+    /// The mobile designer's copy and order (patient forms, medical histories, consents, exam sheets).
+    pub mobile: super::mobile::Mobile,
+    /// eClipboard rules use this sheet (the designer then refuses to turn the mobile layout off).
+    pub eclipboard_uses: bool,
+    /// A message from the last refill for the caller to show (the designer refusing to drop the mobile layout).
+    pub message: Option<String>,
+    /// Tab Order mode: clicks on input fields, check boxes and combo boxes number them in click order.
+    pub tab_mode: bool,
+    /// The fields clicked in Tab Order mode, in order (keys).
+    pub tab_list: Vec<i64>,
+    /// The auto snap column width (0 = off).
+    pub snap: i32,
 }
 
 impl Editor {
     pub fn new(sheet: Sheet, is_new: bool, is_internal: bool) -> Editor {
         let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64) | 1;
-        let mut e = Editor { sheet, is_new, is_internal, show: [true; 17], selected: vec![], undo: vec![], undo_level: 0, clipboard: vec![], paste_offset: 0, paste_offset_y: 0, rng: seed, dirty: false };
-        e.sort();
+        let mut e = Editor {
+            sheet,
+            is_new,
+            is_internal,
+            show: [true; 17],
+            selected: vec![],
+            undo: vec![],
+            undo_level: 0,
+            clipboard: vec![],
+            paste_offset: 0,
+            paste_offset_y: 0,
+            rng: seed,
+            dirty: false,
+            mobile: Default::default(),
+            eclipboard_uses: false,
+            message: None,
+            tab_mode: false,
+            tab_list: vec![],
+            snap: 0,
+        };
+        e.fill();
+        // Load opens the mobile designer when the sheet uses its mobile layout.
+        e.mobile.visible = e.sheet.def.has_mobile_layout;
         e.add_undo("Base");
         e
+    }
+
+    /// FillFieldList: the sort, then the mobile designer refreshed (writing its order into the sheet after the first time).
+    pub fn fill(&mut self) {
+        self.sort();
+        self.refresh_mobile();
+    }
+
+    fn refresh_mobile(&mut self) {
+        let (ro, ec) = (self.is_internal, self.eclipboard_uses);
+        if let Some(m) = self.mobile.refresh(&mut self.sheet, ro, ec) {
+            self.message = Some(m.to_string());
+        }
+    }
+
+    /// The mobile designer's Add Header: a mobile-only heading (the input box allows 255 characters).
+    pub fn add_mobile_header(&mut self, label: &str) {
+        let l: String = label.chars().take(255).collect();
+        self.add_field(new_mobile_header(&l));
+        self.fill();
+    }
+
+    /// A mobile header's input box: a new caption, or Delete (None). 24.3 records no undo step for either.
+    pub fn edit_mobile_header(&mut self, field: usize, label: Option<&str>) {
+        match label {
+            None => {
+                self.sheet.fields.remove(field);
+                self.selected.clear();
+            }
+            Some(l) => self.sheet.fields[field].ui_label_mobile = l.chars().take(255).collect(),
+        }
+        self.fill();
+    }
+
+    /// A Show box, Show All or Show None changed (24.3 refills the list).
+    pub fn show_changed(&mut self) {
+        self.fill();
     }
 
     /// The window title.
@@ -226,8 +296,15 @@ impl Editor {
         if !self.can_undo() {
             return;
         }
+        let target = &self.undo[self.undo.len() - 2 - self.undo_level].fields;
+        let only_movements = target.len() == self.sheet.fields.len() && target.iter().zip(&self.sheet.fields).all(|(a, b)| a.sheet_field_def_num == b.sheet_field_def_num);
         self.undo_level += 1;
         self.restore_level();
+        if !only_movements {
+            self.fill();
+        } else if self.mobile.visible {
+            self.refresh_mobile();
+        }
     }
 
     pub fn redo(&mut self) {
@@ -236,6 +313,7 @@ impl Editor {
         }
         self.undo_level -= 1;
         self.restore_level();
+        self.fill();
     }
 
     fn restore_level(&mut self) {
@@ -275,6 +353,7 @@ impl Editor {
     pub fn add_from_window(&mut self, f: SheetFieldDef) {
         self.add_field(f);
         self.selected.clear();
+        self.fill();
     }
 
     /// The showing row of a field index.
@@ -335,9 +414,80 @@ impl Editor {
         contains((f.x_pos + f.width - 2, f.y_pos + f.height - 2, 5, 5), x, y).then_some(fi)
     }
 
+    /// The Tab Order button: turns the mode on (starting a new click order) or off.
+    pub fn toggle_tab_mode(&mut self) {
+        self.tab_mode = !self.tab_mode;
+        if self.tab_mode {
+            self.tab_list.clear();
+        }
+    }
+
+    /// RenumberTabOrderHelper: the clicked fields numbered from 1, then the list refilled.
+    fn renumber_tab_order(&mut self) {
+        for (i, k) in self.tab_list.clone().iter().enumerate() {
+            if let Some(f) = self.sheet.fields.iter_mut().find(|f| f.sheet_field_def_num == *k) {
+                f.tab_order = i as i32 + 1;
+            }
+        }
+        self.fill();
+    }
+
+    /// A field clicked in Tab Order mode: input fields, check boxes and combo boxes join the click order, or leave it
+    /// (their tab order becoming 0); the clicked ones are then numbered from 1.
+    pub fn tab_click(&mut self, fi: usize) {
+        let f = &mut self.sheet.fields[fi];
+        if !matches!(f.field_type, SheetFieldType::InputField | SheetFieldType::CheckBox | SheetFieldType::ComboBox) {
+            return;
+        }
+        let k = f.sheet_field_def_num;
+        if let Some(p) = self.tab_list.iter().position(|x| *x == k) {
+            f.tab_order = 0;
+            self.tab_list.remove(p);
+        } else {
+            self.tab_list.push(k);
+        }
+        self.renumber_tab_order();
+    }
+
+    /// The tab number box drawn on a field in Tab Order mode: (number, clicked this time).
+    pub fn tab_badge(&self, field: usize) -> Option<(i32, bool)> {
+        let f = &self.sheet.fields[field];
+        if !self.tab_mode || !matches!(f.field_type, SheetFieldType::InputField | SheetFieldType::CheckBox | SheetFieldType::ComboBox) {
+            return None;
+        }
+        Some((f.tab_order, self.tab_list.contains(&f.sheet_field_def_num)))
+    }
+
+    /// The Auto Snap box's OK: Err is 24.3's message (the box stays open).
+    pub fn set_snap(&mut self, text: &str) -> std::result::Result<(), String> {
+        let v: i32 = text.trim().parse().unwrap_or(0);
+        if v != 0 && !(10..=100).contains(&v) {
+            return Err("Please enter a value between 10 and 100, or 0 to disable.".into());
+        }
+        self.snap = v;
+        Ok(())
+    }
+
+    /// The snap grid's columns and rows (from 0 every `snap` across the page area).
+    pub fn snap_lines(&self) -> (Vec<i32>, Vec<i32>) {
+        if self.snap <= 0 {
+            return (vec![], vec![]);
+        }
+        let (w, h) = panel_size(&self.sheet.def);
+        let step = self.snap as usize;
+        ((0..=w.max(0)).step_by(step).collect(), (0..=h.max(0)).step_by(step).collect())
+    }
+
     /// A click on the canvas (MouseDown): selects, adds to the selection with Ctrl, or starts a selection rectangle.
     /// Returns what the drag that follows does.
     pub fn mouse_down(&mut self, x: i32, y: i32, ctrl: bool) -> Drag {
+        if self.tab_mode {
+            if let Some(r) = self.hit_test(x, y) {
+                let fi = self.showing()[r];
+                self.tab_click(fi);
+            }
+            return Drag::None;
+        }
         if self.is_internal {
             if let Some(r) = self.hit_test(x, y) {
                 self.selected = vec![r];
@@ -395,6 +545,16 @@ impl Editor {
 
     /// The button came up: a selection rectangle selects what it touches; a drag or resize becomes an undo step.
     pub fn mouse_up(&mut self, d: Drag, x: i32, y: i32) {
+        // Auto snap: every mouse up that is not a selection rectangle snaps the selected fields to the grid corner up
+        // and to the left (before the drag becomes an undo step).
+        if self.snap > 0 && !matches!(d, Drag::Select { .. }) {
+            let (xs, ys) = self.snap_lines();
+            for fi in self.selected_fields() {
+                let f = &mut self.sheet.fields[fi];
+                f.x_pos = xs.iter().rev().find(|v| **v <= f.x_pos).copied().unwrap_or(0);
+                f.y_pos = ys.iter().rev().find(|v| **v <= f.y_pos).copied().unwrap_or(0);
+            }
+        }
         match d {
             Drag::Select { x: x0, y: y0 } => {
                 let rect = (x0.min(x), y0.min(y), (x - x0).abs(), (y - y0).abs());
@@ -471,7 +631,7 @@ impl Editor {
         }
         self.selected.clear();
         self.add_undo("Delete");
-        self.sort();
+        self.fill();
         msg
     }
 
@@ -575,6 +735,7 @@ impl Editor {
             self.paste_offset = (self.paste_offset + 10) % 100;
         }
         self.add_undo("Paste");
+        self.fill();
         let s = self.showing();
         self.selected = (0..s.len()).filter(|r| keys.contains(&self.sheet.fields[s[*r]].sheet_field_def_num)).collect();
     }
@@ -618,12 +779,23 @@ impl Editor {
                 self.sheet.fields.remove(field);
                 self.selected.clear();
                 self.add_undo("Delete");
-                self.sort();
+                self.fill();
+            }
+            Some(f) if self.tab_mode => {
+                // In Tab Order mode the field takes its typed place in the click order.
+                let key = f.sheet_field_def_num;
+                let t = f.tab_order;
+                self.sheet.fields[field] = f;
+                self.tab_list.retain(|k| *k != key);
+                if t > 0 && t as usize <= self.tab_list.len() + 1 {
+                    self.tab_list.insert(t as usize - 1, key);
+                }
+                self.renumber_tab_order();
             }
             Some(f) => {
                 let key = f.sheet_field_def_num;
                 self.sheet.fields[field] = f;
-                self.sort();
+                self.fill();
                 let s = self.showing();
                 self.selected = (0..s.len()).filter(|r| self.sheet.fields[s[*r]].sheet_field_def_num == key).take(1).collect();
                 self.dirty = true;
@@ -637,7 +809,10 @@ impl Editor {
         if let Some(f) = fields {
             self.sheet.fields = f;
         }
-        self.sort();
+        self.fill();
+        if self.sheet.def.has_mobile_layout {
+            self.mobile.visible = true;
+        }
         self.add_undo("Edit Properties");
     }
 }
@@ -745,8 +920,120 @@ pub enum FieldWin {
     Line(ShapeWin),
     Rect(ShapeWin),
     Image(ImageWin),
-    /// A field type part 2 will edit: shown read only.
+    Sig(SigWin),
+    Combo(ComboWin),
+    PatImage(PatImageWin),
+    /// A field type not editable yet: shown read only.
     Other(SheetFieldDef),
+}
+
+/// The signature box window (FormSheetFieldSigBox), for patient and practice signature boxes.
+#[derive(Clone, Debug)]
+pub struct SigWin {
+    pub field: SheetFieldDef,
+    pub name: String,
+    pub pos: Pos,
+    pub required: bool,
+    pub allow_electronic: bool,
+    pub restrict_to_providers: bool,
+    pub ui_label: String,
+}
+
+/// The patient image window (FormSheetFieldPatImage): which image category's picture the sheet shows.
+#[derive(Clone, Debug)]
+pub struct PatImageWin {
+    pub field: SheetFieldDef,
+    pub pos: Pos,
+    /// The visible image categories (number, name), in order; the caller fills them (`pat_image_cats`).
+    pub cats: Vec<(i64, String)>,
+    pub sel: Option<usize>,
+}
+
+impl PatImageWin {
+    /// FillCombo: the categories, with the field's own selected.
+    pub fn set_cats(&mut self, cats: Vec<(i64, String)>) {
+        self.sel = cats.iter().position(|c| c.0.to_string() == self.field.field_name);
+        self.cats = cats;
+    }
+}
+
+/// The combo box window (FormSheetFieldComboBox).
+#[derive(Clone, Debug)]
+pub struct ComboWin {
+    pub field: SheetFieldDef,
+    pub pos: Pos,
+    pub tab_order: String,
+    pub reportable: String,
+    pub ui_label: String,
+    /// The selected option kept from the field (24.3's _selectedOption; None for a new combo box).
+    pub selected: Option<String>,
+    pub options: Vec<String>,
+    /// The Option box.
+    pub option: String,
+    /// The options list's selection.
+    pub sel: Option<usize>,
+}
+
+/// The combo box window's "Pre-set options" list.
+pub const COMBO_PRESETS: [&str; 6] = ["Clear", "Gender Identity", "Sexual Orientation", "Patient Race", "Patient Grade", "Urgency"];
+
+impl ComboWin {
+    /// A pre-set picked (listComboType_SelectionChangeCommitted): the options are replaced by the list's values. Err is
+    /// 24.3's message (Gender Identity and Sexual Orientation need public health on and SNOMED CT codes); the options
+    /// are cleared either way.
+    pub fn preset(&mut self, name: &str, hide_public_health: bool, snomed_count: i64) -> std::result::Result<(), String> {
+        self.options.clear();
+        self.sel = None;
+        if name == "Gender Identity" || name == "Sexual Orientation" {
+            if hide_public_health {
+                return Err(format!("Public Health is required to use {name}. Turn on Public Health in the Show Features window"));
+            }
+            if snomed_count == 0 {
+                return Err(format!("SNOMEDCT codes must be downloaded to use {name}. SNOMEDCT codes can be imported from the Code Systems Importer window"));
+            }
+        }
+        let values: &[&str] = match name {
+            "Gender Identity" => &["Male", "Female", "TransgenderMale", "TransgenderFemale", "Genderqueer", "AdditionalGenderCategory", "ChooseNotToDisclose"],
+            "Sexual Orientation" => &["GayLesbian", "Straight", "Bisexual", "AdditionalOrientation", "DontKnow", "ChooseNotToDisclose"],
+            "Patient Race" => &["Unknown", "Multiracial", "HispanicLatino", "AfricanAmerican", "White", "HawaiiOrPacIsland", "AmericanIndian", "Asian", "Other", "Aboriginal", "BlackHispanic"],
+            "Patient Grade" => &[
+                "Unknown", "First", "Second", "Third", "Fourth", "Fifth", "Sixth", "Seventh", "Eighth", "Ninth", "Tenth", "Eleventh", "Twelfth", "PrenatalWIC", "PreK", "Kindergarten", "Other",
+            ],
+            "Urgency" => &["Unknown", "NoProblems", "NeedsCare", "Urgent"],
+            _ => &[],
+        };
+        self.options = values.iter().map(|v| v.to_string()).collect();
+        Ok(())
+    }
+
+    /// Add (or Enter in the Option box): a non-blank option is appended and the box cleared.
+    pub fn add(&mut self) {
+        if self.option.trim().is_empty() {
+            return;
+        }
+        self.options.push(std::mem::take(&mut self.option));
+    }
+
+    pub fn remove(&mut self) {
+        if let Some(i) = self.sel.filter(|i| *i < self.options.len()) {
+            self.options.remove(i);
+            self.sel = None;
+        }
+    }
+
+    pub fn up(&mut self) {
+        if let Some(i) = self.sel.filter(|i| *i > 0 && *i < self.options.len()) {
+            self.options.swap(i, i - 1);
+            self.sel = Some(i - 1);
+        }
+    }
+
+    pub fn down(&mut self) {
+        if let Some(i) = self.sel.filter(|i| *i + 1 < self.options.len()) {
+            self.options.swap(i, i + 1);
+            self.sel = Some(i + 1);
+        }
+    }
 }
 
 /// The static text window (FormSheetFieldStatic).
@@ -979,6 +1266,37 @@ impl FieldWin {
                 }
                 check_select(&mut w, sheet, lists);
                 FieldWin::Check(w)
+            }
+            T::PatImage => FieldWin::PatImage(PatImageWin { field: f.clone(), pos: Pos::of(f), cats: vec![], sel: None }),
+            T::SigBox | T::SigBoxPractice => FieldWin::Sig(SigWin {
+                field: f.clone(),
+                name: f.field_name.clone(),
+                pos: Pos::of(f),
+                required: f.is_required,
+                allow_electronic: f.can_electronically_sign,
+                restrict_to_providers: f.is_sig_prov_restricted,
+                ui_label: f.ui_label_mobile.clone(),
+            }),
+            T::ComboBox => {
+                let (selected, options) = if f.field_value.is_empty() {
+                    (None, vec![])
+                } else {
+                    let mut parts = f.field_value.split(';');
+                    let sel = parts.next().unwrap_or("").to_string();
+                    let opts = parts.next().unwrap_or("").split('|').filter(|o| !o.trim().is_empty()).map(|o| o.to_string()).collect();
+                    (Some(sel), opts)
+                };
+                FieldWin::Combo(ComboWin {
+                    field: f.clone(),
+                    pos: Pos::of(f),
+                    tab_order: f.tab_order.to_string(),
+                    reportable: f.reportable_name.clone(),
+                    ui_label: f.ui_label_mobile.clone(),
+                    selected,
+                    options,
+                    option: String::new(),
+                    sel: None,
+                })
             }
             _ => FieldWin::Other(f.clone()),
         }
@@ -1226,6 +1544,49 @@ pub fn field_save(win: &FieldWin, sheet: &mut Sheet) -> std::result::Result<Shee
             Ok(f)
         }
         FieldWin::Check(w) => check_save(w, sheet),
+        FieldWin::PatImage(w) => {
+            if !w.pos.valid(y_max, 1, 2000) {
+                return fix();
+            }
+            let Some(i) = w.sel else { return Err("Please select an image category first.".into()) };
+            let mut f = w.field.clone();
+            f.field_name = w.cats[i].0.to_string();
+            w.pos.put(&mut f);
+            Ok(f)
+        }
+        FieldWin::Sig(w) => {
+            if !w.pos.valid(y_max, 1, 2000) {
+                return fix();
+            }
+            if w.required && w.restrict_to_providers {
+                return Err("You may not require signature boxes that are restricted to providers.".into());
+            }
+            let mut f = w.field.clone();
+            w.pos.put(&mut f);
+            f.is_required = w.required;
+            f.can_electronically_sign = w.allow_electronic;
+            f.is_sig_prov_restricted = w.restrict_to_providers;
+            f.ui_label_mobile = w.ui_label.clone();
+            f.field_name = w.name.clone();
+            Ok(f)
+        }
+        FieldWin::Combo(w) => {
+            // 24.3 does not check the tab order box (an unreadable number stops its save with an error); refused here.
+            if !(valid_num(&w.pos.x, -100, 2000) && valid_num(&w.pos.y, -100, y_max) && valid_num(&w.pos.w, 1, 2000) && valid_num(&w.pos.h, -100, 2000))
+                || (!w.tab_order.trim().is_empty() && w.tab_order.trim().parse::<i32>().is_err())
+            {
+                return fix();
+            }
+            let mut f = w.field.clone();
+            // The pre-set list's selection is cleared after each pick, so the name is always blank.
+            f.field_name = String::new();
+            w.pos.put(&mut f);
+            f.tab_order = num(&w.tab_order);
+            f.reportable_name = w.reportable.clone();
+            f.ui_label_mobile = w.ui_label.clone();
+            f.field_value = format!("{};{}", w.selected.clone().unwrap_or_default(), w.options.join("|"));
+            Ok(f)
+        }
         FieldWin::Other(f) => Ok(f.clone()),
     }
 }
@@ -1328,6 +1689,9 @@ pub fn new_for_button(d: &SheetDef, t: SheetFieldType) -> SheetFieldDef {
         T::Image => new_field(T::Image, "", "", 0.0, "", 0, 0, 100, 100),
         T::Line => new_field(T::Line, "", "", 0.0, "", 0, 0, 0, 0),
         T::Rectangle => new_field(T::Rectangle, "", "", 0.0, "", 0, 0, 0, 0),
+        T::SigBox | T::SigBoxPractice => new_field(t, "", "", 0.0, "", 0, 0, 364, 81),
+        T::PatImage => new_field(T::PatImage, "", "", 0.0, "", 0, 0, 100, 100),
+        T::ComboBox => new_field(T::ComboBox, "", "", 0.0, "", 0, 0, 155, 19),
         _ => new_field(t, "", "", 0.0, "", 0, 0, 0, 0),
     }
 }
@@ -1359,41 +1723,75 @@ pub enum SaveOutcome {
     Saved,
     /// Public health is off: these patient form fields were removed (24.3 says so and goes on).
     SavedRemoved(String),
+    /// The revision went up and eClipboard rules ask patients to fill this sheet out once: 24.3 asks whether to force
+    /// them to fill it out again (EClipboard prompt), then saves with `sheet_editor_save_eclipboard`. The removal
+    /// message, if any, comes first.
+    AskEClipboard(Option<String>),
 }
 
+/// The eClipboard question's text (an input box with one check box, OK and Cancel).
+pub const ECLIPBOARD_QUESTION: &str = "At least one eClipboard sheet currently uses this Sheet Def. If you check the box and press 'OK', patients will be forced to fill this form out again the next time they check in using eClipboard.";
+pub const ECLIPBOARD_CHECK: &str = "Force patients to fill out again";
+/// The Yes/No question when the box is checked.
+pub const ECLIPBOARD_SURE: &str = "Are you sure you want to force all patients to fill out this form again? Clicking 'No' will not update the eClipboard version of this sheet.";
+
 impl Session {
-    /// The editor's Save (butSave_Click): the checks of ValidateInOK, then the revision number (one more when fields
-    /// were added or removed or static text changed), then the rows.
+    /// Whether eClipboard rules use a sheet (EClipboardSheetDefs.IsSheetDefInUse).
+    pub fn sheet_eclipboard_in_use(&mut self, sheet_def_num: i64) -> Result<bool> {
+        Ok(!self.db.rows("SELECT EClipboardSheetDefNum FROM eclipboardsheetdef WHERE SheetDefNum = ? LIMIT 1", (sheet_def_num,))?.is_empty())
+    }
+
+    /// The editor's Save (butSave_Click): the checks of ValidateInOK, the mobile designer's order written into the
+    /// sheet, web forms (none: 24.3 asks the vendor's server, which this program does not use), then the revision
+    /// number (one more when fields were added or removed or static text changed) and the rows.
     pub fn sheet_editor_save(&mut self, e: &mut Editor) -> Result<SaveOutcome> {
-        let t = e.sheet.def.sheet_type;
-        if is_mobile_allowed(t) {
-            return fail("Saving a sheet of this type rewrites its mobile layout, which is not built yet in this program.");
-        }
         let hide_public_health = self.db.pref("EasyHidePublicHealth")?.as_deref() == Some("1");
         let removed = validate(&mut e.sheet, hide_public_health).map_err(crate::Error)?;
-        if !e.is_new {
-            if let Some(stored) = self.sheet_load(e.sheet.def.sheet_def_num)? {
-                let changed = e.sheet.fields.iter().filter(|f| f.field_type == SheetFieldType::StaticText).any(|f| {
-                    stored.fields.iter().find(|o| o.sheet_field_def_num == f.sheet_field_def_num).is_some_and(|o| o.field_value != f.field_value)
-                });
-                if stored.fields.len() != e.sheet.fields.len() || changed {
-                    let once = self.db.rows("SELECT EClipboardSheetDefNum FROM eclipboardsheetdef WHERE SheetDefNum = ? AND Frequency = 0", (e.sheet.def.sheet_def_num,))?;
-                    if !once.is_empty() {
-                        return fail("eClipboard uses this sheet; asking whether patients fill it out again is not built yet in this program.");
-                    }
-                    e.sheet.def.rev_id += 1;
+        let ro = e.is_internal;
+        e.mobile.merge(&mut e.sheet, true, ro).map_err(crate::Error)?;
+        if let Some(stored) = self.sheet_load(e.sheet.def.sheet_def_num)?.filter(|_| e.sheet.def.sheet_def_num != 0) {
+            let changed = e.sheet.fields.iter().filter(|f| f.field_type == SheetFieldType::StaticText).any(|f| {
+                stored.fields.iter().find(|o| o.sheet_field_def_num == f.sheet_field_def_num).is_some_and(|o| o.field_value != f.field_value)
+            });
+            if stored.fields.len() != e.sheet.fields.len() || changed {
+                e.sheet.def.rev_id += 1;
+                if !self.sheet_eclipboard_once(e.sheet.def.sheet_def_num)?.is_empty() {
+                    return Ok(SaveOutcome::AskEClipboard(removed));
                 }
             }
         }
+        self.sheet_editor_write(e)?;
+        Ok(match removed {
+            Some(m) => SaveOutcome::SavedRemoved(m),
+            None => SaveOutcome::Saved,
+        })
+    }
+
+    fn sheet_eclipboard_once(&mut self, sheet_def_num: i64) -> Result<Vec<cd_model::EClipboardSheetDef>> {
+        Ok(self.db.select::<cd_model::EClipboardSheetDef>("WHERE SheetDefNum = ? AND Frequency = ?", (sheet_def_num, cd_model::EnumEClipFreq::Once.0))?)
+    }
+
+    /// After the eClipboard question was answered OK: `force` when the box was checked and the second question
+    /// answered Yes (each once-rule then refills from this revision). Cancel saves nothing (the revision stays raised
+    /// in the window, as in 24.3).
+    pub fn sheet_editor_save_eclipboard(&mut self, e: &mut Editor, force: bool) -> Result<()> {
+        if force {
+            for o in self.sheet_eclipboard_once(e.sheet.def.sheet_def_num)? {
+                let mut n = o.clone();
+                n.prefill_status_override = e.sheet.def.rev_id as i64;
+                self.db.update(&n, &o)?;
+            }
+        }
+        self.sheet_editor_write(e)
+    }
+
+    fn sheet_editor_write(&mut self, e: &mut Editor) -> Result<()> {
         let is_new = e.is_new;
         let mut s = e.sheet.clone();
         self.sheet_insert_or_update(&mut s, is_new, false)?;
         e.sheet = s;
         e.is_new = false;
-        Ok(match removed {
-            Some(m) => SaveOutcome::SavedRemoved(m),
-            None => SaveOutcome::Saved,
-        })
+        Ok(())
     }
 }
 
@@ -1520,4 +1918,22 @@ pub fn validate(s: &mut Sheet, hide_public_health: bool) -> std::result::Result<
 /// Whether a field's color is black (for drawing a field 24.3 saved without a color).
 pub fn is_unset_color(c: i32) -> bool {
     c == 0 || c == BLACK
+}
+
+/// SheetFieldDef.NewMobileHeader: a heading only the mobile layout shows.
+pub fn new_mobile_header(label: &str) -> SheetFieldDef {
+    let mut f = super::new_field(SheetFieldType::MobileHeader, "misc", "", 8.5, "", 0, 0, 0, 0);
+    f.growth_behavior = cd_model::GrowthBehaviorEnum::DownGlobal;
+    f.ui_label_mobile = label.into();
+    f
+}
+
+impl Session {
+    /// What the combo box window's Gender Identity and Sexual Orientation pre-sets check: public health hidden, and
+    /// the number of SNOMED CT codes.
+    pub fn sheet_combo_preset_checks(&mut self) -> Result<(bool, i64)> {
+        let hide = self.db.pref("EasyHidePublicHealth")?.as_deref() == Some("1");
+        let n = self.db.rows("SELECT COUNT(*) FROM snomed", ())?.first().map_or(0, |r| r[0].as_i64());
+        Ok((hide, n))
+    }
 }

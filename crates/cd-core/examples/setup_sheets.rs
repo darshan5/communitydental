@@ -161,6 +161,8 @@ fn main() {
         "save" => {
             let sheet = s.sheet_load(args[1].parse().unwrap()).unwrap().unwrap();
             let mut ed = Editor::new(sheet, false, false);
+            ed.eclipboard_uses = s.sheet_eclipboard_in_use(ed.sheet.def.sheet_def_num).unwrap();
+            let mut eclip = "ok".to_string();
             for a in &args[2..] {
                 let p: Vec<&str> = a.split('|').collect();
                 let i = |k: usize| p[k].parse::<i32>().unwrap();
@@ -174,7 +176,7 @@ fn main() {
                         f.width = i(4);
                         f.height = i(5);
                         f.field_name = p.get(6).unwrap_or(&"").to_string();
-                        if t == SheetFieldType::StaticText {
+                        if t == SheetFieldType::StaticText || t == SheetFieldType::ComboBox {
                             f.field_value = p.get(7).unwrap_or(&"").replace("\\n", "\r\n");
                         }
                         if t == SheetFieldType::StaticText || t == SheetFieldType::OutputText {
@@ -209,6 +211,13 @@ fn main() {
                             "RadioButtonGroup" => f.radio_button_group = v.into(),
                             "IsLocked" => f.is_locked = v == "True" || v == "true",
                             "TextAlign" => f.text_align = xml::ALIGN.iter().position(|a| *a == v).unwrap() as i32,
+                            "TabOrderMobile" => f.tab_order_mobile = v.parse().unwrap(),
+                            "UiLabelMobile" => f.ui_label_mobile = v.into(),
+                            "UiLabelMobileRadioButton" => f.ui_label_mobile_radio_button = v.into(),
+                            "Language" => f.language = v.into(),
+                            "ReportableName" => f.reportable_name = v.into(),
+                            "CanElectronicallySign" => f.can_electronically_sign = v == "True" || v == "true",
+                            "IsSigProvRestricted" => f.is_sig_prov_restricted = v == "True" || v == "true",
                             x => panic!("set {x}"),
                         }
                     }
@@ -225,6 +234,30 @@ fn main() {
                             x => panic!("prop {x}"),
                         }
                     }
+                    "fill" => ed.fill(),
+                    "show" => {
+                        for (k, f) in ed.sheet.fields.iter().enumerate() {
+                            println!(
+                                "F {k}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+                                f.field_type.name(),
+                                e(&f.field_name),
+                                e(&f.radio_button_value),
+                                e(&f.radio_button_group),
+                                f.tab_order,
+                                f.tab_order_mobile,
+                                e(&f.ui_label_mobile),
+                                e(&f.ui_label_mobile_radio_button),
+                                f.x_pos,
+                                f.y_pos
+                            );
+                        }
+                    }
+                    "eclip" => eclip = p[1].to_string(),
+                    "tabon" => ed.toggle_tab_mode(),
+                    "tabclick" => ed.tab_click(i(1) as usize),
+                    "mhead" => {
+                        ed.add_field(edit::new_mobile_header(p[1]));
+                    }
                     "pageadd" => ed.sheet.def.page_count += 1,
                     "pageremove" => ed.sheet.def.page_count -= 1,
                     x => panic!("step {x}"),
@@ -232,6 +265,15 @@ fn main() {
                 ed.sort();
             }
             match s.sheet_editor_save(&mut ed) {
+                Ok(edit::SaveOutcome::AskEClipboard(_)) => {
+                    println!("ECLIPBOARD prompt");
+                    if eclip == "cancel" {
+                        println!("CANCELLED rev={}", ed.sheet.def.rev_id);
+                    } else {
+                        s.sheet_editor_save_eclipboard(&mut ed, eclip == "force").unwrap();
+                        println!("SAVED rev={}", ed.sheet.def.rev_id);
+                    }
+                }
                 Ok(_) => println!("SAVED rev={}", ed.sheet.def.rev_id),
                 Err(x) => println!("MSG {}", e(&x.0)),
             }
