@@ -59,6 +59,8 @@ pub(super) struct Main {
     pub patient: Option<Patient>,
     pub module: Module,
     pub find: Option<Find>,
+    /// Select Patient opened to pick a patient for another window (FrmPatientSelect returning PatNumSelected).
+    pub pick_for: Option<PickFor>,
     pub schedule: Schedule,
     pub chart: Option<Box<Chart>>,
     pub family: Option<FamilyModule>,
@@ -126,6 +128,7 @@ pub(super) struct Main {
     pub move_flow: Option<super::appt_toolbar::MoveFlow>,
     /// The Edit Adjustment window.
     pub adjust: Option<Box<super::adjust::AdjustForm>>,
+    pub adj_multi: Option<Box<super::adj_multi::AdjMultiForm>>,
     /// A message box from the Appointments toolbar.
     pub book_question: Option<super::appt_toolbar::BookQuestion>,
     /// FormApptBreak opened from the Appointments toolbar.
@@ -232,6 +235,7 @@ impl Main {
             session,
             settings,
             find: None,
+            pick_for: None,
             schedule: Schedule::new(),
             family: None,
             treat_plan: None,
@@ -241,6 +245,7 @@ impl Main {
             others: None,
             break_flow: None,
             adjust: None,
+            adj_multi: None,
             move_flow: None,
             pin_next_saved: false,
             pay_amount: None,
@@ -388,6 +393,7 @@ impl Main {
         result = result.and(self.show_move_flow(ui.ctx()));
         result = result.and(self.show_break_flow(ui.ctx()));
         result = result.and(self.show_adjust(ui.ctx()));
+        result = result.and(self.show_adj_multi(ui.ctx()));
         result = result.and(self.show_payment(ui.ctx()));
         result = result.and(self.show_proc_edit(ui.ctx()));
         result = result.and(self.show_group_note(ui.ctx()));
@@ -1093,6 +1099,7 @@ impl Main {
         if close || modal.should_close() {
             self.find = None;
             self.pending_slot = None;
+            self.pick_for = None;
             return Ok(());
         }
         let Some(i) = chosen else { return Ok(()) };
@@ -1102,6 +1109,9 @@ impl Main {
         }
         self.find = None;
         let pat_num = patient.pat_num;
+        if let Some(pick) = self.pick_for.take() {
+            return self.patient_picked(pick, pat_num);
+        }
         self.select_patient(patient)?;
         match self.pending_slot.take() {
             Some((op, at)) => self.continue_appointment(pat_num, op, at),
@@ -1537,5 +1547,20 @@ fn find_params(f: &Find, setup: &cd_core::patient_select::PatSelSetup, columns: 
         has_specialty: columns.iter().any(|c| c.internal_name == "Specialty"),
         has_next_last_visit: columns.iter().any(|c| c.internal_name == "NextVisit" || c.internal_name == "LastVisit"),
         page_num: f.page,
+    }
+}
+
+/// What a patient picked in Select Patient is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PickFor {
+    /// The dynamic payment plan's new guarantor.
+    DynGuarantor,
+}
+
+impl Main {
+    fn patient_picked(&mut self, pick: PickFor, pat_num: i64) -> Outcome<()> {
+        match pick {
+            PickFor::DynGuarantor => self.dyn_guarantor_picked(pat_num),
+        }
     }
 }

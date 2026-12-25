@@ -122,6 +122,12 @@ impl PaymentWindow {
             });
             return match answer {
                 None => Ok(false),
+                Some(false) if q == PayQuestion::AllocateFamily => {
+                    // No: one split for the patient.
+                    self.question = None;
+                    self.answered.push(PayQuestion::AllocateFamilyDeclined);
+                    self.save(s)
+                }
                 Some(false) => {
                     self.question = None;
                     self.answered.clear();

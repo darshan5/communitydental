@@ -19,6 +19,8 @@ pub(super) struct DynPlanWindow {
     /// The override box being typed: production index and text.
     pub override_edit: Option<(usize, String)>,
     pub confirm: Option<&'static str>,
+    /// The guarantor's "..." passed its checks: Select Patient opens next frame.
+    pub pick_requested: bool,
 }
 
 const FREQUENCIES: [&str; 5] = ["Weekly", "Every Other Week", "Specific Day of Month", "Monthly", "Quarterly"];
@@ -27,6 +29,17 @@ const CONFIRM_REMOVE: &str = "The selected item will be permanently deleted from
 const CONFIRM_CHANGED: &str = "The payment plan terms have been changed. You should use the Create Schedule button before saving. Continue anyway?";
 
 impl Main {
+    /// The patient picked in Select Patient as the plan's guarantor: FillCharges(isSilent) after.
+    pub(super) fn dyn_guarantor_picked(&mut self, pat_num: i64) -> Outcome<()> {
+        let Some(w) = &mut self.dyn_plan else { return Ok(()) };
+        let s = &mut self.session;
+        s.dyn_guarantor_set(&mut w.view, pat_num).map_err(|e| e.0)?;
+        if let Ok(t) = s.dyn_fill(&mut w.view, &w.fields) {
+            w.totals = t;
+        }
+        Ok(())
+    }
+
     /// Payment Plan > Dynamic Payment Plan in the Account.
     pub(super) fn new_dyn_plan(&mut self, pat_num: i64) -> Outcome<()> {
         self.session.db.ensure_connected().map_err(|e| e.to_string())?;
@@ -43,11 +56,23 @@ impl Main {
     fn open_dyn_plan(&mut self, mut view: DynView, fields: DynFields, tab: usize) -> Outcome<()> {
         let totals = self.session.dyn_fill(&mut view, &fields).unwrap_or_default();
         let prod_rows = self.session.dyn_prod_rows(&view).map_err(|e| e.0)?;
-        self.dyn_plan = Some(Box::new(DynPlanWindow { view, fields, totals, prod_rows, error: None, tab, picker: None, prod_selected: vec![], override_edit: None, confirm: None }));
+        self.dyn_plan = Some(Box::new(DynPlanWindow { view, fields, totals, prod_rows, error: None, tab, picker: None, prod_selected: vec![], override_edit: None, confirm: None, pick_requested: false }));
         Ok(())
     }
 
     pub(super) fn show_dyn_plan(&mut self, ctx: &egui::Context) -> Outcome<()> {
+        // Hidden while Select Patient picks the new guarantor.
+        if self.pick_for == Some(super::shell::PickFor::DynGuarantor) && self.find.is_some() {
+            return Ok(());
+        }
+        if self.dyn_plan.as_ref().is_some_and(|w| w.pick_requested) {
+            if let Some(w) = &mut self.dyn_plan {
+                w.pick_requested = false;
+            }
+            self.find = Some(super::shell::Find { is_new: true, ..Default::default() });
+            self.pick_for = Some(super::shell::PickFor::DynGuarantor);
+            return Ok(());
+        }
         let Some(w) = &mut self.dyn_plan else { return Ok(()) };
         let s = &mut self.session;
         let mut closed = false;
@@ -159,6 +184,8 @@ impl Main {
             return Ok(());
         }
         let (mut create, mut save, mut cancel, mut delete, mut add, mut remove) = (false, false, false, false, false, false);
+        let mut change_guar = false;
+        let guar_name = s.db.select_one::<cd_model::Patient>(w.view.plan.guarantor).ok().flatten().map(|p| cd_core::format::patient_lf(&p)).unwrap_or_default();
         let mut commit_override: Option<(usize, String)> = None;
         let terms_before = w.terms_key();
         let lock_before = w.view.lock_checked;
@@ -178,6 +205,12 @@ impl Main {
                     egui::Grid::new("dyn_top").num_columns(2).spacing([8.0, 5.0]).show(ui, |ui| {
                         ui.label("Patient");
                         ui.label(cd_core::format::patient_lf(&v.patient));
+                        ui.end_row();
+                        ui.label("Guarantor");
+                        ui.horizontal(|ui| {
+                            ui.label(&guar_name);
+                            change_guar = ui.add(Button::new("...").small()).on_hover_text("Change the guarantor").clicked();
+                        });
                         ui.end_row();
                         ui.label("Date of Agreement");
                         ui.add(TextEdit::singleline(&mut f.date).desired_width(100.0));
@@ -342,6 +375,12 @@ impl Main {
             s.dyn_set_override(&mut w.view, &mut w.fields, i, &text);
             w.view.created_schedule = false;
             w.refill(s);
+        }
+        if change_guar {
+            match s.dyn_guarantor_check(&w.view) {
+                Ok(()) => w.pick_requested = true,
+                Err(e) => w.error = Some(e.0),
+            }
         }
         if create {
             w.error = None;

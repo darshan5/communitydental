@@ -58,6 +58,7 @@ fn write_mode(s: &mut cd_core::Session, mode: &str, f: &[&str]) -> cd_core::Resu
         loop {
             match s.payment_save(form, inp, &answered)? {
                 PaySave::Saved => return Ok(()),
+                PaySave::Ask(cd_core::payment::PayQuestion::AllocateFamily) if std::env::var("ALLOC").as_deref() == Ok("N") => answered.push(cd_core::payment::PayQuestion::AllocateFamilyDeclined),
                 PaySave::Ask(q) => answered.push(q),
             }
         }

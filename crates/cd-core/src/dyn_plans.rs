@@ -1200,7 +1200,9 @@ impl Session {
                 log(self, "Payment Plan reopened.")?;
             }
             if o.guarantor != pn.guarantor {
-                return not_built("Changing a dynamic payment plan's guarantor");
+                let name = |s: &mut Session, n: i64| -> Result<String> { Ok(s.db.select_one::<Patient>(n)?.map(|p| crate::format::patient_lf(&p)).unwrap_or_default()) };
+                let (from, to) = (name(self, o.guarantor)?, name(self, pn.guarantor)?);
+                log(self, &format!("Payment Plan guarantor changed from {from} to {to}."))?;
             }
             if o.completed_amt != pn.completed_amt {
                 log(self, "Payment Plan completed amount changed.")?;
@@ -1216,6 +1218,23 @@ impl Session {
         v.old = v.plan.clone();
         self.dyn_load(v)?;
         Ok(true)
+    }
+
+    /// The guarantor's "..." button (butChangeGuar_Click): not with payments attached or charges made.
+    pub fn dyn_guarantor_check(&mut self, v: &DynView) -> Result<()> {
+        if v.amount_paid.abs() > EPS {
+            return fail("Not allowed to change the guarantor because payments are attached.");
+        }
+        if !v.charges_db.is_empty() {
+            return fail("Not allowed to change the guarantor when charges have been created.");
+        }
+        Ok(())
+    }
+
+    /// The patient picked as the new guarantor (the window then fills its charges again, silently).
+    pub fn dyn_guarantor_set(&mut self, v: &mut DynView, pat_num: i64) -> Result<String> {
+        v.plan.guarantor = pat_num;
+        Ok(self.db.select_one::<Patient>(pat_num)?.map(|p| crate::format::patient_lf(&p)).unwrap_or_default())
     }
 
     /// Delete (butDelete_Click) after its OK/Cancel question.

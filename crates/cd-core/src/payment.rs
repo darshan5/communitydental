@@ -496,7 +496,7 @@ impl Session {
         order.sort_by(|&a, &b| (current[a].split_num > 0).cmp(&(current[b].split_num > 0)).then(current[a].date_pay.cmp(&current[b].date_pay)));
         let zzzfix = self.db.select::<ProcedureCode>("WHERE ProcCode = 'ZZZFIX'", ())?.first().map(|c| c.code_num);
         let offset_adjs = self.db.pref("AdjustmentsOffsetEachOther")?.as_deref() == Some("1");
-        explicitly_link(&mut entries, &mut current, &order, zzzfix, offset_adjs, use_guar);
+        explicitly_link(&mut entries, &mut current, &order, zzzfix, offset_adjs, use_guar, false);
         // Pay Selected Entries First.
         let mut suggested = vec![];
         let is_first = |e: &PayEntry| pay_first.iter().any(|f| f.matches(e));
@@ -753,11 +753,150 @@ impl Session {
         order.sort_by(|&a, &b| (current[a].split_num > 0).cmp(&(current[b].split_num > 0)).then(current[a].date_pay.cmp(&current[b].date_pay)));
         let zzzfix = self.db.select::<ProcedureCode>("WHERE ProcCode = 'ZZZFIX'", ())?.first().map(|c| c.code_num);
         let offset_adjs = offset_adjs && self.db.pref("AdjustmentsOffsetEachOther")?.as_deref() == Some("1");
-        explicitly_link(&mut entries, &mut current, &order, zzzfix, offset_adjs, use_guar);
+        explicitly_link(&mut entries, &mut current, &order, zzzfix, offset_adjs, use_guar, false);
         for e in entries.iter_mut() {
             e.income_amt = e.splits.iter().map(|s| s.split_amt).sum();
         }
         Ok((entries, data))
+    }
+
+    /// ConstructAndLinkChargeCredits as the Add Multiple Adjustments window runs it: the family's charges data
+    /// (GetLoadData, no income transfer), explicit linking with hasInsOverpay, then implicit linking unless
+    /// `explicit_only` (isIncomeTxfr). Nothing is paid first and nothing is split.
+    pub(crate) fn construct_linked(&mut self, pat_num: i64, fam: &[i64], explicit_only: bool) -> Result<Vec<PayEntry>> {
+        let mut data = self.charges_data(pat_num, fam, 0, &[])?;
+        let include_estimates = self.db.pref("BalancesDontSubtractIns")?.as_deref() != Some("1");
+        let mut entries: Vec<PayEntry> = data.procs.iter().map(PayEntry::from_proc).collect();
+        for e in entries.iter_mut() {
+            let PayKind::Proc(p) = &e.kind else { continue };
+            let p = p.clone();
+            let mine: Vec<&ClaimProc> = data.claim_procs.iter().filter(|c| c.proc_num == p.proc_num).collect();
+            if mine.iter().all(|c| c.no_bill_ins) {
+                e.amount_end = crate::appt_edit::quantity(&p) * p.proc_fee;
+            } else {
+                let (ins, port) = ins_pay_and_portion(&p, &mine, include_estimates);
+                e.ins_pay_amt = ins;
+                e.amount_end = port;
+            }
+            if p.proc_status == ProcStat::TP {
+                e.amount_end -= p.discount_plan_amt;
+                e.amount_end -= p.discount;
+            }
+        }
+        entries.extend(data.adjustments.iter().map(PayEntry::from_adj));
+        let version: i64 = self.db.pref("PayPlansVersion")?.and_then(|v| v.parse().ok()).unwrap_or(1);
+        let use_guar = version != 4;
+        if !data.pay_plan_charges.is_empty() {
+            let today = self.today();
+            let faux = build_faux(&mut entries, &data.pay_plan_charges, today, &data.dyn_prod, &data.dyn_plans);
+            entries.extend(faux);
+        }
+        self.distribute_ins_pay_plans(&mut entries, &data)?;
+        crate::dotnet_sort::sort_by(&mut entries, entry_sort);
+        let mut current: Vec<PaySplit> = data.splits.clone();
+        let mut order: Vec<usize> = (0..current.len()).collect();
+        order.sort_by(|&a, &b| (current[a].split_num > 0).cmp(&(current[b].split_num > 0)).then(current[a].date_pay.cmp(&current[b].date_pay)));
+        let zzzfix = self.db.select::<ProcedureCode>("WHERE ProcCode = 'ZZZFIX'", ())?.first().map(|c| c.code_num);
+        let offset_adjs = self.db.pref("AdjustmentsOffsetEachOther")?.as_deref() == Some("1");
+        explicitly_link(&mut entries, &mut current, &order, zzzfix, offset_adjs, use_guar, true);
+        if !explicit_only {
+            let mut historic: Vec<PaySplit> = current.clone();
+            let hidden = self.hidden_unearned()?;
+            let last = vec![false; entries.len()];
+            implicitly_link(&mut entries, &mut historic, &mut data.ins_pay_as_total, &hidden, &last);
+        }
+        Ok(entries)
+    }
+
+    /// Payments.AllocationRequired: the payment is more than the patient's estimated balance (less outstanding
+    /// insurance estimates unless BalancesDontSubtractIns).
+    fn allocation_required(&mut self, pay_amt: f64, pat_num: i64) -> Result<bool> {
+        let mut est = self.db.rows_text(&format!("SELECT EstBalance FROM patient WHERE PatNum = {pat_num}"))?.first().map_or(0.0, |r| r[0].as_str().parse().unwrap_or(0.0));
+        if self.db.pref("BalancesDontSubtractIns")?.as_deref() != Some("1") {
+            let ins = self.db.rows_text(&format!("SELECT SUM(InsPayEst)+SUM(Writeoff) FROM claimproc WHERE PatNum={pat_num} AND Status=0"))?;
+            est -= ins.first().map_or(0.0, |r| r[0].as_str().parse().unwrap_or(0.0));
+        }
+        Ok(pay_amt > est)
+    }
+
+    /// Payments.Allocate: the current patient first, then the others in the query's order, each up to its balance;
+    /// what is left goes to the current patient.
+    fn allocate_family(&mut self, pay: &Payment) -> Result<Vec<PaySplit>> {
+        let Some(guar) = self.db.rows_text(&format!("SELECT Guarantor FROM patient WHERE PatNum = {}", pay.pat_num))?.first().map(|r| r[0].as_str().to_string()) else {
+            return Ok(vec![]);
+        };
+        let rows = self.db.rows_text(&format!(
+            "SELECT patient.PatNum,EstBalance,PriProv,SUM(InsPayEst)+SUM(Writeoff) insEst_ FROM patient LEFT JOIN claimproc ON patient.PatNum=claimproc.PatNum AND Status=0 WHERE Guarantor = {guar} GROUP BY  patient.PatNum,EstBalance,PriProv"
+        ))?;
+        let subtract = self.db.pref("BalancesDontSubtractIns")?.as_deref() != Some("1");
+        let num = |x: &cd_model::table::Val| -> f64 { x.as_str().parse().unwrap_or(0.0) };
+        let mut pats: Vec<(i64, f64)> = vec![];
+        for pass in 0..2 {
+            for r in &rows {
+                let pn: i64 = r[0].as_str().parse().unwrap_or(0);
+                if (pn == pay.pat_num) != (pass == 0) {
+                    continue;
+                }
+                let mut est = num(&r[1]);
+                if subtract {
+                    est -= num(&r[3]);
+                }
+                pats.push((pn, est));
+            }
+        }
+        let mut remain = pay.pay_amt;
+        let mut amts = vec![0.0; pats.len()];
+        for (i, (_, est)) in pats.iter().enumerate() {
+            if *est == 0.0 || *est < 0.0 {
+                continue;
+            }
+            if remain < *est {
+                amts[i] = remain;
+                remain = 0.0;
+                break;
+            }
+            amts[i] = *est;
+            remain -= *est;
+        }
+        if !amts.is_empty() {
+            amts[0] += remain;
+        }
+        let mut out = vec![];
+        for (i, (pn, _)) in pats.iter().enumerate() {
+            if amts[i] == 0.0 {
+                continue;
+            }
+            let prov = self.pat_prov_num_full(*pn)?;
+            out.push(PaySplit { pat_num: *pn, pay_num: pay.pay_num, date_pay: pay.pay_date, clinic_num: pay.clinic_num, prov_num: prov, split_amt: crate::dyn_plans::math_round2(amts[i]), ..Default::default() });
+        }
+        Ok(out)
+    }
+
+    /// Patients.GetProvNum: the primary provider, else the practice default, else the first provider.
+    fn pat_prov_num_full(&mut self, pat_num: i64) -> Result<i64> {
+        let p = self.pat_prov_num(pat_num)?;
+        if p != 0 {
+            return Ok(p);
+        }
+        Ok(self.db.select::<Provider>("WHERE IsHidden = 0 ORDER BY ItemOrder", ())?.first().map_or(0, |x| x.prov_num))
+    }
+
+    /// AddOneSplit(true) with Don't Enforce: the whole amount to the patient's provider. Choosing among the
+    /// patient's open payment plans (FormPayPlanSelect) is not built.
+    fn add_one_split_dont_enforce(&mut self, f: &mut PaymentForm, amt: f64) -> Result<()> {
+        let pat = f.patient.pat_num;
+        let mut plans = self.db.select::<PayPlan>("WHERE Guarantor = ? AND PlanNum = 0 AND IsClosed = 0", (pat,))?;
+        if plans.is_empty() {
+            let list = f.family.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(",");
+            plans = self.db.query::<PayPlan>(&format!("SELECT * FROM payplan WHERE Guarantor={pat} OR PatNum IN({list})"), ())?.into_iter().filter(|p| !p.is_closed && p.plan_num == 0).collect();
+        }
+        if !plans.is_empty() {
+            return not_built("Choosing a payment plan for a payment saved without splits");
+        }
+        let prov = self.pat_prov_num_full(pat)?;
+        f.splits.push(PaySplit { pat_num: pat, pay_num: f.payment.pay_num, date_pay: f.payment.pay_date, prov_num: prov, clinic_num: f.payment.clinic_num, split_amt: amt, ..Default::default() });
+        f.payment.pay_amt = amt;
+        Ok(())
     }
 
     /// TryCreateIncomeTransfer for the procedure entries of a received claim (its splits, empty when 24.3 makes none).
@@ -1415,7 +1554,7 @@ fn allocate_patient_plan(entries: &mut [PayEntry], list: &mut [PayEntry], credit
 }
 
 /// ExplicitlyLinkCredits (no payment plan entries). `splits` are the current and historic splits, visited in `order`.
-fn explicitly_link(entries: &mut [PayEntry], splits: &mut [PaySplit], order: &[usize], zzzfix: Option<i64>, offset_adjs: bool, use_guar: bool) {
+fn explicitly_link(entries: &mut [PayEntry], splits: &mut [PaySplit], order: &[usize], zzzfix: Option<i64>, offset_adjs: bool, use_guar: bool, ins_overpay: bool) {
     let n = entries.len();
     // Adjustments attached to a procedure of the same patient, provider and clinic.
     for p in 0..n {
@@ -1555,8 +1694,12 @@ fn explicitly_link(entries: &mut [PayEntry], splits: &mut [PaySplit], order: &[u
             }
         }
     }
-    // Insurance overpayments: only the patient's own payments may be moved around.
+    // Insurance overpayments: only the patient's own payments may be moved around (unless the caller keeps the whole
+    // overpayment in AmountEnd: hasInsOverpay).
     for e in 0..n {
+        if ins_overpay {
+            break;
+        }
         let PayKind::Proc(p) = &entries[e].kind else { continue };
         if entries[e].ins_pay_amt <= 0.0 || Some(p.code_num) == zzzfix {
             continue;
@@ -1823,6 +1966,10 @@ pub enum PayQuestion {
     NegativeUnearned,
     /// Yes/No.
     TransferFromProc,
+    /// Yes/No "Apply part of payment to other family members?" (RigorousAccounting Don't Enforce, no splits).
+    AllocateFamily,
+    /// The answer No to AllocateFamily: one split for the patient.
+    AllocateFamilyDeclined,
 }
 
 impl PayQuestion {
@@ -1830,6 +1977,7 @@ impl PayQuestion {
         match self {
             PayQuestion::NegativeUnearned => "You are attempting to create a negative unearned amount. Continue?",
             PayQuestion::TransferFromProc => "You are attempting to transfer value away from a procedure with a remaining amount. Continue?",
+            PayQuestion::AllocateFamily | PayQuestion::AllocateFamilyDeclined => "Apply part of payment to other family members?",
         }
     }
 }
@@ -2206,11 +2354,27 @@ impl Session {
                 let (_, suggested) = self.link_and_auto_split(&mut f.data, f.patient.pat_num, payment.pay_num, payment.clinic_num, payment.pay_amt, payment.pay_date, &[], true, &f.pay_first)?;
                 f.splits = suggested;
             } else {
-                return not_built("Saving a payment without splits when RigorousAccounting is Don't Enforce");
+                // Don't Enforce: Payments.Allocate when the payment is more than the patient owes and the family has
+                // others (asked first), else one split (AddOneSplit).
+                if f.family.len() > 1 && self.allocation_required(amt, f.patient.pat_num)? {
+                    if answered.contains(&PayQuestion::AllocateFamily) {
+                        let payment = f.payment.clone();
+                        f.splits = self.allocate_family(&payment)?;
+                    } else if !answered.contains(&PayQuestion::AllocateFamilyDeclined) {
+                        return Ok(PaySave::Ask(PayQuestion::AllocateFamily));
+                    }
+                }
+                if f.splits.is_empty() {
+                    self.add_one_split_dont_enforce(f, amt)?;
+                }
             }
             if f.splits.is_empty() {
-                let unearned = self.db.pref("PrepaymentUnearnedType")?.and_then(|v| v.parse().ok()).unwrap_or(0);
-                f.splits.push(PaySplit { pat_num: f.patient.pat_num, pay_num: f.payment.pay_num, date_pay: f.payment.pay_date, unearned_type: unearned, clinic_num: f.payment.clinic_num, split_amt: amt, ..Default::default() });
+                if rigorous == 2 {
+                    self.add_one_split_dont_enforce(f, amt)?;
+                } else {
+                    let unearned = self.db.pref("PrepaymentUnearnedType")?.and_then(|v| v.parse().ok()).unwrap_or(0);
+                    f.splits.push(PaySplit { pat_num: f.patient.pat_num, pay_num: f.payment.pay_num, date_pay: f.payment.pay_date, unearned_type: unearned, clinic_num: f.payment.clinic_num, split_amt: amt, ..Default::default() });
+                }
             }
         } else {
             let total: f64 = f.splits.iter().map(|s| s.split_amt).sum();

@@ -145,6 +145,10 @@ fn parse_date(text: &str) -> std::result::Result<NaiveDate, ()> {
 }
 
 impl Session {
+    pub(crate) fn adj_types_allowed(&mut self, value: &str) -> Result<Vec<Def>> {
+        self.adj_types(value)
+    }
+
     fn adj_types(&mut self, value: &str) -> Result<Vec<Def>> {
         let defs = self.db.select::<Def>("WHERE Category = ? AND IsHidden = 0 AND ItemValue = ? ORDER BY ItemOrder", (DefCat::AdjTypes.0, value))?;
         let mut out = vec![];
@@ -196,7 +200,7 @@ impl Session {
     }
 
     /// Procedures.GetDateForPermCheck: completed procedures by their date, others by when they were entered.
-    fn proc_date_for_perm(&self, p: &Procedure) -> NaiveDate {
+    pub(crate) fn proc_date_for_perm(&self, p: &Procedure) -> NaiveDate {
         if matches!(p.proc_status, ProcStat::C | ProcStat::EC | ProcStat::EO) {
             p.proc_date
         } else {
@@ -412,8 +416,9 @@ impl Session {
         let info = self.adjust_proc_info(inp.proc_num, v.adj.adj_num, adj_cur)?;
         if inp.proc_num != 0 && info.rem_amt < 0.0 && info.is_negative {
             match self.db.pref("AdjustmentBlockNegativeExceedingPatPortion")?.and_then(|x| x.parse::<i64>().ok()).unwrap_or(0) {
-                1 if !answered.contains(&AdjQuestion::NegativeRemaining) => return Ok(AdjSave::Ask(AdjQuestion::NegativeRemaining)),
-                2 => return fail("Cannot create a negative adjustment exceeding the remaining amount on the procedure."),
+                // EnumAdjustmentBlockOrWarn: 0 Warn, 1 Block, 2 Allow.
+                0 if !answered.contains(&AdjQuestion::NegativeRemaining) => return Ok(AdjSave::Ask(AdjQuestion::NegativeRemaining)),
+                1 => return fail("Cannot create a negative adjustment exceeding the remaining amount on the procedure."),
                 _ => {}
             }
         }

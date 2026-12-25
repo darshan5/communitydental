@@ -151,6 +151,7 @@ impl Main {
         let mut edit_patient = false;
         let mut choose: Option<(i64, bool)> = None;
         let mut adjustment = false;
+        let mut adj_multi = false;
         let mut payment = false;
         let mut edit_pay: Option<i64> = None;
         let mut edit_adj: Option<i64> = None;
@@ -166,6 +167,17 @@ impl Main {
         ui.horizontal(|ui| {
             payment = ui.add(Button::new("Payment").small()).on_hover_text("Make Payment").clicked();
             adjustment = ui.add(Button::new("Adjustment").small()).on_hover_text("Add Adjustment").clicked();
+            // The Adjustment button's drop-down (menuItemAddAdj, menuItemAddMultAdj).
+            ui.menu_button(RichText::new("v").small(), |ui| {
+                if ui.button("Add Adjustment").clicked() {
+                    adjustment = true;
+                    ui.close();
+                }
+                if ui.button("Add Multiple").clicked() {
+                    adj_multi = true;
+                    ui.close();
+                }
+            });
             new_claim = ui.add(Button::new("New Claim").small()).on_hover_text("Create New Claim").clicked();
             ui.menu_button(RichText::new("Payment Plan").small(), |ui| {
                 if ui.button("Dynamic Payment Plan").clicked() {
@@ -435,8 +447,16 @@ impl Main {
             v.pat_info_waiting = true;
             return self.patient_edit_existing(patient.pat_num, true);
         }
-        if adjustment {
+        if adjustment || adj_multi {
+            // AddAdjustmentToSelectedProcsHelper: only procedures may be selected; several, or Add Multiple, open the
+            // Add Multiple Adjustments window.
             let procs: Vec<i64> = v.selected.iter().map(|&i| v.data.rows[i].proc_num).collect();
+            if procs.contains(&0) {
+                return Err("You can only select procedures.".into());
+            }
+            if procs.len() > 1 || adj_multi {
+                return self.start_adj_multi(patient.pat_num, &procs);
+            }
             return self.start_adjustment(patient.pat_num, &procs);
         }
         if payment {

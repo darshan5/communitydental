@@ -85,6 +85,7 @@ pub mod aging;
 pub mod account;
 pub mod account_entries;
 pub mod adjust;
+pub mod adj_multi;
 pub mod payment;
 pub mod paysplit_edit;
 pub mod dotnet_sort;

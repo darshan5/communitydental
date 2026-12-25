@@ -3,6 +3,7 @@ mod account;
 mod statement_options;
 mod limited_custom;
 mod adjust;
+mod adj_multi;
 mod appt_break;
 mod appt_edit;
 mod appt_toolbar;
@@ -337,3 +338,5 @@ mod claim_more_test;
 mod appt_more_test;
 #[cfg(test)]
 mod reports_raw_test;
+#[cfg(test)]
+mod acct_more_test;
