@@ -1,0 +1,647 @@
+//! The patient Forms window (FormPatientForms), the sheet picker (FrmSheetPicker) and the window that fills out a
+//! sheet (FormSheetFillEdit): type into its fields, tick its boxes, sign its signature boxes, save or delete it.
+use super::shell::Main;
+use super::widgets;
+use super::Outcome;
+use cd_core::grid::{cells, Grid};
+use cd_core::sheets_fill::{self, Filled, FormRow, PickDef, FORM_COLUMNS};
+use cd_core::Session;
+use cd_model::{GrowthBehaviorEnum, Sheet, SheetFieldType as T, SheetTypeEnum};
+use eframe::egui::{self, pos2, vec2, Color32, FontId, Pos2, Rect, Sense, Stroke, StrokeKind};
+
+#[cfg(test)]
+#[path = "sheets_fill/sheets_fill_test.rs"]
+mod sheets_fill_test;
+
+#[derive(Default)]
+pub struct State {
+    pub forms: Option<FormsWin>,
+    pub picker: Option<PickerWin>,
+    pub fill: Option<FillWin>,
+    /// A message box (OK).
+    pub notice: Option<String>,
+    /// A Yes/No (or OK/Cancel) question waiting for its answer.
+    pub ask: Option<Ask>,
+}
+
+pub struct FormsWin {
+    pub pat_num: i64,
+    pub title: String,
+    pub rows: Vec<FormRow>,
+    pub sel: Option<usize>,
+    pub by_description: bool,
+}
+
+pub struct PickerWin {
+    pub list: Vec<PickDef>,
+    pub sel: Vec<usize>,
+    pub search: String,
+}
+
+pub struct FillWin {
+    pub f: Filled,
+    /// The field being typed in, with its text.
+    pub editing: Option<(usize, String)>,
+    /// The signature box being drawn in, with the stroke so far.
+    pub drawing: Option<(usize, Vec<(f32, f32)>)>,
+    /// A copy: the sheet it came from, for the Copy log entry.
+    pub copy_of: Option<Sheet>,
+    pub saved_label: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Ask {
+    /// DeleteSheet's "Delete?".
+    Delete,
+    /// The kiosk question after Delete? for a sheet sent to the kiosk.
+    DeleteKiosk,
+    /// OkToSaveBecauseNoOtherEdits: OK continues the save (`true` closes after).
+    OtherEdits(bool),
+}
+
+impl Ask {
+    fn text(self) -> &'static str {
+        match self {
+            Ask::Delete => "Delete?",
+            Ask::DeleteKiosk => "This form has been sent to be filled on a kiosk.  If you continue, the patient will lose any information that is on their screen.\r\nContinue anyway?",
+            Ask::OtherEdits(_) => "There have been changes to this sheet since it was loaded.  If you continue those changes will be overwritten.  Continue anyway?",
+        }
+    }
+}
+
+fn win(title: &str, id: &str) -> egui::Window<'static> {
+    egui::Window::new(title.to_string()).id(egui::Id::unique(id)).collapsible(false).resizable(false)
+}
+
+fn refresh_forms(st: &mut State, s: &mut Session) {
+    if let Some(w) = st.forms.as_mut() {
+        match s.patient_forms(w.pat_num) {
+            Ok(mut rows) => {
+                sheets_fill::sort_forms(&mut rows, w.by_description);
+                let selected = w.sel.and_then(|i| w.rows.get(i)).map(|r| (r.sheet_num, r.doc_num, r.eform_num));
+                w.sel = selected.and_then(|k| rows.iter().position(|r| (r.sheet_num, r.doc_num, r.eform_num) == k));
+                w.rows = rows;
+            }
+            Err(e) => st.notice = Some(e.0),
+        }
+    }
+}
+
+impl Main {
+    /// The main toolbar's Forms button (toolButForm_Click).
+    pub(super) fn sheets_fill_open(&mut self, pat_num: i64) {
+        let title = match self.session.db.select_one::<cd_model::Patient>(pat_num) {
+            Ok(Some(p)) => format!("Patient Forms for {}", cd_core::format::patient_fl(&p)),
+            _ => "Patient Forms".into(),
+        };
+        self.sheets_fill.forms = Some(FormsWin { pat_num, title, rows: vec![], sel: None, by_description: false });
+        refresh_forms(&mut self.sheets_fill, &mut self.session);
+    }
+
+    pub(super) fn sheets_fill_show(&mut self, ctx: &egui::Context) -> Outcome<()> {
+        let st = &mut self.sheets_fill;
+        let s = &mut self.session;
+        if let Some(m) = st.notice.clone() {
+            egui::Modal::new(egui::Id::unique("sf_notice")).show(ctx, |ui| {
+                ui.set_max_width(460.0);
+                ui.label(&m);
+                if ui.button("OK").clicked() {
+                    st.notice = None;
+                }
+            });
+            return Ok(());
+        }
+        if let Some(a) = st.ask {
+            let mut answer = None;
+            egui::Modal::new(egui::Id::unique("sf_ask")).show(ctx, |ui| {
+                ui.set_max_width(460.0);
+                ui.label(a.text().replace("\r\n", "\n"));
+                ui.horizontal(|ui| {
+                    let (yes, no) = if matches!(a, Ask::OtherEdits(_)) { ("OK", "Cancel") } else { ("Yes", "No") };
+                    if ui.button(yes).clicked() {
+                        answer = Some(true);
+                    }
+                    if ui.button(no).clicked() {
+                        answer = Some(false);
+                    }
+                });
+            });
+            if let Some(yes) = answer {
+                st.ask = None;
+                answer_ask(st, s, a, yes);
+            }
+            return Ok(());
+        }
+        if st.fill.is_some() {
+            show_fill(ctx, st, s);
+            return Ok(());
+        }
+        if st.picker.is_some() {
+            show_picker(ctx, st, s);
+            return Ok(());
+        }
+        if st.forms.is_some() {
+            show_forms(ctx, st, s);
+        }
+        Ok(())
+    }
+}
+
+fn show_forms(ctx: &egui::Context, st: &mut State, s: &mut Session) {
+    let Some(w) = st.forms.as_mut() else { return };
+    let mut open = true;
+    let mut act = None;
+    win(&w.title.clone(), "sf_forms").open(&mut open).default_width(745.0).show(ctx, |ui| {
+        let mut g = Grid::new("", FORM_COLUMNS);
+        for r in &w.rows {
+            g.add(cells(r.cells()));
+        }
+        egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
+            let resp = widgets::grid(ui, "sf_forms_grid", &g, w.sel);
+            if let Some(i) = resp.clicked {
+                w.sel = Some(i);
+            }
+            if let Some(i) = resp.double_clicked {
+                w.sel = Some(i);
+                act = Some("open");
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label("Sort forms by");
+            let before = w.by_description;
+            ui.radio_value(&mut w.by_description, false, "Date and Time");
+            ui.radio_value(&mut w.by_description, true, "Description, then Date/Time");
+            if before != w.by_description {
+                sheets_fill::sort_forms(&mut w.rows, w.by_description);
+                w.sel = None;
+            }
+        });
+        ui.horizontal(|ui| {
+            if ui.button("Add Sheet").clicked() {
+                act = Some("add");
+            }
+            ui.add_enabled(false, egui::Button::new("Add eForm")).on_disabled_hover_text("eForms are not built yet in this program.");
+            if ui.button("Copy").clicked() {
+                act = Some("copy");
+            }
+            ui.add_enabled(false, egui::Button::new("Pre-Fill")).on_disabled_hover_text("Pre-Fill is not built yet in this program.");
+            if ui.button("Import").clicked() {
+                act = Some("import");
+            }
+            ui.add_enabled(false, egui::Button::new("Kiosk")).on_disabled_hover_text("The kiosk is not built yet in this program.");
+        });
+    });
+    if !open {
+        st.forms = None;
+        return;
+    }
+    let sel_row = w.sel.and_then(|i| w.rows.get(i).cloned());
+    let pat_num = w.pat_num;
+    match act {
+        Some("add") => match s.sheet_picker() {
+            Ok(list) => st.picker = Some(PickerWin { list, sel: vec![], search: String::new() }),
+            Err(e) => st.notice = Some(e.0),
+        },
+        Some("open") => {
+            let Some(r) = sel_row else { return };
+            if r.doc_num != 0 {
+                st.notice = Some("Documents open in the Images module.".into());
+            } else if r.sheet_num != 0 {
+                match s.sheet_open(r.sheet_num) {
+                    Ok(Some(f)) => st.fill = Some(FillWin { f, editing: None, drawing: None, copy_of: None, saved_label: false }),
+                    Ok(None) => st.notice = Some("The selected sheet has been deleted by another workstation.".into()),
+                    Err(e) => st.notice = Some(e.0),
+                }
+            } else {
+                st.notice = Some("eForms are not built yet in this program.".into());
+            }
+        }
+        Some("copy") => {
+            let Some(r) = sel_row else {
+                st.notice = Some("Please select one completed sheet from the list above first.".into());
+                return;
+            };
+            if r.sheet_num == 0 {
+                st.notice = Some("Must select a sheet.".into());
+                return;
+            }
+            let orig = s.db.select_one::<Sheet>(r.sheet_num).ok().flatten();
+            match s.sheet_copy(r.sheet_num) {
+                Ok(f) => st.fill = Some(FillWin { f, editing: None, drawing: None, copy_of: orig, saved_label: false }),
+                Err(e) => st.notice = Some(e.0),
+            }
+        }
+        Some("import") => {
+            let Some(r) = sel_row else {
+                st.notice = Some("Please select one completed form from the list above first.".into());
+                return;
+            };
+            if let Err(e) = s.sheet_import_check(&r) {
+                st.notice = Some(e.0);
+            }
+        }
+        _ => {}
+    }
+    let _ = pat_num;
+}
+
+fn show_picker(ctx: &egui::Context, st: &mut State, s: &mut Session) {
+    let Some(p) = st.picker.as_mut() else { return };
+    let consent = s.db.pref("PatientFormsShowConsent").ok().flatten().as_deref() == Some("1");
+    let mut open = true;
+    let mut ok = false;
+    win("Select Sheet", "sf_picker").open(&mut open).default_width(320.0).show(ctx, |ui| {
+        ui.label(if consent { "Patient, Consent, and Medical History Forms" } else { "Patient Forms and Medical Histories" });
+        ui.horizontal(|ui| {
+            ui.label("Search");
+            ui.text_edit_singleline(&mut p.search);
+        });
+        let q = p.search.trim().to_lowercase();
+        egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+            for (i, d) in p.list.iter().enumerate() {
+                if !d.sheet.def.description.to_lowercase().contains(&q) {
+                    continue;
+                }
+                let on = p.sel.contains(&i);
+                let r = ui.selectable_label(on, &d.sheet.def.description);
+                if r.clicked() {
+                    if ui.input(|x| x.modifiers.ctrl) {
+                        if on {
+                            p.sel.retain(|x| *x != i);
+                        } else {
+                            p.sel.push(i);
+                        }
+                    } else {
+                        p.sel = vec![i];
+                    }
+                }
+                if r.double_clicked() {
+                    p.sel = vec![i];
+                    ok = true;
+                }
+            }
+        });
+        ui.horizontal(|ui| {
+            if ui.button("OK").clicked() {
+                ok = true;
+            }
+            ui.add_enabled(false, egui::Button::new("To Kiosk")).on_disabled_hover_text("The kiosk is not built yet in this program.");
+        });
+    });
+    if !open {
+        st.picker = None;
+        return;
+    }
+    if !ok {
+        return;
+    }
+    if p.sel.is_empty() {
+        st.notice = Some("Please select one item first.".into());
+        return;
+    }
+    let mut sel = p.sel.clone();
+    sel.sort();
+    let picks: Vec<PickDef> = sel.iter().map(|i| p.list[*i].clone()).collect();
+    st.picker = None;
+    let Some(pat) = st.forms.as_ref().map(|w| w.pat_num) else { return };
+    // Each selected sheet is made and filled; the window shows the last one.
+    let mut last = None;
+    for pick in &picks {
+        match s.sheet_create(pick, pat) {
+            Ok(f) => last = Some(f),
+            Err(e) => {
+                st.notice = Some(e.0);
+                return;
+            }
+        }
+    }
+    if let Some(f) = last {
+        st.fill = Some(FillWin { f, editing: None, drawing: None, copy_of: None, saved_label: false });
+    }
+}
+
+fn answer_ask(st: &mut State, s: &mut Session, a: Ask, yes: bool) {
+    if !yes {
+        return;
+    }
+    match a {
+        Ask::Delete => {
+            let kiosk = st.fill.as_ref().is_some_and(|w| w.f.sheet.show_in_terminal > 0);
+            if kiosk {
+                st.ask = Some(Ask::DeleteKiosk);
+            } else {
+                delete(st, s);
+            }
+        }
+        Ask::DeleteKiosk => delete(st, s),
+        Ask::OtherEdits(close) => save(st, s, close, true),
+    }
+}
+
+fn delete(st: &mut State, s: &mut Session) {
+    let Some(w) = st.fill.as_ref() else { return };
+    if let Err(e) = s.sheet_fill_delete(&w.f) {
+        st.notice = Some(e.0);
+        return;
+    }
+    st.fill = None;
+    refresh_forms(st, s);
+}
+
+/// ValidateSaveAndExit (or the exam sheet's Save, which keeps the window open).
+fn save(st: &mut State, s: &mut Session, close: bool, asked: bool) {
+    let Some(w) = st.fill.as_mut() else { return };
+    if let Some(m) = Session::sheet_fill_check(&w.f) {
+        st.notice = Some(m);
+        return;
+    }
+    if !asked {
+        match s.sheet_edited_elsewhere(&w.f) {
+            Ok(true) => {
+                st.ask = Some(Ask::OtherEdits(close));
+                return;
+            }
+            Ok(false) => {}
+            Err(e) => {
+                st.notice = Some(e.0);
+                return;
+            }
+        }
+    }
+    if let Err(e) = s.sheet_fill_save(&mut w.f, close) {
+        st.notice = Some(e.0);
+        return;
+    }
+    if close {
+        if let Some(o) = w.copy_of.clone() {
+            if let Err(e) = s.sheet_copy_log(&o) {
+                st.notice = Some(e.0);
+            }
+        }
+        st.fill = None;
+    } else {
+        w.saved_label = true;
+    }
+    refresh_forms(st, s);
+}
+
+fn color(argb: i32) -> Color32 {
+    if argb == 0 {
+        return Color32::BLACK;
+    }
+    let u = argb as u32;
+    Color32::from_rgb((u >> 16) as u8, (u >> 8) as u8, u as u8)
+}
+
+fn show_fill(ctx: &egui::Context, st: &mut State, s: &mut Session) {
+    let Some(w) = st.fill.as_mut() else { return };
+    let mut open = true;
+    let mut act: Option<&str> = None;
+    let editable = !w.f.read_only && !w.f.locked;
+    let title = if w.f.is_new { "Fill Sheet (new)" } else { "Fill Sheet" };
+    let screen = ctx.content_rect();
+    win(title, "sf_fill").open(&mut open).default_pos(pos2(20.0, 20.0)).max_height(screen.height() - 40.0).show(ctx, |ui| {
+        ui.horizontal(|ui| {
+            ui.label("Date time");
+            ui.add_enabled(!w.f.read_only, egui::TextEdit::singleline(&mut w.f.date_text).desired_width(130.0));
+            ui.label("Description");
+            ui.add_enabled(!w.f.read_only, egui::TextEdit::singleline(&mut w.f.description).desired_width(180.0));
+            ui.label("Show in Kiosk");
+            ui.add_enabled(!w.f.read_only, egui::TextEdit::singleline(&mut w.f.kiosk_text).desired_width(40.0));
+        });
+        ui.horizontal(|ui| {
+            ui.label("Note");
+            ui.add_enabled(!w.f.read_only, egui::TextEdit::singleline(&mut w.f.note).desired_width(520.0));
+        });
+        // A fixed size for the sheet area, so the window keeps its size from frame to frame.
+        let (pw, ph) = if w.f.sheet.is_landscape { (w.f.sheet.height, w.f.sheet.width) } else { (w.f.sheet.width, w.f.sheet.height) };
+        let cw = (pw as f32 + 16.0).min((screen.width() - 80.0).max(400.0));
+        let ch = (ph as f32 + 16.0).min((screen.height() - 230.0).max(200.0));
+        ui.allocate_ui(vec2(cw, ch), |ui| {
+            ui.set_min_size(vec2(cw, ch));
+            egui::ScrollArea::both().id_salt("sf_canvas").auto_shrink([false, false]).max_height(ch).max_width(cw).show(ui, |ui| {
+                canvas(ui, w, editable);
+            });
+        });
+        ui.horizontal_wrapped(|ui| {
+            for k in 0..w.f.sigs.len() {
+                let sg = &w.f.sigs[k];
+                let name = w.f.fields[sg.field].ui_label_mobile.clone();
+                let label = if name.trim().is_empty() { format!("Signature {}", k + 1) } else { name };
+                let state = if sg.invalid {
+                    "Invalid Signature"
+                } else if sg.strokes.is_empty() {
+                    "Not signed"
+                } else {
+                    "Signed"
+                };
+                ui.label(format!("{label}: {state}"));
+                if ui.add_enabled(editable, egui::Button::new("Clear Signature")).clicked() {
+                    let fi = sg.field;
+                    w.f.sign(fi, vec![]);
+                }
+            }
+        });
+        ui.horizontal(|ui| {
+            if w.f.locked && !w.f.read_only && ui.button("Unlock").clicked() {
+                w.f.locked = false;
+            }
+            if ui.add_enabled(w.f.can_delete && !w.f.read_only, egui::Button::new("Delete")).clicked() {
+                act = Some("delete");
+            }
+            ui.add_enabled(false, egui::Button::new("Print / PDF / Email")).on_disabled_hover_text("Printing sheets is not built yet in this program.");
+            if w.f.sheet.sheet_type == SheetTypeEnum::ExamSheet && !w.f.read_only {
+                if ui.button(if w.saved_label { "Saved" } else { "Save" }).clicked() {
+                    act = Some("save");
+                }
+            }
+            let ok = if w.f.sheet.sheet_type == SheetTypeEnum::ExamSheet { "Save & Close" } else { "OK" };
+            if ui.add_enabled(!w.f.read_only, egui::Button::new(ok)).clicked() {
+                act = Some("ok");
+            }
+            if ui.button("Cancel").clicked() {
+                act = Some("cancel");
+            }
+        });
+    });
+    if !open || act == Some("cancel") {
+        st.fill = None;
+        refresh_forms(st, s);
+        return;
+    }
+    // Text typed into a field is written back before any button acts (the text box loses focus).
+    if act.is_some() {
+        if let Some((i, text)) = w.editing.take() {
+            w.f.set_text(i, &text);
+        }
+    }
+    match act {
+        Some("ok") => save(st, s, true, false),
+        Some("save") => save(st, s, false, false),
+        Some("delete") => {
+            if w.f.is_new {
+                st.fill = None;
+            } else {
+                st.ask = Some(Ask::Delete);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The sheet drawn as 24.3's panelMain_Paint draws it, with its clicks: check boxes tick, text fields open a box to
+/// type in, signature boxes take a drawn signature.
+fn canvas(ui: &mut egui::Ui, w: &mut FillWin, editable: bool) {
+    let sheet = &w.f.sheet;
+    let (pw, ph) = if sheet.is_landscape { (sheet.height, sheet.width) } else { (sheet.width, sheet.height) };
+    let bottom = w.f.fields.iter().map(|f| f.y_pos + f.height + 1).max().unwrap_or(0).max(ph);
+    let (rect, resp) = ui.allocate_exact_size(vec2(pw as f32, bottom as f32), Sense::click_and_drag());
+    let origin = rect.min;
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 0.0, Color32::WHITE);
+    let at = |x: f32, y: f32| origin + vec2(x, y);
+    let to_doc = |p: Pos2| ((p.x - origin.x).round() as i32, (p.y - origin.y).round() as i32);
+    let text_at = |p: &egui::Painter, r: Rect, text: &str, c: Color32, size: f32, bold: bool, align: i32| {
+        let fid = FontId::proportional((size.max(2.0) * 96.0 / 72.0).max(6.0));
+        let galley = p.layout(text.replace('\r', ""), fid, c, r.width().max(1.0));
+        let x = match align {
+            1 => r.right() - galley.size().x,
+            2 => r.center().x - galley.size().x / 2.0,
+            _ => r.left(),
+        };
+        let clip = p.with_clip_rect(r.expand(1.0).intersect(rect));
+        clip.galley(pos2(x, r.top()), galley.clone(), c);
+        if bold {
+            clip.galley(pos2(x + 0.6, r.top()), galley, c);
+        }
+    };
+    let mut order: Vec<usize> = (0..w.f.fields.len()).collect();
+    order.sort_by_key(|&i| match w.f.fields[i].field_type {
+        T::Image | T::PatImage => 0,
+        T::Line | T::Rectangle => 2,
+        T::OutputText | T::InputField | T::StaticText => 4,
+        T::CheckBox => 5,
+        T::SigBox | T::SigBoxPractice => 6,
+        _ => 9,
+    });
+    for &i in &order {
+        let f = &w.f.fields[i];
+        let r = Rect::from_min_size(at(f.x_pos as f32, f.y_pos as f32), vec2(f.width as f32, f.height as f32));
+        let c = color(f.item_color);
+        match f.field_type {
+            T::StaticText | T::OutputText => text_at(&painter, r, &f.field_value, c, f.font_size, f.font_is_bold, f.text_align),
+            T::InputField => {
+                painter.rect_filled(r, 0.0, Color32::from_rgb(245, 245, 200));
+                text_at(&painter, r, &f.field_value, c, f.font_size, f.font_is_bold, f.text_align);
+            }
+            T::CheckBox => {
+                if f.field_value == "X" {
+                    painter.line_segment([r.left_top(), r.right_bottom()], Stroke::new(1.6, Color32::BLACK));
+                    painter.line_segment([r.right_top(), r.left_bottom()], Stroke::new(1.6, Color32::BLACK));
+                }
+            }
+            T::Line => {
+                painter.line_segment([at(f.x_pos as f32, f.y_pos as f32), at((f.x_pos + f.width) as f32, (f.y_pos + f.height) as f32)], Stroke::new(1.0, c));
+            }
+            T::Rectangle => {
+                painter.rect_stroke(r, 0.0, Stroke::new(1.0, c), StrokeKind::Inside);
+            }
+            T::SigBox | T::SigBoxPractice => {
+                painter.rect_stroke(r, 0.0, Stroke::new(1.0, Color32::from_gray(120)), StrokeKind::Inside);
+                if let Some(sg) = w.f.sigs.iter().find(|x| x.field == i) {
+                    if sg.invalid {
+                        text_at(&painter, r, "Invalid Signature", Color32::RED, 9.0, false, 0);
+                    }
+                    let mut strokes = sg.strokes.clone();
+                    if let Some((fi, cur)) = &w.drawing {
+                        if *fi == i {
+                            strokes.push(cur.clone());
+                        }
+                    }
+                    for st in &strokes {
+                        for pair in st.windows(2) {
+                            painter.line_segment([r.min + vec2(pair[0].0, pair[0].1), r.min + vec2(pair[1].0, pair[1].1)], Stroke::new(1.5, Color32::BLACK));
+                        }
+                    }
+                    let signed = f.date_time_sig;
+                    if !sg.strokes.is_empty() && !sg.changed && signed.date().format("%Y").to_string() != "0001" {
+                        let t = format!("Signed: {} {}", cd_core::format::short_date(signed.date()), cd_core::format::short_time(signed));
+                        text_at(&painter, Rect::from_min_size(r.left_bottom() + vec2(1.0, -15.0), vec2(r.width(), 14.0)), &t, Color32::BLACK, 8.25, false, 0);
+                    }
+                }
+            }
+            T::Image if f.field_name == "Patient Info.gif" => {
+                painter.rect_stroke(r, 0.0, Stroke::new(1.0, Color32::from_gray(200)), StrokeKind::Inside);
+                text_at(&painter, r, "Patient Info", Color32::DARK_GRAY, 9.0, false, 0);
+            }
+            T::MobileHeader | T::Parameter => {}
+            _ => {
+                painter.rect_stroke(r, 0.0, Stroke::new(1.0, Color32::from_gray(200)), StrokeKind::Inside);
+            }
+        }
+    }
+    // The floating text box over the field being typed in.
+    if let Some((i, text)) = w.editing.as_mut() {
+        let f = &w.f.fields[*i];
+        let r = Rect::from_min_size(at(f.x_pos as f32 + 2.5, f.y_pos as f32), vec2((f.width - 1) as f32, f.height.max(18) as f32));
+        let multiline = f.height > 22 || f.growth_behavior != GrowthBehaviorEnum::None;
+        let te = if multiline { egui::TextEdit::multiline(text) } else { egui::TextEdit::singleline(text) };
+        let te = te.font(FontId::proportional((f.font_size.max(2.0) * 96.0 / 72.0).max(6.0))).frame(egui::Frame::NONE).background_color(Color32::from_rgb(245, 245, 200));
+        let r2 = ui.put(r, te.interactive(!f.is_locked));
+        if !r2.has_focus() && !r2.gained_focus() {
+            r2.request_focus();
+        }
+    }
+    if !editable {
+        return;
+    }
+    let (pressed, down, released, latest) = ui.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_down(), i.pointer.primary_released(), i.pointer.interact_pos()));
+    if pressed && resp.hovered() {
+        let Some(p) = latest else { return };
+        let (x, y) = to_doc(p);
+        // Typing stops when the user clicks elsewhere.
+        if let Some((i, text)) = w.editing.take() {
+            let f = &w.f.fields[i];
+            if x >= f.x_pos && x <= f.x_pos + f.width && y >= f.y_pos && y <= f.y_pos + f.height {
+                w.editing = Some((i, text));
+                return;
+            }
+            w.f.set_text(i, &text);
+        }
+        if let Some(k) = w.f.sigs.iter().find(|sg| {
+            let f = &w.f.fields[sg.field];
+            x >= f.x_pos && x <= f.x_pos + f.width && y >= f.y_pos && y <= f.y_pos + f.height
+        }) {
+            let fi = k.field;
+            let f = &w.f.fields[fi];
+            w.drawing = Some((fi, vec![((x - f.x_pos) as f32, (y - f.y_pos) as f32)]));
+            return;
+        }
+        let Some(i) = sheets_fill::hit_test(&w.f.fields, x, y) else { return };
+        match w.f.fields[i].field_type {
+            T::CheckBox => w.f.check(i),
+            T::InputField | T::StaticText | T::OutputText => {
+                w.f.clear_sigs();
+                let text = w.f.fields[i].field_value.replace("\r\n", "\n").replace('\n', "\r\n").replace("\r\n", "\n");
+                w.editing = Some((i, text));
+            }
+            _ => {}
+        }
+    } else if down {
+        if let (Some((fi, cur)), Some(p)) = (w.drawing.as_mut(), latest) {
+            let (x, y) = to_doc(p);
+            let f = &w.f.fields[*fi];
+            let pt = (((x - f.x_pos).clamp(0, f.width)) as f32, ((y - f.y_pos).clamp(0, f.height)) as f32);
+            if cur.last() != Some(&pt) {
+                cur.push(pt);
+            }
+        }
+    }
+    if released {
+        if let Some((fi, cur)) = w.drawing.take() {
+            let mut strokes = w.f.sigs.iter().find(|x| x.field == fi).map(|x| if x.changed || !x.invalid { x.strokes.clone() } else { vec![] }).unwrap_or_default();
+            strokes.push(cur);
+            w.f.sign(fi, strokes);
+        }
+    }
+}

@@ -45,6 +45,7 @@ pub mod patient_select;
 pub mod patient_add;
 pub mod setup_misc;
 pub mod setup_sheets;
+pub mod sheets_fill;
 pub mod images;
 pub mod tasks;
 pub mod tasks_edit;

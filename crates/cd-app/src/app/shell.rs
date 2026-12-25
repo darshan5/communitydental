@@ -101,6 +101,7 @@ pub(super) struct Main {
     pub setup_display: super::setup_display::State,
     pub setup_sheets: super::setup_sheets::State,
     pub setup_misc: super::setup_misc::State,
+    pub sheets_fill: super::sheets_fill::State,
     pub patient_add: super::patient_add::State,
     pub recall: Option<Box<super::recall::RecallState>>,
     pub recall_list: Option<Box<super::recall_list::RecallListState>>,
@@ -265,6 +266,7 @@ impl Main {
             setup_display: Default::default(),
             setup_sheets: Default::default(),
             setup_misc: Default::default(),
+            sheets_fill: Default::default(),
             patient_add: Default::default(),
             recall: None,
             recall_list: None,
@@ -398,6 +400,7 @@ impl Main {
         result = result.and(self.setup_display_show(ui.ctx()));
         result = result.and(self.setup_sheets_show(ui.ctx()));
         result = result.and(self.setup_misc_show(ui.ctx()));
+        result = result.and(self.sheets_fill_show(ui.ctx()));
         match self.patient_add_show(ui.ctx()) {
             Ok(Some(n)) => result = result.and(self.patient_add_finish(n)),
             Ok(None) => {}
@@ -528,6 +531,11 @@ impl Main {
                 let can_commlog = self.patient.is_some();
                 if ui.add_enabled(can_commlog, Button::new("Commlog")).on_hover_text("New Commlog Entry").clicked() {
                     self.open_commlog();
+                }
+                if let Some(p) = self.patient.as_ref().map(|p| p.pat_num) {
+                    if ui.add_enabled(!busy, Button::new("Forms")).clicked() {
+                        self.sheets_fill_open(p);
+                    }
                 }
                 if self.module == Module::Chart {
                     if let Some(p) = self.patient.as_ref().map(|p| p.pat_num) {
