@@ -474,8 +474,24 @@ impl Session {
         Ok(self.hq_clearinghouses()?.into_iter().find(|c| c.clearinghouse_num == num))
     }
 
+    /// ClaimL.CreateClaim's missing data check for a new claim: its send-queue row (Claims.GetQueueList), checked against
+    /// the row's clearinghouse (Clearinghouses.GetClearinghouse) with the UB04 fields skipped.
+    pub(crate) fn claim_missing_data_new(&mut self, claim_num: i64) -> Result<String> {
+        let Some(mut q) = self.queue_list(&[claim_num])?.into_iter().next() else {
+            return Ok("Unable to fill claim data. Please recreate claim.".into());
+        };
+        let ch = self.clearinghouse_hq(q.clearinghouse_num)?;
+        self.missing_data_ex(ch.as_ref(), &mut q, true)?;
+        Ok(q.missing_data)
+    }
+
     /// Eclaims.GetMissingData: the claim's missing data and warnings for the clearinghouse (clinic level).
     fn missing_data(&mut self, ch: Option<&Clearinghouse>, q: &mut QueueItem) -> Result<()> {
+        self.missing_data_ex(ch, q, false)
+    }
+
+    /// Eclaims.GetMissingData with skipUB04.
+    fn missing_data_ex(&mut self, ch: Option<&Clearinghouse>, q: &mut QueueItem, skip_ub04: bool) -> Result<()> {
         q.warnings.clear();
         q.missing_data.clear();
         q.errors_preventing_save.clear();
@@ -502,7 +518,7 @@ impl Session {
         }
         let f = ch.eformat;
         if f == ElectronicClaimFormat::x837D_5010_dental || f == ElectronicClaimFormat::x837_5010_med_inst {
-            match self.x837_validate(ch, q.claim_num, false) {
+            match self.x837_validate(ch, q.claim_num, skip_ub04) {
                 Ok((missing, warnings, errors)) => {
                     q.missing_data = missing;
                     q.warnings = warnings;

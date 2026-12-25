@@ -571,12 +571,17 @@ impl Session {
         if e.is_new && e.lists.clinics_enabled && !self.pa_on("ClinicAllowPatientsAtHeadquarters")? && p.clinic_num == 0 {
             return fail("Current settings for clinics do not allow patients to be added to the 'Unassigned' clinic. Please select a clinic.");
         }
+        let bill_changed = p.billing_type != e.old.billing_type;
+        let pat_num = p.pat_num;
         self.patient_edit_write(e, p)?;
+        if bill_changed {
+            self.automation_trigger(EnumAutomationTrigger::BillingTypeSet, None, pat_num, 0, &crate::automation::TriggerObj::None)?;
+        }
         Ok(EditSave::Saved)
     }
 
     /// PatientLinks.WasPatientMerged: merged into another patient, and not merged into since.
-    fn was_patient_merged(&mut self, pat_num: i64) -> Result<bool> {
+    pub(crate) fn was_patient_merged(&mut self, pat_num: i64) -> Result<bool> {
         let links = self.db.select::<PatientLink>("WHERE (PatNumFrom = ? OR PatNumTo = ?) AND LinkType = 1", (pat_num, pat_num))?;
         let Some(m) = links.iter().filter(|l| l.pat_num_from == pat_num).max_by_key(|l| l.date_time_link) else { return Ok(false) };
         Ok(!links.iter().any(|l| l.pat_num_to == pat_num && l.date_time_link > m.date_time_link))
@@ -803,6 +808,11 @@ impl Session {
 
     /// Patients.UpdateRecalls: recalls turned off for a patient no longer active, back on for one made a patient again.
     fn update_recalls(&mut self, new: &Patient, old: &Patient) -> Result<()> {
+        self.update_recalls_from(new, old, "Edit Patient Window")
+    }
+
+    /// Patients.UpdateRecalls with its sender (the window or action named in the entries).
+    pub(crate) fn update_recalls_from(&mut self, new: &Patient, old: &Patient, sender: &str) -> Result<()> {
         let s = new.pat_status;
         if [PatientStatus::Archived, PatientStatus::Deceased, PatientStatus::Inactive, PatientStatus::NonPatient, PatientStatus::Prospective].contains(&s) {
             for r in self.db.select::<Recall>("WHERE PatNum = ?", (new.pat_num,))? {
@@ -811,7 +821,7 @@ impl Session {
                     n.is_disabled = true;
                     n.date_due = MIN_DATE;
                     self.db.update(&n, &r)?;
-                    security_log::write(&mut self.db, &self.user, EnumPermType::RecallEdit, r.pat_num, "Recall disabled from the Edit Patient Window.", 0)?;
+                    security_log::write(&mut self.db, &self.user, EnumPermType::RecallEdit, r.pat_num, &format!("Recall disabled from the {sender}."), 0)?;
                 }
             }
         } else if s != old.pat_status && s == PatientStatus::Patient {
@@ -824,7 +834,7 @@ impl Session {
                     let mut n = r.clone();
                     n.is_disabled = false;
                     self.db.update(&n, &r)?;
-                    security_log::write(&mut self.db, &self.user, EnumPermType::RecallEdit, r.pat_num, "Recall re-enabled from the Edit Patient Window.", 0)?;
+                    security_log::write(&mut self.db, &self.user, EnumPermType::RecallEdit, r.pat_num, &format!("Recall re-enabled from the {sender}."), 0)?;
                 }
             }
             self.recall_synch(new.pat_num)?;

@@ -166,6 +166,8 @@ impl Session {
     /// The end of BreakApptHelper (after FormProcBroken and the commlog) and FormApptBreak's choice. `appt` is the
     /// appointment as book_break read it. A message when the unscheduled list refused it (it stays broken).
     pub fn book_break_finish(&mut self, appt: &Appointment, to: BreakTo) -> Result<Option<String>> {
+        // BreakApptHelper's end: the ApptBreak automation, then the recall dates.
+        self.automation_trigger(cd_model::EnumAutomationTrigger::ApptBreak, None, appt.pat_num, 0, &crate::automation::TriggerObj::None)?;
         self.recall_synch_scheduled(appt.pat_num)?;
         if to == BreakTo::Unsched {
             let mut now = appt.clone();
@@ -228,10 +230,6 @@ impl Session {
             return fail("Not allowed to set procedures complete with future dates.");
         }
         self.check_term_dates(&a, true)?;
-        // What completing would touch that is not ported, before anything is written.
-        if a.apt_status != ApptStatus::Complete && !self.db.select::<Automation>("WHERE Autotrigger = ?", (EnumAutomationTrigger::ApptComplete.0,))?.is_empty() {
-            return not_built("Automation when an appointment is completed (Setup, Automation)");
-        }
         if !is_note && a.apt_status != ApptStatus::Complete {
             self.refuse_per_visit(a.pat_num)?;
         }
@@ -267,6 +265,15 @@ impl Session {
             security_log::write_full(&mut self.db, &user, perm, a.pat_num, &text, a.apt_num, previous)?;
         }
         self.recall_synch_scheduled(a.pat_num)?;
+        // The automations after CompleteClick: ApptComplete when it just became complete, then ProcedureComplete with the
+        // appointment's procedures (a patient note completes no procedures).
+        let none = crate::automation::TriggerObj::None;
+        if !is_note && a.apt_status != ApptStatus::Complete {
+            self.automation_trigger(EnumAutomationTrigger::ApptComplete, None, a.pat_num, 0, &none)?;
+        }
+        let code_nums: Vec<i64> = procs.iter().map(|p| p.code_num).collect();
+        let codes = self.automation_codes_of(&code_nums)?;
+        self.automation_trigger(EnumAutomationTrigger::ProcedureComplete, Some(&codes), a.pat_num, 0, &none)?;
         // Ledgers.ComputeAging, so the balances are current.
         let guarantor = self.db.select_one::<Patient>(a.pat_num)?.map_or(a.pat_num, |p| p.guarantor);
         self.compute_aging(guarantor)

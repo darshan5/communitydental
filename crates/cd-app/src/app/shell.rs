@@ -99,6 +99,7 @@ pub(super) struct Main {
     pub setup_clinical: super::setup_clinical::State,
     pub setup_prefs: super::setup_prefs::State,
     pub setup_display: super::setup_display::State,
+    pub setup_automation: super::setup_automation::State,
     pub setup_sheets: super::setup_sheets::State,
     pub setup_misc: super::setup_misc::State,
     pub sheets_fill: super::sheets_fill::State,
@@ -116,6 +117,8 @@ pub(super) struct Main {
     pub accounting: Option<Box<super::accounting::AcctState>>,
     pub backup: Option<Box<super::backup::BackupState>>,
     pub claim: Option<Box<super::claim::ClaimWindow>>,
+    /// Making claims: the $0 procedure question and the NoBillIns notices before anything is written.
+    pub claim_create: Option<super::claim::CreatePending>,
     /// The next appointment saved in Edit Appointment goes to the pinboard (Make Appt, Create New Appt without a slot).
     pub pin_next_saved: bool,
     /// An appointment dropped in the book, waiting on its questions.
@@ -268,6 +271,7 @@ impl Main {
             setup_clinical: Default::default(),
             setup_prefs: Default::default(),
             setup_display: Default::default(),
+            setup_automation: Default::default(),
             setup_sheets: Default::default(),
             setup_misc: Default::default(),
             sheets_fill: Default::default(),
@@ -285,6 +289,7 @@ impl Main {
             accounting: None,
             backup: None,
             claim: None,
+            claim_create: None,
             book_question: None,
             book_break: None,
             pending_slot: None,
@@ -320,7 +325,13 @@ impl Main {
         if let Some(mut a) = self.account.take() {
             let _ = a.save_notes(&mut self.session);
         }
+        let changed = self.patient.as_ref().map(|p| p.pat_num) != Some(patient.pat_num);
+        let pat_num = patient.pat_num;
         self.patient = Some(patient);
+        // FillPatientButton: the PatientOpen automation when the patient changed.
+        if changed {
+            self.session.automation_trigger(cd_model::EnumAutomationTrigger::PatientOpen, None, pat_num, 0, &cd_core::automation::TriggerObj::None).map_err(|e| e.0)?;
+        }
         Ok(())
     }
 
@@ -406,6 +417,7 @@ impl Main {
         result = result.and(self.setup_clinical_show(ui.ctx()));
         result = result.and(self.setup_prefs_show(ui.ctx()));
         result = result.and(self.setup_display_show(ui.ctx()));
+        result = result.and(self.setup_automation_show(ui.ctx()));
         result = result.and(self.setup_sheets_show(ui.ctx()));
         result = result.and(self.setup_misc_show(ui.ctx()));
         result = result.and(self.referrals_show(ui.ctx()));
@@ -498,6 +510,7 @@ impl Main {
                         self.setup_clinical_menu(ui, false);
                         self.setup_prefs_menu(ui, false);
                         self.setup_display_menu(ui, false);
+                        self.setup_automation_menu(ui, false);
                         self.setup_sheets_menu(ui, false);
                         self.setup_misc_menu(ui, false);
                         ui.separator();

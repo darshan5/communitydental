@@ -40,7 +40,10 @@ fn main() {
         }
         let only = c.only_claim;
         match s.check_batch_save(&mut c, only) {
-            Ok(()) => {
+            Ok(sec) => {
+                if let Some(m) = sec {
+                    println!("secondary list: {}", m.replace("\r\n", " / "));
+                }
                 s.claim_finalize_done(&mut v, stamp).unwrap();
                 println!("finalized {a}");
             }

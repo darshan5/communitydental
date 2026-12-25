@@ -26,6 +26,7 @@ fn main() {
                 println!("paid {a}: {}", pays.join(","));
             }
             Ok(PaySave::AskCredits(_)) => println!("refused {a}: asked credits, no"),
+            Ok(PaySave::AskAllowed(_)) => println!("refused {a}: asked to save allowed amounts"),
             Err(e) => println!("refused {a}: {}", e.0),
         }
     }

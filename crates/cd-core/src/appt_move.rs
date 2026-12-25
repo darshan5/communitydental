@@ -596,9 +596,6 @@ impl Session {
             return not_built("Scheduling appointments when clinic specialties are enforced");
         }
         let is_create = old.apt_status == ApptStatus::UnschedList || planned;
-        if is_create && !self.db.select::<Automation>("WHERE Autotrigger = ?", (EnumAutomationTrigger::ProcSchedule.0,))?.is_empty() {
-            return not_built("Automation when procedures are scheduled (Setup, Automation)");
-        }
         if old.apt_status != a.apt_status {
             self.refuse_per_visit(a.pat_num)?;
         }
@@ -640,6 +637,9 @@ impl Session {
         let procs = self.db.select::<Procedure>("WHERE AptNum = ? ORDER BY ProcNum", (a.apt_num,))?;
         self.set_providers_in_appt(&a, &procs)?;
         self.recall_synch_scheduled(a.pat_num)?;
+        if is_create {
+            self.pin_proc_schedule(&a, &procs)?;
+        }
         Ok(MoveStep::Done)
     }
 
@@ -682,7 +682,16 @@ impl Session {
         let procs = self.db.select::<Procedure>("WHERE AptNum = ? ORDER BY ProcNum", (n.apt_num,))?;
         self.set_providers_in_appt(&n, &procs)?;
         self.recall_synch_scheduled(n.pat_num)?;
+        self.pin_proc_schedule(&n, &procs)?;
         Ok(MoveStep::Done)
+    }
+
+    /// A new appointment put on the schedule from the pinboard: the ProcSchedule automation with its procedures' codes.
+    fn pin_proc_schedule(&mut self, a: &Appointment, procs: &[Procedure]) -> Result<()> {
+        let nums: Vec<i64> = procs.iter().map(|p| p.code_num).collect();
+        let codes = self.automation_codes_of(&nums)?;
+        self.automation_trigger(EnumAutomationTrigger::ProcSchedule, Some(&codes), a.pat_num, 0, &crate::automation::TriggerObj::None)?;
+        Ok(())
     }
 
     /// Copy to Pinboard (CopyToPin_Click): the checks before the appointment goes on the pinboard.

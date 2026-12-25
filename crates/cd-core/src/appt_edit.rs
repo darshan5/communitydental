@@ -171,10 +171,6 @@ impl Session {
     /// Operatory 0 makes one for the pinboard: unscheduled, with no time (MakeNewAppointment without drawing settings).
     pub fn appt_edit_new(&mut self, pat_num: i64, op_num: i64, start: NaiveDateTime) -> Result<ApptEdit> {
         self.require(EnumPermType::AppointmentCreate)?;
-        let triggers = [EnumAutomationTrigger::ApptCreate.0, EnumAutomationTrigger::ApptNewPatCreate.0];
-        if !self.db.select::<Automation>("WHERE Autotrigger IN (?, ?)", (triggers[0], triggers[1]))?.is_empty() {
-            return fail("Automation when appointments are created (Setup, Automation) is not built yet in this program. Use the original program to make this appointment.");
-        }
         let Some(p) = self.db.select_one::<Patient>(pat_num)? else { return fail("Invalid patient passed in.  Please call support or try again.") };
         if !self.db.select::<PatRestriction>("WHERE PatNum = ? AND PatRestrictType = ?", (pat_num, PatRestrict::ApptSchedule.0))?.is_empty() {
             return fail("Not allowed due to patient restriction\nAppointment Scheduling");
@@ -644,6 +640,40 @@ impl Session {
 
     /// Save, with what follows it (a broken procedure to edit).
     pub fn save_appt_full(&mut self, edit: &ApptEdit, c: &ApptChanges) -> Result<SaveOutcome> {
+        let mut run_proc_complete = false;
+        let out = self.save_appt_inner(edit, c, &mut run_proc_complete)?;
+        // The automations of Save (ProcedureComplete when it set procedures complete, ApptComplete when it just became
+        // complete), then those as the window closes with OK (ProcSchedule for newly attached procedures of a scheduled
+        // appointment) and after a new appointment (ApptNewPatCreate, ApptCreate).
+        let none = crate::automation::TriggerObj::None;
+        let Some(appt) = self.db.select_one::<Appointment>(out.apt_num)? else { return Ok(out) };
+        let attached = self.db.select::<Procedure>("WHERE AptNum = ? ORDER BY ProcNum", (appt.apt_num,))?;
+        if run_proc_complete {
+            let nums: Vec<i64> = attached.iter().map(|p| p.code_num).collect();
+            let codes = self.automation_codes_of(&nums)?;
+            self.automation_trigger(EnumAutomationTrigger::ProcedureComplete, Some(&codes), appt.pat_num, 0, &none)?;
+        }
+        let old_status = if edit.is_new { ApptStatus::None } else { edit.appt.apt_status };
+        if appt.apt_status == ApptStatus::Complete && old_status != ApptStatus::Complete {
+            self.automation_trigger(EnumAutomationTrigger::ApptComplete, None, appt.pat_num, 0, &none)?;
+        }
+        if appt.apt_status == ApptStatus::Scheduled {
+            let nums: Vec<i64> = attached.iter().filter(|p| !edit.attached_start.contains(&p.proc_num)).map(|p| p.code_num).collect();
+            let mut codes = self.automation_codes_of(&nums)?;
+            let mut seen = std::collections::HashSet::new();
+            codes.retain(|c| seen.insert(c.clone()));
+            self.automation_trigger(EnumAutomationTrigger::ProcSchedule, Some(&codes), appt.pat_num, 0, &none)?;
+        }
+        if edit.is_new {
+            if appt.is_new_patient {
+                self.automation_trigger(EnumAutomationTrigger::ApptNewPatCreate, None, appt.pat_num, appt.apt_num, &none)?;
+            }
+            self.automation_trigger(EnumAutomationTrigger::ApptCreate, None, appt.pat_num, appt.apt_num, &none)?;
+        }
+        Ok(out)
+    }
+
+    fn save_appt_inner(&mut self, edit: &ApptEdit, c: &ApptChanges, run_proc_complete: &mut bool) -> Result<SaveOutcome> {
         let old = if edit.is_new {
             self.require(EnumPermType::AppointmentCreate)?;
             edit.appt.clone()
@@ -783,6 +813,7 @@ impl Session {
         let complete = appt.apt_status == ApptStatus::Complete;
         if complete && attached_procs.iter().any(|p| p.proc_status != ProcStat::C) {
             self.complete_procs_in_appt(&appt, &old)?;
+            *run_proc_complete = true;
         }
         for p in self.db.select::<Procedure>("WHERE AptNum = ? AND ProcStatus <> ?", (appt.apt_num, ProcStat::D.0))? {
             if complete {

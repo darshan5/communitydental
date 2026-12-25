@@ -41,6 +41,7 @@ mod setup_security;
 mod setup_clinical;
 mod setup_prefs;
 mod setup_display;
+mod setup_automation;
 mod setup_sheets;
 mod setup_misc;
 mod referrals;
@@ -327,5 +328,7 @@ mod patsel_search_test;
 mod recall_sched_test;
 #[cfg(test)]
 mod small_gaps_test;
+#[cfg(test)]
+mod claim_more_test;
 #[cfg(test)]
 mod reports_raw_test;

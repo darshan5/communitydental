@@ -277,7 +277,7 @@ impl Main {
                             st.notice = Some(m);
                         }
                         if !instructions {
-                            if let Err(err) = s.rx_printed_log(&e.rx) {
+                            if let Err(err) = s.rx_printed_log(&e.rx).and_then(|_| s.rx_created_automation(e)) {
                                 st.notice = Some(err.0);
                             }
                             done = true;
@@ -304,7 +304,7 @@ impl Main {
                 }
             }
             if save {
-                match s.rx_save(e, st.proc_index) {
+                match s.rx_save(e, st.proc_index).and_then(|_| s.rx_created_automation(e)) {
                     Ok(()) => done = true,
                     Err(err) => st.notice = Some(err.0),
                 }

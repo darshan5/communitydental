@@ -1,5 +1,6 @@
 //! The rules of the practice, on top of its tables. Where the code comes from: see NOTICE.
 pub mod appt_edit;
+pub mod automation;
 pub mod appts_other;
 pub mod auth;
 pub mod chart;

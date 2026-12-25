@@ -227,6 +227,17 @@ impl Session {
                 _ => added.extend(self.add_quick(pat_num, p, tx, date_tp)?),
             }
         }
+        // EnterTypedCode's end: the ProcedureComplete automation with every procedure charted (those still to open in
+        // Edit Procedure included).
+        if tx.status == ProcStat::C {
+            let mut nums = vec![];
+            for n in &added {
+                nums.push(self.db.select_one::<Procedure>(*n)?.map_or(0, |p| p.code_num));
+            }
+            nums.extend(pending.iter().map(|p| p.code_num));
+            let codes = self.automation_codes_of(&nums)?;
+            self.automation_trigger(EnumAutomationTrigger::ProcedureComplete, Some(&codes), pat_num, 0, &crate::automation::TriggerObj::None)?;
+        }
         Ok(EnterResult { added, pending })
     }
 
@@ -308,9 +319,6 @@ impl Session {
         if tx.status == ProcStat::C {
             if self.db.pref("SalesTaxDoAutomate")?.as_deref() == Some("1") {
                 return not_built("Charting completed procedures with automatic sales tax");
-            }
-            if !self.db.select::<Automation>("WHERE Autotrigger = ?", (EnumAutomationTrigger::ProcedureComplete.0,))?.is_empty() {
-                return not_built("Automation when procedures are completed (Setup, Automation)");
             }
         }
         if self.db.pref("MedicalFeeUsedForNewProcs")?.as_deref() == Some("1") && !code.medical_code.is_empty() {

@@ -47,6 +47,8 @@ pub struct RxEdit {
     /// The procedures offered (none first): (ProcNum, text).
     pub procs: Vec<(i64, String)>,
     pub pharmacy: String,
+    /// The window was opened for a new prescription (RxPat.IsNew, which stays true after it is first saved).
+    pub opened_new: bool,
 }
 
 pub const SEND_STATUSES: [&str; 8] = ["Unsent", "InElectQueue", "SentElect", "Printed", "Faxed", "CalledIn", "GaveScript", "Pending"];
@@ -251,6 +253,7 @@ impl Session {
             date: short_date_raw(rx.rx_date),
             days_of_supply: if has_proc && rx.days_of_supply != 0.0 { format!("{}", rx.days_of_supply) } else { String::new() },
             rx,
+            opened_new: is_new,
             is_new,
             from_def: None,
             rx_cui: 0,
@@ -268,6 +271,15 @@ impl Session {
     /// The pharmacies for the pick window, by store name.
     pub fn rx_pharmacies(&mut self) -> Result<Vec<Pharmacy>> {
         Ok(self.db.select::<Pharmacy>("ORDER BY StoreName", ())?)
+    }
+
+    /// Save and Print of a prescription opened as new: the RxCreate automation with it.
+    pub fn rx_created_automation(&mut self, e: &RxEdit) -> Result<()> {
+        if e.opened_new {
+            let obj = crate::automation::TriggerObj::Rx(vec![e.rx.clone()]);
+            self.automation_trigger(EnumAutomationTrigger::RxCreate, Some(&[]), e.rx.pat_num, 0, &obj)?;
+        }
+        Ok(())
     }
 
     /// SaveRx: the checks, then the prescription saved with 24.3's audit entries; for a new one from the list, the
@@ -290,9 +302,6 @@ impl Session {
             if p.date_term.year_ce().1 > 1880 && p.date_term < now {
                 return fail("The provider selected has a Term Date prior to today. Please select another provider.");
             }
-        }
-        if self.db.select::<Automation>("WHERE Autotrigger = ?", (EnumAutomationTrigger::RxCreate.0,))?.len() > 0 && e.is_new {
-            return fail("Automation triggered by new prescriptions is not built yet in this program.");
         }
         e.rx.prov_num = e.prov_num;
         e.rx.rx_date = date;

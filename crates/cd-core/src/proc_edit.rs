@@ -20,6 +20,8 @@ pub struct ProcEdit {
     pub proc: Procedure,
     /// The procedure as loaded (a new one counts as deleted, as 24.3's window treats it).
     pub old: Procedure,
+    /// The status it had when the window opened (the ProcedureComplete automation compares with it for a new one).
+    pub opened_status: ProcStat,
     pub is_new: bool,
     pub code: ProcedureCode,
     pub patient: Patient,
@@ -206,6 +208,7 @@ impl Session {
             old.proc_status = ProcStat::D;
         }
         let mut v = ProcEdit {
+            opened_status: proc.proc_status,
             proc,
             old,
             is_new,
@@ -681,6 +684,13 @@ impl Session {
             c.clinic_num = f.clinic_num;
         }
         self.recall_synch(p.pat_num)?;
+        // A procedure just completed (not from Quick Add): the ProcedureComplete automation with its code.
+        // A new procedure charted hidden (status D) is the charting's to report.
+        let opened = if v.is_new { v.opened_status } else { old.proc_status };
+        if opened != ProcStat::C && opened != ProcStat::D && p.proc_status == ProcStat::C {
+            let codes = self.automation_codes_of(&[p.code_num])?;
+            self.automation_trigger(EnumAutomationTrigger::ProcedureComplete, Some(&codes), p.pat_num, 0, &crate::automation::TriggerObj::None)?;
+        }
         v.proc = p;
         // FormClosing with OK: the estimates again, without this procedure's own history.
         let data = self.ins_data(v.proc.pat_num)?;
@@ -749,9 +759,6 @@ impl Session {
             if v.old.proc_status != ProcStat::C {
                 if !self.db.select::<DiscountPlanSub>("WHERE PatNum = ?", (v.proc.pat_num,))?.is_empty() {
                     return not_built("Completing a procedure for a patient with a discount plan");
-                }
-                if !self.db.select::<Automation>("WHERE Autotrigger = ?", (EnumAutomationTrigger::ProcedureComplete.0,))?.is_empty() {
-                    return not_built("Automation when procedures are completed (Setup, Automation)");
                 }
                 if !self.db.select::<OrthoCase>("WHERE PatNum = ? AND IsActive = 1", (v.proc.pat_num,))?.is_empty() {
                     return not_built("Completing a procedure for a patient with an active ortho case");
@@ -1255,9 +1262,6 @@ impl Session {
             if self.pref_is("SalesTaxDoAutomate", "1")? {
                 return not_built("Completed procedures with automatic sales tax");
             }
-            if !self.db.select::<Automation>("WHERE Autotrigger = ?", (EnumAutomationTrigger::ProcedureComplete.0,))?.is_empty() {
-                return not_built("Automation when procedures are completed (Setup, Automation)");
-            }
             if !self.db.select::<DiscountPlanSub>("WHERE PatNum = ?", (pat_num,))?.is_empty() {
                 return not_built("Completing a procedure for a patient with a discount plan");
             }
@@ -1274,6 +1278,8 @@ impl Session {
         let hist = self.hist_list(&data, pat_num, today, -1)?;
         // GetManyProc order: by ProcNum.
         olds.sort_by_key(|p| p.proc_num);
+        // The codes of the procedures being completed (the ProcedureComplete automation after Recalls.Synch).
+        let completing: Vec<i64> = if status == ProcStat::C { olds.iter().filter(|p| p.proc_status != ProcStat::C).map(|p| p.code_num).collect() } else { vec![] };
         for old in olds {
             let note_row = self.db.select::<ProcNote>("WHERE ProcNum = ? ORDER BY EntryDateTime DESC, ProcNoteNum DESC LIMIT 1", (old.proc_num,))?.pop().unwrap_or_default();
             let mut new = old.clone();
@@ -1357,6 +1363,10 @@ impl Session {
             self.compute_estimates(&saved, &mut cps, false, &data, Some(History { hist: &hist, looped: &looped }), true)?;
         }
         self.recall_synch(pat_num)?;
+        if !completing.is_empty() {
+            let codes = self.automation_codes_of(&completing)?;
+            self.automation_trigger(EnumAutomationTrigger::ProcedureComplete, Some(&codes), pat_num, 0, &crate::automation::TriggerObj::None)?;
+        }
         Ok(None)
     }
 

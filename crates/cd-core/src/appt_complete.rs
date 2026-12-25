@@ -74,10 +74,6 @@ impl Session {
         if self.pref_on("SalesTaxDoAutomate")? {
             return not_built("Completing procedures with automatic sales tax (Setup, Preferences)");
         }
-        let triggers = [EnumAutomationTrigger::ProcedureComplete.0, EnumAutomationTrigger::ApptComplete.0];
-        if !self.db.select::<Automation>("WHERE Autotrigger IN (?, ?)", (triggers[0], triggers[1]))?.is_empty() {
-            return not_built("Automation when procedures or appointments are completed (Setup, Automation)");
-        }
         self.refuse_per_visit(pat)?;
         let placement: Vec<i64> = self.db.pref("OrthoPlacementProcsList")?.unwrap_or_default().split(',').filter_map(|v| v.trim().parse().ok()).collect();
         let debond = self.db.pref("OrthoDebondCodes")?.unwrap_or_default();

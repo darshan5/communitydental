@@ -1,6 +1,6 @@
 //! Claims: creating them from the Account (ClaimL.GetCreateClaimDataWrapper, CreateClaimFromWrapper and CreateClaim,
-//! AccountModules.CreateClaim and Claims.CalculateAndUpdate in 24.3). Medical, Canadian, multi-visit, ortho and
-//! "missing data" checks are not built yet and are refused before anything is written.
+//! AccountModules.CreateClaim and Claims.CalculateAndUpdate in 24.3). Medical, Canadian, multi-visit and ortho claims
+//! are not built yet and are refused before anything is written.
 use crate::estimates::InsData;
 use crate::ins_hist::{hist_for_proc, ClaimProcHist, History};
 use crate::{fail, security_log, Result, Session};
@@ -9,6 +9,22 @@ use std::collections::HashMap;
 
 fn not_built<T>(what: &str) -> Result<T> {
     fail(format!("{what} is not built yet in this program. Use the original program for this claim."))
+}
+
+/// What making claims came to: the claims made (none when the primary's question was answered Cancel), or the next
+/// question to ask; with 24.3's notices (procedures left off as NoBillIns) to show either way.
+#[derive(Debug, Clone)]
+pub enum ClaimsCreated {
+    Made { made: Vec<i64>, chosen: Vec<i64>, notices: Vec<String> },
+    Ask { question: String, notices: Vec<String> },
+    /// Refused after the notices were due (24.3 shows the notices, then the message).
+    Failed { error: String, notices: Vec<String> },
+}
+
+struct Precheck {
+    notices: Vec<String>,
+    ask: Option<String>,
+    allowed: Vec<ClaimKind>,
 }
 
 /// Which plan of the patient's a claim is for.
@@ -60,8 +76,19 @@ impl Session {
     /// The Account's Insurance button: the primary claim for the chosen procedures (all completed ones that still need
     /// sending when none are chosen), then the secondary and tertiary ones held. Returns the claims made, primary first.
     /// `verbose` as 24.3's screen: only the primary claim is made, for the Edit Claim window. Returns the claims made
-    /// and the procedures chosen.
+    /// and the procedures chosen. A $0 procedure question (ClaimZeroDollarProcBehavior Warn) is an error here: use
+    /// claims_create_answered to ask it.
     pub fn claims_create(&mut self, pat_num: i64, selected: &[i64], verbose: bool) -> Result<(Vec<i64>, Vec<i64>)> {
+        match self.claims_create_answered(pat_num, selected, verbose, &[])? {
+            ClaimsCreated::Made { made, chosen, .. } => Ok((made, chosen)),
+            ClaimsCreated::Ask { question, .. } => fail(question),
+            ClaimsCreated::Failed { error, .. } => fail(error),
+        }
+    }
+
+    /// claims_create with the answers to the $0 procedure questions so far (asked before anything is written, primary
+    /// first), and 24.3's notices (procedures left off as NoBillIns) to show.
+    pub fn claims_create_answered(&mut self, pat_num: i64, selected: &[i64], verbose: bool, answers: &[bool]) -> Result<ClaimsCreated> {
         self.require(EnumPermType::ClaimView)?;
         if self.db.pref("ClearinghouseDefaultDent")?.and_then(|v| v.parse::<i64>().ok()).unwrap_or(0) == 0 {
             return fail("No default dental clearinghouse defined.");
@@ -73,9 +100,6 @@ impl Session {
         // What this program does not do yet.
         if data.pat_plans.iter().any(|pp| data.plan(data.sub(pp.ins_sub_num).plan_num).is_some_and(|p| p.is_medical)) {
             return not_built("Claims for patients with medical insurance");
-        }
-        if self.db.pref("ClaimEditRequireNoMissingData")?.as_deref() == Some("1") {
-            return not_built("Checking claims for missing data when they are made");
         }
         if self.db.pref("OrthoClaimMarkAsOrtho")?.as_deref() == Some("1") {
             return not_built("Marking ortho claims automatically");
@@ -118,26 +142,108 @@ impl Session {
                 return not_built("Claims for procedures in a multi-visit group");
             }
         }
+        // The questions 24.3 asks for each claim, asked before anything is written.
+        let mut kinds = vec![ClaimKind::Primary];
+        if !verbose {
+            for k in [ClaimKind::Secondary, ClaimKind::Tertiary] {
+                if dental_ordinal(k, &data) > 0 {
+                    kinds.push(k);
+                }
+            }
+        }
+        let pre = self.claims_precheck(&data, &kinds, &claim_procs, &procs, &chosen, answers)?;
+        if let Some(question) = pre.ask {
+            return Ok(ClaimsCreated::Ask { question, notices: pre.notices });
+        }
+        if !pre.allowed.contains(&ClaimKind::Primary) {
+            return Ok(ClaimsCreated::Made { made: vec![], chosen, notices: pre.notices });
+        }
         let pat = data.patient.clone();
         // The primary claim.
         let claim = Claim { claim_status: "W".into(), date_sent: self.today(), date_sent_orig: cd_model::table::MIN_DATE, ..Default::default() };
-        let n = self.create_claim(claim, ClaimKind::Primary, &data, &mut claim_procs, &procs, &chosen)?;
+        let n = match self.create_claim(claim, ClaimKind::Primary, &data, &mut claim_procs, &procs, &chosen) {
+            Ok(n) => n,
+            Err(e) => return Ok(ClaimsCreated::Failed { error: e.0, notices: pre.notices }),
+        };
         if verbose {
             // The Edit Claim window opens for it; the others follow its Save (claims_create_rest).
-            return Ok((vec![n], chosen));
+            return Ok(ClaimsCreated::Made { made: vec![n], chosen, notices: pre.notices });
         }
         let user = self.user.clone();
         let text = format!("New claim created for {},{}", pat.l_name, pat.f_name);
         let stamp = self.db.select_one::<Claim>(n)?.map(|c| c.sec_date_t_edit).unwrap_or_default();
         security_log::write_full(&mut self.db, &user, EnumPermType::ClaimEdit, pat.pat_num, &text, n, stamp)?;
         let mut made = vec![n];
-        made.extend(self.claims_create_rest(pat_num, &chosen)?);
-        Ok((made, chosen))
+        let more: Vec<ClaimKind> = pre.allowed.iter().copied().filter(|k| *k != ClaimKind::Primary).collect();
+        match self.create_more_claims(pat_num, &chosen, &more) {
+            Ok(m) => made.extend(m),
+            Err(e) => return Ok(ClaimsCreated::Failed { error: e.0, notices: pre.notices }),
+        }
+        Ok(ClaimsCreated::Made { made, chosen, notices: pre.notices })
+    }
+
+    /// The notices and the next unanswered question for the claims to make, and which of them will be made (up to one
+    /// whose question was answered Cancel; a later claim 24.3 refuses is still tried, so its message shows).
+    fn claims_precheck(&mut self, data: &InsData, kinds: &[ClaimKind], claim_procs: &[ClaimProc], procs: &[Procedure], chosen: &[i64], answers: &[bool]) -> Result<Precheck> {
+        let mut pre = Precheck { notices: vec![], ask: None, allowed: vec![] };
+        let mut asked = 0;
+        for (i, k) in kinds.iter().enumerate() {
+            let (notice, question) = match self.claim_bill_check(*k, data, claim_procs, procs, chosen) {
+                Ok((_, n, q)) => (n, q),
+                Err(e) if i == 0 => return Err(e),
+                Err(_) => {
+                    pre.allowed.push(*k);
+                    break;
+                }
+            };
+            if let Some(n) = notice {
+                pre.notices.push(n);
+            }
+            if let Some(q) = question {
+                match answers.get(asked) {
+                    None => {
+                        pre.ask = Some(q);
+                        return Ok(pre);
+                    }
+                    Some(false) => break,
+                    Some(true) => {}
+                }
+                asked += 1;
+            }
+            pre.allowed.push(*k);
+        }
+        Ok(pre)
     }
 
     /// After the primary claim's window was saved: the unearned allocation check, then the secondary (held) and
     /// tertiary (unsent) claims for the same procedures.
     pub fn claims_create_rest(&mut self, pat_num: i64, chosen: &[i64]) -> Result<Vec<i64>> {
+        match self.claims_create_rest_answered(pat_num, chosen, &[])? {
+            ClaimsCreated::Made { made, .. } => Ok(made),
+            ClaimsCreated::Ask { question, .. } => fail(question),
+            ClaimsCreated::Failed { error, .. } => fail(error),
+        }
+    }
+
+    /// claims_create_rest with the answers to its $0 procedure questions and the notices to show.
+    pub fn claims_create_rest_answered(&mut self, pat_num: i64, chosen: &[i64], answers: &[bool]) -> Result<ClaimsCreated> {
+        let data = self.ins_data(pat_num)?;
+        let kinds: Vec<ClaimKind> = [ClaimKind::Secondary, ClaimKind::Tertiary].into_iter().filter(|k| dental_ordinal(*k, &data) > 0).collect();
+        let claim_procs = self.db.select::<ClaimProc>("WHERE PatNum = ?", (pat_num,))?;
+        let procs = self.db.select::<Procedure>("WHERE PatNum = ? AND ProcStatus != 6 ORDER BY ProcDate", (pat_num,))?;
+        let pre = self.claims_precheck(&data, &kinds, &claim_procs, &procs, chosen, answers)?;
+        if let Some(question) = pre.ask {
+            return Ok(ClaimsCreated::Ask { question, notices: pre.notices });
+        }
+        let made = match self.create_more_claims(pat_num, chosen, &pre.allowed) {
+            Ok(m) => m,
+            Err(e) => return Ok(ClaimsCreated::Failed { error: e.0, notices: pre.notices }),
+        };
+        Ok(ClaimsCreated::Made { made, chosen: chosen.to_vec(), notices: pre.notices })
+    }
+
+    /// The secondary (held) and tertiary (unsent) claims for the procedures, with their entries.
+    fn create_more_claims(&mut self, pat_num: i64, chosen: &[i64], kinds: &[ClaimKind]) -> Result<Vec<i64>> {
         let data = self.ins_data(pat_num)?;
         let pat = data.patient.clone();
         let user = self.user.clone();
@@ -145,7 +251,7 @@ impl Session {
         let mut claim_procs;
         let mut made = vec![];
         for (kind, status, tag) in [(ClaimKind::Secondary, "H", "New claim created for "), (ClaimKind::Tertiary, "U", "New tertiary claim created for ")] {
-            if dental_ordinal(kind, &data) == 0 {
+            if dental_ordinal(kind, &data) == 0 || !kinds.contains(&kind) {
                 continue;
             }
             claim_procs = self.db.select::<ClaimProc>("WHERE PatNum = ?", (pat_num,))?;
@@ -159,6 +265,45 @@ impl Session {
         Ok(made)
     }
 
+    /// ClaimL.CreateClaim's checks before the claim is made, for one plan: the procedures it bills (those marked NoBillIns
+    /// for the plan left off, with 24.3's notice listing them), and the $0 procedure question when ClaimZeroDollarProcBehavior
+    /// is Warn. Refuses as 24.3 does when every procedure is NoBillIns or a $0 procedure is blocked.
+    fn claim_bill_check(&mut self, kind: ClaimKind, data: &InsData, claim_procs: &[ClaimProc], procs: &[Procedure], chosen: &[i64]) -> Result<(Vec<Procedure>, Option<String>, Option<String>)> {
+        let (ord, desc) = match kind {
+            ClaimKind::Primary => (dental_ordinal(ClaimKind::Primary, data), "primary"),
+            ClaimKind::Secondary => (dental_ordinal(ClaimKind::Secondary, data), "secondary"),
+            ClaimKind::Tertiary => (dental_ordinal(ClaimKind::Tertiary, data), "tertiary"),
+        };
+        let sub = data.sub(sub_for_ordinal(data, ord));
+        let plan = data.plan(sub.plan_num).cloned().unwrap_or_default();
+        let selected: Vec<Procedure> = procs.iter().filter(|p| chosen.contains(&p.proc_num)).cloned().collect();
+        // Procedures.NoBillIns.
+        let no_bill = |p: &Procedure| claim_procs.iter().any(|c| c.proc_num == p.proc_num && c.plan_num == plan.plan_num && c.no_bill_ins);
+        let bill: Vec<Procedure> = selected.iter().filter(|p| !no_bill(p)).cloned().collect();
+        if !selected.is_empty() && bill.is_empty() {
+            return fail(format!("No {desc} claim will be created due to all procedures being marked as NoBillIns."));
+        }
+        let mut notice = None;
+        let left: Vec<&Procedure> = selected.iter().filter(|p| no_bill(p)).collect();
+        if !left.is_empty() {
+            let mut m = format!("The following procedures were marked as NoBillIns. They will be excluded from the {desc} claim.\r\n");
+            for p in left {
+                let code = data.codes.get(&p.code_num).cloned().unwrap_or_default();
+                let tooth = if p.tooth_num.is_empty() { String::new() } else { format!("Tth {} ", p.tooth_num) };
+                m += &format!("{} {} - {}\r\n", code.proc_code, tooth, code.descript);
+            }
+            notice = Some(m);
+        }
+        let zero = bill.iter().any(|p| p.proc_fee.abs() < 0.0000001);
+        let mut question = None;
+        match self.db.pref("ClaimZeroDollarProcBehavior")?.and_then(|v| v.parse::<i64>().ok()).unwrap_or(0) {
+            1 if zero => question = Some(format!("You are about to make a {desc} claim that will include a $0 procedure.  Continue?")),
+            2 if zero => return fail("You can't make a claim for a $0 procedure."),
+            _ => {}
+        }
+        Ok((bill, notice, question))
+    }
+
     /// ClaimL.CreateClaim and AccountModules.CreateClaim for one plan.
     fn create_claim(&mut self, mut claim: Claim, kind: ClaimKind, data: &InsData, claim_procs: &mut Vec<ClaimProc>, procs: &[Procedure], chosen: &[i64]) -> Result<i64> {
         let (ord, desc) = match kind {
@@ -168,20 +313,8 @@ impl Session {
         };
         let sub = data.sub(sub_for_ordinal(data, ord));
         let plan = data.plan(sub.plan_num).cloned().unwrap_or_default();
-        let selected: Vec<Procedure> = procs.iter().filter(|p| chosen.contains(&p.proc_num)).cloned().collect();
-        let no_bill = |p: &Procedure, cps: &[ClaimProc]| cps.iter().any(|c| c.proc_num == p.proc_num && c.plan_num == plan.plan_num && c.no_bill_ins);
-        let bill: Vec<Procedure> = selected.iter().filter(|p| !no_bill(p, claim_procs)).cloned().collect();
-        if !selected.is_empty() && bill.is_empty() {
-            return fail(format!("No {desc} claim will be created due to all procedures being marked as NoBillIns."));
-        }
-        if bill.len() < selected.len() {
-            return not_built("Leaving procedures marked NoBillIns off a claim");
-        }
-        match self.db.pref("ClaimZeroDollarProcBehavior")?.and_then(|v| v.parse::<i64>().ok()).unwrap_or(0) {
-            1 if bill.iter().any(|p| p.proc_fee == 0.0) => return not_built("The $0 procedure warning when making a claim"),
-            2 if bill.iter().any(|p| p.proc_fee == 0.0) => return fail("You can't make a claim for a $0 procedure."),
-            _ => {}
-        }
+        let _ = desc;
+        let (bill, _, _) = self.claim_bill_check(kind, data, &claim_procs[..], procs, chosen)?;
         // Procedures.SortListByTreatPlanPriority.
         let prio: HashMap<i64, i32> = self.db.select::<Def>("WHERE Category = ? ORDER BY ItemOrder", (DefCat::TxPriorities.0,))?.iter().enumerate().map(|(i, d)| (d.def_num, i as i32)).collect();
         let by_tooth = self.db.pref("TreatPlanSortByTooth")?.as_deref() == Some("1");
@@ -438,6 +571,15 @@ impl Session {
                 }
             }
         }
+        // ClaimEditRequireNoMissingData: the new claim checked as the send queue checks it (Eclaims.GetMissingData with
+        // the claim's clearinghouse, UB04 skipped); a claim with missing data is deleted again (not preauthorizations).
+        if self.db.pref("ClaimEditRequireNoMissingData")?.as_deref() == Some("1") {
+            let missing = self.claim_missing_data_new(claim.claim_num)?;
+            if !missing.is_empty() && claim.claim_type != "PreAuth" {
+                self.delete_claim_helper(claim.claim_num)?;
+                return fail(format!("Cannot create claim due to missing data. The claim has the following errors: {missing}"));
+            }
+        }
         Ok(claim.claim_num)
     }
 
@@ -606,6 +748,14 @@ fn sd(d: chrono::NaiveDate) -> String {
 
 impl Session {
     /// FormClaimEdit's load (the parts this program shows).
+    /// FormClaimEdit_Shown: the ClaimCreate (new) or ClaimOpen automation with the claim's procedures.
+    pub fn claim_shown_automation(&mut self, v: &ClaimView) -> Result<()> {
+        let t = if v.is_new { EnumAutomationTrigger::ClaimCreate } else { EnumAutomationTrigger::ClaimOpen };
+        let obj = crate::automation::TriggerObj::ClaimProcs(v.claim_procs.iter().filter(|c| c.claim_num == v.claim.claim_num).cloned().collect());
+        self.automation_trigger(t, None, v.claim.pat_num, 0, &obj)?;
+        Ok(())
+    }
+
     pub fn claim_open(&mut self, claim_num: i64, is_new: bool) -> Result<ClaimView> {
         self.require(EnumPermType::ClaimView)?;
         let Some(claim) = self.db.select_one::<Claim>(claim_num)? else { return fail("This claim has been deleted.") };
@@ -853,6 +1003,11 @@ impl Session {
         Ok(())
     }
 
+    /// Whether the claim is attached to an ERA (Etrans835Attaches.GetForClaimNums), for Delete's question.
+    pub fn claim_era_attached(&mut self, claim_num: i64) -> Result<bool> {
+        Ok(!self.db.select::<Etrans835Attach>("WHERE ClaimNum = ?", (claim_num,))?.is_empty())
+    }
+
     /// Delete (butDelete_Click), for a claim that is not new.
     pub fn claim_delete(&mut self, v: &mut ClaimView, f: &ClaimFields) -> Result<()> {
         if f.date_service.trim().is_empty() && v.claim.claim_type != "PreAuth" {
@@ -869,10 +1024,13 @@ impl Session {
         if f.status == "R" {
             return fail("You cannot delete this claim while status is Received.  You will have to change the status first.");
         }
-        if !self.db.select::<Etrans835Attach>("WHERE ClaimNum = ?", (v.claim.claim_num,))?.is_empty() {
-            return not_built("Deleting a claim attached to an ERA");
-        }
+        // The claim's ERA attachments go with it (Claims.Delete); the question said so.
+        let attaches: Vec<i64> = self.db.select::<Etrans835Attach>("WHERE ClaimNum = ?", (v.claim.claim_num,))?.iter().map(|a| a.etrans835_attach_num).collect();
         self.delete_claim_helper(v.claim.claim_num)?;
+        if !attaches.is_empty() {
+            let list = attaches.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(",");
+            self.db.execute(&format!("DELETE FROM etrans835attach WHERE Etrans835AttachNum IN ({list})"), ())?;
+        }
         let pat = v.patient.clone();
         let text = format!(
             "{}, Date Entry: {}, Date of Service: {}",
@@ -1185,7 +1343,7 @@ fn claim_rows(v: &ClaimView, codes: &HashMap<i64, ProcedureCode>, provs: &HashMa
 }
 
 /// One line of the insurance payment window (FormClaimPayTotal) as the user fills it.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct PayLine {
     pub cp: ClaimProc,
     pub old: ClaimProc,
@@ -1207,6 +1365,8 @@ pub enum PaySave {
     Done { not_all_received: bool },
     /// "Remaining amount is negative for the following procedures ... Continue?" (OK/Cancel).
     AskCredits(String),
+    /// FeeL.SaveAllowedFeesFromClaimPayment's "Save the allowed amounts to the allowed fee schedule?" (Yes/No).
+    AskAllowed(String),
 }
 
 impl Session {
@@ -1460,16 +1620,108 @@ impl Session {
         }
     }
 
+    /// FeeL.SaveAllowedFeesFromClaimPayment after Yes for a claim's lines with the allowed amounts given (procedure,
+    /// amount): for comparing with 24.3; the payment window's Save calls the same code.
+    pub fn claim_allowed_fees_save(&mut self, claim_num: i64, amounts: &[(i64, f64)]) -> Result<()> {
+        // ClaimProcs.RefreshForClaim: as the table returns them, then a stable sort by line number.
+        let mut cps = self.db.select::<ClaimProc>("WHERE ClaimNum = ?", (claim_num,))?;
+        cps.sort_by_key(|c| c.line_number);
+        let Some(first) = cps.first() else { return Ok(()) };
+        let plan = self.db.select_one::<InsPlan>(first.plan_num)?.unwrap_or_default();
+        let lines: Vec<PayLine> = cps
+            .iter()
+            .map(|c| {
+                let mut cp = c.clone();
+                if let Some((_, a)) = amounts.iter().find(|(p, _)| *p == c.proc_num) {
+                    cp.allowed_override = *a;
+                }
+                PayLine { old: c.clone(), cp, ..Default::default() }
+            })
+            .collect();
+        if plan.allowed_fee_sched == 0 || !lines.iter().any(|l| l.cp.allowed_override != -1.0) {
+            return Ok(());
+        }
+        self.save_allowed_fees(&plan, &lines)
+    }
+
+    /// The rest of FeeL.SaveAllowedFeesFromClaimPayment after Yes: each allowed amount entered saved as the procedure
+    /// code's fee in the plan's allowed schedule (the fee Fees.GetFee finds, else a new one), with both entries.
+    fn save_allowed_fees(&mut self, plan: &InsPlan, lines: &[PayLine]) -> Result<()> {
+        let sched_num = plan.allowed_fee_sched;
+        let Some(sched) = self.db.select_one::<FeeSched>(sched_num)? else { return Ok(()) };
+        if sched.is_hidden {
+            return fail("Allowed fee schedule is hidden, so no changes can be made.");
+        }
+        let user = self.user.clone();
+        for l in lines.iter().filter(|l| l.cp.allowed_override != -1.0) {
+            let Some(p) = self.db.select_one::<Procedure>(l.cp.proc_num)? else { continue };
+            if p.code_num == 0 {
+                continue;
+            }
+            let (clinic, prov) = if sched.is_global { (0, 0) } else { (p.clinic_num, p.prov_num) };
+            let found = self
+                .db
+                .query::<Fee>(
+                    "SELECT * FROM fee WHERE CodeNum = ? AND FeeSched = ? AND ClinicNum = ? AND ProvNum = ? \
+                     UNION ALL SELECT * FROM fee WHERE CodeNum = ? AND FeeSched = ? AND ClinicNum = 0 AND ProvNum = ? \
+                     UNION ALL SELECT * FROM fee WHERE CodeNum = ? AND FeeSched = ? AND ClinicNum = ? AND ProvNum = 0 \
+                     UNION ALL SELECT * FROM fee WHERE CodeNum = ? AND FeeSched = ? AND ClinicNum = 0 AND ProvNum = 0",
+                    (p.code_num, sched_num, clinic, prov, p.code_num, sched_num, prov, p.code_num, sched_num, clinic, p.code_num, sched_num),
+                )?
+                .into_iter()
+                .next();
+            let (fee, previous) = match found {
+                Some(old) => {
+                    let mut f = old.clone();
+                    f.amount = l.cp.allowed_override;
+                    self.db.update(&f, &old)?;
+                    (f, old.sec_date_t_edit)
+                }
+                None => {
+                    let mut f = Fee {
+                        fee_sched: sched_num,
+                        code_num: p.code_num,
+                        clinic_num: if sched.is_global { 0 } else { p.clinic_num },
+                        prov_num: if sched.is_global { 0 } else { p.prov_num },
+                        amount: l.cp.allowed_override,
+                        sec_user_num_entry: user.user_num,
+                        ..Default::default()
+                    };
+                    self.db.insert(&mut f)?;
+                    (f, cd_model::table::MIN_DATETIME)
+                }
+            };
+            let code = self.db.select_one::<ProcedureCode>(fee.code_num)?.map(|c| c.proc_code).unwrap_or_default();
+            let text = format!(
+                "Procedure: {code}, Fee: {}, Fee Schedule {}. Automatic change to allowed fee in Enter Payment window.  Confirmed by user.",
+                crate::format::currency(fee.amount),
+                sched.description
+            );
+            security_log::write(&mut self.db, &user, EnumPermType::ProcFeeEdit, 0, &text, fee.code_num)?;
+            security_log::write_full(&mut self.db, &user, EnumPermType::LogFeeEdit, 0, "Fee Updated", fee.fee_num, previous)?;
+        }
+        Ok(())
+    }
+
     /// FormClaimPayTotal's Save, then the rest of By Procedure: the lines saved, supplemental transfers removed.
     /// `credits_ok`: the user answered OK to the negative remaining warning.
     pub fn claim_pay_save(&mut self, v: &mut ClaimView, lines: &mut [PayLine], credits_ok: bool) -> Result<PaySave> {
-        self.claim_pay_save_as(v, lines, credits_ok, false)
+        self.claim_pay_save_as(v, lines, credits_ok, None, false)
+    }
+
+    /// The payment window's Save with the answer to the allowed fee question (None: not answered yet), for By Procedure
+    /// (`by_total` false) or By Total and supplemental payments.
+    pub fn claim_pay_save_answered(&mut self, v: &mut ClaimView, lines: &mut [PayLine], credits_ok: bool, allowed_save: Option<bool>, by_total: bool) -> Result<PaySave> {
+        match self.claim_pay_save_as(v, lines, credits_ok, allowed_save, by_total)? {
+            PaySave::Done { .. } if by_total => Ok(PaySave::Done { not_all_received: false }),
+            m => Ok(m),
+        }
     }
 
     /// The same for By Total: 24.3 opens that payment window without the from-claim flag, so its entries are
     /// insurance payment edits, and nothing asks to mark the other lines received.
     pub fn claim_pay_total_save(&mut self, v: &mut ClaimView, lines: &mut [PayLine], credits_ok: bool) -> Result<PaySave> {
-        match self.claim_pay_save_as(v, lines, credits_ok, true)? {
+        match self.claim_pay_save_as(v, lines, credits_ok, None, true)? {
             PaySave::Done { .. } => Ok(PaySave::Done { not_all_received: false }),
             m => Ok(m),
         }
@@ -1480,7 +1732,7 @@ impl Session {
         self.claim_pay_total_save(v, lines, credits_ok)
     }
 
-    fn claim_pay_save_as(&mut self, v: &mut ClaimView, lines: &mut [PayLine], credits_ok: bool, by_total: bool) -> Result<PaySave> {
+    fn claim_pay_save_as(&mut self, v: &mut ClaimView, lines: &mut [PayLine], credits_ok: bool, allowed_save: Option<bool>, by_total: bool) -> Result<PaySave> {
         // SaveGridChanges.
         let num = |t: &str| -> Option<f64> { if t.trim().is_empty() { Some(0.0) } else { t.trim().parse().ok() } };
         for (i, l) in lines.iter().enumerate() {
@@ -1529,8 +1781,13 @@ impl Session {
         }
         // FeeL.SaveAllowedFeesFromClaimPayment asks to save allowed amounts to the plan's allowed fee schedule.
         let plan = self.db.select_one::<InsPlan>(lines[0].cp.plan_num)?.unwrap_or_default();
-        if plan.allowed_fee_sched != 0 && lines.iter().any(|l| l.cp.allowed_override != -1.0) {
-            return not_built("Saving allowed amounts to the allowed fee schedule");
+        let may_edit_fees = self.has_permission(EnumPermType::FeeSchedEdit)? || self.has_permission(EnumPermType::AllowFeeEditWhileReceivingClaim)?;
+        let mut save_allowed = false;
+        if may_edit_fees && plan.allowed_fee_sched != 0 && lines.iter().any(|l| l.cp.allowed_override != -1.0) {
+            match allowed_save {
+                None => return Ok(PaySave::AskAllowed("Save the allowed amounts to the allowed fee schedule?".into())),
+                Some(yes) => save_allowed = yes,
+            }
         }
         // The automatic income transfer on receiving runs after Save; what it can't do yet is refused before anything is saved.
         if self.income_transfer_on_receive()? {
@@ -1539,6 +1796,9 @@ impl Session {
         // Snapshots on insurance payment.
         if self.db.pref("ClaimSnapshotEnabled")?.as_deref() == Some("1") && self.db.pref("ClaimSnapshotTriggerType")?.as_deref() == Some("InsPayment") {
             return not_built("Claim snapshots taken on insurance payment");
+        }
+        if save_allowed {
+            self.save_allowed_fees(&plan, lines)?;
         }
         // ClaimTrackings.InsertClaimProcReceived.
         let user = self.user.clone();
@@ -1809,12 +2069,6 @@ impl Session {
         if self.db.pref("ProviderIncomeTransferShows")?.as_deref() == Some("1") {
             return not_built("The provider income transfer window after finalizing");
         }
-        if self.db.pref("AgingCalculateOnBatchClaimReceipt")?.as_deref() == Some("1") {
-            return not_built("Running aging when a claim payment is received");
-        }
-        if self.db.pref("PromptForSecondaryClaim")?.as_deref() != Some("1") {
-            return not_built("Showing secondary claims after an insurance payment");
-        }
         self.claim_update_only(v, f)?;
         v.claim_procs = self.db.select::<ClaimProc>("WHERE ClaimNum = ? ORDER BY LineNumber", (v.claim.claim_num,))?;
         let paid = |s: ClaimProcStatus| matches!(s, ClaimProcStatus::Received | ClaimProcStatus::Supplemental | ClaimProcStatus::CapComplete | ClaimProcStatus::CapClaim);
@@ -1973,7 +2227,8 @@ impl Session {
 
     /// The batch window's Save (FormClaimPayBatch from a claim): the amounts must match; the check stops being
     /// partial, with the entries; then the lines are dated finalized.
-    pub fn check_batch_save(&mut self, c: &mut CheckView, claim_num: i64) -> Result<()> {
+    /// Returns ShowSecondaryClaims' list to show (when PromptForSecondaryClaim is off), as 24.3 shows it before closing.
+    pub fn check_batch_save(&mut self, c: &mut CheckView, claim_num: i64) -> Result<Option<String>> {
         let p = self.db.select_one::<ClaimPayment>(c.payment.claim_payment_num)?.ok_or_else(|| crate::Error("Payment has been deleted in another instance of the program, please close and re-open.".into()))?;
         let total: f64 = self.attached_rows(p.claim_payment_num)?.iter().map(|x| x.ins_pay_amt).sum();
         let r = |x: f64| (x * 100.0).round() / 100.0;
@@ -1989,10 +2244,28 @@ impl Session {
         }
         // FormClosing with OK.
         let user = self.user.clone();
+        let attached = self.batch_attached(p.claim_payment_num)?;
+        let mut secondary = None;
         if p.is_partial {
+            if !attached.is_empty() && self.db.pref("PromptForSecondaryClaim")?.as_deref() != Some("1") {
+                secondary = self.batch_secondary_message(&attached)?;
+            }
             let mut n = p.clone();
             n.is_partial = false;
             self.db.update(&n, &p)?;
+        }
+        // RunAgingForClaims: each guarantor of the attached claims, one at a time.
+        if self.db.pref("AgingCalculateOnBatchClaimReceipt")?.as_deref() == Some("1") {
+            let mut guars: Vec<i64> = vec![];
+            for c in &attached {
+                let g = self.db.select_one::<Patient>(c.pat_num)?.map_or(0, |x| x.guarantor);
+                if !guars.contains(&g) {
+                    guars.push(g);
+                }
+            }
+            for g in guars {
+                self.compute_aging(g)?;
+            }
         }
         security_log::write(&mut self.db, &user, EnumPermType::InsPayCreate, 0, &format!("Claim Payment: {}", p.claim_payment_num), 0)?;
         // ClaimProcs.DateInsFinalizedHelper for this claim (claim_num 0: Batch, every claim on the check).
@@ -2002,7 +2275,7 @@ impl Session {
             &format!("UPDATE claimproc SET DateInsFinalized = (CASE DateInsFinalized WHEN '0001-01-01' THEN NOW() ELSE DateInsFinalized END) WHERE ClaimPaymentNum = ? AND (Status = '1' OR Status = '4' OR Status = '5') AND (InsPayAmt != 0 {zero}) AND (? = 0 OR ClaimNum = ?)"),
             (p.claim_payment_num, claim_num, claim_num),
         )?;
-        Ok(())
+        Ok(secondary)
     }
 
     /// Cancel in the check or batch window: the check is deleted (with the batch window's entry when `logged`).

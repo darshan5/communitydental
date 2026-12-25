@@ -35,6 +35,8 @@ pub struct ButtonRun {
     pat_num: i64,
     /// Messages 24.3 shows along the way (hidden categories), for the end.
     pub messages: Vec<String>,
+    /// The codes of the procedures charted (listProcCodes), for the ProcedureComplete automation at the end.
+    charted: Vec<i64>,
 }
 
 /// What the run needs next.
@@ -147,7 +149,7 @@ impl Session {
                 tx.teeth.clear();
             }
         }
-        Ok(ButtonRun { tx, codes, autos, quick_surf, is_quick, periapical_six, phase: 0, i: 0, n: 0, quad_count: 0, date_tp, pat_num, messages: vec![] })
+        Ok(ButtonRun { tx, codes, autos, quick_surf, is_quick, periapical_six, phase: 0, i: 0, n: 0, quad_count: 0, date_tp, pat_num, messages: vec![], charted: vec![] })
     }
 
     /// The loop, up to the next procedure that needs the window, or the end.
@@ -160,6 +162,12 @@ impl Session {
                     r.i = 0;
                     r.n = 0;
                     continue;
+                }
+                // ProcButtonClicked's end: the ProcedureComplete automation for completed procedures.
+                if r.tx.status == ProcStat::C && r.phase == 1 {
+                    r.phase = 2;
+                    let codes = self.automation_codes_of(&r.charted)?;
+                    self.automation_trigger(cd_model::EnumAutomationTrigger::ProcedureComplete, Some(&codes), r.pat_num, 0, &crate::automation::TriggerObj::None)?;
                 }
                 return Ok(RunStep::Done);
             }
@@ -182,8 +190,12 @@ impl Session {
     fn quick(&mut self, r: &mut ButtonRun, p: Procedure, additional: bool) -> Result<()> {
         let date_tp = r.date_tp;
         let tx = r.tx.clone();
+        let code_num = p.code_num;
         match self.add_quick_as(r.pat_num, p, &tx, date_tp, additional) {
-            Ok(_) => Ok(()),
+            Ok(_) => {
+                r.charted.push(code_num);
+                Ok(())
+            }
             Err(e) if e.0.starts_with("Cannot add procedure because it is in a hidden category") => {
                 r.messages.push(e.0);
                 Ok(())
@@ -199,6 +211,7 @@ impl Session {
             r.messages.push(format!("Cannot add procedure because it is in a hidden category: {}", code.proc_code));
             return Ok(None);
         }
+        r.charted.push(p.code_num);
         Ok(Some(p))
     }
 

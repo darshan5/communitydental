@@ -148,6 +148,17 @@ impl Main {
         }
     }
 
+    /// A new sheet an automation made (FormSheetFillEdit for it).
+    pub(super) fn sheets_fill_show_new(&mut self, f: cd_core::sheets_fill::Filled) {
+        self.sheets_fill.closed_ok = false;
+        self.sheets_fill.fill = Some(FillWin { f, editing: None, drawing: None, copy_of: None, saved_label: false });
+    }
+
+    /// The fill window is open.
+    pub(super) fn sheets_fill_is_open(&self) -> bool {
+        self.sheets_fill.fill.is_some()
+    }
+
     /// The main toolbar's Letter button (toolButLetter_Click): a patient letter from the custom letters.
     pub(super) fn sheets_fill_letter(&mut self, pat_num: i64) {
         letters::open_letter_picker(&mut self.sheets_fill, &mut self.session, pat_num);

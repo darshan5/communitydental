@@ -476,7 +476,7 @@ impl Session {
         self.sheet_create_params(&PickDef { sheet }, pat_num, vec![("ReferralNum".into(), referral.referral_num.to_string())], ref_attach_prov)
     }
 
-    fn sheet_create_params(&mut self, pick: &PickDef, pat_num: i64, params: Vec<(String, String)>, slip_prov: i64) -> Result<Filled> {
+    pub(crate) fn sheet_create_params(&mut self, pick: &PickDef, pat_num: i64, params: Vec<(String, String)>, slip_prov: i64) -> Result<Filled> {
         let in_db = self.sheet_images_in_db()?;
         if let Some(m) = unsupported(&pick.sheet, in_db) {
             return fail(m);

@@ -39,6 +39,10 @@ fn main() {
         };
         match r {
             Ok(PaySave::Done { .. }) => println!("paid {a}"),
+            Ok(PaySave::AskAllowed(_)) => {
+                s.claim_pay_supp_cancel(&mut v, &lines).unwrap();
+                println!("refused {a}: asked to save allowed amounts");
+            }
             Ok(PaySave::AskCredits(_)) => {
                 s.claim_pay_supp_cancel(&mut v, &lines).unwrap();
                 println!("refused {a}: asked credits, no");

@@ -43,6 +43,7 @@ fn main() {
                     }
                     ok = true;
                 }
+                Ok(PaySave::AskAllowed(_)) => break Err("asked to save allowed amounts".to_string()),
                 Ok(PaySave::Done { not_all_received }) => break Ok(not_all_received),
                 Err(e) => break Err(e.0),
             }

@@ -57,9 +57,6 @@ impl Session {
         if matches!(to, BreakTo::Unsched | BreakTo::Pinboard) && self.db.pref("WebSchedAsapEnabled")?.as_deref() == Some("1") {
             return not_built("Offering the opening to the ASAP list (Web Sched ASAP)");
         }
-        if !self.db.select::<Automation>("WHERE Autotrigger = ?", (EnumAutomationTrigger::ApptBreak.0,))?.is_empty() {
-            return not_built("Automation when an appointment is broken (Setup, Automation)");
-        }
         if !charting {
             return Ok(());
         }
@@ -225,6 +222,8 @@ impl Session {
     /// `previous` is the appointment's time stamp when the window opened, as 24.3's entries give it.
     pub fn finish_break(&mut self, apt_num: i64, to: BreakTo, previous: chrono::NaiveDateTime) -> Result<()> {
         let Some(a) = self.db.select_one::<Appointment>(apt_num)? else { return Ok(()) };
+        // BreakApptHelper's end: the ApptBreak automation, then the recall dates.
+        self.automation_trigger(EnumAutomationTrigger::ApptBreak, None, a.pat_num, 0, &crate::automation::TriggerObj::None)?;
         self.recall_synch_scheduled(a.pat_num)?;
         if to == BreakTo::Unsched {
             self.db.execute("UPDATE appointment SET AptStatus = ?, Op = 0 WHERE AptNum = ?", (ApptStatus::UnschedList.0, apt_num))?;

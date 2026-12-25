@@ -2,7 +2,7 @@
 use super::shell::Main;
 use super::widgets;
 use super::Outcome;
-use cd_core::claims::{ClaimFields, ClaimQuestion, ClaimSave, ClaimView, CLAIM_STATUSES};
+use cd_core::claims::{ClaimFields, ClaimQuestion, ClaimSave, ClaimView, ClaimsCreated, CLAIM_STATUSES};
 use eframe::egui::{self, vec2, Button, Color32, ComboBox, RichText, TextEdit};
 
 pub(super) struct ClaimWindow {
@@ -17,6 +17,9 @@ pub(super) struct ClaimWindow {
     /// The insurance payment window (By Procedure), and whether its overpaid warning was answered OK.
     pub pay: Option<(Vec<cd_core::claims::PayLine>, bool)>,
     pub pay_question: Option<String>,
+    /// The allowed fee question while saving a payment, and its answer once given.
+    pub allowed_question: Option<String>,
+    pub allowed_answer: Option<bool>,
     pub mark_all_question: bool,
     /// A payment was entered in this window (24.3's _isPaymentEntered).
     pub payment_entered: bool,
@@ -38,15 +41,101 @@ pub(super) struct ClaimWindow {
     pub preview: Option<super::claim_print::Preview>,
 }
 
+/// Making claims while 24.3's $0 procedure question is open: what was asked for and the answers so far.
+pub struct CreatePending {
+    pub pat_num: i64,
+    pub selected: Vec<i64>,
+    /// The secondary and tertiary claims after the primary's window (claims_create_rest).
+    pub rest: bool,
+    pub answers: Vec<bool>,
+    pub question: String,
+    pub notices: Vec<String>,
+    /// How many notices were shown already (with an earlier question).
+    pub shown: usize,
+}
+
 impl Main {
     /// New Claim: the primary claim for the selected procedures (or those needing to be sent), then its window.
     pub(super) fn new_claim(&mut self, pat_num: i64, selected_procs: Vec<i64>) -> Outcome<()> {
         self.session.db.ensure_connected().map_err(|e| e.to_string())?;
-        let (made, chosen) = self.session.claims_create(pat_num, &selected_procs, true).map_err(|e| e.0)?;
-        self.account = None;
+        self.claim_create_step(CreatePending { pat_num, selected: selected_procs, rest: false, answers: vec![], question: String::new(), notices: vec![], shown: 0 })
+    }
+
+    /// Making claims with the answers so far: the next question, or the claims made (the primary's window opens; after
+    /// it, the secondary and tertiary claims are made with their own questions).
+    fn claim_create_step(&mut self, mut p: CreatePending) -> Outcome<()> {
+        let r = if p.rest {
+            self.session.claims_create_rest_answered(p.pat_num, &p.selected, &p.answers)
+        } else {
+            self.session.claims_create_answered(p.pat_num, &p.selected, true, &p.answers)
+        };
+        match r.map_err(|e| e.0)? {
+            ClaimsCreated::Ask { question, notices } => {
+                // The notices not shown yet go with this question.
+                p.question = question;
+                p.notices = notices.into_iter().skip(p.shown).collect();
+                self.claim_create = Some(p);
+                Ok(())
+            }
+            ClaimsCreated::Failed { error, notices } => {
+                let mut all: Vec<String> = notices.into_iter().skip(p.shown).collect();
+                all.push(error);
+                Err(all.join("\r\n"))
+            }
+            ClaimsCreated::Made { made, chosen, notices } => {
+                let fresh: Vec<String> = notices.into_iter().skip(p.shown).collect();
+                if !fresh.is_empty() {
+                    self.info = Some(fresh.join("\r\n"));
+                }
+                if p.rest {
+                    return Ok(());
+                }
+                self.account = None;
+                if made.is_empty() {
+                    return Ok(());
+                }
+                self.claim_window_new(made[0], chosen)
+            }
+        }
+    }
+
+    /// The question for making claims (OK/Cancel, as 24.3's message box), with the notices shown before it.
+    pub(super) fn show_claim_create(&mut self, ctx: &egui::Context) -> Outcome<()> {
+        let Some(p) = &self.claim_create else { return Ok(()) };
+        let mut answer = None;
+        egui::Modal::new(egui::Id::unique("claim_create_q")).show(ctx, |ui| {
+            ui.set_width(460.0);
+            for n in &p.notices {
+                ui.label(n.trim_end());
+                ui.add_space(6.0);
+            }
+            ui.label(&p.question);
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button("OK").clicked() {
+                    answer = Some(true);
+                }
+                if ui.button("Cancel").clicked() {
+                    answer = Some(false);
+                }
+            });
+        });
+        let Some(yes) = answer else { return Ok(()) };
+        let mut p = self.claim_create.take().unwrap();
+        p.answers.push(yes);
+        // The notices were shown with the question.
+        p.shown += p.notices.len();
+        p.notices.clear();
+        p.question.clear();
+        self.claim_create_step(p)
+    }
+
+    fn claim_window_new(&mut self, claim_num: i64, chosen: Vec<i64>) -> Outcome<()> {
+        let made = [claim_num];
         let view = self.session.claim_open(made[0], true).map_err(|e| e.0)?;
+        self.session.claim_shown_automation(&view).map_err(|e| e.0)?;
         let fields = self.session.claim_fields(&view);
-        self.claim = Some(Box::new(ClaimWindow { view, fields, question: None, answered: vec![], confirm: None, error: None, chosen, pay: None, pay_question: None, mark_all_question: false, payment_entered: false, secondary_prompt: false, check: None, check_question: None, batch_cancel_question: false, stamp: Default::default(), total_input: None, pay_total: false, pay_supp: false, picked: vec![], preview: None }));
+        self.claim = Some(Box::new(ClaimWindow { view, fields, question: None, answered: vec![], confirm: None, error: None, chosen, pay: None, pay_question: None, allowed_question: None, allowed_answer: None, mark_all_question: false, payment_entered: false, secondary_prompt: false, check: None, check_question: None, batch_cancel_question: false, stamp: Default::default(), total_input: None, pay_total: false, pay_supp: false, picked: vec![], preview: None }));
         Ok(())
     }
 
@@ -58,12 +147,16 @@ impl Main {
     pub(super) fn open_claim_window(&mut self, claim_num: i64, is_new: bool) -> Outcome<()> {
         self.session.db.ensure_connected().map_err(|e| e.to_string())?;
         let view = self.session.claim_open(claim_num, is_new).map_err(|e| e.0)?;
+        self.session.claim_shown_automation(&view).map_err(|e| e.0)?;
         let fields = self.session.claim_fields(&view);
-        self.claim = Some(Box::new(ClaimWindow { view, fields, question: None, answered: vec![], confirm: None, error: None, chosen: vec![], pay: None, pay_question: None, mark_all_question: false, payment_entered: false, secondary_prompt: false, check: None, check_question: None, batch_cancel_question: false, stamp: Default::default(), total_input: None, pay_total: false, pay_supp: false, picked: vec![], preview: None }));
+        self.claim = Some(Box::new(ClaimWindow { view, fields, question: None, answered: vec![], confirm: None, error: None, chosen: vec![], pay: None, pay_question: None, allowed_question: None, allowed_answer: None, mark_all_question: false, payment_entered: false, secondary_prompt: false, check: None, check_question: None, batch_cancel_question: false, stamp: Default::default(), total_input: None, pay_total: false, pay_supp: false, picked: vec![], preview: None }));
         Ok(())
     }
 
     pub(super) fn show_claim(&mut self, ctx: &egui::Context) -> Outcome<()> {
+        if self.claim_create.is_some() {
+            return self.show_claim_create(ctx);
+        }
         let Some(w) = &mut self.claim else { return Ok(()) };
         let s = &mut self.session;
         let mut closed = false;
@@ -137,6 +230,26 @@ impl Main {
                     w.pay_save_requested(s);
                 }
             }
+            return Ok(());
+        }
+        if let Some(text) = w.allowed_question.clone() {
+            let mut answer = None;
+            egui::Modal::new(egui::Id::unique("claim_allowed_q")).show(ctx, |ui| {
+                ui.set_max_width(520.0);
+                ui.label(&text);
+                ui.horizontal(|ui| {
+                    if ui.button("Yes").clicked() {
+                        answer = Some(true);
+                    }
+                    if ui.button("No").clicked() {
+                        answer = Some(false);
+                    }
+                });
+            });
+            let Some(yes) = answer else { return Ok(()) };
+            w.allowed_question = None;
+            w.allowed_answer = Some(yes);
+            w.pay_save_requested(s);
             return Ok(());
         }
         if w.mark_all_question {
@@ -580,10 +693,17 @@ impl Main {
                 }
             }
             if delete {
+                let era = !w.view.is_new && s.claim_era_attached(w.view.claim.claim_num).unwrap_or(false);
                 w.confirm = Some(if w.view.is_new {
                     "Changes will be lost.  Continue anyway?"
                 } else if w.view.claim.claim_type == "PreAuth" {
-                    "Delete PreAuthorization?"
+                    if era {
+                        "This claim is attached to at least one ERA.\r\nDeleting the claim will unassociate this claim from the ERA.\r\nDelete PreAuthorization?"
+                    } else {
+                        "Delete PreAuthorization?"
+                    }
+                } else if era {
+                    "This claim is attached to at least one ERA.\r\nDeleting the claim will unassociate this claim from the ERA\r\nand the associated ERA will need to be edited before it can be Finalized.\r\nDelete Claim?"
                 } else {
                     "Delete Claim?"
                 });
@@ -625,8 +745,9 @@ impl Main {
             let w = self.claim.take().unwrap();
             if saved_new && w.view.claim.claim_type != "PreAuth" {
                 // The secondary and tertiary claims follow the primary's Save.
-                if let Err(e) = self.session.claims_create_rest(w.view.claim.pat_num, &w.chosen) {
-                    self.info = Some(e.0);
+                let p = CreatePending { pat_num: w.view.claim.pat_num, selected: w.chosen.clone(), rest: true, answers: vec![], question: String::new(), notices: vec![], shown: 0 };
+                if let Err(e) = self.claim_create_step(p) {
+                    self.info = Some(e);
                 }
             }
             self.account = None;
@@ -663,16 +784,18 @@ impl ClaimWindow {
             }
             return;
         }
-        let r = if self.pay_supp {
-            s.claim_pay_supp_save(&mut self.view, &mut lines, ok)
-        } else if self.pay_total {
-            s.claim_pay_total_save(&mut self.view, &mut lines, ok)
-        } else {
-            s.claim_pay_save(&mut self.view, &mut lines, ok)
-        };
+        let allowed = self.allowed_answer;
+        let r = s.claim_pay_save_answered(&mut self.view, &mut lines, ok, allowed, self.pay_supp || self.pay_total);
+        if !matches!(r, Ok(cd_core::claims::PaySave::AskAllowed(_))) {
+            self.allowed_answer = None;
+        }
         match r {
             Ok(cd_core::claims::PaySave::AskCredits(t)) => {
                 self.pay_question = Some(t);
+                self.pay = Some((lines, ok));
+            }
+            Ok(cd_core::claims::PaySave::AskAllowed(t)) => {
+                self.allowed_question = Some(t);
                 self.pay = Some((lines, ok));
             }
             Ok(cd_core::claims::PaySave::Done { .. }) if self.pay_supp => {
@@ -847,7 +970,11 @@ impl Main {
             w.error = None;
             let claim_num = c.only_claim;
             match s.check_batch_save(c, claim_num) {
-                Ok(()) => {
+                Ok(secondary) => {
+                    if let Some(m) = secondary {
+                        // ShowSecondaryClaims (MsgBoxCopyPaste), before the window closes.
+                        self.info = Some(m);
+                    }
                     w.check = None;
                     let stamp = w.stamp;
                     s.claim_finalize_done(&mut w.view, stamp).map_err(|e| e.0)?;

@@ -59,8 +59,34 @@ impl Drop for Restore {
                 let _ = db.execute(&sql, ());
             }
         }
-        for ((t, k), m) in TABLES.iter().zip(&self.max) {
-            let _ = db.execute(&format!("DELETE FROM {t} WHERE {k} > {m}"), ());
+        // Only the rows tied to this test's patients and its Zzkit carrier: other tests make insurance rows at the
+        // same time, so nothing is deleted just for being newer.
+        let max = |t: &str| TABLES.iter().position(|(n, _)| *n == t).map(|i| self.max[i]).unwrap_or(i64::MAX);
+        let ids = |db: &mut Db, sql: String| -> String {
+            let v: Vec<String> = db.rows(&sql, ()).map(|r| r.iter().map(|x| x[0].as_i64().to_string()).collect()).unwrap_or_default();
+            if v.is_empty() { "0".into() } else { v.join(",") }
+        };
+        let pats = if nums.is_empty() { "0".into() } else { nums.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(",") };
+        let carriers = ids(&mut db, format!("SELECT CarrierNum FROM carrier WHERE CarrierNum > {} AND CarrierName LIKE 'Zzkit%'", max("carrier")));
+        let employers = ids(&mut db, format!("SELECT EmployerNum FROM employer WHERE EmployerNum > {} AND EmpName LIKE 'Zzkit%'", max("employer")));
+        let subs = ids(&mut db, format!("SELECT InsSubNum FROM inssub WHERE InsSubNum > {} AND Subscriber IN ({pats})", max("inssub")));
+        let patplans = ids(&mut db, format!("SELECT PatPlanNum FROM patplan WHERE PatPlanNum > {} AND PatNum IN ({pats})", max("patplan")));
+        let plans = ids(&mut db, format!("SELECT PlanNum FROM insplan WHERE PlanNum > {} AND (CarrierNum IN ({carriers}) OR PlanNum IN (SELECT PlanNum FROM inssub WHERE InsSubNum IN ({subs})))", max("insplan")));
+        let benefits = ids(&mut db, format!("SELECT BenefitNum FROM benefit WHERE BenefitNum > {} AND (PlanNum IN ({plans}) OR PatPlanNum IN ({patplans}))", max("benefit")));
+        for sql in [
+            format!("DELETE FROM insverify WHERE InsVerifyNum > {} AND ((VerifyType = 1 AND FKey IN ({patplans})) OR (VerifyType = 2 AND FKey IN ({plans})))", max("insverify")),
+            format!("DELETE FROM inseditlog WHERE InsEditLogNum > {} AND (FKey IN ({plans}) OR FKey IN ({carriers}) OR FKey IN ({employers}) OR FKey IN ({benefits}) OR ParentKey IN ({plans}))", max("inseditlog")),
+            format!("DELETE FROM inseditpatlog WHERE InsEditPatLogNum > {} AND (FKey IN ({patplans}) OR FKey IN ({subs}) OR ParentKey IN ({plans}))", max("inseditpatlog")),
+            format!("DELETE FROM benefit WHERE BenefitNum IN ({benefits})"),
+            format!("DELETE FROM patplan WHERE PatPlanNum IN ({patplans})"),
+            format!("DELETE FROM inssub WHERE InsSubNum IN ({subs})"),
+            format!("DELETE FROM insplan WHERE PlanNum IN ({plans})"),
+            format!("DELETE FROM carrier WHERE CarrierNum IN ({carriers})"),
+            format!("DELETE FROM employer WHERE EmployerNum IN ({employers})"),
+            format!("DELETE FROM custreference WHERE CustReferenceNum > {} AND PatNum IN ({pats})", max("custreference")),
+            format!("DELETE FROM commoptout WHERE CommOptOutNum > {} AND PatNum IN ({pats})", max("commoptout")),
+        ] {
+            let _ = db.execute(&sql, ());
         }
         let _ = db.execute(&format!("DELETE FROM signalod WHERE SignalNum > {} AND IType = 44 AND FKey = 0", self.sig), ());
     }
