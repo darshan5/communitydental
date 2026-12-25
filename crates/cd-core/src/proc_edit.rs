@@ -90,6 +90,13 @@ pub enum ProcQuestion {
     AutoCode,
     /// No to the auto code question: Save goes on with the code as it is.
     AutoCodeNo,
+    /// TryValidateProcFee's Yes/No (ProcFeeUpdatePrompt 2): the new provider changes the patient portion. Yes updates
+    /// the fee.
+    FeePatPortion,
+    /// The same for ProcFeeUpdatePrompt 3: the new provider's fee differs.
+    FeeAmount,
+    /// No to either: the fee stays.
+    FeeNo,
 }
 
 impl ProcQuestion {
@@ -100,6 +107,8 @@ impl ProcQuestion {
             ProcQuestion::SplitProv => "The provider for the associated payment splits will be changed to match the provider on the procedure. Continue?",
             ProcQuestion::AdjProv => "The provider for the associated adjustments will be changed to match the provider on the procedure. Continue?",
             ProcQuestion::AutoCode | ProcQuestion::AutoCodeNo => "Change procedure code and fee?",
+            ProcQuestion::FeePatPortion | ProcQuestion::FeeNo => "The procedure's newly selected provider will change the fee.  Would you like to update the procedure's fee to the newly selected provider's fee?",
+            ProcQuestion::FeeAmount => "Would you like to update procedure fee amounts to the newly selected provider's fees?",
         }
     }
 }
@@ -633,6 +642,23 @@ impl Session {
                 p.surf = String::new();
             }
         }
+        // Procedures.TryValidateProcFee (before the auto codes): a provider change with the fee untouched, with
+        // ProcFeeUpdatePrompt's question when it asks one.
+        let mut fee_update = false;
+        if p.prov_num != v.old.prov_num && p.proc_fee == v.old.proc_fee {
+            let (change, ask) = self.fees_change_pairs(p.pat_num, &[(p.clone(), v.old.clone())])?;
+            fee_update = change;
+            if change {
+                if let Some(ask) = ask {
+                    let q = if ask == crate::appt_edit::SaveAsk::FeesAmount { ProcQuestion::FeeAmount } else { ProcQuestion::FeePatPortion };
+                    if answered.contains(&ProcQuestion::FeeNo) {
+                        fee_update = false;
+                    } else if !answered.contains(&q) {
+                        return Ok(ProcSave::Ask(q));
+                    }
+                }
+            }
+        }
         // Procedures.TryAutoCodesPrompt: a different suggested code would open the auto code window.
         let may = !is_done(v.old.proc_status) || self.require_dated(existing(EnumPermType::ProcCompleteEdit, &p), perm_date(&p, None), 0, -1.0).is_ok();
         let mut auto_code = None;
@@ -694,7 +720,7 @@ impl Session {
         }
         p.claim_note = f.claim_note.clone();
         // TryValidateProcFee: a provider change with the fee untouched.
-        if p.prov_num != v.old.prov_num && p.proc_fee == v.old.proc_fee && self.pref_is("ProcFeeUpdatePrompt", "1")? {
+        if fee_update {
             let data = self.ins_data(p.pat_num)?;
             let pat = v.patient.clone();
             p.proc_fee = self.proc_fee(&data, &pat, &p)?;
@@ -799,9 +825,6 @@ impl Session {
         }
         if (area_range(&v.code)) && self.db.select::<ToothInitial>("WHERE PatNum = ? AND InitialType = ?", (v.proc.pat_num, ToothInitialType::Primary.0))?.iter().any(|_| true) {
             return not_built("Tooth ranges for a patient with primary teeth");
-        }
-        if f.prov_num != v.old.prov_num && f.fee.trim().parse::<f64>().ok() == Some(v.old.proc_fee) && self.pref_is("ProcFeeUpdatePrompt", "2")? {
-            return not_built("Asking whether to change the fee when the patient portion would change (ProcFeeUpdatePrompt)");
         }
         Ok(())
     }

@@ -99,6 +99,13 @@ impl ProcEditWindow {
                     s.db.ensure_connected().map_err(|e| e.to_string())?;
                     return Ok(if self.save(s)? { ProcEditDone::Closed { changed: true } } else { ProcEditDone::Open });
                 }
+                // No to the fee question keeps the fee and saves (TryValidateProcFee).
+                Some(false) if matches!(q, ProcQuestion::FeePatPortion | ProcQuestion::FeeAmount) => {
+                    self.question = None;
+                    self.answered.push(ProcQuestion::FeeNo);
+                    s.db.ensure_connected().map_err(|e| e.to_string())?;
+                    return Ok(if self.save(s)? { ProcEditDone::Closed { changed: true } } else { ProcEditDone::Open });
+                }
                 Some(false) => {
                     self.question = None;
                     self.answered.clear();

@@ -69,7 +69,8 @@ impl Session {
     }
 
     /// What breaking with a charted procedure would touch that is not ported; checked before anything is written.
-    pub(crate) fn check_break(&mut self, appt: &Appointment, to: BreakTo, charting: bool) -> Result<()> {
+    pub(crate) fn check_break(&mut self, appt: &Appointment, to: BreakTo, code_num: Option<i64>) -> Result<()> {
+        let charting = code_num.is_some();
         if matches!(to, BreakTo::Unsched | BreakTo::Pinboard) && self.db.pref("WebSchedAsapEnabled")?.as_deref() == Some("1") {
             return not_built("Offering the opening to the ASAP list (Web Sched ASAP)");
         }
@@ -84,8 +85,15 @@ impl Session {
                 "SELECT paysplit.* FROM paysplit INNER JOIN procedurelog ON procedurelog.ProcNum = paysplit.ProcNum WHERE procedurelog.AptNum = ?",
                 (appt.apt_num,),
             )?;
-            if !splits.is_empty() {
-                return not_built("Breaking an appointment whose procedures have prepayments");
+            // With prepayments, only non-refundable ones (TpPrePayIsNonRefundable) charted as missed (D9986) on a plan that
+            // is not a PPO change anything: the fee becomes their sum and the money is transferred to the broken procedure.
+            // Otherwise the splits stay where they are and breaking goes on as usual.
+            if !splits.is_empty() && self.db.pref("TpPrePayIsNonRefundable")?.as_deref() == Some("1") && self.db.select_one::<ProcedureCode>(code_num.unwrap_or(0))?.is_some_and(|c| c.proc_code == "D9986") {
+                let data = self.ins_data(appt.pat_num)?;
+                let ppo = data.pat_plans.first().and_then(|pp| data.plan(data.sub(pp.ins_sub_num).plan_num)).is_some_and(|x| x.plan_type == "p" && !x.is_medical);
+                if !ppo {
+                    return not_built("Breaking an appointment as missed with non-refundable prepayments (the transfer to the broken procedure)");
+                }
             }
         }
         Ok(())

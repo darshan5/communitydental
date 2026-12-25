@@ -294,7 +294,7 @@ impl Session {
 
     /// The frequency conflicts (Procedures.CheckFrequency): procedure codes whose estimate on this date meets a
     /// frequency limitation.
-    fn frequency_conflicts(&mut self, a: &Appointment, procs: &[Procedure]) -> Result<String> {
+    pub(crate) fn frequency_conflicts(&mut self, a: &Appointment, procs: &[Procedure]) -> Result<String> {
         let data = self.ins_data(a.pat_num)?;
         if data.pat_plans.is_empty() {
             return Ok(String::new());
@@ -755,9 +755,8 @@ impl Session {
         if self.db.select::<PatRestriction>("WHERE PatNum = ? AND PatRestrictType = ?", (a.pat_num, PatRestrict::ApptSchedule.0))?.first().is_some() {
             return fail("Not allowed due to patient restriction\r\nAppointment Scheduling");
         }
-        if self.pref_is("BrokenApptRequiredOnMove", "1")? && a.apt_status == ApptStatus::Scheduled {
-            return not_built("Breaking an appointment before it goes to the pinboard (BrokenApptRequiredOnMove)");
-        }
+        // With BrokenApptRequiredOnMove a scheduled appointment is broken first (DoApptBreakRequired): the screen asks
+        // FrmApptBreakRequired (break_required_choices) and breaks it on the way to the pinboard.
         Ok(())
     }
 

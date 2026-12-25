@@ -1,5 +1,5 @@
 //! The Edit Appointment window's Save on cdtest for a status and provider change, with its questions answered (to
-//! compare with the original's: Oracle apptsave). Each argument is "apt|status|prov|hyg|plans Y/N|fees Y/N/-|req|to":
+//! compare with the original's: Oracle apptsave). Each argument is "apt|status|prov|hyg|plans Y/N|fees Y/N/-|req|to[|attach]":
 //! req D9986, D9987, none (FrmApptBreakRequired closed) or - (not shown); to unsched or book. FormProcBroken is saved as
 //! it opens.
 use cd_core::appt_break::BreakTo;
@@ -24,6 +24,14 @@ fn main() {
             "N" => Some(false),
             _ => None,
         };
+        if f.len() > 8 && f[8] != "-" {
+            for n in f[8].split(',') {
+                let n: i64 = n.parse().unwrap();
+                if !c.attached.contains(&n) {
+                    c.attached.push(n);
+                }
+            }
+        }
         if f[6] != "-" {
             c.break_required = true;
             c.broken_code = if f[6] == "none" { 0 } else { s.break_required_code(f[6] == "D9986").unwrap() };
@@ -42,6 +50,10 @@ fn main() {
                 _ => println!("ASK fees {}", ask.text()),
             }
             continue;
+        }
+        if let Some(text) = &out.freq {
+            println!("ASK freq {}", text.trim_start_matches("This appointment will cause frequency conflicts for the following procedures:\r\n").trim_end_matches("\r\nDo you want to continue?").replace("\r\n", "|"));
+            s.save_appt_close(&edit, out.apt_num).unwrap();
         }
         if c.break_required {
             if let Some(p) = out.broken_proc {

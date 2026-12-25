@@ -28,6 +28,8 @@ pub(super) enum BookAction {
     /// The delete was confirmed (or not asked): next, the note question when there is a note.
     DeleteConfirmed(i64),
     Delete(i64, bool),
+    /// Complete, with DoRemoveCompletedProcs' answer (true: completed procedures take the appointment's provider).
+    Complete(i64, bool),
 }
 
 /// FormApptBreak ("Broken Appt Options") opened from the toolbar.
@@ -37,6 +39,17 @@ pub(super) struct BookBreakDialog {
     pub cancelled_ok: bool,
     pub missed: Option<bool>,
     pub error: Option<String>,
+    /// FrmApptBreakRequired (BrokenApptRequiredOnMove, DoApptBreakRequired) instead of FormApptBreak, and what follows
+    /// the break.
+    pub required: Option<RequiredThen>,
+}
+
+/// What DoApptBreakRequired leads to once the appointment is broken.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum RequiredThen {
+    Unsched,
+    Pinboard,
+    Delete,
 }
 
 impl Main {
@@ -110,15 +123,12 @@ impl Main {
                     BookBreak::Confirm => self.book_question = Some(BookQuestion { text: "Break appointment?".into(), ok_cancel: true, yes: BookAction::BreakPlain(apt), no: BookAction::Nothing }),
                     BookBreak::Options { missed_ok, cancelled_ok } => {
                         let missed = if !missed_ok && cancelled_ok { Some(false) } else { None };
-                        self.book_break = Some(BookBreakDialog { apt_num: apt, missed_ok, cancelled_ok, missed, error: None });
+                        self.book_break = Some(BookBreakDialog { apt_num: apt, missed_ok, cancelled_ok, missed, error: None, required: None });
                     }
                 }
                 Ok(())
             }
-            "Complete" => {
-                self.session.book_complete(apt).map_err(|e| e.to_string())?;
-                self.after_change()
-            }
+            "Complete" => self.book_complete_start(apt),
             "Delete" => {
                 let a = self.session.book_delete_check(apt).map_err(|e| e.to_string())?;
                 let note = matches!(a.apt_status, cd_model::ApptStatus::PtNote | cd_model::ApptStatus::PtNoteCompleted);
@@ -163,6 +173,9 @@ impl Main {
         match action {
             BookAction::Nothing => Ok(()),
             BookAction::Unsched(apt) => {
+                if self.ask_break_required(apt, RequiredThen::Unsched)? {
+                    return Ok(());
+                }
                 self.session.book_unsched(apt).map_err(|e| e.to_string())?;
                 self.after_change()
             }
@@ -176,12 +189,97 @@ impl Main {
                 self.book_question = Some(BookQuestion { text, ok_cancel: false, yes: BookAction::Delete(apt, true), no: BookAction::Delete(apt, false) });
                 Ok(())
             }
+            BookAction::Complete(apt, change) => {
+                self.session.book_complete_answered(apt, change).map_err(|e| e.to_string())?;
+                self.after_change()
+            }
             BookAction::Delete(apt, keep) => {
-                self.session.book_delete(apt, keep).map_err(|e| e.to_string())?;
+                // 24.3 writes the delete's commlog and entry, then asks for the required break.
+                let a = self.session.book_delete_notes(apt, keep).map_err(|e| e.to_string())?;
+                if self.session.break_required_choices(&a).map_err(|e| e.to_string())?.is_some() {
+                    self.ask_break_required(apt, RequiredThen::Delete)?;
+                    return Ok(());
+                }
+                self.session.book_delete_remove(apt).map_err(|e| e.to_string())?;
                 self.schedule.selected_apt = 0;
                 self.after_change()
             }
         }
+    }
+
+    /// Complete: ProcedureL.DoRemoveCompletedProcs first (its message or Yes/No about completed procedures whose provider
+    /// differs from the appointment's), then the completion.
+    fn book_complete_start(&mut self, apt: i64) -> Outcome<()> {
+        use cd_core::appt_toolbar::CompleteProvs;
+        match self.session.book_complete_provs(apt).map_err(|e| e.to_string())? {
+            CompleteProvs::Keep => self.book_act(BookAction::Complete(apt, false)),
+            CompleteProvs::Info(msg) => {
+                self.book_act(BookAction::Complete(apt, false))?;
+                Err(msg)
+            }
+            CompleteProvs::Ask(text) => {
+                self.book_question = Some(BookQuestion { text, ok_cancel: false, yes: BookAction::Complete(apt, true), no: BookAction::Complete(apt, false) });
+                Ok(())
+            }
+        }
+    }
+
+    /// DoApptBreakRequired: with BrokenApptRequiredOnMove and a scheduled appointment, FrmApptBreakRequired opens and
+    /// true is returned (the rest follows the break).
+    fn ask_break_required(&mut self, apt: i64, then: RequiredThen) -> Outcome<bool> {
+        let Some(a) = self.session.db.select_one::<cd_model::Appointment>(apt).map_err(|e| e.to_string())? else { return Ok(false) };
+        let Some((missed_ok, cancelled_ok)) = self.session.break_required_choices(&a).map_err(|e| e.to_string())? else { return Ok(false) };
+        self.book_break = Some(BookBreakDialog { apt_num: apt, missed_ok, cancelled_ok, missed: None, error: None, required: Some(then) });
+        Ok(true)
+    }
+
+    /// FrmApptBreakRequired: Missed or Cancelled (as BrokenApptProcedure allows), then BreakApptHelper and what follows;
+    /// closing it stops there.
+    fn show_book_break_required(&mut self, ctx: &egui::Context, then: RequiredThen) -> Outcome<()> {
+        let Some(d) = &self.book_break else { return Ok(()) };
+        let (apt, missed_ok, cancelled_ok) = (d.apt_num, d.missed_ok, d.cancelled_ok);
+        let (mut pick, mut close) = (None, false);
+        egui::Modal::new(Id::unique("book_break_required")).show(ctx, |ui| {
+            ui.set_width(260.0);
+            ui.label(RichText::new("Broken Appointment Required").strong());
+            ui.add_space(4.0);
+            ui.label("The appointment must be broken before it is moved.");
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if ui.add_enabled(missed_ok, Button::new("Missed").min_size(vec2(80.0, 24.0))).clicked() {
+                    pick = Some(true);
+                }
+                if ui.add_enabled(cancelled_ok, Button::new("Cancelled").min_size(vec2(80.0, 24.0))).clicked() {
+                    pick = Some(false);
+                }
+                close = ui.button("Close").clicked();
+            });
+        });
+        if close {
+            self.book_break = None;
+            if then == RequiredThen::Delete {
+                // The entry and commlog are written already, as in 24.3; the appointment stays.
+                return self.after_change();
+            }
+            return Ok(());
+        }
+        let Some(missed) = pick else { return Ok(()) };
+        self.book_break = None;
+        self.session.db.ensure_connected().map_err(|e| e.to_string())?;
+        let num = self.session.break_required_code(missed).map_err(|e| e.to_string())?;
+        let code = if num == 0 { None } else { self.session.db.select_one::<cd_model::ProcedureCode>(num).map_err(|e| e.to_string())? };
+        let to = match then {
+            RequiredThen::Unsched => BreakTo::Unsched,
+            RequiredThen::Pinboard => BreakTo::Pinboard,
+            RequiredThen::Delete => BreakTo::None,
+        };
+        self.book_break_now(apt, code, to)?;
+        if then == RequiredThen::Delete {
+            if let Some(f) = &mut self.break_flow {
+                f.then_delete = true;
+            }
+        }
+        Ok(())
     }
 
     /// BreakApptHelper: the status and the charted procedure now, then FormProcBroken, the commlog and the choice.
@@ -191,11 +289,14 @@ impl Main {
             Some(p) => Some(ProcBrokenForm::new(self.session.proc_broken_view(p).map_err(|e| e.to_string())?)),
             None => None,
         };
-        self.break_flow = Some(BreakFlow { apt_num: apt, pat_num: appt.pat_num, to, previous: appt.date_t_stamp, proc, commlog_done: false, adjust_offered: false, adjust_done: false, from_book: Some(appt) });
+        self.break_flow = Some(BreakFlow { apt_num: apt, pat_num: appt.pat_num, to, previous: appt.date_t_stamp, proc, commlog_done: false, adjust_offered: false, adjust_done: false, from_book: Some(appt), then_delete: false });
         Ok(())
     }
 
     fn show_book_break(&mut self, ctx: &egui::Context) -> Outcome<()> {
+        if let Some(then) = self.book_break.as_ref().and_then(|d| d.required) {
+            return self.show_book_break_required(ctx, then);
+        }
         let Some(d) = &mut self.book_break else { return Ok(()) };
         let mut choice: Option<BreakTo> = None;
         let mut cancel = false;
@@ -372,6 +473,10 @@ impl Main {
         match action {
             M::CopyToPinboard => {
                 self.session.check_copy_to_pinboard(apt_num).map_err(|e| e.to_string())?;
+                // SendToPinboardDataRow: DoApptBreakRequired first.
+                if self.ask_break_required(apt_num, RequiredThen::Pinboard)? {
+                    return Ok(());
+                }
                 self.add_to_pinboard(apt_num)
             }
             M::Unsched => {
@@ -388,15 +493,12 @@ impl Main {
                     BookBreak::Confirm => self.book_question = Some(BookQuestion { text: "Break appointment?".into(), ok_cancel: true, yes: BookAction::BreakPlain(apt_num), no: BookAction::Nothing }),
                     BookBreak::Options { missed_ok, cancelled_ok } => {
                         let missed = if !missed_ok && cancelled_ok { Some(false) } else { None };
-                        self.book_break = Some(BookBreakDialog { apt_num, missed_ok, cancelled_ok, missed, error: None });
+                        self.book_break = Some(BookBreakDialog { apt_num, missed_ok, cancelled_ok, missed, error: None, required: None });
                     }
                 }
                 Ok(())
             }
-            M::Complete => {
-                self.session.book_complete(apt_num).map_err(|e| e.to_string())?;
-                self.after_change()
-            }
+            M::Complete => self.book_complete_start(apt_num),
             M::Delete => {
                 let a = self.session.book_delete_check(apt_num).map_err(|e| e.to_string())?;
                 let note = matches!(a.apt_status, cd_model::ApptStatus::PtNote | cd_model::ApptStatus::PtNoteCompleted);

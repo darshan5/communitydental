@@ -21,6 +21,8 @@ pub(super) struct BreakFlow {
     pub adjust_done: bool,
     /// Broken from the toolbar: the appointment as it was read, for the end of the break there.
     pub from_book: Option<cd_model::Appointment>,
+    /// Broken because Delete required it (DoApptBreakRequired): the appointment is deleted at the end.
+    pub then_delete: bool,
 }
 
 pub(super) struct ProcBrokenForm {
@@ -53,7 +55,7 @@ impl Main {
             Some(p) => Some(ProcBrokenForm::new(self.session.proc_broken_view(p).map_err(|e| e.to_string())?)),
             None => None,
         };
-        self.break_flow = Some(BreakFlow { apt_num, pat_num, to, previous, proc, commlog_done: false, adjust_offered: false, adjust_done: false, from_book: None });
+        self.break_flow = Some(BreakFlow { apt_num, pat_num, to, previous, proc, commlog_done: false, adjust_offered: false, adjust_done: false, from_book: None, then_delete: false });
         Ok(())
     }
 
@@ -153,6 +155,10 @@ impl Main {
                 } else if flow.to == BreakTo::Pinboard {
                     let n = appt.apt_num;
                     self.add_to_pinboard(n)?;
+                }
+                if flow.then_delete {
+                    self.session.book_delete_remove(appt.apt_num).map_err(|e| e.to_string())?;
+                    self.schedule.selected_apt = 0;
                 }
             }
             None => {

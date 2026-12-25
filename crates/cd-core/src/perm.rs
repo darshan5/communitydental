@@ -61,7 +61,7 @@ impl Session {
         self.global_date_lock_with(perm, date, 0, -1.0)
     }
 
-    fn global_date_lock_with(&mut self, perm: EnumPermType, date: NaiveDate, code_num: i64, fee: f64) -> Result<()> {
+    pub(crate) fn global_date_lock_with(&mut self, perm: EnumPermType, date: NaiveDate, code_num: i64, fee: f64) -> Result<()> {
         use EnumPermType as P;
         let global = [P::AdjustmentCreate, P::AdjustmentEdit, P::PaymentCreate, P::PaymentEdit, P::ProcComplCreate, P::ProcCompleteEdit, P::ProcCompleteStatusEdit, P::InsPayCreate, P::InsPayEdit, P::SheetEdit, P::SheetDelete, P::CommlogEdit, P::PayPlanEdit];
         if global.contains(&perm) && date.year() != 1 {

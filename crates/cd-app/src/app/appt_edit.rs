@@ -12,6 +12,8 @@ const HEIGHT: f32 = 698.0;
 const NOT_BUILT: &str = "Not built yet in this program.";
 
 pub(super) struct ApptEditForm {
+    /// The frequency conflicts asked (Question::FreqSave / FreqCancel).
+    freq_text: String,
     pub edit: ApptEdit,
     pub changes: ApptChanges,
     show_auto_comm: bool,
@@ -52,6 +54,10 @@ enum Question {
     RecallDelete,
     /// A question of Save itself (plans changed, fee update), then Save again with the answer.
     Save(cd_core::appt_edit::SaveAsk),
+    /// FormClosing's frequency conflicts after Save (the text in freq_text): Yes closes, No keeps the window open.
+    FreqSave(i64),
+    /// The same on Cancel of an existing scheduled appointment.
+    FreqCancel,
 }
 
 pub(super) enum Closed {
@@ -72,7 +78,7 @@ impl ApptEditForm {
 
     fn with(edit: ApptEdit, changes: ApptChanges) -> ApptEditForm {
         let last_status = changes.status;
-        ApptEditForm { edit, changes, show_auto_comm: true, audit: None, wants_commlog: false, schedule_into: None, saved_new: None, question: None, info: None, breaking: None, last_status }
+        ApptEditForm { freq_text: String::new(), edit, changes, show_auto_comm: true, audit: None, wants_commlog: false, schedule_into: None, saved_new: None, question: None, info: None, breaking: None, last_status }
     }
 
     fn is_new(&self) -> bool {
@@ -95,7 +101,17 @@ impl ApptEditForm {
             self.question = Some(Question::Save(ask));
             return Ok(None);
         }
-        let num = out.apt_num;
+        if let Some(text) = out.freq {
+            self.freq_text = text;
+            self.question = Some(Question::FreqSave(out.apt_num));
+            return Ok(None);
+        }
+        self.after_save(session, out.apt_num, out.broken_proc)
+    }
+
+    /// What follows a done Save: the break steps, the required procedure, then the window closes.
+    fn after_save(&mut self, session: &mut Session, num: i64, broken_proc: Option<i64>) -> Result<Option<Closed>, String> {
+        let out = cd_core::appt_edit::SaveOutcome { apt_num: num, broken_proc, ..Default::default() };
         if (self.changes.broken_code != 0 || self.changes.break_required) && self.edit.appt.apt_status != ApptStatus::Broken {
             let (pat_num, previous) = (self.edit.appt.pat_num, self.edit.appt.date_t_stamp);
             return Ok(Some(Closed::Broken { apt_num: num, pat_num, proc: out.broken_proc, to: self.changes.break_to, previous }));
@@ -122,10 +138,23 @@ impl ApptEditForm {
     /// Close (Cancel, FormClosing): an existing appointment without a required procedure stays open; a new one is
     /// taken away again.
     fn cancel(&mut self, session: &mut Session) -> Result<Option<Closed>, String> {
+        self.cancel_checked(session, false)
+    }
+
+    fn cancel_checked(&mut self, session: &mut Session, freq_ok: bool) -> Result<Option<Closed>, String> {
         session.db.ensure_connected().map_err(|e| e.to_string())?;
         if !self.is_new() && session.needs_a_procedure(self.edit.appt.apt_status, self.changes.attached.len()).map_err(|e| e.to_string())? {
             self.info = Some("At least one procedure must be attached to the appointment.".into());
             return Ok(None);
+        }
+        // FormClosing on Cancel of an existing scheduled appointment: its frequency conflicts, No keeps the window open.
+        if !freq_ok && !self.is_new() && self.edit.appt.apt_status == ApptStatus::Scheduled {
+            let attached: Vec<i64> = self.changes.attached.iter().copied().collect();
+            if let Some(text) = session.appt_frequency_question(&self.edit.appt, &attached).map_err(|e| e.to_string())? {
+                self.freq_text = text;
+                self.question = Some(Question::FreqCancel);
+                return Ok(None);
+            }
         }
         if self.is_new() {
             session.cancel_new_appt(&self.edit, self.saved_new).map_err(|e| e.to_string())?;
@@ -306,6 +335,7 @@ impl ApptEditForm {
                 let (yes, no) = if ask == cd_core::appt_edit::SaveAsk::PlansChanged { ("OK", "Cancel") } else { ("Yes", "No") };
                 (ask.text().to_string(), yes, no)
             }
+            Question::FreqSave(_) | Question::FreqCancel => (self.freq_text.replace("\r\n", "\n"), "Yes", "No"),
         };
         let mut answer = None;
         egui::Modal::new(egui::Id::unique("ae_question")).show(ctx, |ui| {
@@ -348,6 +378,27 @@ impl ApptEditForm {
                 self.changes.update_fees = Some(yes);
                 done(self.save(session))
             }
+            // Saved already: Yes runs the closing steps, No keeps the (saved) window open.
+            (Question::FreqSave(num), true) => match session.save_appt_close(&self.edit, num) {
+                Ok(()) => done(self.after_save(session, num, None)),
+                Err(e) => (None, Err(e.to_string())),
+            },
+            (Question::FreqSave(num), false) => {
+                let changes = self.changes.clone();
+                match session.appt_edit(num) {
+                    Ok(edit) => {
+                        if self.edit.is_new {
+                            self.saved_new = Some(num);
+                        }
+                        self.edit = edit;
+                        self.changes = ApptChanges { status: self.edit.appt.apt_status, ..changes };
+                        (None, Ok(()))
+                    }
+                    Err(e) => (None, Err(e.to_string())),
+                }
+            }
+            (Question::FreqCancel, true) => done(self.cancel_checked(session, true)),
+            (Question::FreqCancel, false) => (None, Ok(())),
             // The delete without "Delete appointment?", as 24.3's isSkipDeletePrompt.
             (Question::RecallDelete, true) => match self.ask_delete(session, false) {
                 Ok(()) if self.question.is_none() => done(self.delete(session, false)),

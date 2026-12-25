@@ -74,6 +74,8 @@ pub struct ApptChanges {
     pub plans_ok: bool,
     /// The answer to the fee question after a provider change (ProcFeeUpdatePrompt 2 and 3), when asked.
     pub update_fees: Option<bool>,
+    /// The frequency question was answered Yes (or is not to be asked).
+    pub frequency_ok: bool,
     /// BrokenApptRequiredOnMove: a scheduled appointment sent to the unscheduled list was broken first
     /// (FrmApptBreakRequired); its code goes in `broken_code` (0 when the code is missing).
     pub break_required: bool,
@@ -101,13 +103,16 @@ impl SaveAsk {
 }
 
 /// What Save did, for what the window does next.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct SaveOutcome {
     pub apt_num: i64,
     /// The broken procedure just charted, for FormProcBroken.
     pub broken_proc: Option<i64>,
     /// A question to answer first; nothing was written.
     pub ask: Option<SaveAsk>,
+    /// Saved, but the frequency conflicts are asked as the window closes (FormClosing's CheckFrequencies): Yes goes on
+    /// with save_appt_close, No keeps the window open. The closing automations have not run yet.
+    pub freq: Option<String>,
 }
 
 impl ApptEdit {
@@ -137,6 +142,7 @@ impl ApptEdit {
             break_to: Default::default(),
             plans_ok: false,
             update_fees: None,
+            frequency_ok: false,
             break_required: false,
         }
     }
@@ -693,6 +699,48 @@ impl Session {
         if appt.apt_status == ApptStatus::Complete && old_status != ApptStatus::Complete {
             self.automation_trigger(EnumAutomationTrigger::ApptComplete, None, appt.pat_num, 0, &none)?;
         }
+        // FormClosing: with InsChecksFrequency, the frequency conflicts of the attached treatment-planned procedures of a
+        // scheduled appointment (discount plan limits for a patient with one), asked after Save.
+        if appt.apt_status == ApptStatus::Scheduled && !c.frequency_ok {
+            if let Some(text) = self.appt_frequency_question(&appt, &c.attached)? {
+                return Ok(SaveOutcome { freq: Some(text), ..out });
+            }
+        }
+        self.save_appt_close(edit, out.apt_num)?;
+        Ok(out)
+    }
+
+    /// FormApptEdit.CheckFrequencies: the question for the window's chosen procedures (the treatment-planned ones), or
+    /// none. Also asked on Cancel for an existing scheduled appointment.
+    pub fn appt_frequency_question(&mut self, appt: &Appointment, chosen: &[i64]) -> Result<Option<String>> {
+        if !self.pref_is("InsChecksFrequency", "1")? || chosen.is_empty() {
+            return Ok(None);
+        }
+        let nums = chosen.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(",");
+        let procs = self.db.select::<Procedure>(&format!("WHERE ProcNum IN ({nums}) AND ProcStatus = ? ORDER BY ProcNum"), (ProcStat::TP.0,))?;
+        // In the window's (grid) order.
+        let procs: Vec<Procedure> = chosen.iter().filter_map(|n| procs.iter().find(|p| p.proc_num == *n).cloned()).collect();
+        if procs.is_empty() {
+            return Ok(None);
+        }
+        let conflicts = match self.dp_sub_for_pat(appt.pat_num)? {
+            None => self.frequency_conflicts(appt, &procs)?,
+            Some(sub) => {
+                self.dp_check_frequency_sub(&procs, appt.pat_num, appt.apt_date_time, Some(&sub), &[])?
+            }
+        };
+        if conflicts.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(format!("This appointment will cause frequency conflicts for the following procedures:\r\n{conflicts}\r\nDo you want to continue?")))
+    }
+
+    /// The rest of closing with OK, after the frequency question (or without one): ProcSchedule for newly attached
+    /// procedures of a scheduled appointment, then ApptNewPatCreate and ApptCreate for a new one.
+    pub fn save_appt_close(&mut self, edit: &ApptEdit, apt_num: i64) -> Result<()> {
+        let none = crate::automation::TriggerObj::None;
+        let Some(appt) = self.db.select_one::<Appointment>(apt_num)? else { return Ok(()) };
+        let attached = self.db.select::<Procedure>("WHERE AptNum = ? ORDER BY ProcNum", (appt.apt_num,))?;
         if appt.apt_status == ApptStatus::Scheduled {
             let nums: Vec<i64> = attached.iter().filter(|p| !edit.attached_start.contains(&p.proc_num)).map(|p| p.code_num).collect();
             let mut codes = self.automation_codes_of(&nums)?;
@@ -706,7 +754,7 @@ impl Session {
             }
             self.automation_trigger(EnumAutomationTrigger::ApptCreate, None, appt.pat_num, appt.apt_num, &none)?;
         }
-        Ok(out)
+        Ok(())
     }
 
     fn save_appt_inner(&mut self, edit: &ApptEdit, c: &ApptChanges, run_proc_complete: &mut bool) -> Result<SaveOutcome> {
@@ -731,7 +779,7 @@ impl Session {
         if status_changed {
             let (ask, plans) = self.check_status_change(&old, c)?;
             if ask.is_some() {
-                return Ok(SaveOutcome { apt_num: old.apt_num, broken_proc: None, ask });
+                return Ok(SaveOutcome { apt_num: old.apt_num, broken_proc: None, ask, freq: None });
             }
             new_plans = plans;
         }
@@ -764,13 +812,6 @@ impl Session {
         let arrived = parse_time(&c.time_arrived, "Time Arrived")?;
         let seated = parse_time(&c.time_seated, "Time Seated")?;
         let dismissed = parse_time(&c.time_dismissed, "Time Dismissed")?;
-        // Procedures: attaching ones free or already here; moving one from another appointment is not ported yet.
-        for p in &edit.procs {
-            let attaching = c.attached.contains(&p.proc_num) && !edit.attached_start.contains(&p.proc_num);
-            if attaching && p.apt_num != 0 && p.apt_num != old.apt_num {
-                return fail("Moving a procedure from another appointment is not built yet in this program.");
-            }
-        }
         // Provider change and fee change check (Procedures.ShouldFeesChange with ProcFeeUpdatePrompt).
         let prov_changed = c.prov_num != old.prov_num || c.prov_hyg != old.prov_hyg;
         let new_status = if status_changed { c.status } else { old.apt_status };
@@ -781,7 +822,7 @@ impl Session {
             update_fees = change;
             if let Some(ask) = ask {
                 match c.update_fees {
-                    None => return Ok(SaveOutcome { apt_num: old.apt_num, broken_proc: None, ask: Some(ask) }),
+                    None => return Ok(SaveOutcome { apt_num: old.apt_num, broken_proc: None, ask: Some(ask), freq: None }),
                     Some(yes) => update_fees = yes,
                 }
             }
@@ -854,18 +895,59 @@ impl Session {
             self.db.execute("UPDATE appointment SET NextAptNum = ? WHERE AptNum = ?", (next_apt_num, appt.apt_num))?;
             appt.next_apt_num = next_apt_num;
         }
-        // Procedures.ProcsAptNumHelper: attach and detach.
-        for p in &edit.procs {
+        // Procedures.ProcsAptNumHelper: attach and detach. A procedure taken from another appointment gets an entry on both
+        // appointments, and the other appointment's description is redone without it (UpdateOtherApptDesc; written as the
+        // window closes, Appointments.Sync).
+        let mut window_procs = edit.procs.clone();
+        let mover = self.user.clone();
+        let mut others: Vec<(Appointment, Appointment)> = vec![];
+        for i in 0..window_procs.len() {
+            let p = window_procs[i].clone();
             let mut new = p.clone();
             let attaching = c.attached.contains(&p.proc_num);
             if !attaching && p.apt_num == appt.apt_num {
                 new.apt_num = 0;
             } else if attaching && !edit.attached_start.contains(&p.proc_num) {
+                if p.apt_num != 0 && p.apt_num != appt.apt_num {
+                    let other = match others.iter().find(|(o, _)| o.apt_num == p.apt_num) {
+                        Some((o, _)) => Some(o.clone()),
+                        None => self.db.select_one::<Appointment>(p.apt_num)?,
+                    };
+                    let other_date = other.as_ref().map_or(format!("[INVALID #{}]", p.apt_num), |o| short_date(o.apt_date_time.date()));
+                    let abbr = self.db.select_one::<ProcedureCode>(p.code_num)?.map(|x| x.abbr_desc).unwrap_or_default();
+                    let to = appt.apt_date_time.format("%-m/%-d/%Y %-I:%M:%S %p").to_string();
+                    let text = format!("Procedure {abbr} moved from appointment on {other_date} to appointment on {to}");
+                    security_log::write_full(&mut self.db, &mover, EnumPermType::AppointmentEdit, appt.pat_num, &text, appt.apt_num, old.date_t_stamp)?;
+                    let text = format!("Procedure {abbr} moved from appointment on {other_date} to appointment on {other_date}");
+                    let (o_pat, o_num, o_stamp) = other.as_ref().map_or((appt.pat_num, 0, cd_model::table::MIN_DATETIME), |o| (o.pat_num, o.apt_num, o.date_t_stamp));
+                    security_log::write_full(&mut self.db, &mover, EnumPermType::AppointmentEdit, o_pat, &text, o_num, o_stamp)?;
+                    window_procs[i].apt_num = appt.apt_num;
+                    if let Some(mut o) = other {
+                        // SetProcDescript keeps only the procedures still on that appointment.
+                        let kept: Vec<Procedure> = window_procs
+                            .iter()
+                            .filter(|x| if o.apt_status == ApptStatus::Planned { x.planned_apt_num == o.apt_num } else { x.apt_num == o.apt_num })
+                            .cloned()
+                            .collect();
+                        self.set_proc_descript(&mut o, &kept)?;
+                        match others.iter_mut().find(|(x, _)| x.apt_num == o.apt_num) {
+                            Some(e) => e.0 = o,
+                            None => {
+                                let start = self.db.select_one::<Appointment>(o.apt_num)?.unwrap_or_else(|| o.clone());
+                                others.push((o, start));
+                            }
+                        }
+                    }
+                }
                 new.apt_num = appt.apt_num;
             } else {
                 continue;
             }
-            self.db.update(&new, p)?;
+            window_procs[i].apt_num = new.apt_num;
+            self.db.update(&new, &p)?;
+        }
+        for (new, start) in &others {
+            self.db.update(new, start)?;
         }
         // Appointments.Update: a callback request is over once the appointment is no longer scheduled.
         if !edit.is_new && appt.apt_status != ApptStatus::Scheduled {
@@ -902,7 +984,7 @@ impl Session {
         if edit.is_new {
             let text = format!("{}, {}", appt.apt_date_time.format("%-m/%-d/%Y %-I:%M:%S %p"), appt.proc_descript);
             security_log::write_full(&mut self.db, &user, EnumPermType::AppointmentCreate, appt.pat_num, &text, appt.apt_num, previous)?;
-            return Ok(SaveOutcome { apt_num: appt.apt_num, broken_proc: None, ask: None });
+            return Ok(SaveOutcome { apt_num: appt.apt_num, broken_proc: None, ask: None, freq: None });
         }
         if c.confirmed != old.confirmed {
             let name = |s: &mut Session, n: i64| -> Result<String> { Ok(s.db.select_one::<Def>(n)?.map(|d| d.item_name).unwrap_or_default()) };
@@ -948,7 +1030,7 @@ impl Session {
             let text = format!("{}, {}, Sent to Unscheduled List", appt.proc_descript, appt.apt_date_time.format("%-m/%-d/%Y %-I:%M:%S %p"));
             security_log::write_full(&mut self.db, &user, perm, appt.pat_num, &text, appt.apt_num, previous)?;
         }
-        Ok(SaveOutcome { apt_num: appt.apt_num, broken_proc, ask: None })
+        Ok(SaveOutcome { apt_num: appt.apt_num, broken_proc, ask: None, freq: None })
     }
 
     /// Appointments.SetProcDescript: "#12-MOD-Comp, Pro" and the same with each procedure's color.
@@ -1165,11 +1247,11 @@ impl Session {
             if c.break_to == crate::appt_break::BreakTo::Pinboard {
                 return not_built("Sending a broken appointment to the pinboard from this window");
             }
-            self.check_break(old, c.break_to, c.broken_code != 0)?;
+            self.check_break(old, c.break_to, (c.broken_code != 0).then_some(c.broken_code))?;
         }
         let required = self.db.pref("BrokenApptRequiredOnMove")?.as_deref() == Some("1") && old.apt_status == ApptStatus::Scheduled && c.status == ApptStatus::UnschedList;
         if required {
-            self.check_break(old, crate::appt_break::BreakTo::Unsched, c.broken_code != 0)?;
+            self.check_break(old, crate::appt_break::BreakTo::Unsched, (c.broken_code != 0).then_some(c.broken_code))?;
         }
         if old.apt_status != ApptStatus::UnschedList && c.status == ApptStatus::UnschedList {
             self.require(EnumPermType::AppointmentMove)?;
@@ -1217,8 +1299,25 @@ impl Session {
         if mode != 2 && mode != 3 {
             return Ok((false, None));
         }
-        let data = self.ins_data(appt.pat_num)?;
-        let pat = self.db.select_one::<Patient>(appt.pat_num)?.unwrap_or_default();
+        let mut pairs = vec![];
+        for old in procs {
+            pairs.push((self.change_proc_in_appt(appt, old.clone())?, old.clone()));
+        }
+        self.fees_change_pairs(appt.pat_num, &pairs)
+    }
+
+    /// Procedures.ShouldFeesChange for (new, old) procedures: whether the fees change and the question to ask first.
+    pub(crate) fn fees_change_pairs(&mut self, pat_num: i64, pairs: &[(Procedure, Procedure)]) -> Result<(bool, Option<SaveAsk>)> {
+        let mode = self.db.pref("ProcFeeUpdatePrompt")?.and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);
+        if mode == 1 {
+            return Ok((true, None));
+        }
+        if mode != 2 && mode != 3 {
+            return Ok((false, None));
+        }
+        let procs: Vec<Procedure> = pairs.iter().map(|(_, o)| o.clone()).collect();
+        let data = self.ins_data(pat_num)?;
+        let pat = self.db.select_one::<Patient>(pat_num)?.unwrap_or_default();
         let nums = procs.iter().map(|p| p.proc_num.to_string()).collect::<Vec<_>>().join(",");
         let (mut cps, adjs) = if procs.is_empty() {
             (vec![], vec![])
@@ -1228,8 +1327,8 @@ impl Session {
                 self.db.query::<Adjustment>(&format!("SELECT * FROM adjustment WHERE ProcNum IN ({nums})"), ())?,
             )
         };
-        for old in procs {
-            let mut new = self.change_proc_in_appt(appt, old.clone())?;
+        for (new, old) in pairs {
+            let mut new = new.clone();
             new.proc_fee = self.proc_fee(&data, &pat, &new)?;
             if mode == 3 {
                 if new.proc_fee != old.proc_fee {

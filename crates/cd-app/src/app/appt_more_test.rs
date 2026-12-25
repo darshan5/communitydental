@@ -1,7 +1,8 @@
 //! The Edit Appointment window's Save questions and the required break, on test patients of our own (9952 with plan
 //! 12, 9953 without insurance) and provider 9952 on another fee schedule: un-completing with changed plans (Cancel, then
 //! OK), the fee question after a provider change (ProcFeeUpdatePrompt 3, Yes), and BrokenApptRequiredOnMove (Missed,
-//! then FormProcBroken). Everything is removed afterwards, also when the test fails part way.
+//! then FormProcBroken); then a procedure moved from another appointment and the toolbar Complete's question about a
+//! completed procedure whose provider differs. Everything is removed afterwards, also when the test fails part way.
 use super::shell::Main;
 use super::{App, Screen};
 use cd_db::{Db, Settings};
@@ -41,7 +42,7 @@ fn open(h: &mut Ui, apt: i64) {
     h.run_steps(3);
 }
 
-const PREFS: [&str; 2] = ["ProcFeeUpdatePrompt", "BrokenApptRequiredOnMove"];
+const PREFS: [&str; 4] = ["ProcFeeUpdatePrompt", "BrokenApptRequiredOnMove", "ApptAllowFutureComplete", "FutureTransDatesAllowed"];
 
 struct Guard {
     prefs: Vec<String>,
@@ -165,4 +166,50 @@ fn appointment_save_questions_and_required_break() {
     assert_eq!(q(&mut h, "SELECT AptStatus,Op FROM appointment WHERE AptNum=99954"), "3|0");
     assert_eq!(q(&mut h, "SELECT COUNT(*) FROM procedurelog p JOIN procedurecode c USING(CodeNum) WHERE p.PatNum=9952 AND c.ProcCode='D9986'"), "1");
     assert_eq!(q(&mut h, "SELECT COUNT(*) FROM histappointment WHERE AptNum=99954 AND HistApptAction=2"), "1", "the Missed history entry");
+}
+
+#[test]
+fn procedure_moved_from_another_appointment_and_complete_provider_question() {
+    let _prefs_turn = crate::app::setup_prefs::prefs_test::TURN.lock().unwrap_or_else(|e| e.into_inner());
+    let _g = Guard::new();
+    let mut h = started();
+    let q = |h: &mut Ui, sql: &str| main(h).session.db.rows(sql, ()).unwrap()[0].iter().map(|v| v.as_str().to_string()).collect::<Vec<_>>().join("|");
+    main(&mut h)
+        .session
+        .db
+        .execute(
+            "INSERT INTO procedurelog (ProcNum,PatNum,AptNum,CodeNum,ProcFee,ProcStatus,ProvNum,ProcDate,DateTP,DateEntryC,UnitQty,ClinicNum) VALUES \
+             (997955,9952,99952,25,40,1,1,'2026-12-01','2026-11-20','0001-01-01',1,0)",
+            (),
+        )
+        .unwrap();
+
+    // Attaching a procedure that sits on another appointment moves it, with an entry on each appointment.
+    open(&mut h, 99954);
+    main(&mut h).appt_edit.as_mut().unwrap().changes.attached.push(997955);
+    h.run_steps(3);
+    h.get_by_label("Save").click();
+    h.run_steps(6);
+    assert!(main(&mut h).appt_edit.is_none(), "saved and closed: {:?}", h.state().message);
+    assert_eq!(q(&mut h, "SELECT AptNum FROM procedurelog WHERE ProcNum=997955"), "99954");
+    assert_eq!(q(&mut h, "SELECT COUNT(*) FROM securitylog WHERE PatNum=9952 AND LogText LIKE 'Procedure % moved from appointment on 12/1/2026 to appointment on %'"), "2");
+
+    // Complete from the menu with a completed procedure of another provider: the question, Yes takes the appointment's.
+    main(&mut h).session.db.execute("UPDATE preference SET ValueString='1' WHERE PrefName IN ('ApptAllowFutureComplete','FutureTransDatesAllowed')", ()).unwrap();
+    main(&mut h)
+        .session
+        .db
+        .execute(
+            "INSERT INTO procedurelog (ProcNum,PatNum,AptNum,CodeNum,ProcFee,ProcStatus,ProvNum,ProcDate,DateTP,DateEntryC,UnitQty,ClinicNum) VALUES \
+             (997956,9952,99954,25,40,2,9952,'2027-02-03','2026-11-20','2027-02-03',1,0)",
+            (),
+        )
+        .unwrap();
+    main(&mut h).menu_action(99954, super::appts::MenuAction::Complete).unwrap();
+    h.run_steps(4);
+    assert!(h.query_by_label_contains("Change the provider on the completed procedure(s) to match the provider on the appointment?").is_some(), "the provider question");
+    press(&mut h, "Yes");
+    assert_eq!(q(&mut h, "SELECT AptStatus FROM appointment WHERE AptNum=99954"), "2");
+    assert_eq!(q(&mut h, "SELECT ProvNum FROM procedurelog WHERE ProcNum=997956"), "1");
+    assert_eq!(q(&mut h, "SELECT COUNT(*) FROM securitylog WHERE PatNum=9952 AND FKey=997956 AND LogText LIKE 'Completed procedure T1356 edited by setting appointment complete. Provider was changed from ZZK to %'"), "1");
 }

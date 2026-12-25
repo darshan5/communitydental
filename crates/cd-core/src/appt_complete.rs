@@ -50,6 +50,11 @@ impl Session {
 
     /// After the other checks: future-dated procedures, then everything completing them would touch that is not ported.
     pub(crate) fn check_complete_late(&mut self, appt: &Appointment, attached: &[Procedure]) -> Result<()> {
+        self.check_complete_late_with(appt, attached, false)
+    }
+
+    /// The same; `provs_asked` when the caller has asked DoRemoveCompletedProcs' question itself (the toolbar).
+    pub(crate) fn check_complete_late_with(&mut self, appt: &Appointment, attached: &[Procedure], provs_asked: bool) -> Result<()> {
         if !attached.is_empty() && appt.apt_date_time.date() > self.today() && !self.pref_on("FutureTransDatesAllowed")? {
             return fail("Not allowed to set procedures complete with future dates.");
         }
@@ -59,7 +64,7 @@ impl Session {
             return Ok(());
         }
         // ProcedureL.DoRemoveCompletedProcs: completed procedures whose provider would change ask questions first.
-        for p in attached.iter().filter(|p| p.proc_status == ProcStat::C) {
+        for p in attached.iter().filter(|p| p.proc_status == ProcStat::C && !provs_asked) {
             let code = self.db.select_one::<ProcedureCode>(p.code_num)?.unwrap_or_default();
             if prov_from_appt(appt, &code) != p.prov_num {
                 return not_built("Changing the provider of procedures already complete on the appointment");
@@ -130,8 +135,16 @@ impl Session {
     /// Procedures.SetCompleteInAppt with the completed ones left out: each procedure on the appointment not yet complete
     /// is completed, with its audit entry. False when there was none.
     pub(crate) fn set_complete_in_appt(&mut self, appt: &Appointment) -> Result<bool> {
+        self.set_complete_in_appt_opt(appt, true)
+    }
+
+    /// Procedures.SetCompleteInAppt: with `remove_completed` false the completed procedures go through it too, each
+    /// with LogProcComplEdit's entry.
+    pub(crate) fn set_complete_in_appt_opt(&mut self, appt: &Appointment, remove_completed: bool) -> Result<bool> {
         let mut procs = self.db.select::<Procedure>("WHERE AptNum = ? ORDER BY ProcNum", (appt.apt_num,))?;
-        procs.retain(|p| p.proc_status != ProcStat::C);
+        if remove_completed {
+            procs.retain(|p| p.proc_status != ProcStat::C);
+        }
         if procs.is_empty() {
             return Ok(false);
         }
@@ -149,6 +162,19 @@ impl Session {
             }
             text += &format!("Fee: {:.2}, {}", p.proc_fee, code.descript);
             security_log::write(&mut self.db, &user, EnumPermType::ProcComplCreate, appt.pat_num, &text, 0)?;
+        }
+        // LogProcComplEdit for those that were complete already.
+        for (p, o) in procs.iter().zip(&olds) {
+            if o.proc_status != ProcStat::C {
+                continue;
+            }
+            let code = self.db.select_one::<ProcedureCode>(p.code_num)?.unwrap_or_default();
+            let mut text = format!("Completed procedure {} edited by setting appointment complete.", code.proc_code);
+            if p.prov_num != o.prov_num {
+                let abbr = |s: &mut Session, n: i64| -> Result<String> { Ok(s.db.select_one::<Provider>(n)?.map(|x| x.abbr).unwrap_or_default()) };
+                text += &format!(" Provider was changed from {} to {}.", abbr(self, o.prov_num)?, abbr(self, p.prov_num)?);
+            }
+            security_log::write_full(&mut self.db, &user, EnumPermType::ProcCompleteEdit, p.pat_num, &text, p.proc_num, o.date_t_stamp)?;
         }
         Ok(true)
     }

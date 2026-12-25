@@ -1,5 +1,5 @@
 //! Runs the Appointments toolbar on cdtest as the module does after its questions (to compare with the original's).
-//! toolbar complete|unsched <aptNum>... ; toolbar break <aptNum:code:to>... (code D9986, D9987 or none; to unsched or
+//! toolbar complete <aptNum[:Y|N]>... (the provider question's answer); toolbar unsched <aptNum>... ; toolbar break <aptNum:code:to>... (code D9986, D9987 or none; to unsched or
 //! book; FormProcBroken saved as it opens) ; toolbar delete <aptNum:keep>... (keep 1 keeps the note as a commlog).
 use cd_core::appt_break::BreakTo;
 use cd_core::{auth, open};
@@ -14,7 +14,21 @@ fn main() {
         let f: Vec<&str> = a.split(':').collect();
         let num: i64 = f[0].parse().unwrap();
         let r = match mode.as_str() {
-            "complete" => s.book_complete(num),
+            "complete" => (|| {
+                // aptNum[:Y|N]: the answer to DoRemoveCompletedProcs' question, when it asks.
+                match s.book_complete_provs(num)? {
+                    cd_core::appt_toolbar::CompleteProvs::Ask(_) => match f.get(1) {
+                        Some(&"Y") => s.book_complete_answered(num, true),
+                        Some(&"N") => s.book_complete_answered(num, false),
+                        _ => Err(cd_core::Error("ASK provs".into())),
+                    },
+                    cd_core::appt_toolbar::CompleteProvs::Info(m) => {
+                        println!("INFO {}", m.replace("\r\n", "|"));
+                        s.book_complete_answered(num, false)
+                    }
+                    cd_core::appt_toolbar::CompleteProvs::Keep => s.book_complete_answered(num, false),
+                }
+            })(),
             "unsched" => s.book_unsched_check(num).and_then(|recall| if recall { Err(cd_core::Error("recall appointment".into())) } else { s.book_unsched(num) }),
             "delete" => s.book_delete(num, f[1] == "1"),
             "break" => (|| {

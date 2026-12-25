@@ -93,6 +93,11 @@ fn main() {
                         answered.push(if y { q } else { cd_core::proc_edit::ProcQuestion::AutoCodeNo });
                         continue;
                     }
+                    // As does No to the fee question (TryValidateProcFee), keeping the fee.
+                    if matches!(q, cd_core::proc_edit::ProcQuestion::FeePatPortion | cd_core::proc_edit::ProcQuestion::FeeAmount) {
+                        answered.push(if y { q } else { cd_core::proc_edit::ProcQuestion::FeeNo });
+                        continue;
+                    }
                     if !y {
                         break;
                     }

@@ -16,6 +16,18 @@ pub(crate) fn dt(t: NaiveDateTime) -> String {
 }
 
 /// How Break starts: a plain question, or FormApptBreak when a broken procedure is charted (BrokenApptProcedure).
+/// ProcedureL.DoRemoveCompletedProcs for Complete: what happens to completed procedures whose provider differs from
+/// the appointment's.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CompleteProvs {
+    /// None differ (or a global lock date covers them): they are left as they are.
+    Keep,
+    /// A message, then they are left as they are.
+    Info(String),
+    /// Yes/No: change their provider to the appointment's.
+    Ask(String),
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BookBreak {
     /// "Break appointment?" OK or Cancel.
@@ -148,7 +160,7 @@ impl Session {
     /// `code` is given. Returns (the appointment as it was read, the procedure for FormProcBroken).
     pub fn book_break(&mut self, apt_num: i64, code: Option<&ProcedureCode>, to: BreakTo) -> Result<(Appointment, Option<i64>)> {
         let a = self.book_appt(apt_num)?;
-        self.check_break(&a, to, code.is_some())?;
+        self.check_break(&a, to, code.map(|c| c.code_num))?;
         let previous = a.date_t_stamp;
         let suppress = code.is_some_and(|c| c.proc_code == "D9986" || c.proc_code == "D9987");
         self.set_apt_status(a.apt_num, ApptStatus::Broken, suppress)?;
@@ -193,6 +205,57 @@ impl Session {
 
     /// Complete (butComplete_Click and Appointments.CompleteClick), all at once: it asks nothing.
     pub fn book_complete(&mut self, apt_num: i64) -> Result<()> {
+        // Without the screen's question: a provider change on completed procedures is refused, as before.
+        if let CompleteProvs::Ask(_) = self.book_complete_provs(apt_num)? {
+            return not_built("Changing the provider of procedures already complete on the appointment");
+        }
+        self.book_complete_answered(apt_num, false)
+    }
+
+    /// ProcedureL.DoRemoveCompletedProcs: the completed procedures whose provider the appointment would change, and what
+    /// the screen shows about them before Complete.
+    pub fn book_complete_provs(&mut self, apt_num: i64) -> Result<CompleteProvs> {
+        let a = self.book_appt(apt_num)?;
+        let procs = self.db.select::<Procedure>("WHERE AptNum = ? AND ProcStatus = ? ORDER BY ProcNum", (a.apt_num, ProcStat::C.0))?;
+        let mut differ = vec![];
+        for p in procs {
+            let code = self.db.select_one::<ProcedureCode>(p.code_num)?.unwrap_or_default();
+            if crate::appt_complete::prov_from_appt(&a, &code) != p.prov_num {
+                differ.push(p);
+            }
+        }
+        if differ.is_empty() {
+            return Ok(CompleteProvs::Keep);
+        }
+        let nums = differ.iter().map(|p| p.proc_num.to_string()).collect::<Vec<_>>().join(",");
+        if self.db.pref("ProcProvChangesClaimProcWithClaim")?.as_deref() == Some("1") {
+            let cps = self.db.query::<ClaimProc>(&format!("SELECT * FROM claimproc WHERE ProcNum IN ({nums})"), ())?;
+            if cps.iter().any(|c| matches!(c.status, ClaimProcStatus::Received | ClaimProcStatus::Supplemental | ClaimProcStatus::CapClaim)) {
+                return Ok(CompleteProvs::Info("The appointment provider does not match the provider on at least one procedure that is attached to a claim.\r\nThe provider on the procedure(s) cannot be changed.".into()));
+            }
+        }
+        if !self.db.query::<PaySplit>(&format!("SELECT * FROM paysplit WHERE ProcNum IN ({nums})"), ())?.is_empty() {
+            return Ok(CompleteProvs::Info("The appointment provider does not match the provider on at least one completed procedure.\r\nThe procedure provider cannot be changed to match the appointment provider because the paysplit provider would no longer match.  Any change to the provider on the completed procedure(s) or paysplit(s) will have to be made manually.".into()));
+        }
+        for p in &differ {
+            // GroupPermissions.SwitchExistingPermissionIfNeeded and Procedures.GetDateForPermCheck.
+            let (perm, date) = if matches!(p.proc_status, ProcStat::EO | ProcStat::EC) { (EnumPermType::ProcExistingEdit, p.date_entry_c) } else { (EnumPermType::ProcCompleteEdit, p.proc_date) };
+            if self.global_date_lock_with(perm, date, 0, -1.0).is_err() {
+                return Ok(CompleteProvs::Keep);
+            }
+            if !self.proc_compl_edit_authorized(p)? {
+                return Ok(CompleteProvs::Info(format!(
+                    "The appointment provider does not match the provider on at least one completed procedure.\r\nNot authorized for: {}\r\nAny change to the provider on the completed procedure(s) will have to be made manually.",
+                    crate::setup_security::tree::perm_desc(perm.0)
+                )));
+            }
+        }
+        Ok(CompleteProvs::Ask("The appointment provider does not match the provider on at least one completed procedure.\r\nChange the provider on the completed procedure(s) to match the provider on the appointment?".into()))
+    }
+
+    /// Complete with DoRemoveCompletedProcs answered: `change_provs` true when completed procedures go through the
+    /// completion again, taking the appointment's provider (Yes to book_complete_provs' question).
+    pub fn book_complete_answered(&mut self, apt_num: i64, change_provs: bool) -> Result<()> {
         self.require(EnumPermType::AppointmentEdit)?;
         let a = self.book_appt(apt_num)?;
         let today = self.today();
@@ -233,16 +296,7 @@ impl Session {
         if !is_note && a.apt_status != ApptStatus::Complete {
             self.refuse_per_visit(a.pat_num)?;
         }
-        if !is_note {
-            // ProcedureL.DoRemoveCompletedProcs asks about completed procedures whose provider would change.
-            for p in procs.iter().filter(|p| p.proc_status == ProcStat::C) {
-                let code = self.db.select_one::<ProcedureCode>(p.code_num)?.unwrap_or_default();
-                if crate::appt_complete::prov_from_appt(&a, &code) != p.prov_num {
-                    return not_built("Changing the provider of procedures already complete on the appointment");
-                }
-            }
-        }
-        self.check_complete_late(&a, &procs)?;
+        self.check_complete_late_with(&a, &procs, true)?;
         let previous = a.date_t_stamp;
         let user = self.user.clone();
         if a.apt_status == ApptStatus::PtNote {
@@ -259,7 +313,7 @@ impl Session {
             now.apt_status = ApptStatus::Complete;
             now.ins_plan1 = plan1;
             now.ins_plan2 = plan2;
-            self.set_complete_in_appt(&now)?;
+            self.set_complete_in_appt_opt(&now, !change_provs)?;
             let perm = if a.apt_status == ApptStatus::Complete { EnumPermType::AppointmentCompleteEdit } else { EnumPermType::AppointmentEdit };
             let text = format!("{}, {}, Set Complete", a.proc_descript, dt(a.apt_date_time));
             security_log::write_full(&mut self.db, &user, perm, a.pat_num, &text, a.apt_num, previous)?;
@@ -308,13 +362,19 @@ impl Session {
         if let Some(msg) = self.completed_appt_guard(&a, &attached, "delete the appointment")? {
             return fail(msg);
         }
-        // 24.3 asks this after its entry and commlog; refusing first writes nothing.
-        self.refuse_break_required(&a)?;
         Ok(a)
     }
 
-    /// The delete itself, after the questions.
+    /// The delete itself, after the questions. With BrokenApptRequiredOnMove a scheduled appointment is broken first:
+    /// the screen calls book_delete_notes, FrmApptBreakRequired and the break, then book_delete_remove.
     pub fn book_delete(&mut self, apt_num: i64, keep_note: bool) -> Result<()> {
+        let a = self.book_delete_notes(apt_num, keep_note)?;
+        self.refuse_break_required(&a)?;
+        self.book_delete_remove(apt_num)
+    }
+
+    /// The delete's commlog (the note kept) and entry, which 24.3 writes before it asks for the required break.
+    pub fn book_delete_notes(&mut self, apt_num: i64, keep_note: bool) -> Result<Appointment> {
         let a = self.book_delete_check(apt_num)?;
         let is_note = matches!(a.apt_status, ApptStatus::PtNote | ApptStatus::PtNoteCompleted);
         if keep_note && !a.note.is_empty() {
@@ -339,6 +399,12 @@ impl Session {
         let text = format!("{}, {}, {what}", a.proc_descript, dt(a.apt_date_time));
         let user = self.user.clone();
         security_log::write_full(&mut self.db, &user, perm, a.pat_num, &text, a.apt_num, a.date_t_stamp)?;
+        Ok(a)
+    }
+
+    /// Appointments.Delete and the recall dates, the end of Delete.
+    pub fn book_delete_remove(&mut self, apt_num: i64) -> Result<()> {
+        let Some(a) = self.db.select_one::<Appointment>(apt_num)? else { return Ok(()) };
         self.remove_appt(&a)?;
         self.recall_synch_scheduled(a.pat_num)
     }
