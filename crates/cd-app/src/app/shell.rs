@@ -103,6 +103,7 @@ pub(super) struct Main {
     pub setup_misc: super::setup_misc::State,
     pub sheets_fill: super::sheets_fill::State,
     pub referrals: super::referrals::State,
+    pub medical: super::medical::State,
     pub patient_add: super::patient_add::State,
     pub recall: Option<Box<super::recall::RecallState>>,
     pub recall_list: Option<Box<super::recall_list::RecallListState>>,
@@ -269,6 +270,7 @@ impl Main {
             setup_misc: Default::default(),
             sheets_fill: Default::default(),
             referrals: Default::default(),
+            medical: Default::default(),
             patient_add: Default::default(),
             recall: None,
             recall_list: None,
@@ -403,6 +405,7 @@ impl Main {
         result = result.and(self.setup_sheets_show(ui.ctx()));
         result = result.and(self.setup_misc_show(ui.ctx()));
         result = result.and(self.referrals_show(ui.ctx()));
+        result = result.and(self.medical_show(ui.ctx()));
         result = result.and(self.sheets_fill_show(ui.ctx()));
         match self.patient_add_show(ui.ctx()) {
             Ok(Some(n)) => result = result.and(self.patient_add_finish(n)),

@@ -799,7 +799,7 @@ impl super::shell::Main {
         use cd_core::pt_info::tag;
         let Some(chart) = self.chart.as_mut() else { return Ok(()) };
         let pat = chart.patient.pat_num;
-        if chart.pt_info_waiting && self.patient_add.edit.is_none() && self.referrals.list.is_none() {
+        if chart.pt_info_waiting && self.patient_add.edit.is_none() && self.referrals.list.is_none() && self.medical.win.is_none() {
             chart.pt_info_waiting = false;
             self.session.db.ensure_connected().map_err(|e| e.to_string())?;
             if let Some(p) = self.session.db.select_one::<Patient>(pat).map_err(|e| e.to_string())? {
@@ -825,7 +825,11 @@ impl super::shell::Main {
             }
             // Just for display; it can't be edited.
             tag::BROKEN => {}
-            t if cd_core::pt_info::is_medical(t) => self.info = Some("The medical window (problems, medications, allergies) is not built yet in this program.".into()),
+            // FormMedical on the row's tab; the module is filled again when it closes (ModuleSelected).
+            t if cd_core::pt_info::is_medical(t) => {
+                chart.pt_info_waiting = true;
+                self.medical_open(pat, t);
+            }
             tag::PAT_FIELD_DEF | tag::PAT_FIELD => self.info = Some("Editing patient fields is not built yet in this program.".into()),
             tag::PORTAL => self.info = Some("The patient portal window is not built yet in this program.".into()),
             tag::PAYOR_TYPES => self.info = Some("The payor types window is not built yet in this program.".into()),

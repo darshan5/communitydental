@@ -21,3 +21,7 @@ uuid = { version = "1", features = ["v4"] }
 rust_decimal = "1"
 spellbook = "0.4.2"
 ttf-parser = "0.25"
+pdf-writer = "0.14"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "tiff", "gif"] }
+subsetter = "0.2"
+miniz_oxide = "0.8"

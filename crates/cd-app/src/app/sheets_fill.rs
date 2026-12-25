@@ -17,6 +17,9 @@ mod letters_test;
 #[cfg(test)]
 #[path = "sheets_fill/sheets_fill_test.rs"]
 mod sheets_fill_test;
+#[cfg(test)]
+#[path = "sheets_fill/print_test.rs"]
+mod print_test;
 
 #[path = "sheets_fill/import.rs"]
 pub mod import;
@@ -454,6 +457,82 @@ fn save(st: &mut State, s: &mut Session, close: bool, asked: bool) {
     refresh_forms(st, s);
 }
 
+/// The PDF and Print buttons (butPDF_Click, butPrint_Click): the State box checked, the sheet saved and read back
+/// from the database, then the PDF file opened (and logged) or the sheet printed; the window closes.
+fn output(st: &mut State, s: &mut Session, pdf: bool) {
+    let Some(w) = st.fill.as_mut() else { return };
+    if let Some(m) = sheets_fill::state_check(&w.f) {
+        st.notice = Some(m);
+        return;
+    }
+    if !w.f.read_only {
+        if let Err(e) = s.sheet_fill_save(&mut w.f, false) {
+            st.notice = Some(e.0);
+            return;
+        }
+    }
+    let copy_of = w.copy_of.clone();
+    let f = match s.sheet_open(w.f.sheet.sheet_num) {
+        Ok(Some(f)) => f,
+        Ok(None) => {
+            st.notice = Some("The sheet has been deleted.".into());
+            st.fill = None;
+            refresh_forms(st, s);
+            return;
+        }
+        Err(e) => {
+            st.notice = Some(e.0);
+            return;
+        }
+    };
+    let done = if pdf { make_pdf(s, &f) } else { print_sheet(s, &f) };
+    match done {
+        Ok(true) => {}
+        Ok(false) => return,
+        Err(m) => {
+            st.notice = Some(m);
+            return;
+        }
+    }
+    if let Some(o) = copy_of {
+        if let Err(e) = s.sheet_copy_log(&o) {
+            st.notice = Some(e.0);
+        }
+    }
+    st.fill = None;
+    refresh_forms(st, s);
+}
+
+/// SheetPrinting.CreatePdf to a temporary file, opened with the computer's PDF program, then the log entry.
+fn make_pdf(s: &mut Session, f: &Filled) -> Result<bool, String> {
+    let bytes = s.sheet_pdf(f);
+    let dir = std::env::temp_dir().join("communitydental");
+    let _ = std::fs::create_dir_all(&dir);
+    let name: String = format!("{:08x}", (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0) as u64) & 0xffff_ffff);
+    let path = dir.join(format!("{name}.pdf"));
+    std::fs::write(&path, bytes).map_err(|e| format!("An error has occurred while trying to create this document\r\n{e}"))?;
+    super::printing::open_file(&path.to_string_lossy())?;
+    s.sheet_pdf_log(&f.sheet).map_err(|e| e.0)?;
+    Ok(true)
+}
+
+/// SheetPrinting.Print: the printer for the sheet's situation, the Printing log entry once it's chosen.
+fn print_sheet(s: &mut Session, f: &Filled) -> Result<bool, String> {
+    use cd_core::sheets_print::{self, Mode};
+    super::printing::check()?;
+    let doc = s.sheet_layout(f, Mode::Print);
+    let target = s.print_target(sheets_print::print_situation(f.sheet.sheet_type, false), &super::printing::installed()).map_err(|e| e.0)?;
+    let paper = super::printing::Paper { size: sheets_print::paper_size(&f.sheet), landscape: f.sheet.is_landscape };
+    let text = Session::sheet_print_text(&f.sheet);
+    let pat = f.sheet.pat_num;
+    let title = text.clone();
+    let mut log = || s.print_log(pat, &text).map_err(|e| e.0);
+    match super::printing::print(&doc, &title, 1, &target, paper, &mut log)? {
+        super::printing::Outcome::Printed => Ok(true),
+        super::printing::Outcome::Cancelled => Ok(false),
+    }
+}
+
 fn color(argb: i32) -> Color32 {
     if argb == 0 {
         return Color32::BLACK;
@@ -518,7 +597,15 @@ fn show_fill(ctx: &egui::Context, st: &mut State, s: &mut Session) {
             if ui.add_enabled(w.f.can_delete && !w.f.read_only, egui::Button::new("Delete")).clicked() {
                 act = Some("delete");
             }
-            ui.add_enabled(false, egui::Button::new("Print / PDF / Email")).on_disabled_hover_text("Printing sheets is not built yet in this program.");
+            let out = !w.f.read_only;
+            ui.add_enabled(false, egui::Button::new("Print/Email")).on_disabled_hover_text("E-mailing sheets is not built yet in this program.");
+            if ui.add_enabled(out, egui::Button::new("PDF")).clicked() {
+                act = Some("pdf");
+            }
+            if ui.add_enabled(out, egui::Button::new("Print")).clicked() {
+                act = Some("print");
+            }
+            ui.add_enabled(false, egui::Button::new("Email")).on_disabled_hover_text("E-mailing sheets is not built yet in this program.");
             if w.f.sheet.sheet_type == SheetTypeEnum::ExamSheet && !w.f.read_only {
                 if ui.button(if w.saved_label { "Saved" } else { "Save" }).clicked() {
                     act = Some("save");
@@ -547,6 +634,8 @@ fn show_fill(ctx: &egui::Context, st: &mut State, s: &mut Session) {
     match act {
         Some("ok") => save(st, s, true, false),
         Some("save") => save(st, s, false, false),
+        Some("pdf") => output(st, s, true),
+        Some("print") => output(st, s, false),
         Some("delete") => {
             if w.f.is_new {
                 st.fill = None;

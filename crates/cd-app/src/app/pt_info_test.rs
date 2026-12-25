@@ -92,10 +92,11 @@ fn chart_and_account_patient_information() {
     assert_eq!(g.value("Billing Type"), Some("Standard"));
     assert_eq!(g.value("Date First Visit"), Some("2/3/2021"));
     assert_eq!(g.value("Referred From"), Some("??"));
-    // A medical row: the medical window isn't built.
+    // A medical row: the medical window on its tab (closed again here; medical_test covers it).
     double_click(&mut h, "Allergies");
-    assert!(main(&mut h).info.as_deref().is_some_and(|m| m.contains("medical window")), "{:?}", main(&mut h).info);
-    main(&mut h).info = None;
+    assert_eq!(main(&mut h).medical.win.as_ref().map(|w| cd_core::medical::TABS[w.m.tab].0), Some("tabAllergies"), "{:?}", main(&mut h).info);
+    main(&mut h).medical.win = None;
+    h.run_steps(4);
     // A plain row: the patient edit window, and the grid filled again when it closes.
     double_click(&mut h, "Billing Type");
     assert!(main(&mut h).patient_add.edit.is_some(), "the patient edit window opened: {:?}", main(&mut h).info);

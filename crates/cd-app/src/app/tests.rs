@@ -3194,7 +3194,7 @@ fn setup_fees_windows() {
         assert!(v.rows().iter().any(|r| r.1[0] == "Zztest Renamed"));
         m.session.fee_scheds_close(&v).unwrap();
     }
-    let log = main(&mut h).session.db.rows("SELECT COUNT(*) FROM securitylog WHERE PermType=92 AND LogText='EDIT Fee Schedule: \"Zztest Sched\" to \"Zztest Renamed\"'", ()).unwrap()[0][0].as_i64();
+    let log = main(&mut h).session.db.rows("SELECT COUNT(*) FROM securitylog WHERE PermType=92 AND LogText='EDIT Fee Schedule: \"Zztest Sched\" to \"Zztest Renamed\"' AND SecurityLogNum > ?", (max,)).unwrap()[0][0].as_i64();
     assert_eq!(log, 1);
     let m = main(&mut h);
     // Only this test's own entries: fee schedule edits and fee edits naming the fixture, and "Fee changed" rows

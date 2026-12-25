@@ -1,7 +1,10 @@
-//! Graphics.MeasureString's height for wrapped text, which 24.3 uses to grow text fields (GrowthBehavior): the text is
-//! wrapped at spaces into the field's width less GDI+'s padding, and the height is the number of lines times the
-//! font's line spacing plus a little. Advance widths come from this computer's TrueType fonts. This approximates
-//! GDI+'s layout, so a long text near a line break can wrap a line differently or come out a pixel off.
+//! Graphics.MeasureString as 24.3 uses it at 96 dpi: the lines text breaks into in a width (DrawStringX draws a PDF's
+//! text line by line from these) and the height of the lines (text fields grow to it, GrowthBehavior). Fitted to
+//! GDI+'s own results: each glyph's advance is 3% wider than the font's design width (GDI+'s default tracking), a
+//! third of an em is kept as padding, a style the font has no face for (bold) is made 1/48 em wider per glyph, lines
+//! break after spaces and after ! % ) - ? ] } and before ( [ {, a word wider than the line breaks between
+//! characters, and the height is the lines times the font's line spacing (hhea) plus an eighth of an em, cut to a
+//! whole pixel. Advance widths come from this computer's TrueType fonts.
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
@@ -48,32 +51,128 @@ fn faces() -> &'static HashMap<(String, bool), Face> {
     })
 }
 
-/// The height MeasureString gives for `text` in this font wrapped to `width` pixels (96 dpi), truncated to a whole pixel.
-pub fn height(text: &str, font_name: &str, size: f32, bold: bool, width: i32) -> i32 {
+/// The face 24.3 would get for this family and style (GDI's substitute when the family isn't installed), with its
+/// file bytes and collection index, and whether the style is simulated (bold asked for, no bold face).
+pub(crate) fn face_for(font_name: &str, bold: bool) -> Option<(&'static [u8], u32, bool)> {
     let map = faces();
-    let face = map
-        .get(&(font_name.to_lowercase(), bold))
-        .or_else(|| map.get(&(font_name.to_lowercase(), false)))
-        .or_else(|| map.get(&("microsoft sans serif".to_string(), false)));
-    let em = size * 96.0 / 72.0;
-    let Some(face) = face.and_then(|f| ttf_parser::Face::parse(&f.data, f.index).ok()) else {
-        let lines = text.split('\n').count().max(1);
-        return (lines as f32 * em * 1.15) as i32;
+    let name = font_name.to_lowercase();
+    let pick = |n: &str| {
+        if let Some(f) = map.get(&(n.to_string(), bold)) {
+            return Some((f.data.as_slice(), f.index, false));
+        }
+        map.get(&(n.to_string(), false)).map(|f| (f.data.as_slice(), f.index, bold))
     };
+    pick(&name).or_else(|| pick("microsoft sans serif"))
+}
+
+/// The face's file bytes and index (see face_for).
+pub(crate) fn face_data(font_name: &str, bold: bool) -> Option<(&'static [u8], u32)> {
+    face_for(font_name, bold).map(|(d, i, _)| (d, i))
+}
+
+/// The hhea table's line spacing over the em (GDI's Font.GetHeight), and its ascent over the em.
+fn hhea(face: &ttf_parser::Face) -> (f32, f32) {
+    let h = face.tables().hhea;
     let upem = face.units_per_em() as f32;
-    let line = (face.ascender() as f32 - face.descender() as f32 + face.line_gap() as f32) * em / upem;
-    let adv = |c: char| face.glyph_index(c).and_then(|g| face.glyph_hor_advance(g)).unwrap_or(0) as f32 * em / upem;
-    // Fitted to GDI+'s results for 160 random strings in 8 fonts (126 exact; the rest a line apart or a pixel off).
-    let avail = (width as f32 - em * 0.7).max(1.0);
-    let mut lines = 0usize;
-    for para in text.replace("\r\n", "\n").split('\n') {
-        lines += 1;
+    ((h.ascender as f32 - h.descender as f32 + h.line_gap as f32) / upem, h.ascender as f32 / upem)
+}
+
+/// The font's ascent (hhea) over its em size: how far below a line's top its baseline sits.
+pub fn ascent(font_name: &str, bold: bool) -> f32 {
+    match face_data(font_name, bold).and_then(|(d, i)| ttf_parser::Face::parse(d, i).ok()) {
+        Some(face) => hhea(&face).1,
+        None => 0.9,
+    }
+}
+
+/// Font.GetHeight() at 96 dpi: the line spacing in pixels.
+pub fn line_height(font_name: &str, size: f32, bold: bool) -> f32 {
+    let em = size * 96.0 / 72.0;
+    match face_data(font_name, bold).and_then(|(d, i)| ttf_parser::Face::parse(d, i).ok()) {
+        Some(face) => hhea(&face).0 * em,
+        None => em * 1.15,
+    }
+}
+
+/// The lines Graphics.MeasureString breaks `text` into at `width` pixels (96 dpi): each line's length in characters,
+/// with the spaces it ends on and its line break (CR LF or LF) included, so the lengths add up to the text's.
+pub fn line_lengths(text: &str, font_name: &str, size: f32, bold: bool, width: f32) -> Vec<usize> {
+    let em = size * 96.0 / 72.0;
+    match face_for(font_name, bold) {
+        Some((d, i, sim)) => match ttf_parser::Face::parse(d, i) {
+            Ok(face) => wrap(&face, em, width, text, sim),
+            Err(_) => by_paragraph(text),
+        },
+        None => by_paragraph(text),
+    }
+}
+
+fn by_paragraph(text: &str) -> Vec<usize> {
+    let mut v = vec![];
+    let mut n = 0;
+    for c in text.chars() {
+        n += 1;
+        if c == '\n' {
+            v.push(n);
+            n = 0;
+        }
+    }
+    if n > 0 || v.is_empty() {
+        v.push(n);
+    }
+    v
+}
+
+/// A paragraph cut where a line may break: after spaces (with the spaces), after ! % ) - ? ] }, before ( [ {.
+fn segments(para: &str) -> Vec<String> {
+    let chars: Vec<char> = para.chars().collect();
+    let mut out = vec![];
+    let mut cur = String::new();
+    for (i, &c) in chars.iter().enumerate() {
+        if "([{".contains(c) && !cur.is_empty() && !cur.ends_with(' ') {
+            out.push(std::mem::take(&mut cur));
+        }
+        cur.push(c);
+        let next = chars.get(i + 1).copied();
+        if c == ' ' && next != Some(' ') {
+            out.push(std::mem::take(&mut cur));
+        } else if "!%)-?]}".contains(c) && next.is_some() && next != Some(' ') {
+            out.push(std::mem::take(&mut cur));
+        }
+    }
+    if !cur.is_empty() || out.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+fn wrap(face: &ttf_parser::Face, em: f32, width: f32, text: &str, simulated_bold: bool) -> Vec<usize> {
+    let upem = face.units_per_em() as f32;
+    let extra = if simulated_bold { em / 48.0 } else { 0.0 };
+    let adv = |c: char| {
+        if c == '\r' {
+            return 0.0;
+        }
+        face.glyph_index(c).and_then(|g| face.glyph_hor_advance(g)).unwrap_or(0) as f32 * em / upem * 1.03 + extra
+    };
+    let avail = (width - em / 3.0).max(1.0);
+    let mut out = vec![];
+    let paras: Vec<&str> = text.split('\n').collect();
+    for (pi, para) in paras.iter().enumerate() {
+        // A line feed ending the text starts no line of its own.
+        if pi > 0 && pi + 1 == paras.len() && para.is_empty() {
+            break;
+        }
+        // The line break: the LF, with the CR before it (left at the paragraph's end).
+        let brk = if pi + 1 < paras.len() { 1 } else { 0 };
+        let mut line = 0usize;
         let mut x = 0.0f32;
-        for word in para.split_inclusive(' ') {
+        for word in segments(para) {
             let w: f32 = word.trim_end_matches(' ').chars().map(adv).sum();
             let ws: f32 = word.chars().map(adv).sum();
             if x > 0.0 && x + w > avail {
-                lines += 1;
+                out.push(line);
+                line = 0;
                 x = 0.0;
             }
             if w > avail {
@@ -81,15 +180,56 @@ pub fn height(text: &str, font_name: &str, size: f32, bold: bool, width: i32) ->
                 for c in word.chars() {
                     let a = adv(c);
                     if x > 0.0 && x + a > avail && c != ' ' {
-                        lines += 1;
+                        out.push(line);
+                        line = 0;
                         x = 0.0;
                     }
                     x += a;
+                    line += 1;
                 }
             } else {
                 x += ws;
+                line += word.chars().count();
             }
         }
+        out.push(line + brk);
     }
-    (lines as f32 * line + 1.5) as i32
+    out
+}
+
+/// GDI+'s advance for each character of `text` in points at `size` (the 3% tracking, and the simulated bold's
+/// extra), as DrawString spaces them.
+pub fn gdi_advances(text: &str, font_name: &str, size: f32, bold: bool) -> Vec<f32> {
+    let Some((d, i, sim)) = face_for(font_name, bold) else { return text.chars().map(|_| size * 0.5).collect() };
+    let Ok(face) = ttf_parser::Face::parse(d, i) else { return text.chars().map(|_| size * 0.5).collect() };
+    let upem = face.units_per_em() as f32;
+    let extra = if sim { size / 48.0 } else { 0.0 };
+    text.chars().map(|c| face.glyph_index(c).and_then(|g| face.glyph_hor_advance(g)).unwrap_or(0) as f32 * size / upem * 1.03 + extra).collect()
+}
+
+/// The characters of `text` (to its first line break) that fit on one line `width` pixels wide (96 dpi), with no
+/// regard to words: GDI+'s character trimming of the last line that fits in a box.
+pub fn fit_chars(text: &str, font_name: &str, size: f32, bold: bool, width: f32) -> usize {
+    let em = size * 96.0 / 72.0;
+    let avail = (width - em / 3.0).max(0.0);
+    let line: String = text.chars().take_while(|c| *c != '\r' && *c != '\n').collect();
+    let adv = gdi_advances(&line, font_name, size, bold);
+    let mut x = 0.0;
+    let mut n = 0;
+    for a in adv {
+        // Points to 96 dpi pixels.
+        x += a * 96.0 / 72.0;
+        if x > avail {
+            break;
+        }
+        n += 1;
+    }
+    n
+}
+
+/// The height MeasureString gives for `text` in this font wrapped to `width` pixels (96 dpi), cut to a whole pixel.
+pub fn height(text: &str, font_name: &str, size: f32, bold: bool, width: i32) -> i32 {
+    let em = size * 96.0 / 72.0;
+    let lines = line_lengths(text, font_name, size, bold, width as f32).len().max(1);
+    (lines as f32 * line_height(font_name, size, bold) + em / 8.0) as i32
 }

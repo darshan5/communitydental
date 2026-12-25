@@ -263,6 +263,8 @@ fn appointment_status_unscheduled_and_broken() {
     assert_eq!(err, "Please select a broken procedure type.");
     assert_eq!(s.db.select_one::<Appointment>(num).unwrap().unwrap().apt_status, ApptStatus::UnschedList);
     // The delete keeps the note as a commlog when asked, as 24.3 does.
+    // A run that failed after this point leaves its saved note behind; this check counts only the new one.
+    let before: i64 = s.db.rows("SELECT IFNULL(MAX(CommlogNum),0) FROM commlog", ()).unwrap()[0][0].as_i64();
     s.db.execute("UPDATE appointment SET Note = 'Bring the x-rays.' WHERE AptNum = ?", (num,)).unwrap();
     s.delete_appt(num, true).unwrap();
     assert!(s.db.select_one::<Appointment>(num).unwrap().is_none());
@@ -270,7 +272,7 @@ fn appointment_status_unscheduled_and_broken() {
     assert_eq!(hist.last().unwrap().hist_appt_action, HistAppointmentAction::Deleted);
     assert_eq!(count(&mut s, EnumPermType::AppointmentDelete, "LogText = 'Delete for date/time: 1/13/2026 4:00:00 PM'", num), 1);
     assert_eq!(count(&mut s, EnumPermType::AppointmentMove, "1", num), 0, "earlier entries no longer point at the deleted row");
-    let kept = s.db.select::<Commlog>("WHERE PatNum = 21 AND Note = 'Deleted Appt. & saved note: Bring the x-rays.'", ()).unwrap();
+    let kept = s.db.select::<Commlog>("WHERE PatNum = 21 AND Note = 'Deleted Appt. & saved note: Bring the x-rays.' AND CommlogNum > ?", (before,)).unwrap();
     assert_eq!(kept.len(), 1);
     s.db.execute("DELETE FROM commlog WHERE CommlogNum = ?", (kept[0].commlog_num,)).unwrap();
 }

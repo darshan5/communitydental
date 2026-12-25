@@ -178,7 +178,7 @@ fn field_from_def(d: &SheetFieldDef) -> SheetField {
     }
 }
 
-fn is_sig(t: SheetFieldType) -> bool {
+pub(crate) fn is_sig(t: SheetFieldType) -> bool {
     t == SheetFieldType::SigBox || t == SheetFieldType::SigBoxPractice
 }
 
@@ -198,12 +198,12 @@ fn type_order(t: SheetFieldType) -> i64 {
 }
 
 /// SheetFields.SortDrawingOrderLayers.
-fn drawing_order(a: &SheetField, b: &SheetField) -> Ordering {
+pub(crate) fn drawing_order(a: &SheetField, b: &SheetField) -> Ordering {
     type_order(a.field_type).cmp(&type_order(b.field_type)).then(a.y_pos.cmp(&b.y_pos))
 }
 
 /// SheetUtil.MoveAllDownBelowThis.
-fn move_down_below(fields: &mut [SheetField], i: usize, amount: i32) {
+pub(crate) fn move_down_below(fields: &mut [SheetField], i: usize, amount: i32) {
     let y = fields[i].y_pos;
     for f in fields.iter_mut() {
         if f.y_pos > y {
@@ -221,7 +221,7 @@ fn bounds(f: &SheetField) -> (i32, i32, i32, i32) {
 }
 
 /// SheetUtil.MoveAllDownWhichIntersect.
-fn move_down_intersect(fields: &mut [SheetField], i: usize, amount: i32) {
+pub(crate) fn move_down_intersect(fields: &mut [SheetField], i: usize, amount: i32) {
     let me = fields[i].clone();
     let mut cur = bounds(&me);
     cur.3 += amount + 1;
@@ -481,9 +481,17 @@ impl Session {
         if let Some(m) = unsupported(&pick.sheet, in_db) {
             return fail(m);
         }
+        let (mut f, pat) = self.sheet_new(pick, pat_num, params, slip_prov)?;
+        self.fill_fields(&mut f, &pat)?;
+        self.sheet_finish(&mut f)?;
+        Ok(f)
+    }
+
+    /// Sheets.CreateSheetFromSheetDef: the new sheet for the patient (the patient's language's fields when the sheet
+    /// has a translation for it, else the default ones), not filled yet.
+    pub(crate) fn sheet_new(&mut self, pick: &PickDef, pat_num: i64, params: Vec<(String, String)>, slip_prov: i64) -> Result<(Filled, Patient)> {
         let Some(pat) = self.db.select_one::<Patient>(pat_num)? else { return fail("The patient no longer exists.") };
         let d = &pick.sheet.def;
-        // Only the patient's language's fields when the sheet has a translation for it, else the default fields.
         let has_lang = pick.sheet.fields.iter().any(|f| f.language == pat.language);
         let fields: Vec<SheetField> = pick
             .sheet
@@ -510,13 +518,15 @@ impl Session {
             rev_id: d.rev_id,
             ..Default::default()
         };
-        let mut f = Filled { sheet, fields, is_new: true, params, slip_prov, ..Default::default() };
-        self.fill_fields(&mut f, &pat)?;
+        Ok((Filled { sheet, fields, is_new: true, params, slip_prov, ..Default::default() }, pat))
+    }
+
+    /// After filling: SheetUtil.CalculateHeights and the fill window's Load.
+    pub(crate) fn sheet_finish(&mut self, f: &mut Filled) -> Result<()> {
         let exists = self.image_exists_fn()?;
         let sheet = f.sheet.clone();
         calculate_heights(&sheet, &mut f.fields, &*exists);
-        self.prepare(&mut f)?;
-        Ok(f)
+        self.prepare(f)
     }
 
     /// Sheets.GetSheet: a saved sheet with its fields (by key) and parameters, ready for the fill window.
@@ -745,7 +755,7 @@ impl Session {
     }
 
     /// Providers.GetFormalName(provNum): First Last, Suffix.
-    fn formal_name(&mut self, prov_num: i64) -> Result<String> {
+    pub(crate) fn formal_name(&mut self, prov_num: i64) -> Result<String> {
         Ok(match self.db.select_one::<Provider>(prov_num)? {
             Some(p) if p.suffix.is_empty() => format!("{} {}", p.f_name, p.l_name),
             Some(p) => format!("{} {}, {}", p.f_name, p.l_name, p.suffix),
@@ -754,7 +764,7 @@ impl Session {
     }
 
     /// Provider.GetFormalName() (the instance method, with the middle initial): First M. Last, Suffix.
-    fn formal_name_mi(&mut self, prov_num: i64) -> Result<String> {
+    pub(crate) fn formal_name_mi(&mut self, prov_num: i64) -> Result<String> {
         Ok(match self.db.select_one::<Provider>(prov_num)? {
             Some(p) => {
                 let mut v = format!("{} {}", p.f_name, p.mi);
@@ -982,7 +992,7 @@ impl Session {
     }
 
     /// GetStaticTextReplacements and ReplaceStaticTextFieldsInSheet.
-    fn replace_static(&mut self, f: &mut Filled, pat: &Patient) -> Result<()> {
+    pub(crate) fn replace_static(&mut self, f: &mut Filled, pat: &Patient) -> Result<()> {
         let tags = static_tags(&f.fields);
         if tags.is_empty() {
             return Ok(());
@@ -999,13 +1009,8 @@ impl Session {
 
     /// The fill window's checks before saving (ValidateStateField, VerifyRequiredFields): the message, or None.
     pub fn sheet_fill_check(f: &Filled) -> Option<String> {
-        if f.sheet.sheet_type == SheetTypeEnum::PatientForm {
-            for x in f.fields.iter().filter(|x| x.field_type == SheetFieldType::InputField) {
-                let n = x.field_value.trim().chars().count();
-                if x.field_name == "State" && n != 2 && n > 0 {
-                    return Some("The State field must be exactly two characters in length.".into());
-                }
-            }
+        if let Some(m) = state_check(f) {
+            return Some(m);
         }
         for s in &f.sigs {
             let x = &f.fields[s.field];
@@ -1217,6 +1222,19 @@ impl Session {
 
 /// The fill window's click on a check box (SetCheckBoxAndRadioGroupStates): ticks it and clears the rest of its
 /// radio group, or clears it.
+/// SheetUtil.ValidateStateField: a patient form's State box takes two letters or none.
+pub fn state_check(f: &Filled) -> Option<String> {
+    if f.sheet.sheet_type == SheetTypeEnum::PatientForm {
+        for x in f.fields.iter().filter(|x| x.field_type == SheetFieldType::InputField) {
+            let n = x.field_value.trim().chars().count();
+            if x.field_name == "State" && n != 2 && n > 0 {
+                return Some("The State field must be exactly two characters in length.".into());
+            }
+        }
+    }
+    None
+}
+
 pub fn toggle_check(fields: &mut [SheetField], i: usize) {
     if fields[i].field_value.is_empty() {
         fields[i].field_value = "X".into();
@@ -1291,6 +1309,11 @@ impl Filled {
 
 fn name_fl_formal(p: &Patient) -> String {
     [&p.title, &p.f_name, &p.middle_i, &p.l_name].iter().filter(|x| !x.is_empty()).map(|x| x.as_str()).collect::<Vec<_>>().join(" ")
+}
+
+/// Patient.GetSalutation.
+pub(crate) fn salutation_of(p: &Patient) -> String {
+    salutation(p)
 }
 
 fn salutation(p: &Patient) -> String {
