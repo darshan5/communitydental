@@ -37,6 +37,11 @@ pub(super) struct AccountView {
     pub stmt: Option<super::statement_options::StmtWindow>,
     /// The Limited (Custom) picker, while open.
     pub pick: Option<super::limited_custom::PickWindow>,
+    /// The Ortho Cases grid (shown when Setup has ortho case codes) and Add Ortho Case's state; Hide Inactive.
+    pub ortho: Option<(Vec<cd_core::ortho_case::OrthoCaseRow>, bool)>,
+    pub ortho_hide: bool,
+    pub ortho_sel: Option<usize>,
+    pub ortho_win: Option<Box<super::ortho_case::OrthoCaseWindow>>,
 }
 
 impl AccountView {
@@ -61,6 +66,10 @@ impl AccountView {
             pat_info_waiting: false,
             stmt: None,
             pick: None,
+            ortho: None,
+            ortho_hide: false,
+            ortho_sel: None,
+            ortho_win: None,
         };
         v.fill(s)?;
         // Opening the module is logged as 24.3 does when the patient changes.
@@ -84,7 +93,19 @@ impl AccountView {
         self.fin = fin.replace("\r\n", "\n");
         self.fin_saved = self.fin.clone();
         self.pat_info = s.account_pt_info(self.pat_num)?;
+        self.fill_ortho(s)?;
         self.selected.clear();
+        Ok(())
+    }
+
+    /// FillOrthoCasesGrid (when ortho cases are on); empty with the family selected, as 24.3 shows it.
+    pub fn fill_ortho(&mut self, s: &mut Session) -> cd_core::Result<()> {
+        self.ortho = if s.ortho_cases_enabled()? {
+            Some(if self.intermingled { (vec![], true) } else { s.ortho_case_rows(self.pat_num, self.ortho_hide)? })
+        } else {
+            None
+        };
+        self.ortho_sel = None;
         Ok(())
     }
 
@@ -312,8 +333,10 @@ impl Main {
                     }
                 }
             });
-            // The family, then the notes.
+            // The family, then the notes (and the Ortho Cases grid); the column scrolls when it runs past the bottom.
             ui.vertical(|ui| {
+                ui.set_width(side);
+                egui::ScrollArea::vertical().id_salt("acct_side").max_height(avail.y).auto_shrink([true, false]).show(ui, |ui| {
                 ui.set_width(side);
                 ui.label(RichText::new("Fam Urgent Fin Note").small().strong());
                 let r = super::spell::note_colored(ui, &mut v.urgent, Some(Color32::from_rgb(0xB2, 0x22, 0x22)), |t| t.desired_rows(4).desired_width(side));
@@ -339,6 +362,50 @@ impl Main {
                         v.error = Some(e.to_string());
                     }
                 }
+                // The Ortho Cases grid (gridOrthoCases) with its buttons.
+                if let Some((rows, add_on)) = v.ortho.clone() {
+                    ui.add_space(4.0);
+                    let mut g = Grid::new("Ortho Cases", &[("Is Active", 60.0), ("Is Transfer", 60.0), ("Start Date", 110.0), ("Completion Date", 110.0)]);
+                    for r in &rows {
+                        g.add(cd_core::grid::cells(r.cells.iter().cloned()));
+                    }
+                    ui.allocate_ui(vec2(side, 120.0), |ui| {
+                        let r = widgets::grid(ui, "acct_ortho", &g, v.ortho_sel);
+                        if let Some(i) = r.clicked {
+                            v.ortho_sel = Some(i);
+                        }
+                        if let Some(i) = r.double_clicked {
+                            match session.ortho_case_open(v.pat_num, Some(rows[i].case.ortho_case_num)) {
+                                Ok(e) => v.ortho_win = Some(Box::new(super::ortho_case::OrthoCaseWindow::new(e))),
+                                Err(e) => v.error = Some(e.0),
+                            }
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        if ui.add_enabled(add_on, Button::new("Add Ortho Case").small()).clicked() {
+                            match session.ortho_case_open(v.pat_num, None) {
+                                Ok(e) => v.ortho_win = Some(Box::new(super::ortho_case::OrthoCaseWindow::new(e))),
+                                Err(e) => v.error = Some(e.0),
+                            }
+                        }
+                        if ui.add(Button::new("Make Active").small()).clicked() {
+                            if let Some(i) = v.ortho_sel {
+                                let num = rows[i].case.ortho_case_num;
+                                match session.ortho_case_activate(num, v.pat_num) {
+                                    Ok(m) => {
+                                        let _ = v.fill_ortho(session);
+                                        v.error = m.map(|x| x.to_string());
+                                    }
+                                    Err(e) => v.error = Some(e.0),
+                                }
+                            }
+                        }
+                    });
+                    if ui.checkbox(&mut v.ortho_hide, "Hide Inactive Ortho Cases").changed() {
+                        let _ = v.fill_ortho(session);
+                    }
+                }
+                });
             });
             // The patient information grid (gridPatInfo).
             if let Some(g) = &v.pat_info {
@@ -355,6 +422,17 @@ impl Main {
                 });
             }
         });
+        // The Ortho Case window; closing it with Save, Close Ortho Case or Delete fills the module again.
+        if let Some(w) = v.ortho_win.as_mut() {
+            match w.show(ui.ctx(), session) {
+                super::ortho_case::Closed::Open => {}
+                super::ortho_case::Closed::Cancel => v.ortho_win = None,
+                super::ortho_case::Closed::Done => {
+                    v.ortho_win = None;
+                    refill = true;
+                }
+            }
+        }
         // The statement window, while open.
         if let Some(w) = v.stmt.as_mut() {
             if let super::statement_options::Closed::Done(msg) = w.show(ui.ctx(), session) {

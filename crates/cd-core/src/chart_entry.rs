@@ -401,10 +401,7 @@ impl Session {
     }
 
     /// The cases where 24.3 would open the Edit Procedure window or another window, and data not ported.
-    pub(crate) fn refuse_chart_entry(&mut self, pat_num: i64, _code: &ProcedureCode, tx: &EnterTx) -> Result<()> {
-        if !self.db.select::<OrthoCase>("WHERE PatNum = ? AND IsActive = 1", (pat_num,))?.is_empty() {
-            return not_built("Charting for a patient with an active ortho case");
-        }
+    pub(crate) fn refuse_chart_entry(&mut self, _pat_num: i64, _code: &ProcedureCode, tx: &EnterTx) -> Result<()> {
         if tx.status == ProcStat::C {
             self.refuse_sales_tax_transworld()?;
         }
@@ -723,14 +720,32 @@ impl Session {
         p.sec_user_num_entry = self.user.user_num;
         p.date_complete = if p.proc_status == ProcStat::C { self.today() } else { cd_model::table::MIN_DATE };
         p.date_entry_c = self.today();
+        // Whether the procedure will link to the patient's active ortho case (then no discount plan adjustment).
+        let mut ortho = self.ortho_linker(pat_num)?;
+        let skip_discount = self.ortho_should_link(&ortho, p, &code.proc_code)?;
         self.dp_before_insert(p)?;
         self.db.insert(p)?;
-        self.dp_after_insert(p)?;
+        if !skip_discount {
+            self.dp_after_insert(p)?;
+        }
         if !note.is_empty() {
             let mut n = ProcNote { pat_num: p.pat_num, proc_num: p.proc_num, user_num: 0, note: note.clone(), ..Default::default() };
             self.db.insert(&mut n)?;
         }
         p.tooth_num = tooth_keep;
+        // OrthoCaseProcedureLinker.LinkProcedureToActiveOrthoCaseIfNeeded, with the procedure's row updated. The row
+        // was inserted without its tooth for these treatment areas, so the update keeps that.
+        {
+            let mut row = p.clone();
+            if matches!(code.treat_area, TreatmentArea::None | TreatmentArea::Mouth | TreatmentArea::Quad | TreatmentArea::Sextant | TreatmentArea::Arch | TreatmentArea::ToothRange) {
+                row.tooth_num = String::new();
+            }
+            if self.ortho_link_if_needed(&mut ortho, &mut row, true)?.is_some() {
+                p.proc_fee = row.proc_fee;
+                p.base_units = row.base_units;
+                p.unit_qty = row.unit_qty;
+            }
+        }
         if status == ProcStat::TP {
             self.attach_proc_to_tps(p, tx.priority)?;
         }

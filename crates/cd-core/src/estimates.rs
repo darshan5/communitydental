@@ -35,6 +35,8 @@ pub struct InsData {
     pub(crate) prefs: EstimatePrefs,
     /// The Blue Book's data while ComputeEstimates runs for a procedure (BlueBookEstimateData), else None.
     pub(crate) blue_book: std::cell::RefCell<Option<crate::bluebook::BlueBook>>,
+    /// The patient has ortho cases: estimates of procedures linked to one come from the case (ComputeEstimatesByOrthoCase).
+    pub(crate) has_ortho_cases: bool,
 }
 
 /// The settings estimates read.
@@ -362,6 +364,7 @@ impl Session {
     pub fn ins_data(&mut self, pat_num: i64) -> Result<InsData> {
         let patient = self.db.select_one::<Patient>(pat_num)?.ok_or_else(|| crate::Error("The patient no longer exists.".into()))?;
         let pat_plans = self.db.select::<PatPlan>("WHERE PatNum = ? ORDER BY Ordinal", (pat_num,))?;
+        let has_ortho_cases = !self.db.rows("SELECT OrthoCaseNum FROM orthocase WHERE PatNum = ? LIMIT 1", (pat_num,))?.is_empty();
         let family = self.db.select::<Patient>("WHERE Guarantor = ?", (patient.guarantor,))?;
         let fam: Vec<String> = family.iter().map(|p| p.pat_num.to_string()).collect();
         // InsSubs.RefreshForFam: the family's own subscriptions and any the family's patient plans use (a subscriber
@@ -444,6 +447,7 @@ impl Session {
             providers: self.db.select::<Provider>("ORDER BY ItemOrder", ())?,
             prefs,
             blue_book: std::cell::RefCell::new(None),
+            has_ortho_cases,
         })
     }
 
@@ -625,6 +629,22 @@ impl Session {
         }
         if added && save {
             *claim_procs = self.db.select::<ClaimProc>("WHERE PatNum = ? ORDER BY LineNumber", (data.patient.pat_num,))?;
+        }
+        // Procedures linked to ortho cases: estimates come from the case's insurance portions, not the plans.
+        if let Some(link) = self.ortho_link_for_estimate(proc.proc_num, data.has_ortho_cases)? {
+            let mut all = if added && save {
+                claim_procs.clone()
+            } else {
+                let mut v = self.db.select::<ClaimProc>("WHERE PatNum = ? ORDER BY LineNumber", (data.patient.pat_num,))?;
+                v.extend(claim_procs.iter().filter(|c| c.claim_proc_num == 0).cloned());
+                v
+            };
+            let ordinal = |sub: i64| data.pat_plan_by_sub(sub).map(|pp| pp.ordinal as i64);
+            self.ortho_estimates(&proc, &link, claim_procs, &mut all, &ordinal, save)?;
+            if !save {
+                claim_procs.retain(|c| c.claim_proc_num == 0 || !dropped.contains(&c.claim_proc_num));
+            }
+            return Ok(None);
         }
         let mut paid_other_tot = 0.0;
         let mut paid_other_base = 0.0;

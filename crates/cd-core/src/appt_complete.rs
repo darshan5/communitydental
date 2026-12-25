@@ -70,9 +70,6 @@ impl Session {
                 return not_built("Changing the provider of procedures already complete on the appointment");
             }
         }
-        if !self.db.select::<OrthoCase>("WHERE PatNum = ? AND IsActive = 1", (pat,))?.is_empty() {
-            return not_built("Completing procedures for a patient with an active ortho case");
-        }
         if self.pref_on("SalesTaxDoAutomate")? {
             return not_built("Completing procedures with automatic sales tax (Setup, Preferences)");
         }
@@ -88,9 +85,6 @@ impl Session {
                 return not_built("Completing ortho placement or debond procedures");
             }
             let n = p.proc_num;
-            if !self.db.select::<OrthoProcLink>("WHERE ProcNum = ?", (n,))?.is_empty() {
-                return not_built("Completing procedures linked to an ortho case");
-            }
             if !self.db.select::<ProcMultiVisit>("WHERE ProcNum = ?", (n,))?.is_empty() {
                 return not_built("Completing multiple-visit procedures");
             }
@@ -199,6 +193,7 @@ impl Session {
         let today = self.today();
         let now_date = self.today();
         let mut encounter_provs: Vec<i64> = vec![];
+        let mut ortho = self.ortho_linker(pat_num)?;
         for p in procs.iter_mut() {
             // The newest note, with who wrote and signed it.
             let mut note = ProcNote::default();
@@ -255,8 +250,9 @@ impl Session {
             if cpoe {
                 p.is_cpoe = true;
             }
+            let linked = self.ortho_link_if_needed(&mut ortho, p, false)?.is_some();
             if p.proc_num_lab == 0 {
-                self.update_proc_completing(p, &old, &note, &note_old)?;
+                self.update_proc_completing(p, &old, &note, &note_old, linked)?;
             }
             self.compute_estimates(p, &mut claim_procs, false, &data, Some(History { hist: &hist, looped: &looped }), true)?;
             let added = hist_for_proc(&claim_procs, p, p.code_num, &data, today);
@@ -294,8 +290,8 @@ impl Session {
 
     /// Procedures.Update for a procedure being completed: the discount adjustment, the date completed, the row, and a
     /// new note row when the note changed.
-    fn update_proc_completing(&mut self, p: &mut Procedure, old: &Procedure, note: &ProcNote, note_old: &(String, i64, bool, String)) -> Result<()> {
-        if old.proc_status != ProcStat::C && p.proc_status == ProcStat::C {
+    fn update_proc_completing(&mut self, p: &mut Procedure, old: &Procedure, note: &ProcNote, note_old: &(String, i64, bool, String), ortho_linked: bool) -> Result<()> {
+        if old.proc_status != ProcStat::C && p.proc_status == ProcStat::C && !ortho_linked {
             p.discount_plan_amt = self.dp_create_adjustment(p)?;
             let adj_type: i64 = self.db.pref("TreatPlanDiscountAdjustmentType")?.and_then(|v| v.parse().ok()).unwrap_or(0);
             let has = self.db.select::<Adjustment>("WHERE ProcNum = ?", (p.proc_num,))?.iter().any(|a| a.adj_type == adj_type && (a.adj_amt + p.discount).abs() < 0.0000001);

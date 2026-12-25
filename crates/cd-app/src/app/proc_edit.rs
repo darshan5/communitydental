@@ -292,7 +292,7 @@ impl ProcEditWindow {
                         ui.label("Procedure");
                         ui.horizontal(|ui| {
                             ui.label(RichText::new(format!("{}  {}", v.code.proc_code, v.code.descript)).strong());
-                            change = ui.add_enabled(!v.started_attached && v.claim_procs.iter().all(|c| c.claim_num == 0), Button::new("Change")).clicked();
+                            change = ui.add_enabled(!v.started_attached && !v.ortho_linked && v.claim_procs.iter().all(|c| c.claim_num == 0), Button::new("Change")).clicked();
                         });
                         ui.end_row();
                         match v.code.treat_area {
@@ -366,10 +366,11 @@ impl ProcEditWindow {
                             ui.end_row();
                         }
                         ui.label("Amount");
-                        ui.add_enabled(!locked, TextEdit::singleline(&mut f.fee).desired_width(90.0));
+                        // Linked to an ortho case: the fee and discount come from the case (24.3 disables them).
+                        ui.add_enabled(!locked && !v.ortho_linked, TextEdit::singleline(&mut f.fee).desired_width(90.0));
                         ui.end_row();
                         ui.label("Discount");
-                        ui.add(TextEdit::singleline(&mut f.discount).desired_width(90.0));
+                        ui.add_enabled(!v.ortho_linked, TextEdit::singleline(&mut f.discount).desired_width(90.0));
                         ui.end_row();
                         ui.label("Status");
                         ui.horizontal(|ui| {
@@ -473,7 +474,7 @@ impl ProcEditWindow {
                     mini(ui, "pe_ins", "Insurance Estimates and Payments", &[("Carrier", 130.0), ("Status", 80.0), ("Estimate", 70.0), ("Paid", 60.0), ("Write-off", 70.0)], v.ins_rows.iter().map(|r| r.to_vec()).collect());
                     mini(ui, "pe_pay", "Patient Payments", &[("Date", 90.0), ("Amount", 80.0)], v.pay_rows.iter().map(|r| r[..2].to_vec()).collect());
                     mini(ui, "pe_adj", "Adjustments", &[("Date", 90.0), ("Amount", 80.0), ("Type", 180.0)], v.adj_rows.iter().map(|r| r.to_vec()).collect());
-                    if ui.button("Add Adjustment").clicked() {
+                    if ui.add_enabled(!v.ortho_linked, Button::new("Add Adjustment")).clicked() {
                         add_adjust = true;
                     }
                     ui.weak("Add Estimate, signatures, medical and ordering fields are not built yet.");

@@ -53,6 +53,7 @@ pub mod setup_display;
 pub mod patient_select;
 pub mod pt_info;
 pub mod ortho_chart;
+pub mod ortho_case;
 pub mod medical;
 pub mod patient_add;
 pub mod setup_misc;

@@ -52,6 +52,9 @@ pub struct ProcEdit {
     pub attached_claim: bool,
     /// Edit Anyway was pressed (the locked fields opened, tooth and surfaces still read-only).
     pub edit_anyway: bool,
+    /// Linked to an ortho case when the window opened: fee, Change, Do Not Bill To Ins, discount and the adjustment
+    /// buttons are disabled, and Edit Anyway refuses.
+    pub ortho_linked: bool,
     /// Set Complete's OK to go on when the procedure's appointment was deleted by another user.
     pub apt_deleted_ok: bool,
     /// Tooth range codes: the permanent tooth numbers shown (and stored) as primary teeth (_listPriTeeths).
@@ -205,9 +208,7 @@ impl Session {
         if proc.proc_num_lab != 0 {
             return not_built("Lab fee procedures");
         }
-        if !self.db.select::<OrthoProcLink>("WHERE ProcNum = ?", (proc_num,))?.is_empty() {
-            return not_built("Procedures linked to an ortho case");
-        }
+        let ortho_linked = !self.db.select::<OrthoProcLink>("WHERE ProcNum = ?", (proc_num,))?.is_empty();
         if self.pref_is("ShowFeatureMedicalInsurance", "1")? {
             return not_built("The medical insurance fields of this window");
         }
@@ -220,9 +221,6 @@ impl Session {
         let claim_procs = self.db.select::<ClaimProc>("WHERE ProcNum = ?", (proc_num,))?;
         let started_attached = is_attached_to_claim(proc_num, &claim_procs, true);
         let attached_claim = is_attached_to_claim(proc_num, &claim_procs, false);
-        if proc.proc_status == ProcStat::C && is_new && !self.db.select::<OrthoCase>("WHERE PatNum = ? AND IsActive = 1", (proc.pat_num,))?.is_empty() {
-            return not_built("Procedures for a patient with an active ortho case");
-        }
         if is_new && proc.proc_status == ProcStat::C {
             self.require_dated(EnumPermType::ProcComplCreate, proc.proc_date, 0, -1.0)?;
         }
@@ -276,6 +274,7 @@ impl Session {
             started_attached,
             attached_claim,
             edit_anyway: false,
+            ortho_linked,
             apt_deleted_ok: false,
             pri_teeth: vec![],
         };
@@ -332,6 +331,9 @@ impl Session {
         }
         if sent_claim {
             self.require_dated(EnumPermType::ClaimSentEdit, oldest_claim, 0, -1.0)?;
+        }
+        if v.ortho_linked {
+            return fail(crate::ortho_case::ORTHO_EDIT_ANYWAY);
         }
         v.edit_anyway = true;
         Ok(())
@@ -563,6 +565,9 @@ impl Session {
         }
         if f.prov_num == 0 {
             return fail("You must select a provider first.");
+        }
+        if v.ortho_linked && v.old.proc_status == ProcStat::C && v.proc.proc_status != ProcStat::C {
+            return fail("The status of a completed procedure that is attached to an ortho case cannot be changed. Detach the procedure from the ortho case or delete the ortho case first.");
         }
         let area = v.code.treat_area;
         if area == TreatmentArea::Surf {
@@ -848,9 +853,12 @@ impl Session {
             // The prompt may have added claimprocs (ClaimProcs.RefreshForProc).
             v.claim_procs = self.db.select::<ClaimProc>("WHERE ProcNum = ?", (p.proc_num,))?;
         }
-        // FormProcEditUpdate.
+        // OrthoCaseProcedureLinker.CreateOrUpdateOrthoProcLink: a procedure just completed may link to the active
+        // ortho case (taking the case's fee); a linked one moves the case's dates with its own.
         let old = v.old.clone();
-        self.proc_update(&mut p, &old, (&f.note, new_note_user, sig_cleared, &v.note, v.note_user, v.signed))?;
+        let linked = self.ortho_create_or_update_link(&old, &mut p)?.is_some();
+        // FormProcEditUpdate.
+        self.proc_update_linked(&mut p, &old, (&f.note, new_note_user, sig_cleared, &v.note, v.note_user, v.signed), linked)?;
         self.after_proc_edit_update(&p, &old, &v.code, v.is_new)?;
         for c in v.claim_procs.iter_mut() {
             c.clinic_num = f.clinic_num;
@@ -926,18 +934,15 @@ impl Session {
         }
         if status == ProcStat::C {
             self.refuse_sales_tax_transworld()?;
-            if v.old.proc_status != ProcStat::C {
-                if !self.db.select::<OrthoCase>("WHERE PatNum = ? AND IsActive = 1", (v.proc.pat_num,))?.is_empty() {
-                    return not_built("Completing a procedure for a patient with an active ortho case");
-                }
-            }
         }
         Ok(())
     }
 
     /// Procedures.Update for this window, with the note row it adds when the note changed.
     /// `note`: (new note, its user, signature cleared, old note, old user, was signed).
-    fn proc_update(&mut self, p: &mut Procedure, old: &Procedure, note: (&str, i64, bool, &str, i64, bool)) -> Result<()> {
+    /// `ortho_linked` (isProcLinkedToOrthoCase) skips the discount adjustments of a procedure being
+    /// completed.
+    fn proc_update_linked(&mut self, p: &mut Procedure, old: &Procedure, note: (&str, i64, bool, &str, i64, bool), ortho_linked: bool) -> Result<()> {
         let today = self.today();
         if p.proc_status == ProcStat::TP && p.proc_status != old.proc_status && p.apt_num != 0 {
             if let Some(a) = self.db.select_one::<Appointment>(p.apt_num)? {
@@ -946,7 +951,7 @@ impl Session {
                 }
             }
         }
-        if old.proc_status != ProcStat::C && p.proc_status == ProcStat::C {
+        if old.proc_status != ProcStat::C && p.proc_status == ProcStat::C && !ortho_linked {
             p.discount_plan_amt = self.dp_create_adjustment(p)?;
             let adj_type: i64 = self.db.pref("TreatPlanDiscountAdjustmentType")?.and_then(|v| v.parse().ok()).unwrap_or(0);
             let has = self.db.select::<Adjustment>("WHERE ProcNum = ?", (p.proc_num,))?.iter().any(|a| a.adj_type == adj_type && (a.adj_amt + p.discount).abs() < 0.0000001);
@@ -1465,9 +1470,6 @@ impl Session {
                 return not_built("Completed procedures with automatic sales tax");
             }
         }
-        if !self.db.select::<OrthoCase>("WHERE PatNum = ? AND IsActive = 1", (pat_num,))?.is_empty() {
-            return not_built("Changing procedure status for a patient with an active ortho case");
-        }
         // The Chart's patient data then holds another patient's plan procedures too (not ported); a patient's own plan is fine.
         if !self.db.select::<PayPlan>("WHERE Guarantor = ? AND PatNum <> ?", (pat_num, pat_num))?.is_empty() {
             return not_built("Changing procedure status for a payment plan guarantor (its plans' procedures in the estimates)");
@@ -1480,6 +1482,7 @@ impl Session {
         olds.sort_by_key(|p| p.proc_num);
         // The codes of the procedures being completed (the ProcedureComplete automation after Recalls.Synch).
         let completing: Vec<i64> = if status == ProcStat::C { olds.iter().filter(|p| p.proc_status != ProcStat::C).map(|p| p.code_num).collect() } else { vec![] };
+        let mut ortho = self.ortho_linker(pat_num)?;
         for old in olds {
             let note_row = self.db.select::<ProcNote>("WHERE ProcNum = ? ORDER BY EntryDateTime DESC, ProcNoteNum DESC LIMIT 1", (old.proc_num,))?.pop().unwrap_or_default();
             let mut new = old.clone();
@@ -1541,7 +1544,9 @@ impl Session {
             if cpoe {
                 new.is_cpoe = true;
             }
-            self.proc_update(&mut new, &old, (&note, note_row.user_num, false, &note_row.note, note_row.user_num, !note_row.signature.is_empty()))?;
+            // LinkProcedureToActiveOrthoCaseIfNeeded: a completed ortho code takes the case's fee and skips the discounts.
+            let linked = self.ortho_link_if_needed(&mut ortho, &mut new, false)?.is_some();
+            self.proc_update_linked(&mut new, &old, (&note, note_row.user_num, false, &note_row.note, note_row.user_num, !note_row.signature.is_empty()), linked)?;
             self.after_proc_edit_update_as(&new, &old, &code, false, time_differs)?;
             // The estimates, with the claim history of the treatment-planned procedures before this one.
             let tp_cps = self.db.select::<ClaimProc>("WHERE PatNum = ? AND Status IN (?, ?)", (pat_num, ClaimProcStatus::Estimate.0, ClaimProcStatus::CapEstimate.0))?;

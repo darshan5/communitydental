@@ -52,6 +52,9 @@ mod referrals;
 mod discount_plans;
 mod medical;
 mod ortho_chart;
+mod ortho_case;
+#[cfg(test)]
+mod ortho_case_test;
 #[cfg(test)]
 mod ortho_chart_test;
 mod sheets_fill;
