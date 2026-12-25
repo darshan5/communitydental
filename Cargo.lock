@@ -418,6 +418,7 @@ dependencies = [
  "sha3",
  "spellbook",
  "subsetter",
+ "tiny-skia",
  "ttf-parser",
  "ureq",
  "uuid",

@@ -698,7 +698,9 @@ impl Session {
             .collect();
         let clinics_enabled = !self.ps_pref("EasyNoClinics")?;
         let clinics = if clinics_enabled {
-            self.db.select::<Clinic>("ORDER BY ItemOrder", ())?.into_iter().map(|c| (c.clinic_num, c.abbr, c.is_hidden)).collect()
+            // comboClinic's list: the user's clinics (hidden ones kept for Show Archived).
+            let user = self.user.clone();
+            crate::clinics::all_for_user(&mut self.db, &user)?.into_iter().map(|c| (c.clinic_num, c.abbr, c.is_hidden)).collect()
         } else {
             vec![]
         };

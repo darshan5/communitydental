@@ -1184,8 +1184,8 @@ impl Session {
         let pat = self.db.select_one::<Patient>(pat_num)?.unwrap_or_default();
         let mut clinic = 0;
         if self.db.pref("EasyNoClinics")?.as_deref() == Some("0") {
-            // Clinics.ClinicNum: this program has no selected clinic (headquarters).
-            let selected = 0;
+            // Clinics.ClinicNum.
+            let selected = crate::clinics::current();
             clinic = selected;
             match self.db.pref("PaymentClinicSetting")?.and_then(|v| v.parse::<i64>().ok()).unwrap_or(0) {
                 1 => clinic = pat.clinic_num,

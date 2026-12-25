@@ -426,18 +426,32 @@ pub(super) struct RxSetupState {
     combine_pick: Option<Option<i64>>,
     ask: Option<SetupAsk>,
     notice: Option<String>,
+    /// The RxNorm list for the template being edited.
+    norm: Option<super::rx_manage::RxNormPick>,
 }
 
 impl Main {
     pub(super) fn open_rx_setup(&mut self) -> Outcome<()> {
         let v = self.session.rx_setup_open().map_err(|e| e.0)?;
-        self.rx_setup = Some(Box::new(RxSetupState { v, selected: vec![], edit: None, alert: None, picking: None, combine_pick: None, ask: None, notice: None }));
+        self.rx_setup = Some(Box::new(RxSetupState { v, selected: vec![], edit: None, alert: None, picking: None, combine_pick: None, ask: None, notice: None, norm: None }));
         Ok(())
     }
 
     pub(super) fn show_rx_setup(&mut self, ctx: &egui::Context) -> Outcome<()> {
         let Some(st) = &mut self.rx_setup else { return Ok(()) };
         let s = &mut self.session;
+        if let Some(p) = st.norm.as_mut() {
+            if let Some(done) = p.show(ctx, s) {
+                st.norm = None;
+                if let (super::rx_manage::RxNormDone::Picked(n), Some(e)) = (done, st.edit.as_mut()) {
+                    if let Err(err) = s.rx_def_set_norm(e, &n) {
+                        st.notice = Some(err.0);
+                    }
+                }
+            }
+            return Ok(());
+        }
+        let mut norm_open = false;
         if let Some(m) = st.notice.clone() {
             egui::Modal::new(egui::Id::unique("rxs_notice")).show(ctx, |ui| {
                 ui.set_max_width(440.0);
@@ -645,7 +659,9 @@ impl Main {
                     ui.label("RxNorm");
                     ui.horizontal(|ui| {
                         ui.label(&e.rx_norm);
-                        ui.add_enabled(false, Button::new("Select")).on_disabled_hover_text("The RxNorm list is not built yet in this program.");
+                        if ui.button("Select").clicked() {
+                            norm_open = true;
+                        }
                     });
                     ui.end_row();
                 });
@@ -683,6 +699,12 @@ impl Main {
             }
             if let Some(i) = alert_dbl {
                 st.alert = e.alerts.get(i).map(|x| x.0.clone());
+            }
+            if norm_open {
+                // butRxNormSelect_Click: the list in selection mode, searching the drug's name first.
+                let drug = e.def.drug.clone();
+                st.norm = Some(super::rx_manage::RxNormPick::new(s, &drug));
+                return Ok(());
             }
             if delete {
                 st.ask = Some(SetupAsk::DeleteDef);

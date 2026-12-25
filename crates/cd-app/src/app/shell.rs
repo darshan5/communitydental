@@ -89,6 +89,7 @@ pub(super) struct Main {
     pub email: Option<Box<super::email::EmailState>>,
     pub eras: Option<Box<super::eras::ErasState>>,
     pub rx: Option<Box<super::rx::RxState>>,
+    pub rx_manage: Option<Box<super::rx_manage::RxManageState>>,
     pub perio: Option<Box<super::perio::PerioState>>,
     pub reports: Option<Box<super::reports::ReportsState>>,
     pub images: Option<Box<super::images::ImagesState>>,
@@ -106,6 +107,7 @@ pub(super) struct Main {
     pub appt_task: super::appt_task::State,
     pub setup_sheets: super::setup_sheets::State,
     pub setup_misc: super::setup_misc::State,
+    pub clinics: super::clinics::State,
     pub bluebook: super::bluebook::State,
     pub mounts: super::mounts::State,
     pub sheets_fill: super::sheets_fill::State,
@@ -285,6 +287,7 @@ impl Main {
             email: None,
             eras: None,
             rx: None,
+            rx_manage: None,
             perio: None,
             reports: None,
             images: None,
@@ -302,6 +305,7 @@ impl Main {
             appt_task: Default::default(),
             setup_sheets: Default::default(),
             setup_misc: Default::default(),
+            clinics: Default::default(),
             bluebook: Default::default(),
             mounts: Default::default(),
             sheets_fill: Default::default(),
@@ -440,6 +444,7 @@ impl Main {
         result = result.and(self.show_email(ui.ctx()));
         result = result.and(self.show_eras(ui.ctx()));
         result = result.and(self.show_rx(ui.ctx()));
+        result = result.and(self.show_rx_manage(ui.ctx()));
         result = result.and(self.show_perio(ui.ctx()));
         result = result.and(self.show_reports(ui.ctx()));
         result = result.and(self.setup_core_show(ui.ctx()));
@@ -456,6 +461,7 @@ impl Main {
         result = result.and(self.appt_task_show(ui.ctx()));
         result = result.and(self.setup_sheets_show(ui.ctx()));
         result = result.and(self.setup_misc_show(ui.ctx()));
+        result = result.and(self.clinics_show(ui.ctx()));
         result = result.and(self.bluebook_show(ui.ctx()));
         result = result.and(self.mounts_show(ui.ctx()));
         result = result.and(self.referrals_show(ui.ctx()));
@@ -558,6 +564,7 @@ impl Main {
                         self.msg_setup_menu(ui);
                         self.setup_sheets_menu(ui, false);
                         self.setup_misc_menu(ui, false);
+                        self.clinics_setup_menu(ui);
                         self.mounts_menu(ui);
                         ui.separator();
                     }
@@ -570,6 +577,9 @@ impl Main {
                         ui.close();
                     }
                 });
+                if !busy {
+                    self.clinics_main_menu(ui);
+                }
                 ui.menu_button("Help", |ui| {
                     if ui.button("About").clicked() {
                         self.about = true;
@@ -630,6 +640,17 @@ impl Main {
                                 self.info = Some(e);
                             }
                         }
+                        // The Rx button's menu: Rx Manage.
+                        ui.add_enabled_ui(!busy, |ui| {
+                            ui.menu_button("v", |ui| {
+                                if ui.button("Rx Manage").clicked() {
+                                    if let Err(e) = self.open_rx_manage(p) {
+                                        self.info = Some(e);
+                                    }
+                                    ui.close();
+                                }
+                            });
+                        });
                         if ui.add_enabled(!busy, Button::new("Exam Sheet")).clicked() {
                             self.sheets_fill_exams(p);
                         }
@@ -866,6 +887,11 @@ impl Main {
             let setup = self.session.patient_select_setup().map_err(|e| e.to_string())?;
             find.show_inactive = setup.show_inactive;
             find.refresh = setup.refresh_checked;
+            // comboClinic: All at headquarters, else the clinic this workstation works in.
+            if setup.clinics_enabled {
+                let cur = cd_core::clinics::current();
+                find.clinic = if cur == 0 { None } else { Some(cur) };
+            }
             find.page = 1;
             find.do_limit = true;
             find.show_merged = false;

@@ -252,6 +252,88 @@ impl Session {
         Ok(f)
     }
 
+    /// SheetPrintingJob.PrintMultiRx's sheets: the RxMulti sheet (custom, else internal) filled with up to its number
+    /// of prescriptions per sheet (GetSheetRxCount: the slots 1-6 that have prov.nameFL, pat.nameFL, pat.Birthdate
+    /// and Drug with that suffix), unused slots marked VOID. Fails with 24.3's message (and prints nothing) when the
+    /// sheet has no slot or a prescription lacks what it needs.
+    pub fn rx_multi_sheets(&mut self, rxs: &[RxPat]) -> Result<Vec<Filled>> {
+        let def = self.sp_internal_or_custom("RxMulti", SheetTypeEnum::RxMulti)?;
+        let has = |n: &str| def.fields.iter().any(|f| f.field_name == n);
+        let sfx = |n: usize| if n == 1 { String::new() } else { n.to_string() };
+        let slots: Vec<usize> = (1..=6)
+            .filter(|n| ["prov.nameFL", "pat.nameFL", "pat.Birthdate", "Drug"].iter().all(|b| has(&format!("{b}{}", sfx(*n)))))
+            .collect();
+        if slots.is_empty() {
+            return fail("MuitiRx sheet is invalid.Please visit the manual to see what output fields must be added to the MultiRx Sheet.");
+        }
+        for rx in rxs {
+            if !self.rx_print_missing(rx)?.is_empty() {
+                return fail("One or more of the selected prescriptions is missing information.\r\nPlease fix and try again.");
+            }
+        }
+        let mut out = vec![];
+        for batch in rxs.chunks(slots.len()) {
+            let (mut f, pat) = self.sheet_new(&PickDef { sheet: def.clone() }, rxs[0].pat_num, vec![], 0)?;
+            let clinic = if pat.clinic_num != 0 { self.db.select_one::<Clinic>(pat.clinic_num)? } else { None };
+            let (addr, city, phone) = self.sp_office(clinic.as_ref())?;
+            // Each slot's prescription and its provider's values.
+            let mut by_slot: std::collections::HashMap<usize, (RxPat, String, Option<ProviderClinic>, String)> = Default::default();
+            for (i, rx) in batch.iter().enumerate() {
+                let formal = self.formal_name_mi(rx.prov_num)?;
+                let pc = self.sp_prov_clinic(rx.prov_num, rx.clinic_num)?;
+                let dea = if rx.is_controlled { pc.as_ref().map(|p| p.dea_num.clone()).unwrap_or_default() } else { String::new() };
+                by_slot.insert(slots[i], (rx.clone(), formal, pc, dea));
+            }
+            for x in f.fields.iter_mut() {
+                let name = x.field_name.clone();
+                let (base, n) = match name.chars().last().and_then(|c| c.to_digit(10)) {
+                    Some(d) if (2..=6).contains(&d) => (name[..name.len() - 1].to_string(), d as usize),
+                    _ => (name.clone(), 1),
+                };
+                let Some((rx, formal, pc, dea)) = by_slot.get(&n) else {
+                    if base == "Drug" && ["Drug", "Drug2", "Drug3", "Drug4", "Drug5", "Drug6"].contains(&name.as_str()) {
+                        x.field_value = "VOID".into();
+                        x.font_size = 50.0;
+                        x.growth_behavior = GrowthBehaviorEnum::FillDown;
+                    }
+                    continue;
+                };
+                let v = match base.as_str() {
+                    "prov.nameFL" => formal.clone(),
+                    "clinic.address" => addr.clone(),
+                    "clinic.cityStateZip" => city.clone(),
+                    "clinic.phone" => phone.clone(),
+                    "RxDate" => short_date_raw(rx.rx_date),
+                    "RxDateMonthSpelled" => month_spelled(rx.rx_date),
+                    "prov.dEANum" => dea.clone(),
+                    "pat.nameFL" => format!("{} {}  {}", pat.f_name, pat.middle_i, pat.l_name),
+                    "pat.Birthdate" => {
+                        if chrono::Datelike::year(&pat.birthdate) < 1880 {
+                            String::new()
+                        } else {
+                            short_date_raw(pat.birthdate)
+                        }
+                    }
+                    "pat.HmPhone" => pat.hm_phone.clone(),
+                    "pat.address" => if pat.address2.is_empty() { pat.address.clone() } else { format!("{}\r\n{}", pat.address, pat.address2) },
+                    "pat.cityStateZip" => format!("{}, {} {}", pat.city, pat.state, pat.zip),
+                    "Drug" => rx.drug.clone(),
+                    "Disp" => rx.disp.clone(),
+                    "Sig" => rx.sig.clone(),
+                    "Refills" => rx.refills.clone(),
+                    "prov.stateRxID" => pc.as_ref().map(|p| p.state_rx_id.clone()).unwrap_or_default(),
+                    "prov.StateLicense" => pc.as_ref().map(|p| p.state_license.clone()).unwrap_or_default(),
+                    _ => continue,
+                };
+                x.field_value = v;
+            }
+            self.replace_static(&mut f, &pat)?;
+            self.sheet_finish(&mut f)?;
+            out.push(f);
+        }
+        Ok(out)
+    }
+
     /// SheetPrinting.ValidateRxForSheet: what an Rx needing a procedure still lacks ("" when it may print).
     pub fn rx_print_missing(&mut self, rx: &RxPat) -> Result<String> {
         if self.sp_pref("RxHasProc")? != "1" || !rx.is_proc_required {

@@ -172,7 +172,10 @@ impl Session {
     /// `view`: an appointment view, or None for the user's own (or the computer's, or the built-in default).
     pub fn schedule(&mut self, date: NaiveDate, view: Option<i64>) -> Result<Day> {
         self.require(EnumPermType::AppointmentsModule)?;
-        let views = self.db.select::<ApptView>("ORDER BY ItemOrder", ())?;
+        let clinics_on = crate::clinics::enabled(&mut self.db)?;
+        let cur_clinic = if clinics_on { crate::clinics::current() } else { 0 };
+        // ApptViews.GetForClinic(Clinics.ClinicNum): a clinic's own views, or every view at headquarters.
+        let views: Vec<ApptView> = self.db.select::<ApptView>("ORDER BY ItemOrder", ())?.into_iter().filter(|v| cur_clinic == 0 || v.clinic_num == cur_clinic).collect();
         let view_num = match view {
             Some(v) => v,
             None => self.default_view()?,
@@ -185,6 +188,22 @@ impl Session {
         let all_ops = self.db.select::<Operatory>("WHERE IsHidden = 0 ORDER BY ItemOrder, OperatoryNum", ())?;
         let all_provs = self.db.select::<Provider>("ORDER BY ItemOrder, ProvNum", ())?;
         let (ops, provs): (Vec<Operatory>, Vec<Provider>) = match &view {
+            // ApptViewItemL.FillForApptView's none view: the clinic's operatories (all at headquarters or without
+            // clinics); with clinics on, the providers are those operatories' dentists and hygienists.
+            None if clinics_on => {
+                let ops: Vec<Operatory> = all_ops.iter().filter(|o| cur_clinic == 0 || o.clinic_num == cur_clinic).cloned().collect();
+                let mut provs: Vec<Provider> = Vec::new();
+                for o in &ops {
+                    for n in [o.prov_dentist, o.prov_hygienist] {
+                        if let Some(p) = all_provs.iter().find(|p| p.prov_num == n) {
+                            if !provs.iter().any(|x| x.prov_num == p.prov_num) {
+                                provs.push(p.clone());
+                            }
+                        }
+                    }
+                }
+                (ops, provs)
+            }
             None => (all_ops.clone(), all_provs.iter().filter(|p| !p.is_hidden).cloned().collect()),
             Some(_) => (
                 all_ops.iter().filter(|o| items.iter().any(|i| i.op_num == o.operatory_num)).cloned().collect(),
@@ -438,11 +457,14 @@ impl Session {
     /// The user's own view (UserodApptView), else this computer's (ComputerPref), else none.
     fn default_view(&mut self) -> Result<i64> {
         let user = self.user.user_num;
-        if let Some(v) = self.db.select::<UserodApptView>("WHERE UserNum = ? AND ClinicNum = 0 LIMIT 1", (user,))?.pop() {
+        // GetApptViewForUser: the user's view for this clinic, else this computer's view when the computer's clinic is
+        // the current one.
+        let clinic = if crate::clinics::enabled(&mut self.db)? { crate::clinics::current() } else { 0 };
+        if let Some(v) = self.db.select::<UserodApptView>("WHERE UserNum = ? AND ClinicNum = ? LIMIT 1", (user, clinic))?.pop() {
             return Ok(v.appt_view_num);
         }
         let computer = std::env::var("COMPUTERNAME").unwrap_or_default();
-        Ok(self.db.select::<ComputerPref>("WHERE ComputerName = ? LIMIT 1", (computer,))?.pop().map_or(0, |c| c.appt_view_num))
+        Ok(self.db.select::<ComputerPref>("WHERE ComputerName = ? LIMIT 1", (computer,))?.pop().filter(|c| c.clinic_num == clinic).map_or(0, |c| c.appt_view_num))
     }
 }
 

@@ -38,6 +38,7 @@ mod claim_print_test;
 mod email;
 mod eras;
 mod rx;
+mod rx_manage;
 mod perio;
 mod reports;
 mod images;
@@ -58,6 +59,7 @@ mod appt_task;
 mod msg_print_test;
 mod setup_sheets;
 mod setup_misc;
+mod clinics;
 mod bluebook;
 mod referrals;
 mod discount_plans;
@@ -353,6 +355,8 @@ mod patsel_search_test;
 mod recall_sched_test;
 #[cfg(test)]
 mod small_gaps_test;
+#[cfg(test)]
+mod perio_rx_test;
 #[cfg(test)]
 mod small_refusals_test;
 #[cfg(test)]

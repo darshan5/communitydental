@@ -1,8 +1,8 @@
 //! The Perio Chart window: the exam list with Add, Copy Previous, Default, Delete and the exam window; notes; the
 //! grid painted as 24.3's (teeth 1-16 above, 32-17 below, facial and lingual rows, previous exams greyed, red values,
 //! the bleeding/suppuration/plaque/calculus marks, skipped teeth shaded); entry by keyboard or the keypad with
-//! auto-advance; the indexes, counts and red thresholds. Print, Graphical, Save to Images, voice entry and Setup are
-//! greyed out.
+//! auto-advance; the indexes, counts and red thresholds; Print, Save to Images, Setup (the default probing depths)
+//! and the four flag colors. Graphical and voice entry are greyed out.
 use super::shell::Main;
 use super::widgets;
 use super::Outcome;
@@ -26,6 +26,10 @@ pub(super) struct PerioState {
     /// Bleeding, suppuration, plaque, calculus colors (MiscColors definitions).
     colors: [Color32; 4],
     drag: bool,
+    /// FormPerioSetup's four rows while it is open.
+    setup: Option<[String; 4]>,
+    /// Save to Images finished ("Saved.").
+    saved: bool,
 }
 
 const W_LEFT: f32 = 72.0;
@@ -91,7 +95,7 @@ impl Main {
             .map_err(|e| e.to_string())?;
         let color = |i: usize, d: Color32| defs.get(i).map_or(d, |x| widgets::rgb(x.item_color as u32 & 0xFFFFFF));
         let colors = [color(1, Color32::from_rgb(240, 20, 20)), color(2, Color32::from_rgb(255, 160, 0)), color(4, Color32::from_rgb(240, 20, 20)), color(5, Color32::from_rgb(255, 160, 0))];
-        self.perio = Some(Box::new(PerioState { v, ask: None, notice: None, edit: None, notes_focused: false, colors, drag: false }));
+        self.perio = Some(Box::new(PerioState { v, ask: None, notice: None, edit: None, notes_focused: false, colors, drag: false, setup: None, saved: false }));
         Ok(())
     }
 
@@ -104,6 +108,61 @@ impl Main {
                 ui.label(&m);
                 if ui.button("OK").clicked() {
                     st.notice = None;
+                }
+            });
+            return Ok(());
+        }
+        if let Some(rows) = &mut st.setup {
+            let mut answer = None;
+            egui::Modal::new(egui::Id::unique("perio_setup")).show(ctx, |ui| {
+                ui.label(RichText::new("Perio Setup").strong());
+                ui.label("Default probing depths, 3 values per tooth:");
+                egui::Grid::new("perio_setup_g").num_columns(2).show(ui, |ui| {
+                    for (i, l) in ["Facial 1-16", "Lingual 1-16", "Lingual 32-17", "Facial 32-17"].iter().enumerate() {
+                        ui.label(*l);
+                        let r = ui.add(TextEdit::singleline(&mut rows[i]).desired_width(470.0).font(egui::TextStyle::Monospace));
+                        // OnKeyUp: a comma after every third digit typed at the end.
+                        if r.changed() {
+                            let t = &mut rows[i];
+                            if t.chars().last().is_some_and(|c| c.is_ascii_digit()) && t.chars().count() % 4 == 3 && t.chars().count() != 63 {
+                                t.push(',');
+                            }
+                        }
+                        ui.end_row();
+                    }
+                });
+                ui.horizontal(|ui| {
+                    if ui.button("All 323").clicked() {
+                        for r in rows.iter_mut() {
+                            *r = "323,323,323,323,323,323,323,323,323,323,323,323,323,323,323,323".into();
+                        }
+                    }
+                    if ui.button("Save").clicked() {
+                        answer = Some(true);
+                    }
+                    if ui.button("Cancel").clicked() {
+                        answer = Some(false);
+                    }
+                });
+            });
+            match answer {
+                Some(true) => {
+                    let r = rows.clone();
+                    match s.perio_setup_save(&r) {
+                        Ok(()) => st.setup = None,
+                        Err(e) => st.notice = Some(e.0),
+                    }
+                }
+                Some(false) => st.setup = None,
+                None => {}
+            }
+            return Ok(());
+        }
+        if st.saved {
+            egui::Modal::new(egui::Id::unique("perio_saved")).show(ctx, |ui| {
+                ui.label("Saved.");
+                if ui.button("OK").clicked() {
+                    st.saved = false;
                 }
             });
             return Ok(());
@@ -188,12 +247,21 @@ impl Main {
         let mut red: Option<(i64, bool)> = None;
         let mut keypad: Option<i32> = None;
         let mut letter: Option<char> = None;
+        let mut color_set: Option<(usize, [u8; 3])> = None;
         let title = format!("Perio Chart - {}", cd_core::format::name_lf(&st.v.patient.l_name, &st.v.patient.f_name, &st.v.patient.preferred, &st.v.patient.middle_i));
         egui::Window::new(title).id(egui::Id::unique("perio_win")).default_size([1060.0, 780.0]).open(&mut open).show(ctx, |ui| {
             ui.horizontal(|ui| {
                 let off = "Not built yet in this program.";
-                for b in ["Print", "Graphical", "Save to Images", "Listen", "Setup"] {
-                    ui.add_enabled(false, Button::new(b)).on_disabled_hover_text(off);
+                if ui.button("Print").clicked() {
+                    action = Some("print");
+                }
+                ui.add_enabled(false, Button::new("Graphical")).on_disabled_hover_text(off);
+                if ui.button("Save to Images").clicked() {
+                    action = Some("save_image");
+                }
+                ui.add_enabled(false, Button::new("Listen")).on_disabled_hover_text(off);
+                if ui.button("Setup").clicked() {
+                    action = Some("setup");
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.add(Button::new("Close").min_size(vec2(80.0, 24.0))).clicked() {
@@ -288,9 +356,14 @@ impl Main {
                         ui.end_row();
                     });
                     ui.horizontal(|ui| {
-                        for (l, name, c) in [('b', "Bleed", st.colors[0]), ('s', "Pus", st.colors[1]), ('p', "Plaque", st.colors[2]), ('c', "Calculus", st.colors[3])] {
+                        for (i, (l, name, c)) in [('b', "Bleed", st.colors[0]), ('s', "Pus", st.colors[1]), ('p', "Plaque", st.colors[2]), ('c', "Calculus", st.colors[3])].into_iter().enumerate() {
                             if ui.add(Button::new(RichText::new(name).color(c)).min_size(vec2(60.0, 24.0))).clicked() {
                                 letter = Some(l);
+                            }
+                            // The color button beside it (butColorBleed and the others).
+                            let mut rgb = [c.r(), c.g(), c.b()];
+                            if ui.color_edit_button_srgb(&mut rgb).on_hover_text("Color").changed() {
+                                color_set = Some((i, rgb));
                             }
                         }
                     });
@@ -389,6 +462,12 @@ impl Main {
             st.v.ten_down = false;
             st.v.chart.letter(l);
         }
+        if let Some((i, rgb)) = color_set {
+            match s.perio_flag_color_set(&mut st.v, i, rgb) {
+                Ok(()) => st.colors[i] = Color32::from_rgb(rgb[0], rgb[1], rgb[2]),
+                Err(e) => st.notice = Some(e.0),
+            }
+        }
         if let Some((seq, up)) = red {
             if let Err(e) = s.perio_red_step(&mut st.v, seq, up) {
                 st.notice = Some(e.0);
@@ -422,6 +501,31 @@ impl Main {
             Some("skip") => result = s.perio_skip(&mut st.v).map(|_| None),
             Some("show_on") => result = s.perio_show_current(&mut st.v, true),
             Some("show_off") => result = s.perio_show_current(&mut st.v, false),
+            Some("setup") => match s.perio_setup_open() {
+                Ok(rows) => st.setup = Some(rows),
+                Err(e) => result = Err(e),
+            },
+            Some("save_image") => match s.perio_save_image(&mut st.v) {
+                Ok(_) => st.saved = true,
+                Err(e) => result = Err(e),
+            },
+            Some("print") => match s.perio_print_check(&st.v) {
+                Ok(title) => {
+                    // butPrint_Click: the grid at its printing size, on the Treatment Plans and Perio printer.
+                    let colors = st.colors.map(|c| [c.r(), c.g(), c.b()]);
+                    match s.perio_heading(&st.v) {
+                        Ok(h) => {
+                            let doc = cd_core::perio_more::print_doc(&st.v.chart, &colors, &h);
+                            let pat = st.v.pat_num;
+                            if let Err(m) = print_perio(s, &doc, &title, pat) {
+                                st.notice = Some(m);
+                            }
+                        }
+                        Err(e) => result = Err(e),
+                    }
+                }
+                Err(e) => result = Err(e),
+            },
             _ => {}
         }
         match result {
@@ -438,6 +542,16 @@ impl Main {
         }
         Ok(())
     }
+}
+
+/// PrinterL.TryPrint for the perio chart: the TPPerio printer, no margins, its log entry for the patient.
+fn print_perio(s: &mut cd_core::Session, doc: &cd_core::sheets_print::Doc, title: &str, pat: i64) -> Result<(), String> {
+    super::printing::check()?;
+    let target = s.print_target(4, &super::printing::installed()).map_err(|e| e.0)?;
+    let t = title.to_string();
+    let mut log = || s.print_log(pat, &t).map_err(|e| e.0);
+    super::printing::print(doc, title, 1, &target, super::printing::Paper { size: None, landscape: false }, &mut log)?;
+    Ok(())
 }
 
 /// The grid, drawn as ContrPerio draws it, with clicks and drags.

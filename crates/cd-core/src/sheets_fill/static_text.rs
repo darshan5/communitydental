@@ -664,8 +664,8 @@ impl Session {
         }
         let (mut cc_desc, mut cc_addr, mut cc_csz, mut cc_phone) = (String::new(), String::new(), String::new(), String::new());
         if has(tags, &["clinicCurDescription", "clinicCurAddress", "clinicCurCityStZip", "clinicCurPhone"]) {
-            // Clinics.ClinicNum: the clinic this computer works in (none while clinics are off).
-            (cc_desc, cc_addr, cc_csz, cc_phone) = self.clinic_texts(0)?;
+            // Clinics.ClinicNum: the clinic this computer works in (0 while clinics are off).
+            (cc_desc, cc_addr, cc_csz, cc_phone) = self.clinic_texts(crate::clinics::current())?;
         }
 
         // Problems, allergies, medications.

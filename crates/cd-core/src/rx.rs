@@ -483,12 +483,7 @@ impl Session {
         };
         let has_proc = self.db.pref("RxHasProc")?.as_deref() == Some("1");
         let alerts = self.rx_def_alerts(def.rx_def_num)?;
-        let rx_norm = if def.rx_cui == 0 {
-            String::new()
-        } else {
-            let desc = self.db.rows("SELECT Description FROM rxnorm WHERE RxCui=? LIMIT 1", (def.rx_cui.to_string(),))?.first().map(|r| r[0].as_str()).unwrap_or_default();
-            format!("{} - {desc}", def.rx_cui)
-        };
+        let rx_norm = self.rx_cui_text(def.rx_cui)?;
         Ok(RxDefEdit { def, is_new, has_proc, alerts, rx_norm })
     }
 

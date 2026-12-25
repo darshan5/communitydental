@@ -1,6 +1,7 @@
 //! The Perio Chart on cdtest, as the reference program PerioRef: perio.exe <patNum> step step ...
 //! Steps: num|n ten letter|c ctrl|n key|Left/Right/Up/Down/Back/Delete click|col|row drag|c,r;c,r three|Y/N gm|Y/N
-//! adv|F/M dir|L/R show|Y/N exam|i add copy default delete skip notes|text edit|date|provIdx|note red|P/M/G/C/F/O|U/D close dump.
+//! adv|F/M dir|L/R show|Y/N exam|i add copy default delete skip notes|text edit|date|provIdx|note red|P/M/G/C/F/O|U/D close dump
+//! printpng|file savepng|file setup|f1;l1;l32;f32 color|0-3|r,g,b (as PerioRef's).
 use cd_core::perio::{Advance, Direction, Key, PerioView, CAL, FURC, GING, MGJ, MOB, PROB};
 use cd_core::{auth, open};
 use cd_db::Settings;
@@ -101,6 +102,36 @@ fn main() {
                     s.perio_close(&mut v)?;
                 }
                 "dump" => dump(&v),
+                "printpng" => {
+                    let colors = s.perio_flag_colors()?;
+                    let h = s.perio_heading(&v)?;
+                    let doc = cd_core::perio_more::print_doc(&v.chart, &colors, &h);
+                    cd_core::raster::render(&doc.pages[0], 100.0 / 72.0, 850, 1100).save(f[1]).unwrap();
+                }
+                "savepng" => {
+                    s.perio_save_exam(&mut v)?;
+                    let i = v.chart.idx_exam;
+                    s.perio_select(&mut v, i)?;
+                    let colors = s.perio_flag_colors()?;
+                    let h = s.perio_heading(&v)?;
+                    let (page, w, hh) = cd_core::perio_more::image_page(&v.chart, &colors, &h);
+                    cd_core::raster::render(&page, 96.0 / 72.0, w, hh).save(f[1]).unwrap();
+                }
+                "setup" => {
+                    let r: Vec<String> = f[1].split(';').map(|x| x.to_string()).collect();
+                    let rows = [0, 1, 2, 3].map(|i| r.get(i).cloned().unwrap_or_default());
+                    s.perio_setup_open()?;
+                    let res = s.perio_setup_save(&rows);
+                    let v = s.db.pref("PerioDefaultProbeDepths")?.unwrap_or_default();
+                    match res {
+                        Ok(()) => println!("SETUP {v} result=OK"),
+                        Err(e) => println!("MSG {e}\nSETUP {v} result=None"),
+                    }
+                }
+                "color" => {
+                    let c: Vec<u8> = f[2].split(',').map(|x| x.parse().unwrap()).collect();
+                    s.perio_flag_color_set(&mut v, f[1].parse().unwrap(), [c[0], c[1], c[2]])?;
+                }
                 x => panic!("{x}"),
             }
             Ok(())

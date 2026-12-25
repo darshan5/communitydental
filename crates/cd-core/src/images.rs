@@ -513,6 +513,22 @@ impl Session {
         Ok(d)
     }
 
+    /// ImageStore.Import of a bitmap where 24.3 checks no permission (such as the perio chart's Save to Images).
+    pub(crate) fn image_import_unchecked(&mut self, v: &mut ImagesView, bytes: &[u8], ext: &str, img_type: ImageType, category: i64) -> Result<Document> {
+        let mut d = Document { img_type, file_name: ext.into(), date_created: crate::tasks_edit::client_now(), pat_num: v.patient.pat_num, doc_category: category, ..Default::default() };
+        let p = v.patient.clone();
+        self.document_insert(&mut d, &p)?;
+        if let Err(e) = self.save_document(v, &mut d, bytes) {
+            self.db.execute("DELETE FROM document WHERE DocNum=?", (d.doc_num,))?;
+            return Err(e);
+        }
+        if matches!(v.storage, Some(Storage::InDatabase)) {
+            let old = self.db.select_one::<Document>(d.doc_num)?.unwrap_or_default();
+            self.db.update(&d, &old)?;
+        }
+        Ok(d)
+    }
+
     /// The checks before Delete (DeleteDocument): ImageDelete for the document's date, then a task attachment or lab
     /// order stops it. Returns the question to ask.
     pub fn image_delete_check(&mut self, d: &Document, in_mount: bool) -> Result<&'static str> {
