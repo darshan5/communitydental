@@ -5,6 +5,7 @@
 //!   heights <tpNum> <flags>            the same after the PDF's heights
 //!   pdf <tpNum> <flags> <out.pdf>      the PDF
 //!   save <tpNum> <flags>               the copy kept in the images (writes document rows)
+//!   image <tpNum> <flags> <out.png>    the tooth chart picture (Completed from the flags)
 use cd_core::sheets_print::{self, PField};
 use cd_core::treat_plan_print::{TpPrintOpts, TpSheetPlan};
 use cd_core::Session;
@@ -17,6 +18,47 @@ fn main() {
     s.user = s.db.select::<Userod>("WHERE UserName = 'Admin'", ()).unwrap().remove(0);
     s.groups = s.db.rows("SELECT UserGroupNum FROM usergroupattach WHERE UserNum = ?", (s.user.user_num,)).unwrap().iter().map(|r| r[0].as_i64()).collect();
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args[0] == "diff" {
+        // diff <a.png> <b.png> [<out.png>]: share of pixels exact, within 8 and within 32 per channel; the difference x4.
+        let a = image::open(&args[1]).unwrap().to_rgb8();
+        let b = image::open(&args[2]).unwrap().to_rgb8();
+        assert_eq!(a.dimensions(), b.dimensions(), "sizes");
+        let (mut ex, mut c8, mut c32, mut tot, mut mx) = (0u64, 0u64, 0u64, 0u64, 0u8);
+        let mut out = image::RgbImage::new(a.width(), a.height());
+        for (x, y, pa) in a.enumerate_pixels() {
+            let pb = b.get_pixel(x, y);
+            let d = (0..3).map(|k| pa[k].abs_diff(pb[k])).max().unwrap();
+            ex += (d == 0) as u64;
+            c8 += (d <= 8) as u64;
+            c32 += (d <= 32) as u64;
+            tot += d as u64;
+            mx = mx.max(d);
+            out.put_pixel(x, y, image::Rgb([0, 1, 2].map(|k| pa[k].abs_diff(pb[k]).saturating_mul(4))));
+        }
+        let n = (a.width() * a.height()) as f64;
+        println!("exact {:.4}  <=8 {:.4}  <=32 {:.4}  mean {:.2}  max {}", ex as f64 / n, c8 as f64 / n, c32 as f64 / n, tot as f64 / n, mx);
+        if let Some(o) = args.get(3) {
+            out.save(o).unwrap();
+        }
+        return;
+    }
+    if args[0] == "zoom" {
+        // zoom <a.png> <b.png> <x> <y> <w> <h> <out.png>: the two crops side by side, 8 times larger.
+        let a = image::open(&args[1]).unwrap().to_rgb8();
+        let b = image::open(&args[2]).unwrap().to_rgb8();
+        let n: Vec<u32> = args[3..7].iter().map(|v| v.parse().unwrap()).collect();
+        let (x0, y0, w, h, z) = (n[0], n[1], n[2], n[3], 8);
+        let mut out = image::RgbImage::from_pixel((w * 2 + 1) * z, h * z, image::Rgb([255, 0, 255]));
+        for (i, img) in [&a, &b].iter().enumerate() {
+            for y in 0..h * z {
+                for x in 0..w * z {
+                    out.put_pixel(x + i as u32 * (w + 1) * z, y, *img.get_pixel(x0 + x / z, y0 + y / z));
+                }
+            }
+        }
+        out.save(&args[7]).unwrap();
+        return;
+    }
     let esc = |v: &str| v.replace('\r', "\\r").replace('\n', "\\n");
     let plan = s.db.select_one::<TreatPlan>(args[1].parse().unwrap()).unwrap().unwrap();
     let fl: Vec<bool> = args[2].chars().map(|c| c == 'Y').collect();
@@ -70,6 +112,11 @@ fn main() {
             for (r, h) in g.rows.iter().zip(g.row_heights()) {
                 println!("{h}|{}", r.cells.join("|"));
             }
+        }
+        "image" => {
+            let img = s.tp_tooth_chart_image(&tp, opts.show_completed).unwrap();
+            img.save(&args[3]).unwrap();
+            println!("{}x{}", img.width(), img.height());
         }
         "pdf" => {
             let f = s.tp_sheet(&tp).unwrap();

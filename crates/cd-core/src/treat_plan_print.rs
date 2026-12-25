@@ -498,11 +498,20 @@ impl Session {
         let hfind = |x: &SheetField| heights.iter().find(|(n, _)| *n == x.field_name).map(|(_, g)| g.clone());
         let dfind = |x: &SheetField| draw.iter().find(|(n, _)| *n == x.field_name).map(|(_, g)| g.clone());
         let grid_x = |x: &SheetField| if x.field_name == "TreatPlanMain" { main_x } else { None };
+        let chart = if f.fields.iter().any(|x| x.field_type == SheetFieldType::Special && x.field_name == "toothChart") {
+            Some(std::sync::Arc::new(self.tp_tooth_chart_image(tp, opts.show_completed)?))
+        } else {
+            None
+        };
         let special = |x: &SheetField, ops: &mut Vec<Op>, y_pos: i32| {
             if x.field_name == "toothChartLegend" {
                 draw_legend(ops, mode, x.y_pos, sheet_width, y_pos, &legend);
             }
-            // The tooth chart's picture (SheetPrinting.GetToothChartHelper draws 24.3's 3D chart) is not built.
+            if x.field_name == "toothChart" {
+                if let Some(img) = &chart {
+                    draw_scaled_image(ops, mode, x.x_pos, x.y_pos - y_pos, x.width, x.height, img);
+                }
+            }
         };
         let ex = Extras { heights: &hfind, draw: &dfind, grid_x: &grid_x, special: &special };
         Ok(sheets_print::layout_ex(&f.sheet, fields, mode, &*image, &ex))
@@ -517,6 +526,65 @@ impl Session {
             out[i] = sheets_print::color(d.item_color);
         }
         Ok(out)
+    }
+
+    /// SheetPrinting.GetToothChartHelper for a treatment plan: the chart picture (500 by 370) with the referred and
+    /// condition procedures, the completed ones when shown, and the plan's procedures as treatment planned
+    /// (FilterProceduresForToothChart, sorted by CompareProcListFiltered).
+    pub fn tp_tooth_chart_image(&mut self, tp: &TpSheetPlan, show_completed: bool) -> Result<image::RgbaImage> {
+        let st = self.tp_tooth_chart_state(tp, show_completed)?;
+        Ok(crate::tooth_render::render(&st, 500, 370))
+    }
+
+    /// The chart state for the treatment plan's picture.
+    pub fn tp_tooth_chart_state(&mut self, tp: &TpSheetPlan, show_completed: bool) -> Result<crate::tooth_chart::ToothChartState> {
+        use crate::tooth_chart::PaintProc;
+        let pat_num = tp.plan.pat_num;
+        let all = self.db.select::<Procedure>("WHERE PatNum = ? AND ProcStatus != 6 ORDER BY ProcDate", (pat_num,))?;
+        let codes: std::collections::HashMap<i64, ProcedureCode> = self.db.select::<ProcedureCode>("", ())?.into_iter().map(|c| (c.code_num, c)).collect();
+        let by_code: std::collections::HashMap<String, i64> = codes.values().map(|c| (c.proc_code.clone(), c.code_num)).collect();
+        let mut list: Vec<Procedure> = all.iter().filter(|x| matches!(x.proc_status, ProcStat::R | ProcStat::Cn)).cloned().collect();
+        if show_completed {
+            list.extend(all.iter().filter(|x| matches!(x.proc_status, ProcStat::C | ProcStat::EC | ProcStat::EO)).cloned());
+        }
+        let universal = self.db.pref("UseInternationalToothNumbers")?.and_then(|v| v.parse::<i64>().ok()).unwrap_or(0) == 0;
+        for l in &tp.lines {
+            let mut d = all.iter().find(|x| x.proc_num == l.proc_num_orig).cloned().unwrap_or_default();
+            // Tooth.IsValidEntry then Parse (Universal numbering is stored as entered).
+            if universal && crate::chart_entry::is_valid_tooth(&l.tooth_num_tp) {
+                d.tooth_num = l.tooth_num_tp.clone();
+            }
+            let code_num = by_code.get(&l.proc_code).copied().unwrap_or(0);
+            let surf_area = codes.get(&code_num).is_some_and(|c| c.treat_area == TreatmentArea::Surf);
+            d.surf = if surf_area { crate::chart_entry::surf_to_db(&l.surf, &d.tooth_num) } else { l.surf.clone() };
+            d.proc_status = ProcStat::TP;
+            d.code_num = code_num;
+            list.push(d);
+        }
+        // CompareProcListFiltered: by date, then by status (List.Sort).
+        let idx = |s: ProcStat| match s {
+            ProcStat::Cn => 0,
+            ProcStat::TP => 1,
+            ProcStat::R => 2,
+            ProcStat::EO => 3,
+            ProcStat::EC => 4,
+            ProcStat::C => 5,
+            ProcStat::D => 6,
+            _ => 0,
+        };
+        crate::dotnet_sort::sort_by(&mut list, |a, b| if a.proc_date != b.proc_date { a.proc_date.cmp(&b.proc_date) } else { idx(a.proc_status).cmp(&idx(b.proc_status)) });
+        let procs: Vec<PaintProc> = list
+            .iter()
+            .map(|x| PaintProc {
+                code: codes.get(&x.code_num).map(|c| c.proc_code.clone()).unwrap_or_default(),
+                stat: x.proc_status,
+                tooth: x.tooth_num.clone(),
+                surf: x.surf.clone(),
+                tooth_range: x.tooth_range.clone(),
+                hide_graphics: x.hide_graphics,
+            })
+            .collect();
+        self.tooth_chart_sheet_state(pat_num, &procs)
     }
 
     /// The treatment plan as a PDF file.
@@ -568,6 +636,24 @@ impl Session {
         }
         Ok(out)
     }
+}
+
+/// SheetPrinting.DrawScaledImage: the picture kept in proportion inside the field (GetBoundingBox), its sides in whole
+/// points for the PDF.
+fn draw_scaled_image(ops: &mut Vec<Op>, mode: Mode, x: i32, y: i32, width: i32, height: i32, img: &std::sync::Arc<image::RgbaImage>) {
+    let (cw, ch) = (img.width() as i32, img.height() as i32);
+    if cw == 0 || ch == 0 {
+        return;
+    }
+    let wf = width as f32 / cw as f32;
+    let hf = height as f32 / ch as f32;
+    let (bx, by, bw, bh) = if wf < hf {
+        (x, y + (height - (ch as f32 * wf) as i32) / 2, width + 1, (ch as f32 * wf) as i32)
+    } else {
+        (x + (width - (cw as f32 * hf) as i32) / 2, y, (cw as f32 * hf) as i32, height + 1)
+    };
+    let q = |v: i32| if mode == Mode::Pdf { p(v as f32).trunc() } else { p(v as f32) };
+    ops.push(Op::Image { x: q(bx), y: q(by), w: q(bw), h: q(bh), image: img.clone() });
 }
 
 /// SheetPrinting.DrawToothChartLegend for a sheet: four colored squares with their words, centered on the sheet.

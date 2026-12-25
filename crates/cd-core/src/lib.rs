@@ -57,6 +57,8 @@ pub mod images;
 pub mod tasks;
 pub mod tasks_edit;
 pub mod tooth_chart;
+pub mod tooth_lines;
+pub mod tooth_render;
 pub mod config;
 pub mod estimates;
 pub mod ins_hist;

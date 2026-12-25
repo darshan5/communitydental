@@ -278,6 +278,47 @@ impl ToothChartState {
         self.teeth.get_mut(id)
     }
 
+    /// The tooth initials other than primary: missing, hidden, movements and drawings.
+    fn apply_initials(&mut self, initials: &[ToothInitial]) {
+    for ti in initials {
+        let id = ti.tooth_num.as_str();
+        match ti.initial_type {
+            ToothInitialType::Missing => {
+                if let Some(t) = self.tooth(id) {
+                    t.visible = false;
+                }
+            }
+            ToothInitialType::Hidden => {
+                if let Some(t) = self.tooth(id) {
+                    t.visible = false;
+                    t.hide_number = true;
+                }
+            }
+            ToothInitialType::Rotate => self.tooth(id).into_iter().for_each(|t| t.rotate += ti.movement),
+            ToothInitialType::TipM => self.tooth(id).into_iter().for_each(|t| t.tip_m += ti.movement),
+            ToothInitialType::TipB => self.tooth(id).into_iter().for_each(|t| t.tip_b += ti.movement),
+            ToothInitialType::ShiftM => self.tooth(id).into_iter().for_each(|t| t.shift_m += ti.movement),
+            ToothInitialType::ShiftO => self.tooth(id).into_iter().for_each(|t| t.shift_o += ti.movement),
+            ToothInitialType::ShiftB => self.tooth(id).into_iter().for_each(|t| t.shift_b += ti.movement),
+            ToothInitialType::Drawing => {
+                // DrawingSegment: "x,y;x,y;..." in pixels of the original 410 by 307 chart.
+                let pts: Vec<(f32, f32)> = ti
+                    .drawing_segment
+                    .split(';')
+                    .filter_map(|p| {
+                        let (x, y) = p.split_once(',')?;
+                        Some((x.trim().parse().ok()?, y.trim().parse().ok()?))
+                    })
+                    .collect();
+                if !self.drawings.iter().any(|(_, d)| *d == pts) {
+                    self.drawings.push((ti.color_draw, pts));
+                }
+            }
+            _ => {}
+        }
+    }
+    }
+
     /// ToothChartWrapper.SetPrimary.
     fn set_primary(&mut self, id: &str) {
         if is_primary(id) || !self.teeth.contains_key(id) {
@@ -355,7 +396,6 @@ impl Session {
         let defs = self.db.select::<Def>("WHERE Category = ? AND IsHidden = 0 ORDER BY ItemOrder", (DefCat::ChartGraphicColors.0,))?;
         let all_defs = self.db.select::<Def>("WHERE Category = ? ORDER BY ItemOrder", (DefCat::ChartGraphicColors.0,))?;
         let dc = |i: usize| all_defs.get(i).map_or(0, |d| d.item_color);
-        let short = |i: usize| defs.get(i).map_or(0, |d| d.item_color);
         let mut st = ToothChartState {
             teeth: BTreeMap::new(),
             color_background: dc(10),
@@ -403,152 +443,170 @@ impl Session {
                 initials_copy.retain(|t| !(t.initial_type == ToothInitialType::Missing && t.tooth_num == r.raw_tooth));
             }
         }
-        for ti in &initials_copy {
-            let id = ti.tooth_num.as_str();
-            match ti.initial_type {
-                ToothInitialType::Missing => {
-                    if let Some(t) = st.tooth(id) {
-                        t.visible = false;
-                    }
-                }
-                ToothInitialType::Hidden => {
-                    if let Some(t) = st.tooth(id) {
-                        t.visible = false;
-                        t.hide_number = true;
-                    }
-                }
-                ToothInitialType::Rotate => st.tooth(id).into_iter().for_each(|t| t.rotate += ti.movement),
-                ToothInitialType::TipM => st.tooth(id).into_iter().for_each(|t| t.tip_m += ti.movement),
-                ToothInitialType::TipB => st.tooth(id).into_iter().for_each(|t| t.tip_b += ti.movement),
-                ToothInitialType::ShiftM => st.tooth(id).into_iter().for_each(|t| t.shift_m += ti.movement),
-                ToothInitialType::ShiftO => st.tooth(id).into_iter().for_each(|t| t.shift_o += ti.movement),
-                ToothInitialType::ShiftB => st.tooth(id).into_iter().for_each(|t| t.shift_b += ti.movement),
-                ToothInitialType::Drawing => {
-                    // DrawingSegment: "x,y;x,y;..." in pixels of the original 410 by 307 chart.
-                    let pts: Vec<(f32, f32)> = ti
-                        .drawing_segment
-                        .split(';')
-                        .filter_map(|p| {
-                            let (x, y) = p.split_once(',')?;
-                            Some((x.trim().parse().ok()?, y.trim().parse().ok()?))
-                        })
-                        .collect();
-                    if !st.drawings.iter().any(|(_, d)| *d == pts) {
-                        st.drawings.push((ti.color_draw, pts));
-                    }
-                }
-                _ => {}
-            }
-        }
-        let missing_or_hidden = |id: &str| initials_copy.iter().any(|t| t.tooth_num == id && matches!(t.initial_type, ToothInitialType::Missing | ToothInitialType::Hidden));
-        // DrawProcGraphics (the tooth color by provider preference is off unless the user has it).
-        for (r, stat) in graphical.iter().map(|(r, s)| (r, *s)) {
-            if r.hide_graphics {
-                continue;
-            }
-            let Some(code) = codes.get(&r.proc_code) else { continue };
-            if code.paint_type == ToothPaintingType::None || code.treat_area == TreatmentArea::Mouth {
-                continue;
-            }
-            if code.paint_type == ToothPaintingType::Extraction && matches!(stat, ProcStat::C | ProcStat::EC | ProcStat::EO) {
-                continue;
-            }
-            // ToothChartRelay.GetToothColors.
-            let (dark, light) = if code.graphic_color != 0 && stat != ProcStat::TPi {
-                (code.graphic_color, code.graphic_color)
-            } else {
-                match stat {
-                    ProcStat::C => (short(1), short(6)),
-                    ProcStat::TP => (short(0), short(5)),
-                    ProcStat::EC => (short(2), short(7)),
-                    ProcStat::EO => (short(3), short(8)),
-                    ProcStat::R => (short(4), short(9)),
-                    ProcStat::Cn => (short(16), short(17)),
-                    _ => (-1, -1),
-                }
-            };
-            let tooth = r.raw_tooth.as_str();
-            let range: Vec<String> = r.tooth_range.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect();
-            let surf = r.surf_raw.as_str();
-            match code.paint_type {
-                ToothPaintingType::BridgeDark | ToothPaintingType::BridgeLight => {
-                    let c = if code.paint_type == ToothPaintingType::BridgeDark { dark } else { light };
-                    let p = missing_or_hidden(tooth);
-                    st.set_crown(tooth, c, p);
-                }
-                ToothPaintingType::CrownDark => st.set_crown(tooth, dark, false),
-                ToothPaintingType::CrownLight => st.set_crown(tooth, light, false),
-                ToothPaintingType::DentureDark | ToothPaintingType::DentureLight => {
-                    let c = if code.paint_type == ToothPaintingType::DentureDark { dark } else { light };
-                    let teeth: Vec<String> = match surf {
-                        "U" => (2..16).map(|t| t.to_string()).collect(),
-                        "L" => (18..32).map(|t| t.to_string()).collect(),
-                        _ => r.tooth_range.split(',').map(|x| x.to_string()).collect(),
-                    };
-                    for t in teeth {
-                        let p = missing_or_hidden(&t);
-                        st.set_crown(&t, c, p);
-                    }
-                }
-                ToothPaintingType::Extraction => {
-                    if let Some(t) = st.tooth(tooth) {
-                        t.big_x = Some(dark);
-                    }
-                }
-                ToothPaintingType::FillingDark => {
-                    if let Some(t) = st.tooth(tooth) {
-                        t.set_surfaces(surf, dark);
-                    }
-                }
-                ToothPaintingType::FillingLight => {
-                    if let Some(t) = st.tooth(tooth) {
-                        t.set_surfaces(surf, light);
-                    }
-                }
-                ToothPaintingType::Implant => {
-                    if let Some(t) = st.tooth(tooth) {
-                        t.is_implant = true;
-                        t.color_implant = dark;
-                    }
-                }
-                ToothPaintingType::PostBU => {
-                    if let Some(t) = st.tooth(tooth) {
-                        t.set_visible(Group::Buildup, true);
-                        t.set_color(Group::Buildup, dark);
-                    }
-                }
-                ToothPaintingType::RCT => {
-                    if let Some(t) = st.tooth(tooth) {
-                        t.is_rct = true;
-                        t.color_rct = dark;
-                    }
-                }
-                ToothPaintingType::Sealant => {
-                    if let Some(t) = st.tooth(tooth) {
-                        t.is_sealant = true;
-                        t.color_sealant = dark;
-                    }
-                }
-                // The OpenGL chart shows text only for a watch ("W"); retained roots and space maintainers not at all.
-                ToothPaintingType::Text => {
-                    if code.paint_text == "W" {
-                        if let Some(t) = st.tooth(tooth) {
-                            t.watch = Some(dark);
-                        }
-                    }
-                }
-                ToothPaintingType::Veneer => {
-                    if let Some(t) = st.tooth(tooth) {
-                        t.set_surfaces("BFV", light);
-                        for g in [Group::EnamelF, Group::DF, Group::MF, Group::IF] {
-                            t.set_color(g, light);
-                        }
-                    }
-                }
-                _ => {}
-            }
-            let _ = &range;
-        }
+        st.apply_initials(&initials_copy);
+        let procs: Vec<PaintProc> = graphical
+            .iter()
+            .map(|(r, stat)| PaintProc { code: r.proc_code.clone(), stat: *stat, tooth: r.raw_tooth.clone(), surf: r.surf_raw.clone(), tooth_range: r.tooth_range.clone(), hide_graphics: r.hide_graphics })
+            .collect();
+        paint_procs(&mut st, &procs, &codes, &defs, &initials_copy, false);
         Ok(st)
+    }
+}
+
+impl Session {
+    /// The chart a sheet prints (SheetPrinting.GetToothChartHelper): the tooth initials, then the procedures given
+    /// (already filtered and sorted) painted as SheetPrinting.DrawProcsGraphics paints them; the sheet's colors.
+    pub fn tooth_chart_sheet_state(&mut self, pat_num: i64, procs: &[PaintProc]) -> Result<ToothChartState> {
+        let defs = self.db.select::<Def>("WHERE Category = ? AND IsHidden = 0 ORDER BY ItemOrder", (DefCat::ChartGraphicColors.0,))?;
+        let all_defs = self.db.select::<Def>("WHERE Category = ? ORDER BY ItemOrder", (DefCat::ChartGraphicColors.0,))?;
+        let dc = |i: usize| all_defs.get(i).map_or(0, |d| d.item_color);
+        let mut st = ToothChartState {
+            teeth: BTreeMap::new(),
+            color_background: dc(14),
+            color_text: dc(15),
+            color_text_highlight: dc(12),
+            color_back_highlight: dc(13),
+            nomenclature: self.db.pref("UseInternationalToothNumbers")?.and_then(|v| v.parse().ok()).unwrap_or(0),
+            drawings: vec![],
+        };
+        for i in 1..=52 {
+            let id = from_ordinal(i);
+            st.teeth.insert(id.clone(), ToothState::new(&id));
+        }
+        let initials = if pat_num == 0 { vec![] } else { self.db.select::<ToothInitial>("WHERE PatNum = ?", (pat_num,))? };
+        for ti in initials.iter().filter(|t| t.initial_type == ToothInitialType::Primary) {
+            st.set_primary(&ti.tooth_num);
+        }
+        st.apply_initials(&initials);
+        let codes: std::collections::HashMap<String, ProcedureCode> = self.db.select::<ProcedureCode>("", ())?.into_iter().map(|c| (c.proc_code.clone(), c)).collect();
+        paint_procs(&mut st, procs, &codes, &defs, &initials, true);
+        Ok(st)
+    }
+}
+
+/// A procedure as the chart paints it (raw database values).
+#[derive(Clone, Debug)]
+pub struct PaintProc {
+    pub code: String,
+    pub stat: ProcStat,
+    pub tooth: String,
+    pub surf: String,
+    pub tooth_range: String,
+    pub hide_graphics: bool,
+}
+
+/// DrawProcGraphics (the Chart module's; with `sheet`, SheetPrinting.DrawProcsGraphics, which doesn't skip procedures
+/// without painting or for the whole mouth). The tooth color by provider preference is off unless the user has it.
+fn paint_procs(st: &mut ToothChartState, procs: &[PaintProc], codes: &std::collections::HashMap<String, ProcedureCode>, defs: &[Def], initials: &[ToothInitial], sheet: bool) {
+    let short = |i: usize| defs.get(i).map_or(0, |d| d.item_color);
+let missing_or_hidden = |id: &str| initials.iter().any(|t| t.tooth_num == id && matches!(t.initial_type, ToothInitialType::Missing | ToothInitialType::Hidden));
+    // DrawProcGraphics (the tooth color by provider preference is off unless the user has it).
+    for r in procs {
+        let stat = r.stat;
+        if r.hide_graphics {
+            continue;
+        }
+        let Some(code) = codes.get(&r.code) else { continue };
+        if !sheet && (code.paint_type == ToothPaintingType::None || code.treat_area == TreatmentArea::Mouth) {
+            continue;
+        }
+        if code.paint_type == ToothPaintingType::Extraction && matches!(stat, ProcStat::C | ProcStat::EC | ProcStat::EO) {
+            continue;
+        }
+        // ToothChartRelay.GetToothColors.
+        let (dark, light) = if code.graphic_color != 0 && stat != ProcStat::TPi {
+            (code.graphic_color, code.graphic_color)
+        } else {
+            match stat {
+                ProcStat::C => (short(1), short(6)),
+                ProcStat::TP => (short(0), short(5)),
+                ProcStat::EC => (short(2), short(7)),
+                ProcStat::EO => (short(3), short(8)),
+                ProcStat::R => (short(4), short(9)),
+                ProcStat::Cn => (short(16), short(17)),
+                _ => (-1, -1),
+            }
+        };
+        let tooth = r.tooth.as_str();
+        let range: Vec<String> = r.tooth_range.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect();
+        let surf = r.surf.as_str();
+        match code.paint_type {
+            ToothPaintingType::BridgeDark | ToothPaintingType::BridgeLight => {
+                let c = if code.paint_type == ToothPaintingType::BridgeDark { dark } else { light };
+                let p = missing_or_hidden(tooth);
+                st.set_crown(tooth, c, p);
+            }
+            ToothPaintingType::CrownDark => st.set_crown(tooth, dark, false),
+            ToothPaintingType::CrownLight => st.set_crown(tooth, light, false),
+            ToothPaintingType::DentureDark | ToothPaintingType::DentureLight => {
+                let c = if code.paint_type == ToothPaintingType::DentureDark { dark } else { light };
+                let teeth: Vec<String> = match surf {
+                    "U" => (2..16).map(|t| t.to_string()).collect(),
+                    "L" => (18..32).map(|t| t.to_string()).collect(),
+                    _ => r.tooth_range.split(',').map(|x| x.to_string()).collect(),
+                };
+                for t in teeth {
+                    let p = missing_or_hidden(&t);
+                    st.set_crown(&t, c, p);
+                }
+            }
+            ToothPaintingType::Extraction => {
+                if let Some(t) = st.tooth(tooth) {
+                    t.big_x = Some(dark);
+                }
+            }
+            ToothPaintingType::FillingDark => {
+                if let Some(t) = st.tooth(tooth) {
+                    t.set_surfaces(surf, dark);
+                }
+            }
+            ToothPaintingType::FillingLight => {
+                if let Some(t) = st.tooth(tooth) {
+                    t.set_surfaces(surf, light);
+                }
+            }
+            ToothPaintingType::Implant => {
+                if let Some(t) = st.tooth(tooth) {
+                    t.is_implant = true;
+                    t.color_implant = dark;
+                }
+            }
+            ToothPaintingType::PostBU => {
+                if let Some(t) = st.tooth(tooth) {
+                    t.set_visible(Group::Buildup, true);
+                    t.set_color(Group::Buildup, dark);
+                }
+            }
+            ToothPaintingType::RCT => {
+                if let Some(t) = st.tooth(tooth) {
+                    t.is_rct = true;
+                    t.color_rct = dark;
+                }
+            }
+            ToothPaintingType::Sealant => {
+                if let Some(t) = st.tooth(tooth) {
+                    t.is_sealant = true;
+                    t.color_sealant = dark;
+                }
+            }
+            // The OpenGL chart shows text only for a watch ("W"); retained roots and space maintainers not at all.
+            ToothPaintingType::Text => {
+                if code.paint_text == "W" {
+                    if let Some(t) = st.tooth(tooth) {
+                        t.watch = Some(dark);
+                    }
+                }
+            }
+            ToothPaintingType::Veneer => {
+                if let Some(t) = st.tooth(tooth) {
+                    t.set_surfaces("BFV", light);
+                    for g in [Group::EnamelF, Group::DF, Group::MF, Group::IF] {
+                        t.set_color(g, light);
+                    }
+                }
+            }
+            _ => {}
+        }
+        let _ = &range;
     }
 }

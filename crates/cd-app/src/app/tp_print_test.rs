@@ -28,7 +28,8 @@ impl Guard {
         d.execute(
             &format!(
                 "INSERT INTO proctp (TreatPlanNum,PatNum,ItemOrder,Priority,ToothNumTP,Surf,ProcCode,Descript,FeeAmt,PriInsAmt,SecInsAmt,PatAmt,FeeAllowed,DateTP) VALUES \
-                 (9742,{PAT},0,0,'3','O','D2391','Composite',120,0,0,120,-1,'2026-03-04'),(9742,{PAT},1,0,'','','D1110','Prophy',80,0,0,80,-1,'2026-03-04')"
+                 (9742,{PAT},0,0,'3','O','D2391','Composite',120,0,0,120,-1,'2026-03-04'),(9742,{PAT},1,0,'','','D1110','Prophy',80,0,0,80,-1,'2026-03-04'),\
+                 (9742,{PAT},2,0,'14','O','T4528','Zz filling',50,0,0,50,-1,'2026-03-04')"
             ),
             (),
         )
@@ -117,5 +118,23 @@ fn print_and_preview_treatment_plan() {
     let pdf = std::fs::read(&opened[0]).unwrap();
     assert!(pdf.starts_with(b"%PDF"));
     assert_eq!(printing::HOOK.lock().unwrap().as_ref().unwrap().len(), 1, "Preview doesn't print");
+    // The tooth chart picture, 500 by 370, in the PDF; the plan's filling on 14 painted in the treatment planned color.
+    assert!(pdf.windows(10).any(|w| w == b"/Width 500") && pdf.windows(11).any(|w| w == b"/Height 370"), "the chart picture is in the PDF");
+    {
+        let m = main(&mut h);
+        let plan = m.session.db.select_one::<cd_model::TreatPlan>(9742).unwrap().unwrap();
+        let module = m.session.tp_module(PAT).unwrap();
+        let lines = m.session.tp_print_lines(&module, &plan, &[]).unwrap();
+        let tp = cd_core::treat_plan_print::TpSheetPlan { plan, lines };
+        let st = m.session.tp_tooth_chart_state(&tp, true).unwrap();
+        let tp_dark = m.session.db.rows("SELECT ItemColor FROM definition WHERE Category=22 AND IsHidden=0 ORDER BY ItemOrder LIMIT 1", ()).unwrap()[0][0].as_i64() as i32;
+        assert_eq!(st.teeth["14"].group(cd_core::tooth_chart::Group::O), (tp_dark, true), "14's occlusal surface");
+        let bg = m.session.db.rows("SELECT ItemColor FROM definition WHERE Category=22 ORDER BY ItemOrder LIMIT 14,1", ()).unwrap()[0][0].as_i64() as u32;
+        let img = cd_core::tooth_render::render(&st, 500, 370);
+        assert_eq!(img.get_pixel(2, 2).0, [(bg >> 16) as u8, (bg >> 8) as u8, bg as u8, 255], "the sheet's chart background");
+        let c = tp_dark as u32;
+        let painted = img.pixels().filter(|px| px.0[0].abs_diff((c >> 16) as u8) < 40 && px.0[1].abs_diff((c >> 8) as u8) < 40 && px.0[2].abs_diff(c as u8) < 40).count();
+        assert!(painted > 50, "the filling shows: {painted} pixels");
+    }
     assert_eq!(one(&mut h, &format!("SELECT COUNT(*) FROM document WHERE PatNum={PAT}")), cats.split(',').count().to_string());
 }
