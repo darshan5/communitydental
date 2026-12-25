@@ -295,12 +295,6 @@ impl Session {
         let fam_nums: Vec<String> = family.iter().map(|p| p.pat_num.to_string()).collect();
         let fam = fam_nums.join(",");
         let pay_plan_version: i64 = self.db.pref("PayPlansVersion")?.and_then(|v| v.parse().ok()).unwrap_or(1);
-        if pay_plan_version == 2 || pay_plan_version == 3 {
-            let links = self.db.rows(&format!("SELECT COUNT(*) FROM payplanlink INNER JOIN payplan ON payplan.PayPlanNum=payplanlink.PayPlanNum WHERE payplan.PatNum IN ({fam}) OR payplan.Guarantor IN ({fam})"), ())?;
-            if links.first().is_some_and(|r| r[0].as_i64() > 0) {
-                return fail("The Account module for a family with dynamic payment plans, when payment plans age by credits or not at all (Setup, PayPlansVersion), is not built yet in this program.");
-            }
-        }
         if compute_aging {
             self.compute_aging(p0.guarantor)?;
         }
@@ -1088,8 +1082,91 @@ impl Session {
                 ..Default::default()
             });
         }
+        // Dynamic payment plans (credits): versions 2 and 3 show each linked production as a credit, since dynamic
+        // plans make no credit charges. Not on invoices or limited statements.
+        if (v == 2 || v == 3) && !ctx.opts.invoice {
+            let show_proc_date = self.db.pref("PayPlanItemDateShowProc")?.as_deref() == Some("1");
+            for r in self.db.rows_text(&dpp_credits_sql(Some(fam)))? {
+                let link_type = r[2].as_i64();
+                // Treatment planned procedure credits are never shown.
+                if link_type == 2 && r[11].as_i64() != 2 {
+                    continue;
+                }
+                let num = r[8].as_i64();
+                let mut amt = r[0].as_f64();
+                if amt == 0.0 {
+                    amt = r[7].as_f64();
+                }
+                let (adj, proc_) = if link_type == 1 { (num.to_string(), String::new()) } else { (String::new(), num.to_string()) };
+                // The text protocol gives dates as text.
+                let dt = |v: &cd_model::table::Val| {
+                    let t = v.as_str();
+                    chrono::NaiveDateTime::parse_from_str(&t, "%Y-%m-%d %H:%M:%S")
+                        .or_else(|_| chrono::NaiveDate::parse_from_str(&t, "%Y-%m-%d").map(|d| d.and_time(chrono::NaiveTime::MIN)))
+                        .unwrap_or(cd_model::table::MIN_DATETIME)
+                };
+                let date = if show_proc_date { dt(&r[14]) } else { dt(&r[3]) };
+                let clinic = r[9].as_i64();
+                let pat = r[4].as_i64();
+                rows.push(AccountRow {
+                    credits_d: amt,
+                    credits: n2(amt),
+                    clinic: ctx.clinic(clinic),
+                    clinic_num: clinic,
+                    color: ctx.color(6),
+                    date_time: date.date().and_time(chrono::NaiveTime::MIN),
+                    date: date_text(date),
+                    patient: ctx.pat_name(pat),
+                    pat_num: pat,
+                    pay_plan_num: r[6].as_i64(),
+                    // PayPlanChargeType.Credit's description.
+                    proc_code: "PayPln: Production".into(),
+                    procs_on_obj: proc_,
+                    adjusts_on_obj: adj,
+                    prov: ctx.prov(r[10].as_i64()),
+                    ..Default::default()
+                });
+            }
+        }
         Ok(())
     }
+}
+
+/// AccountModules.GetDynamicPayPlanCreditsString: each dynamic plan link with its production's fee net of
+/// adjustments, insurance and splits; for one family, or every patient when none is given.
+pub(crate) fn dpp_credits_sql(fam: Option<&str>) -> String {
+    let f = |w: &str| fam.map(|f| format!("{w} {f}) ")).unwrap_or_default();
+    format!(
+        "SELECT payplanlink.AmountOverride,payplanlink.FKey,payplanlink.LinkType,payplanlink.SecDateTEntry,\
+         payplan.PatNum,payplan.dynamicPayPlanTPOption,payplan.PayPlanNum,\
+         prodlink.Fee,prodlink.Num,prodlink.ClinicNum,prodlink.ProvNum,prodlink.ProcStatus,prodlink.DiscountPlanAmt,prodlink.Discount,prodlink.ProdDate \
+         FROM payplanlink INNER JOIN payplan ON payplan.PayPlanNum = payplanlink.PayPlanNum LEFT JOIN ( \
+         SELECT procedurelog.PatNum,(procedurelog.ProcFee*(procedurelog.UnitQty+procedurelog.BaseUnits)\
+         +COALESCE(procAdj.AdjAmt,0)+COALESCE(procClaimProc.InsPay,0)+COALESCE(procClaimProc.WriteOff,0)+COALESCE(procSplit.SplitAmt,0)) Fee,\
+         procedurelog.ProcNum Num,payplanlink.LinkType,payplanlink.PayPlanLinkNum,procedurelog.ClinicNum,procedurelog.ProvNum,\
+         procedurelog.ProcStatus,procedurelog.DiscountPlanAmt,procedurelog.Discount,procedurelog.ProcDate AS ProdDate \
+         FROM payplanlink INNER JOIN procedurelog ON procedurelog.ProcNum=payplanlink.FKey AND payplanlink.LinkType=2 \
+         LEFT JOIN (SELECT SUM(adjustment.AdjAmt) AdjAmt,adjustment.ProcNum,adjustment.PatNum,adjustment.ProvNum,adjustment.ClinicNum FROM adjustment {}\
+         GROUP BY adjustment.ProcNum,adjustment.PatNum,adjustment.ProvNum,adjustment.ClinicNum)procAdj ON procAdj.ProcNum=procedurelog.ProcNum \
+         AND procAdj.PatNum=procedurelog.PatNum AND procAdj.ProvNum=procedurelog.ProvNum AND procAdj.ClinicNum=procedurelog.ClinicNum \
+         LEFT JOIN (SELECT SUM(COALESCE((CASE WHEN claimproc.Status IN (1,4,7) THEN claimproc.InsPayAmt WHEN claimproc.InsEstTotalOverride!=-1 \
+         THEN claimproc.InsEstTotalOverride ELSE claimproc.InsPayEst END),0)*-1) InsPay,SUM(COALESCE((CASE WHEN claimproc.Status IN (1,4,7) \
+         THEN claimproc.WriteOff WHEN claimproc.WriteOffEstOverride!=-1 THEN claimproc.WriteOffEstOverride WHEN claimproc.WriteOffEst!=-1 \
+         THEN claimproc.WriteOffEst ELSE 0 END),0)*-1) WriteOff,claimproc.ProcNum FROM claimproc WHERE claimproc.Status!=2 {}\
+         GROUP BY claimproc.ProcNum)procClaimProc ON procClaimProc.ProcNum=procedurelog.ProcNum \
+         LEFT JOIN (SELECT SUM(paysplit.SplitAmt)*-1 SplitAmt,paysplit.ProcNum FROM paysplit WHERE paysplit.PayPlanNum=0 {}\
+         GROUP BY paysplit.ProcNum)procSplit ON procSplit.ProcNum=procedurelog.ProcNum \
+         UNION ALL SELECT adjustment.PatNum,adjustment.AdjAmt + COALESCE(adjSplit.SplitAmt,0) Fee,adjustment.AdjNum Num,payplanlink.LinkType,\
+         payplanlink.PayPlanLinkNum,adjustment.ClinicNum,adjustment.ProvNum,'0','0','0',adjustment.AdjDate AS ProdDate FROM payplanlink \
+         INNER JOIN adjustment ON adjustment.AdjNum=payplanlink.FKey AND payplanlink.LinkType=1 \
+         LEFT JOIN (SELECT SUM(COALESCE(paysplit.SplitAmt,0))*-1 SplitAmt,paysplit.AdjNum FROM paysplit WHERE paysplit.PayPlanNum=0 {}\
+         GROUP BY paysplit.AdjNum)adjSplit ON adjSplit.AdjNum=adjustment.AdjNum) prodlink ON prodlink.PayPlanLinkNum=payplanlink.PayPlanLinkNum {}",
+        fam.map(|f| format!("WHERE adjustment.PatNum IN ({f}) ")).unwrap_or_default(),
+        f("AND claimproc.PatNum IN ("),
+        f("AND paysplit.PatNum IN ("),
+        f("AND paysplit.PatNum IN ("),
+        fam.map(|f| format!("WHERE (payplan.Guarantor IN ({f}) OR payplan.PatNum IN ({f}))")).unwrap_or_default(),
+    )
 }
 
 /// The aging panel at the top of the module (FillAging), from the guarantor's row after aging.

@@ -81,6 +81,79 @@ fn main() {
                     Err(e) => println!("MSG {}", e.0),
                 }
             }
+            "totalline" => {
+                // PayAsTotal: the total line, its edit window's Save with these boxes, the lines marked received.
+                let n: i64 = f[0].parse().unwrap();
+                let pick: i64 = f[6].parse().unwrap();
+                let mut v = s.claim_open(n, false).unwrap();
+                let line = match s.claim_pay_as_total_start(&v) {
+                    Ok(l) => l,
+                    Err(e) if e.0 == cd_core::claims::INS_PAY_PLAN_PICK => {
+                        println!("ASK payplan {}", s.claim_ins_pay_plans(&v).unwrap().len());
+                        v.ins_pay_plan_pick = Some(pick);
+                        s.claim_pay_as_total_start(&v).unwrap()
+                    }
+                    Err(e) => {
+                        println!("MSG {}", e.0);
+                        continue;
+                    }
+                };
+                let e = cd_core::claims::TotalLineEdit {
+                    date_cp: cd_core::format::short_date(line.date_cp),
+                    prov: f[5].parse().unwrap(),
+                    ded: f[1].into(),
+                    ins_pay: f[2].into(),
+                    write_off: f[3].into(),
+                    remarks: f[4].into(),
+                    tracking: line.claim_payment_tracking,
+                };
+                match s.claim_pay_as_total_save(&mut v, &line, &e) {
+                    Ok(()) => println!("DONE"),
+                    Err(e) => println!("MSG {}", e.0),
+                }
+            }
+            "checknew" => {
+                // Batch Insurance's Add, then the check window's Save with these boxes and the required fields answer.
+                let mut c = s.check_new().unwrap();
+                let mut fl = s.check_fields(&c);
+                fl.carrier = f[0].into();
+                fl.amount = f[1].into();
+                fl.check_num = f[2].into();
+                fl.date_issued = f[3].into();
+                fl.deposit_date = f[4].into();
+                fl.deposit_amount = f[5].into();
+                fl.deposit_batch = f[6].into();
+                fl.deposit_account = f[7].parse().unwrap();
+                c.new_save_click();
+                match s.check_save(&mut c, &fl, false) {
+                    Ok(Some(q)) if q == cd_core::claims::CHECK_REQUIRED_QUESTION => {
+                        println!("ASK Required fields are missing or incorrect.");
+                        if f[8] != "Y" {
+                            println!("STOP");
+                            continue;
+                        }
+                        c.required_ok = true;
+                        match s.check_save(&mut c, &fl, false) {
+                            Ok(None) => println!("DONE"),
+                            Ok(Some(q)) => println!("ASK {q}"),
+                            Err(e) => println!("MSG {}", e.0),
+                        }
+                    }
+                    Ok(None) => println!("DONE"),
+                    Ok(Some(q)) => println!("ASK {q}"),
+                    Err(e) => println!("MSG {}", e.0),
+                }
+            }
+            "payplans" => {
+                let n: i64 = f[0].parse().unwrap();
+                let v = s.claim_open(n, false).unwrap();
+                let rows = s.claim_ins_pay_plans(&v).unwrap();
+                let count = s.claim_ins_pay_plan_count(&v).unwrap();
+                println!("PLANS {count}");
+                for r in rows {
+                    println!("{}|{}", r.pay_plan_num, r.cells.join("|"));
+                }
+            }
             _ => panic!("mode"),
         }
     }

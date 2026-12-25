@@ -697,6 +697,44 @@ pub struct ClaimView {
     pub rows: Vec<Vec<String>>,
     pub carrier: String,
     pub providers: Vec<Provider>,
+    /// ClaimEditShowPayTracking: the claim payment tracking definitions (all, hidden ones too, in order), else None.
+    /// The payment window offers the visible ones; the claim's grid names any.
+    pub pay_tracking: Option<Vec<Def>>,
+    /// FormPayPlanSelect's answer when the patient has several insurance payment plans: Some(plan), Some(0) for
+    /// Cancel (no plan); None when not asked (By Procedure and By Total then stop with INS_PAY_PLAN_PICK).
+    pub ins_pay_plan_pick: Option<i64>,
+}
+
+/// FormClaimProc's boxes for a total payment line.
+#[derive(Clone, Debug, Default)]
+pub struct TotalLineEdit {
+    pub date_cp: String,
+    pub prov: i64,
+    pub ded: String,
+    pub ins_pay: String,
+    pub write_off: String,
+    pub remarks: String,
+    pub tracking: i64,
+}
+
+/// Refusal used when several insurance payment plans fit and the window hasn't asked which one yet.
+pub const INS_PAY_PLAN_PICK: &str = "Choose the insurance payment plan first.";
+
+/// A row of FormPayPlanSelect: the plan and its cells (date, patient, category, total cost, balance, due now, active).
+#[derive(Clone, Debug, Default)]
+pub struct InsPayPlanRow {
+    pub pay_plan_num: i64,
+    pub cells: Vec<String>,
+}
+
+impl ClaimView {
+    /// The Pay Tracking cell of a claim line (24.3's Defs.GetDef name, blank for none).
+    pub fn pay_tracking_name(&self, def_num: i64) -> String {
+        match &self.pay_tracking {
+            Some(defs) if def_num != 0 => defs.iter().find(|d| d.def_num == def_num).map(|d| d.item_name.clone()).unwrap_or_default(),
+            _ => String::new(),
+        }
+    }
 }
 
 /// What the user can change (a subset of 24.3's window).
@@ -770,7 +808,12 @@ impl Session {
         let all_provs: HashMap<i64, String> = self.db.select::<Provider>("", ())?.into_iter().map(|p| (p.prov_num, p.abbr)).collect();
         let plan = self.db.select_one::<InsPlan>(claim.plan_num)?.unwrap_or_default();
         let carrier = self.db.select_one::<Carrier>(plan.carrier_num)?.map(|c| c.carrier_name).unwrap_or_default();
-        let mut v = ClaimView { old: claim.clone(), claim, is_new, patient, claim_procs, procs, rows: vec![], carrier, providers };
+        let pay_tracking = if self.db.pref("ClaimEditShowPayTracking")?.as_deref() == Some("1") {
+            Some(self.db.select::<Def>("WHERE Category = ? ORDER BY ItemOrder", (DefCat::ClaimPaymentTracking.0,))?)
+        } else {
+            None
+        };
+        let mut v = ClaimView { old: claim.clone(), claim, is_new, patient, claim_procs, procs, rows: vec![], carrier, providers, pay_tracking, ins_pay_plan_pick: None };
         v.rows = claim_rows(&v, &codes, &all_provs);
         Ok(v)
     }
@@ -1417,7 +1460,7 @@ impl Session {
                 c.ins_pay_amt = c.ins_pay_est;
                 c.pay_plan_num = 0;
                 if k == 0 {
-                    c.pay_plan_num = self.ins_pay_plan_for(c.pat_num, c.plan_num, c.ins_sub_num, c.claim_num)?;
+                    c.pay_plan_num = self.ins_pay_plan_for(c.pat_num, c.plan_num, c.ins_sub_num, c.claim_num, v.ins_pay_plan_pick)?;
                 } else {
                     c.pay_plan_num = out.first().map_or(0, |l: &PayLine| l.cp.pay_plan_num);
                 }
@@ -1443,6 +1486,140 @@ impl Session {
         Ok(out)
     }
 
+    /// Which By Total 24.3 runs: true for the amount spread over the lines (ClaimPayByTotalSplitsAuto, no
+    /// capitation lines), false for one total payment line (PayAsTotal).
+    pub fn claim_pay_total_splits(&mut self, v: &ClaimView) -> Result<bool> {
+        let has_cap = v.claim_procs.iter().any(|c| c.status == ClaimProcStatus::CapClaim);
+        Ok(self.db.pref("ClaimPayByTotalSplitsAuto")?.as_deref() == Some("1") && !has_cap)
+    }
+
+    /// PayAsTotal's start: butPayTotal_Click's checks, then the total payment line (ProcNum 0) inserted with the
+    /// deductibles and estimates of the lines not received, for the edit window (FormClaimProc) that opens next.
+    pub fn claim_pay_as_total_start(&mut self, v: &ClaimView) -> Result<ClaimProc> {
+        self.require(EnumPermType::InsPayCreate)?;
+        if v.claim.claim_type == "PreAuth" {
+            return fail("PreAuthorizations can only be entered by procedure.");
+        }
+        if v.claim.claim_status == "I" {
+            return fail("Cannot receive a claim with a status of 'Hold for In Process'.");
+        }
+        if self.db.pref("OrthoInsPayConsolidated")?.as_deref() == Some("1") {
+            return not_built("Consolidated ortho insurance payments");
+        }
+        let mut ded = 0.0;
+        let mut pay = 0.0;
+        for c in v.claim_procs.iter().filter(|c| c.status == ClaimProcStatus::NotReceived && !c.is_overpay && c.proc_num != 0) {
+            ded += c.ded_applied;
+            pay += c.ins_pay_est;
+        }
+        let now = self.db.now()?;
+        let mut c = ClaimProc {
+            claim_num: v.claim.claim_num,
+            pat_num: v.claim.pat_num,
+            prov_num: v.claim.prov_treat,
+            ded_applied: ded,
+            status: ClaimProcStatus::Received,
+            ins_pay_amt: pay,
+            plan_num: v.claim.plan_num,
+            ins_sub_num: v.claim.ins_sub_num,
+            date_cp: self.today(),
+            proc_date: v.claim.date_service,
+            date_entry: now.date(),
+            clinic_num: v.claim.clinic_num,
+            sec_date_entry: v.claim.sec_date_entry,
+            ..Default::default()
+        };
+        c.pay_plan_num = self.ins_pay_plan_for(c.pat_num, c.plan_num, c.ins_sub_num, c.claim_num, v.ins_pay_plan_pick)?;
+        self.cp_insert(&mut c)?;
+        Ok(self.db.select_one::<ClaimProc>(c.claim_proc_num)?.unwrap_or(c))
+    }
+
+    /// FormClaimProc's Cancel on the new total payment line: it is deleted again.
+    pub fn claim_pay_as_total_cancel(&mut self, c: &ClaimProc) -> Result<()> {
+        self.db.execute("DELETE FROM claimproc WHERE ClaimProcNum = ?", (c.claim_proc_num,))?;
+        Ok(())
+    }
+
+    /// FormClaimProc's Save for the total payment line, then the rest of PayAsTotal: the lines not received are
+    /// marked received (deductibles folded into their estimates).
+    pub fn claim_pay_as_total_save(&mut self, v: &mut ClaimView, line: &ClaimProc, e: &TotalLineEdit) -> Result<()> {
+        let num = |t: &str| -> Option<f64> { if t.trim().is_empty() { Some(0.0) } else { t.trim().parse().ok() } };
+        let (Some(ded), Some(pay), Some(wo)) = (num(&e.ded), num(&e.ins_pay), num(&e.write_off)) else { return fail("Please fix data entry errors first.") };
+        let Some(date_cp) = crate::format::parse_short_date(&e.date_cp) else { return fail("Please fix data entry errors first.") };
+        let future = self.db.pref("FutureTransDatesAllowed")?.as_deref() == Some("1") || self.db.pref("AllowFutureInsPayments")?.as_deref() == Some("1");
+        if date_cp > self.today() && !future {
+            return fail("Payment date cannot be for the future.");
+        }
+        let old = self.db.select_one::<ClaimProc>(line.claim_proc_num)?.unwrap_or_else(|| line.clone());
+        let mut c = old.clone();
+        c.ded_applied = ded;
+        c.ins_pay_amt = pay;
+        c.write_off = wo;
+        if c.write_off < 0.0 && c.status != ClaimProcStatus::Supplemental {
+            return fail("Only supplemental payments may have a negative write-off amount.");
+        }
+        let others: f64 = self
+            .db
+            .select::<ClaimProc>("WHERE ClaimNum = ? AND ProcNum = 0 AND Status IN (?, ?)", (c.claim_num, ClaimProcStatus::Received.0, ClaimProcStatus::Supplemental.0))?
+            .iter()
+            .filter(|x| x.claim_proc_num != c.claim_proc_num)
+            .map(|x| x.write_off)
+            .sum();
+        if others + c.write_off < 0.0 {
+            return fail(format!("The current write-off value will cause the procedure's total write-off to be negative.  Please change it to at least {} to continue.", c.write_off - (others + c.write_off)));
+        }
+        self.require_dated(EnumPermType::InsPayEdit, date_cp, 0, -1.0)?;
+        if e.prov != 0 {
+            c.prov_num = e.prov;
+        }
+        c.date_cp = date_cp;
+        c.remarks = e.remarks.clone();
+        c.claim_payment_tracking = e.tracking;
+        self.cp_update(&mut c, &old, true)?;
+        if c != old {
+            self.db.execute("DELETE FROM claimproc WHERE ClaimNum = ? AND IsTransfer != 0", (c.claim_num,))?;
+        }
+        let user = self.user.clone();
+        let plan_text = self.ins_plan_descript(c.plan_num, c.ins_sub_num, c.pat_num)?;
+        if c.prov_num != old.prov_num {
+            let abbr = |n: i64, s: &mut Session| s.db.select_one::<Provider>(n).ok().flatten().map(|p| p.abbr).unwrap_or_default();
+            let text = format!("Total Payment for {plan_text}. Provider changed from {} to {}", abbr(old.prov_num, self), abbr(c.prov_num, self));
+            security_log::write(&mut self.db, &user, EnumPermType::ClaimProcClaimAttachedProvEdit, c.pat_num, &text, 0)?;
+        }
+        // MakeAuditTrailEntries (no procedure on a total line; called from the claim window).
+        let mut wo_log = String::new();
+        if old.write_off != c.write_off {
+            wo_log += &format!("Write-off amount changed from {} to {}. ", crate::format::currency(old.write_off), crate::format::currency(c.write_off));
+        }
+        if !wo_log.is_empty() {
+            security_log::write(&mut self.db, &user, EnumPermType::InsWriteOffEdit, c.pat_num, &wo_log, 0)?;
+        }
+        let mut pay_log = String::new();
+        if old.ins_pay_amt != c.ins_pay_amt {
+            pay_log += &format!("Insurance payment amount changed from {} to {}. ", crate::format::currency(old.ins_pay_amt), crate::format::currency(c.ins_pay_amt));
+        }
+        if old.ins_pay_est != c.ins_pay_est {
+            pay_log += &format!("Insurance payment estimate amount changed from {} to {}. ", crate::format::currency(old.ins_pay_est), crate::format::currency(c.ins_pay_est));
+        }
+        let text = if pay_log.is_empty() { format!("Insurance payment amount {}. Insurance estimate amount {}. ", crate::format::currency(c.ins_pay_amt), crate::format::currency(c.ins_pay_est)) } else { pay_log };
+        security_log::write(&mut self.db, &user, EnumPermType::InsPayCreate, c.pat_num, &text, 0)?;
+        // PayAsTotal's end: the lines not received become received.
+        let now = self.db.now()?;
+        for cp in v.claim_procs.clone().iter().filter(|x| x.status == ClaimProcStatus::NotReceived && !x.is_overpay) {
+            let o = self.db.select_one::<ClaimProc>(cp.claim_proc_num)?.unwrap_or_else(|| cp.clone());
+            let mut n = cp.clone();
+            n.status = ClaimProcStatus::Received;
+            if n.ded_applied > 0.0 {
+                n.ins_pay_est += n.ded_applied;
+                n.ded_applied = 0.0;
+            }
+            n.date_entry = now.date();
+            self.cp_update(&mut n, &o, false)?;
+        }
+        v.claim_procs = self.db.select::<ClaimProc>("WHERE ClaimNum = ? ORDER BY LineNumber", (v.claim.claim_num,))?;
+        self.refresh_claim_rows(v)
+    }
+
     /// By Total (butPayTotal_Click with ClaimPayByTotalSplitsAuto): the amount typed is spread over the lines
     /// expecting payment (ClaimProcs.ApplyAsTotalPayment), then the same payment window as By Procedure.
     pub fn claim_pay_by_total(&mut self, v: &ClaimView, amount: &str) -> Result<Vec<PayLine>> {
@@ -1457,9 +1634,8 @@ impl Session {
             return not_built("Consolidated ortho insurance payments");
         }
         let cps = &v.claim_procs;
-        let has_cap = cps.iter().any(|c| c.status == ClaimProcStatus::CapClaim);
-        if self.db.pref("ClaimPayByTotalSplitsAuto")?.as_deref() != Some("1") || has_cap {
-            return not_built("Receiving a claim as one total payment line");
+        if !self.claim_pay_total_splits(v)? {
+            return fail("Use the total payment line for this claim (ClaimPayByTotalSplitsAuto is off or the claim has capitation lines).");
         }
         if cps.iter().any(|c| c.status == ClaimProcStatus::Received) {
             return fail("As Total payments cannot be made on received claims. Use Supplemental payments instead.");
@@ -1470,7 +1646,7 @@ impl Session {
         }
         let today = self.today();
         let mut arr: Vec<ClaimProc> = cps.iter().filter(|c| matches!(c.status, ClaimProcStatus::NotReceived | ClaimProcStatus::Supplemental)).cloned().collect();
-        let plan_for_all = if arr.is_empty() { 0 } else { self.ins_pay_plan_for(v.claim.pat_num, v.claim.plan_num, v.claim.ins_sub_num, v.claim.claim_num)? };
+        let plan_for_all = if arr.is_empty() { 0 } else { self.ins_pay_plan_for(v.claim.pat_num, v.claim.plan_num, v.claim.ins_sub_num, v.claim.claim_num, v.ins_pay_plan_pick)? };
         for c in arr.iter_mut() {
             c.pay_plan_num = plan_for_all;
             c.date_cp = today;
@@ -1600,7 +1776,60 @@ impl Session {
 
     /// PayPlans.GetValidInsPayPlans: the patient's insurance payment plans for this plan and subscriber not yet paid
     /// in full, with no lines from other claims. One is used without asking; 24.3 asks when there are several.
-    fn ins_pay_plan_for(&mut self, pat_num: i64, plan_num: i64, ins_sub_num: i64, claim_num: i64) -> Result<i64> {
+    fn ins_pay_plan_for(&mut self, pat_num: i64, plan_num: i64, ins_sub_num: i64, claim_num: i64, pick: Option<i64>) -> Result<i64> {
+        let nums = self.valid_ins_pay_plans(pat_num, plan_num, ins_sub_num, claim_num)?;
+        match nums.len() {
+            0 => Ok(0),
+            1 => Ok(nums[0]),
+            // FormPayPlanSelect: the plan chosen, or none on Cancel.
+            _ => match pick {
+                Some(n) if n == 0 || nums.contains(&n) => Ok(n),
+                _ => fail(INS_PAY_PLAN_PICK),
+            },
+        }
+    }
+
+    /// How many insurance payment plans fit this claim (PayPlans.GetValidInsPayPlans).
+    pub fn claim_ins_pay_plan_count(&mut self, v: &ClaimView) -> Result<usize> {
+        Ok(self.valid_ins_pay_plans(v.claim.pat_num, v.claim.plan_num, v.claim.ins_sub_num, v.claim.claim_num)?.len())
+    }
+
+    /// The plans FormPayPlanSelect lists for this claim (several valid insurance payment plans), else empty.
+    pub fn claim_ins_pay_plans(&mut self, v: &ClaimView) -> Result<Vec<InsPayPlanRow>> {
+        let nums = self.valid_ins_pay_plans(v.claim.pat_num, v.claim.plan_num, v.claim.ins_sub_num, v.claim.claim_num)?;
+        if nums.len() < 2 {
+            return Ok(vec![]);
+        }
+        let today = self.today();
+        let mut out = vec![];
+        for n in nums {
+            let Some(pp) = self.db.select_one::<PayPlan>(n)? else { continue };
+            let pat = self.db.select_one::<Patient>(pp.pat_num)?.unwrap_or_default();
+            // GetValidInsPayPlans fills only some columns: the category and IsClosed read as unset (None, active).
+            let cat = "None".to_string();
+            let charges = self.db.select::<PayPlanCharge>("WHERE PayPlanNum = ?", (n,))?;
+            let splits: f64 = self.db.select::<PaySplit>("WHERE PayPlanNum = ?", (n,))?.iter().map(|x| x.split_amt).sum();
+            let debit = |c: &&PayPlanCharge| c.charge_type == PayPlanChargeType::Debit;
+            let total: f64 = charges.iter().filter(debit).map(|c| c.principal + c.interest).sum();
+            let balance: f64 = charges.iter().filter(debit).map(|c| c.principal + if c.charge_date <= today { c.interest } else { 0.0 }).sum::<f64>() - splits;
+            let due: f64 = charges.iter().filter(debit).filter(|c| c.charge_date <= today).map(|c| c.principal + c.interest).sum::<f64>() - splits;
+            out.push(InsPayPlanRow {
+                pay_plan_num: n,
+                cells: vec![
+                    crate::format::short_date_raw(pp.pay_plan_date),
+                    format!("{}, {}", pat.l_name, pat.f_name),
+                    cat,
+                    format!("{total:.2}"),
+                    format!("{balance:.2}"),
+                    format!("{due:.2}"),
+                    "X".into(),
+                ],
+            });
+        }
+        Ok(out)
+    }
+
+    fn valid_ins_pay_plans(&mut self, pat_num: i64, plan_num: i64, ins_sub_num: i64, claim_num: i64) -> Result<Vec<i64>> {
         let mut sql = String::from(
             "SELECT payplan.PayPlanNum,payplan.CompletedAmt,MAX(claimproc.ClaimNum) ClaimNum FROM payplan LEFT JOIN claimproc ON claimproc.PayPlanNum=payplan.PayPlanNum \
              WHERE payplan.PatNum = ? AND payplan.PlanNum = ? AND payplan.InsSubNum = ?",
@@ -1612,12 +1841,15 @@ impl Session {
         if claim_num == 0 {
             sql += " AND (MAX(claimproc.ClaimNum) IS NULL OR MAX(claimproc.ClaimNum)=0)";
         }
+        sql += " ORDER BY payplan.PayPlanDate";
         let rows = self.db.rows(&sql, (pat_num, plan_num, ins_sub_num))?;
-        match rows.len() {
-            0 => Ok(0),
-            1 => Ok(rows[0][0].as_i64()),
-            _ => not_built("Choosing among several insurance payment plans when receiving a claim"),
+        // A plan that already holds lines of this claim is the only one returned.
+        if claim_num > 0 {
+            if let Some(r) = rows.iter().find(|r| r[2].as_i64() == claim_num) {
+                return Ok(vec![r[0].as_i64()]);
+            }
         }
+        Ok(rows.iter().map(|r| r[0].as_i64()).collect())
     }
 
     /// FeeL.SaveAllowedFeesFromClaimPayment after Yes for a claim's lines with the allowed amounts given (procedure,
@@ -1776,9 +2008,7 @@ impl Session {
             l.cp.write_off = num(&l.write_off).unwrap();
             l.cp.remarks = l.remarks.clone();
         }
-        if self.db.pref("ClaimEditShowPayTracking")?.as_deref() == Some("1") {
-            return not_built("Claim payment tracking on insurance payments");
-        }
+        // ClaimEditShowPayTracking: each line's Pay Tracking choice is already on its claimproc (cp.claim_payment_tracking).
         // FeeL.SaveAllowedFeesFromClaimPayment asks to save allowed amounts to the plan's allowed fee schedule.
         let plan = self.db.select_one::<InsPlan>(lines[0].cp.plan_num)?.unwrap_or_default();
         let may_edit_fees = self.has_permission(EnumPermType::FeeSchedEdit)? || self.has_permission(EnumPermType::AllowFeeEditWhileReceivingClaim)?;
@@ -1979,9 +2209,18 @@ impl Session {
     /// chosen (PromptForPrimaryOrSecondaryClaim), then those still unsent or held figured again
     /// (ClaimPrimaryReceivedRecalcSecondary).
     pub fn claim_received_followup(&mut self, v: &ClaimView, set_waiting: bool) -> Result<()> {
-        let recalc = self.db.pref("ClaimPrimaryReceivedRecalcSecondary")?.as_deref() == Some("1");
         if set_waiting {
-            let list = self.claim_secondaries_waiting(v.claim.claim_num)?;
+            self.claim_secondaries_set_waiting(v)?;
+        }
+        self.claim_received_followup_rest(v)
+    }
+
+    /// The prompt's "Change the claim status" part (also done before "Print secondary claim(s) now"): each unsent
+    /// secondary claim set Waiting to Send (recalculated when ClaimPrimaryReceivedRecalcSecondary). Returns them.
+    pub fn claim_secondaries_set_waiting(&mut self, v: &ClaimView) -> Result<Vec<Claim>> {
+        let recalc = self.db.pref("ClaimPrimaryReceivedRecalcSecondary")?.as_deref() == Some("1");
+        let list = self.claim_secondaries_waiting(v.claim.claim_num)?;
+        {
             for mut c in list.clone() {
                 let old = c.clone();
                 c.claim_status = "W".into();
@@ -1997,6 +2236,12 @@ impl Session {
                 }
             }
         }
+        Ok(list.into_iter().map(|mut c| { c.claim_status = "W".into(); c }).collect())
+    }
+
+    /// The rest of Save after the prompt: the income transfer and the secondaries' recalculation.
+    pub fn claim_received_followup_rest(&mut self, v: &ClaimView) -> Result<()> {
+        let recalc = self.db.pref("ClaimPrimaryReceivedRecalcSecondary")?.as_deref() == Some("1");
         // PaymentEdit.MakeIncomeTransferForClaimProcs, if the user may make payments today.
         if self.income_transfer_on_receive()? && self.has_permission(EnumPermType::PaymentCreate)? && self.global_date_lock(EnumPermType::PaymentCreate, self.today()).is_ok() {
             let procs: Vec<i64> = self.db.select::<ClaimProc>("WHERE ClaimNum = ?", (v.claim.claim_num,))?.iter().map(|c| c.proc_num).collect();
@@ -2022,6 +2267,35 @@ pub struct CheckView {
     pub mode: CheckMode,
     /// Finalizing from a claim: that claim for This Claim Only, 0 for Batch.
     pub only_claim: i64,
+    /// RequiredFields of type InsPayEdit with their conditions (in 24.3's cache order).
+    pub required: Vec<(RequiredField, Vec<RequiredFieldCondition>)>,
+    /// ShowAutoDeposit when the window opened (_hasAutoDeposit), the deposit already attached (_depositOld), and
+    /// the AutoDeposit account definitions for its drop-down.
+    pub auto_deposit: bool,
+    pub deposit_old: Option<Deposit>,
+    pub deposit_accounts: Vec<Def>,
+    /// Set by the window when the user answers OK to "Required fields are missing..." for this Save click.
+    pub required_ok: bool,
+    /// This Save click already wrote the RequiredFields entry, or inserted the auto deposit (asked partial-amount
+    /// question in between): a new click clears both, as 24.3's next click starts over.
+    pub required_logged: bool,
+    pub deposit_made: Option<i64>,
+}
+
+/// The "Required fields are missing..." question of the check window (FormClaimPayEdit).
+pub const CHECK_REQUIRED_QUESTION: &str = "Required fields are missing or incorrect.  Click OK to save anyway or Cancel to return and finish payment information.";
+
+impl CheckView {
+    /// groupBoxDeposit.Visible: the auto deposit setting is on, or a deposit is attached.
+    pub fn deposit_visible(&self) -> bool {
+        self.auto_deposit || self.deposit_old.is_some()
+    }
+    /// Starts a Save click: the answers and the deposit of an earlier click don't carry over.
+    pub fn new_save_click(&mut self) {
+        self.required_ok = false;
+        self.required_logged = false;
+        self.deposit_made = None;
+    }
 }
 
 /// FormClaimPayEdit's uses: finalizing from a claim (IsFinalizePayment, the check inserted already), a new check
@@ -2046,6 +2320,11 @@ pub struct CheckFields {
     pub pay_type: i64,
     pub pay_group: i64,
     pub note: String,
+    /// The Auto Deposit Details boxes.
+    pub deposit_date: String,
+    pub deposit_amount: String,
+    pub deposit_batch: String,
+    pub deposit_account: i64,
 }
 
 impl Session {
@@ -2059,12 +2338,6 @@ impl Session {
         }
         if self.db.pref("ClaimPaymentBatchOnly")?.as_deref() == Some("1") {
             return fail("Please use Batch Insurance in Manage Module to Finalize Payments.");
-        }
-        if self.db.select::<RequiredField>("WHERE FieldType = ?", (RequiredFieldType::InsPayEdit.0,))?.iter().any(|_| true) {
-            return not_built("Required fields on insurance payments");
-        }
-        if self.db.pref("ShowAutoDeposit")?.as_deref() == Some("1") {
-            return not_built("Automatic deposits on insurance payments");
         }
         if self.db.pref("ProviderIncomeTransferShows")?.as_deref() == Some("1") {
             return not_built("The provider income transfer window after finalizing");
@@ -2125,7 +2398,13 @@ impl Session {
             let paid: f64 = cps.iter().filter(|x| x.claim_num == n).map(|x| x.ins_pay_amt).sum();
             attached.push((n, crate::format::name_lf(&pat.l_name, &pat.f_name, &pat.preferred, &pat.middle_i), sd(c.date_service), cp.carrier_name.clone(), fee, paid));
         }
-        Ok(CheckView { old: cp.clone(), payment: cp, pay_types, pay_groups, attached, mode: CheckMode::Finalize, only_claim: 0 })
+        let fields = self.db.select::<RequiredField>("WHERE FieldType = ? ORDER BY RequiredFieldNum", (RequiredFieldType::InsPayEdit.0,))?;
+        let conds = self.db.select::<RequiredFieldCondition>("ORDER BY ConditionType, RequiredFieldConditionNum", ())?;
+        let required = fields.into_iter().map(|f| { let c = conds.iter().filter(|c| c.required_field_num == f.required_field_num).cloned().collect(); (f, c) }).collect();
+        let auto_deposit = self.db.pref("ShowAutoDeposit")?.as_deref() == Some("1");
+        let deposit_old = if cp.deposit_num == 0 { None } else { self.db.select_one::<Deposit>(cp.deposit_num)? };
+        let deposit_accounts = self.db.select::<Def>("WHERE Category = ? AND IsHidden = 0 ORDER BY ItemOrder", (DefCat::AutoDeposit.0,))?;
+        Ok(CheckView { old: cp.clone(), payment: cp, pay_types, pay_groups, attached, mode: CheckMode::Finalize, only_claim: 0, required, auto_deposit, deposit_old, deposit_accounts, required_ok: false, required_logged: false, deposit_made: None })
     }
 
     pub fn check_fields(&mut self, c: &CheckView) -> CheckFields {
@@ -2142,7 +2421,71 @@ impl Session {
             pay_type,
             pay_group: p.pay_group,
             note: p.note.clone(),
+            // FillAutoDepositDetails: an attached deposit's values, else (auto deposits on) today and the amount.
+            deposit_date: match &c.deposit_old {
+                Some(d) => sd(d.date_deposit),
+                None if c.auto_deposit => crate::format::short_date_raw(self.today()),
+                None => String::new(),
+            },
+            deposit_amount: match &c.deposit_old {
+                Some(d) => crate::report_daily::dotnet_double(d.amount),
+                None if c.auto_deposit => format!("{:.2}", p.check_amt),
+                None => String::new(),
+            },
+            deposit_batch: c.deposit_old.as_ref().map(|d| d.batch.clone()).unwrap_or_default(),
+            deposit_account: c.deposit_old.as_ref().map_or(0, |d| d.deposit_account_num),
         }
+    }
+
+    /// SetRequiredFields: whether a required field (its conditions met) is blank or unchosen.
+    fn check_missing_required(&mut self, c: &CheckView, f: &CheckFields) -> Result<bool> {
+        let clinics = self.db.pref("EasyNoClinics")?.as_deref() == Some("0");
+        let shown = c.deposit_visible();
+        let mut missing = false;
+        for (field, conds) in &c.required {
+            // ConditionsAreMet.
+            let met = if conds.is_empty() {
+                true
+            } else {
+                let mut met = false;
+                let mut prev: Option<&str> = None;
+                let mut stop = false;
+                for cond in conds {
+                    let t = cond.condition_type.as_str();
+                    if met && prev == Some(t) {
+                        continue;
+                    }
+                    if !met && prev.is_some() && prev != Some(t) {
+                        stop = true;
+                        break;
+                    }
+                    met = match t {
+                        "InsPayEditClinic" => !clinics,
+                        "DepositDate" | "BatchNumber" | "DepositAccountNumber" => shown,
+                        _ => true,
+                    };
+                    prev = Some(t);
+                }
+                met && !stop
+            };
+            if !met {
+                continue;
+            }
+            let blank = match field.field_name.as_str() {
+                // The clinic picker never reports -1 (Unassigned is 0).
+                "InsPayEditClinic" => false,
+                "PaymentType" => f.pay_type == 0,
+                "CheckDate" => f.date_issued.is_empty(),
+                "PaymentAmount" => f.amount.is_empty(),
+                "CheckNumber" => f.check_num.is_empty(),
+                "DepositDate" => shown && f.deposit_date.is_empty(),
+                "BatchNumber" => shown && f.deposit_batch.is_empty(),
+                "DepositAccountNumber" => shown && f.deposit_account == 0,
+                _ => false,
+            };
+            missing |= blank;
+        }
+        Ok(missing)
     }
 
     /// FormClaimPayEdit's Save while finalizing. `partial_ok`: OK to "Amount entered does not match Total Payments".
@@ -2166,13 +2509,40 @@ impl Session {
         if !future_ins && date > now {
             return fail("Insurance Payment Date must not be a future date.");
         }
+        let user = self.user.clone();
+        if self.check_missing_required(c, f)? && !c.required_logged {
+            if !c.required_ok {
+                return Ok(Some(CHECK_REQUIRED_QUESTION.into()));
+            }
+            security_log::write(&mut self.db, &user, EnumPermType::RequiredFields, 0, "Saved claim payment with required fields missing.", c.payment.claim_payment_num)?;
+            c.required_logged = true;
+        }
         if f.pay_type == 0 {
             return fail("Payment type is required.");
+        }
+        let mut deposit_num = c.payment.deposit_num;
+        // Automatic Deposit: a new deposit when there is none, unless the payment type is marked 'N'.
+        let type_value = self.db.select_one::<Def>(f.pay_type)?.map(|d| d.item_value).unwrap_or_default();
+        if let Some(n) = c.deposit_made {
+            deposit_num = n;
+        } else if c.auto_deposit && c.deposit_old.is_none() && type_value.to_lowercase() != "n" {
+            let dd = crate::format::parse_short_date(&f.deposit_date).unwrap_or(cd_model::table::MIN_DATE);
+            if chrono::Datelike::year(&dd) < 1880 {
+                return fail("Please enter a valid Auto Deposit Date.");
+            }
+            self.require_dated(EnumPermType::DepositSlips, dd, 0, -1.0)?;
+            let mut d = Deposit { date_deposit: dd, amount: f.deposit_amount.trim().parse().unwrap_or(0.0), batch: f.deposit_batch.clone(), deposit_account_num: f.deposit_account, ..Default::default() };
+            self.db.insert(&mut d)?;
+            deposit_num = d.deposit_num;
+            c.deposit_made = Some(d.deposit_num);
+            let text = format!("Auto Deposit created via the Edit Insurance Payment window: {} New {}", crate::format::short_date_raw(dd), crate::format::currency(d.amount));
+            security_log::write(&mut self.db, &user, EnumPermType::DepositSlips, 0, &text, 0)?;
         }
         let perm = if c.mode == CheckMode::Edit { EnumPermType::InsPayEdit } else { EnumPermType::InsPayCreate };
         self.require_dated(perm, date, 0, -1.0)?;
         let attached_total: f64 = self.attached_rows(c.payment.claim_payment_num)?.iter().map(|x| x.ins_pay_amt).sum();
         let mut p = c.payment.clone();
+        p.deposit_num = deposit_num;
         if c.mode != CheckMode::New && (attached_total - amt).abs() > 0.0000001 {
             if !partial_ok {
                 return Ok(Some("Amount entered does not match Total Payments attached.\r\nIf you choose to continue, this insurance payment will be flagged as a partial payment, which will affect reports.\r\nClick OK to continue, or click Cancel to edit Amount.".into()));
@@ -2190,15 +2560,29 @@ impl Session {
         p.bank_branch = f.bank_branch.clone();
         p.carrier_name = f.carrier.clone();
         p.note = f.note.clone();
-        let user = self.user.clone();
         if c.mode == CheckMode::New {
             // ClaimPayments.Insert.
             p.sec_user_num_entry = user.user_num;
             self.db.insert(&mut p)?;
         } else {
-            // ClaimPayments.Update: the amount of a check on a deposit can't change.
+            // ClaimPayments.Update: the amount of a check on a deposit can't change; with auto deposits on, the
+            // deposit's amount must equal its other payments plus this check.
             let db = self.db.select_one::<ClaimPayment>(p.claim_payment_num)?.unwrap_or_default();
-            if db.deposit_num != 0 && db.check_amt != p.check_amt {
+            if p.deposit_num != 0 && c.auto_deposit {
+                let r = self.db.rows(
+                    "SELECT deposit.Amount, SUM(COALESCE(claimpayment.CheckAmt,0))+SUM(COALESCE(payment.PayAmt,0)) FROM deposit LEFT JOIN payment ON payment.DepositNum=deposit.DepositNum LEFT JOIN claimpayment ON claimpayment.DepositNum=deposit.DepositNum AND claimpayment.ClaimPaymentNum!=? WHERE deposit.DepositNum=?",
+                    (p.claim_payment_num, p.deposit_num),
+                )?;
+                // An aggregate always returns its one row (a missing deposit reads as amount 0).
+                match r.first() {
+                    Some(row) => {
+                        if row[1].as_f64() + p.check_amt != row[0].as_f64() {
+                            return fail("Not allowed to change the amount on checks attached to deposits.");
+                        }
+                    }
+                    None => p.deposit_num = 0,
+                }
+            } else if db.deposit_num != 0 && db.check_amt != p.check_amt {
                 return fail("Not allowed to change the amount on checks attached to deposits.");
             }
             self.db.update(&p, &db)?;

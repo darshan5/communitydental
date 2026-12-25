@@ -324,8 +324,7 @@ impl Session {
         ])
     }
 
-    /// GetPayPlansForStatement for the patient plans and the dynamic ones: (rows, amount due) of each. Dynamic
-    /// payment plans are not built yet.
+    /// GetPayPlansForStatement for the patient plans and the dynamic ones: (rows, amount due) of each.
     fn statement_pay_plans(&mut self, st: &Statement, pat: &Patient, family: &[Patient]) -> Result<(Vec<AccountRow>, f64, Vec<AccountRow>, f64)> {
         let fam = family.iter().map(|p| p.pat_num.to_string()).collect::<Vec<_>>().join(",");
         let plans = self.db.rows(
@@ -337,19 +336,30 @@ impl Session {
             ),
             (),
         )?;
-        if plans.iter().any(|r| r[7].as_i64() != 0) {
-            return fail("Statements for a family with dynamic payment plans are not built yet in this program.");
-        }
         let version: i64 = self.db.pref("PayPlansVersion")?.and_then(|v| v.trim().parse().ok()).unwrap_or(1);
         let advance: i64 = self.db.pref("PayPlansBillInAdvanceDays")?.and_then(|v| v.trim().parse().ok()).unwrap_or(0);
         let from = st.date_range_from.and_time(NaiveTime::MIN);
         let to = st.date_range_to.and_time(NaiveTime::MIN);
+        // The patient plans' table, then the dynamic plans' (isForDynamic), each with its amount due.
+        let mut tables: Vec<(Vec<AccountRow>, f64)> = vec![];
+        for dynamic in [false, true] {
         let mut out = vec![];
         let mut due = 0.0;
         for r in &plans {
+            if (r[7].as_i64() != 0) != dynamic {
+                continue;
+            }
             let num = r[4].as_i64();
-            let princ = r[0].as_f64();
-            let interest = r[1].as_f64();
+            // SetPrincipalAndInterestForDynamicPayPlans: a dynamic plan's principal and interest include what is
+            // still expected.
+            let (princ, interest) = if dynamic {
+                match self.db.select_one::<PayPlan>(num)? {
+                    Some(plan) => self.dyn_principal_interest(&plan)?,
+                    None => (r[0].as_f64(), r[1].as_f64()),
+                }
+            } else {
+                (r[0].as_f64(), r[1].as_f64())
+            };
             let mut bal = princ + interest;
             bal -= self.db.rows("SELECT COALESCE(SUM(SplitAmt),0) FROM paysplit WHERE PayPlanNum = ?", (num,))?[0][0].as_f64();
             bal -= self.db.rows(&format!("SELECT COALESCE(SUM(InsPayAmt),0) FROM claimproc WHERE PayPlanNum = {num} AND PatNum IN ({fam}) AND Status IN (1,4,5) AND (WriteOff!=0 OR InsPayAmt!=0)"), ())?[0][0].as_f64();
@@ -365,9 +375,9 @@ impl Session {
             if st.single_patient && guar != pat.pat_num && plan_pat != pat.pat_num {
                 continue;
             }
-            let mut d = format!("Payment Plan.\r\nOriginal Loan Principal: {}\r\n", currency(princ));
+            let mut d = format!("Payment Plan.\r\n{} {}\r\n", if dynamic { "Total Estimated Principal:" } else { "Original Loan Principal:" }, currency(princ));
             if interest != 0.0 {
-                d += &format!("Total Interest: {}\r\n", currency(interest));
+                d += &format!("{} {}\r\n", if dynamic { "Total Estimated Interest:" } else { "Total Interest:" }, currency(interest));
             }
             d += &format!("Amount Remaining: {}", currency(bal));
             let name = match family.iter().find(|p| p.pat_num == plan_pat) {
@@ -380,7 +390,9 @@ impl Session {
             }
             out.push(AccountRow { color: -16777216, description: d, pat_num: plan_pat, pay_plan_num: num, date_time: cd_model::table::MIN_DATETIME, ..Default::default() });
             let mut amort = self.pay_plan_amort(num)?;
-            amort.retain(|a| a.date_time <= to + chrono::Duration::days(advance));
+            // PayPlansBillInAdvanceDays can't be used with dynamic plans.
+            let until = if dynamic { to } else { to + chrono::Duration::days(advance) };
+            amort.retain(|a| a.date_time <= until);
             if let Some(last) = amort.last() {
                 due += last.balance_d;
             }
@@ -392,7 +404,11 @@ impl Session {
                 out.push(a);
             }
         }
-        Ok((out, due, vec![], 0.0))
+        tables.push((out, due));
+        }
+        let (dyn_rows, dyn_due) = tables.pop().unwrap_or_default();
+        let (out, due) = tables.pop().unwrap_or_default();
+        Ok((out, due, dyn_rows, dyn_due))
     }
 
     /// GetPayPlanAmortTable for a patient payment plan: its charges due (numbered #1, #2...) and the payments on it,

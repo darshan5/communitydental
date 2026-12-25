@@ -258,8 +258,13 @@ impl Main {
                 Some(true) => {
                     b.check_question = None;
                     if let Some((c, f)) = &mut b.check {
-                        match s.check_save(c, f, true) {
-                            Ok(_) => b.check_saved(s),
+                        let required = q == cd_core::claims::CHECK_REQUIRED_QUESTION;
+                        if required {
+                            c.required_ok = true;
+                        }
+                        match s.check_save(c, f, !required) {
+                            Ok(Some(q2)) => b.check_question = Some(q2),
+                            Ok(None) => b.check_saved(s),
                             Err(e) => b.error = Some(e.0),
                         }
                     }
@@ -298,6 +303,7 @@ impl Main {
                     super::spell::note(ui, &mut f.note, |t| t.desired_width(220.0).desired_rows(3));
                     ui.end_row();
                 });
+                super::claim::check_deposit_box(ui, c, f);
                 if let Some(e) = &b.error {
                     ui.colored_label(Color32::DARK_RED, e);
                 }
@@ -313,6 +319,7 @@ impl Main {
                 b.error = None;
             } else if save {
                 b.error = None;
+                c.new_save_click();
                 match s.check_save(c, f, false) {
                     Ok(Some(q)) => b.check_question = Some(q),
                     Ok(None) => b.check_saved(s),

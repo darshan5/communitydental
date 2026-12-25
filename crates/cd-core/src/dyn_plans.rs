@@ -332,6 +332,7 @@ impl Session {
         let codes: std::collections::HashMap<i64, ProcedureCode> = self.db.select::<ProcedureCode>("", ())?.into_iter().map(|c| (c.code_num, c)).collect();
         let adj_types: std::collections::HashMap<i64, String> = self.db.select::<Def>("WHERE Category = ?", (DefCat::AdjTypes.0,))?.into_iter().map(|d| (d.def_num, d.item_name)).collect();
         let sales_tax = self.db.pref("SalesTaxDoAutomate")?.as_deref() == Some("1");
+        let tax_percent: f64 = self.db.pref("SalesTaxPercentage")?.and_then(|v| v.trim().parse().ok()).unwrap_or(0.0);
         for l in links {
             if l.link_type == PayPlanLinkType::Procedure {
                 let Some(p) = self.db.select_one::<Procedure>(l.f_key)? else { continue };
@@ -352,8 +353,22 @@ impl Session {
                 port += adjs.iter().map(|a| a.adj_amt).sum::<f64>();
                 port = math_round2(port);
                 if p.proc_status == ProcStat::TP {
-                    if sales_tax {
-                        return not_built("Sales tax on dynamic payment plans");
+                    // Completed procedures carry their sales tax as an adjustment; planned ones get the estimate
+                    // added here (ClaimProcs.ComputeSalesTax, isEstimate).
+                    if sales_tax && codes.get(&p.code_num).is_some_and(|c| c.is_taxed) {
+                        let mut write_off = 0.0;
+                        for c in cps.iter().filter(|c| c.proc_num == p.proc_num) {
+                            if c.status == ClaimProcStatus::Estimate {
+                                if c.write_off_est_override != -1.0 {
+                                    write_off += c.write_off_est_override;
+                                } else if c.write_off_est != -1.0 {
+                                    write_off += c.write_off_est;
+                                }
+                            } else if matches!(c.status, ClaimProcStatus::Received | ClaimProcStatus::NotReceived) && c.write_off != -1.0 {
+                                write_off += c.write_off;
+                            }
+                        }
+                        port += math_round2((p.proc_fee - write_off) * (tax_percent / 100.0));
                     }
                     port -= p.discount_plan_amt;
                     port -= p.discount;
@@ -440,6 +455,133 @@ impl Session {
         }
     }
 
+    /// PayPlanProductionEntry.GetWithAmountRemaining: the production still to be charged, in the plan's order.
+    fn dyn_with_remaining(&mut self, links: &[PayPlanLink], charges_db: &[PayPlanCharge]) -> Result<Vec<ProdEntry>> {
+        let mut prod = self.production_for_links(links)?;
+        for e in prod.iter_mut() {
+            if e.amount_remaining.abs() < EPS {
+                continue;
+            }
+            for c in charges_db.iter().filter(|c| c.link_type == e.link_type && c.f_key == e.pri_key) {
+                e.amount_remaining = cents(e.amount_remaining - c.principal.min(e.amount_remaining));
+                if e.amount_remaining.abs() < EPS {
+                    break;
+                }
+            }
+        }
+        prod.retain(|e| e.amount_remaining.abs() >= EPS);
+        crate::dotnet_sort::sort_by(&mut prod, order_prod);
+        Ok(prod)
+    }
+
+    /// PayPlanEdit.ApplyPrepaymentToDynamicPaymentPlan: hidden unearned prepayments are moved onto the charges given
+    /// (interest first, then principal) by a $0 income transfer; when closing, what is left goes to regular unearned.
+    pub(crate) fn dyn_apply_prepayment(&mut self, pat_num: i64, mut hidden: f64, charges: &[PayPlanCharge], splits: &[PaySplit], pay_plan_num: i64, closing: bool) -> Result<()> {
+        if charges.is_empty() && hidden.abs() < EPS {
+            return Ok(());
+        }
+        let prepay_type: i64 = self.db.pref("DynamicPayPlanPrepaymentUnearnedType")?.and_then(|v| v.parse().ok()).unwrap_or(0);
+        let prepay_prov = self.db.pref("AllowPrepayProvider")?.as_deref() == Some("1");
+        let no_charges_version = self.db.pref("PayPlansVersion")?.as_deref() == Some("4");
+        let regular_unearned: i64 = self.db.pref("PrepaymentUnearnedType")?.and_then(|v| v.parse().ok()).unwrap_or(0);
+        let today = self.today();
+        let mut transfer: Vec<PaySplit> = vec![];
+        for c in charges {
+            if hidden <= EPS {
+                break;
+            }
+            let mut interest = c.interest;
+            let mut principal = c.principal;
+            let paid = |t: PayPlanDebitTypes, unknown: bool| -> f64 {
+                splits.iter().filter(|x| x.pay_plan_charge_num != 0 && x.pay_plan_charge_num == c.pay_plan_charge_num && x.pay_plan_debit_type == t && (!unknown || x.unearned_type == 0)).map(|x| x.split_amt).sum()
+            };
+            let principal_paid = paid(PayPlanDebitTypes::Principal, false);
+            let interest_paid = paid(PayPlanDebitTypes::Interest, false);
+            let mut unknown = paid(PayPlanDebitTypes::Unknown, true);
+            interest -= interest.min(interest_paid);
+            if interest.abs() > EPS {
+                let u = interest.min(unknown);
+                unknown -= u;
+                interest -= u;
+            }
+            principal -= principal.min(principal_paid);
+            if principal.abs() > EPS {
+                let u = principal.min(unknown);
+                unknown -= u;
+                principal -= u;
+            }
+            if interest <= EPS && principal <= EPS {
+                continue;
+            }
+            let split_interest = hidden.min(interest);
+            hidden -= split_interest;
+            let split_principal = hidden.min(principal);
+            hidden -= split_principal;
+            // PayPlanEdit.CreateUnearnedTransfer with isForDynamicPaymentPlanBalancing.
+            for (amt, t) in [(split_interest, PayPlanDebitTypes::Interest), (split_principal, PayPlanDebitTypes::Principal)] {
+                if amt.abs() < EPS {
+                    continue;
+                }
+                let (proc_num, adj_num) = match c.link_type {
+                    PayPlanLinkType::Procedure if t != PayPlanDebitTypes::Interest => (c.f_key, 0),
+                    PayPlanLinkType::Adjustment if t != PayPlanDebitTypes::Interest => (0, c.f_key),
+                    _ => (0, 0),
+                };
+                let pat = if no_charges_version { c.pat_num } else { c.guarantor };
+                transfer.push(PaySplit { adj_num, clinic_num: c.clinic_num, date_pay: today, pat_num: pat, pay_plan_charge_num: c.pay_plan_charge_num, pay_plan_debit_type: t, pay_plan_num: c.pay_plan_num, proc_num, prov_num: c.prov_num, split_amt: amt, ..Default::default() });
+                transfer.push(PaySplit {
+                    clinic_num: c.clinic_num,
+                    date_pay: today,
+                    pat_num: pat,
+                    pay_plan_num: c.pay_plan_num,
+                    prov_num: if prepay_prov { c.prov_num } else { 0 },
+                    split_amt: -amt,
+                    unearned_type: if prepay_type == 0 { regular_unearned } else { prepay_type },
+                    ..Default::default()
+                });
+            }
+        }
+        if transfer.is_empty() && !closing {
+            return Ok(());
+        }
+        if transfer.iter().map(|x| x.split_amt).sum::<f64>().abs() > EPS {
+            return fail("Applying prepayments to payment plan tried to create a non-zero amount income transfer.");
+        }
+        let user = self.user.clone();
+        let name = self.db.select_one::<Patient>(pat_num)?.map(|p| crate::format::patient_lf(&p)).unwrap_or_default();
+        let text = format!("Payment created for {name} with payment type 'Income Transfer', amount '$0.00', from the payment plan prepayment processing service.");
+        let insert = |s: &mut Session, splits: Vec<PaySplit>| -> Result<()> {
+            // Payments.Insert(payment, splits): nothing without splits.
+            if splits.is_empty() {
+                return Ok(());
+            }
+            let mut pay = Payment { date_entry: today, pay_date: today, pat_num, process_status: ProcessStat::OfficeProcessed, sec_user_num_entry: user.user_num, ..Default::default() };
+            s.db.insert(&mut pay)?;
+            for mut x in splits {
+                x.pay_num = pay.pay_num;
+                x.sec_user_num_entry = user.user_num;
+                s.db.insert(&mut x)?;
+            }
+            security_log::write(&mut s.db, &user, EnumPermType::PaymentCreate, pat_num, &text, 0)?;
+            Ok(())
+        };
+        insert(self, transfer)?;
+        if hidden > EPS && pay_plan_num != 0 {
+            // CreateUnearnedTransfer moving from hidden unearned to unearned: the amount negated.
+            let amt = -hidden;
+            let off = PaySplit { clinic_num: 0, date_pay: today, pat_num, pay_plan_num, split_amt: amt, unearned_type: prepay_type, ..Default::default() };
+            let un = PaySplit { clinic_num: 0, date_pay: today, pat_num, prov_num: 0, split_amt: -amt, unearned_type: regular_unearned, ..Default::default() };
+            insert(self, vec![off, un])?;
+        }
+        Ok(())
+    }
+
+    /// The hidden unearned prepayments on a plan (GetDynamicPayPlanPrepaymentAmount).
+    fn dyn_prepaid(&mut self, splits: &[PaySplit]) -> Result<f64> {
+        let t: i64 = self.db.pref("DynamicPayPlanPrepaymentUnearnedType")?.and_then(|v| v.parse().ok()).unwrap_or(0);
+        Ok(splits.iter().filter(|s| s.unearned_type == t).map(|s| s.split_amt).sum())
+    }
+
     /// PayPlanEdit.GetListExpectedCharges.
     #[allow(clippy::too_many_arguments)]
     fn dyn_expected(
@@ -458,21 +600,7 @@ impl Session {
         let mut charges_count = charges_db.len() as i64;
         let mut period = periods_for_frequency(terms.date_first_payment, terms.frequency, today);
         let mut out: Vec<PayPlanCharge> = vec![];
-        // PayPlanProductionEntry.GetWithAmountRemaining.
-        let mut prod = self.production_for_links(links)?;
-        for e in prod.iter_mut() {
-            if e.amount_remaining.abs() < EPS {
-                continue;
-            }
-            for c in charges_db.iter().filter(|c| c.link_type == e.link_type && c.f_key == e.pri_key) {
-                e.amount_remaining = cents(e.amount_remaining - c.principal.min(e.amount_remaining));
-                if e.amount_remaining.abs() < EPS {
-                    break;
-                }
-            }
-        }
-        prod.retain(|e| e.amount_remaining.abs() >= EPS);
-        crate::dotnet_sort::sort_by(&mut prod, order_prod);
+        let mut prod = self.dyn_with_remaining(links, charges_db)?;
         if let Some(dp) = down_payments {
             for e in prod.iter_mut() {
                 e.amount_remaining = cents(e.amount_remaining - dp.iter().filter(|x| x.f_key == e.pri_key && x.link_type == e.link_type).map(|x| x.principal).sum::<f64>());
@@ -583,6 +711,18 @@ impl Session {
         Ok(out)
     }
 
+    /// AccountModules.SetPrincipalAndInterestForDynamicPayPlans for one plan: the terms' principal, and the interest of
+    /// the charges made plus those still expected.
+    pub(crate) fn dyn_principal_interest(&mut self, plan: &PayPlan) -> Result<(f64, f64)> {
+        let charges = self.db.select::<PayPlanCharge>("WHERE PayPlanNum = ?", (plan.pay_plan_num,))?;
+        let splits = self.db.select::<PaySplit>("WHERE PayPlanNum = ?", (plan.pay_plan_num,))?;
+        let links = self.db.select::<PayPlanLink>("WHERE PayPlanNum = ?", (plan.pay_plan_num,))?;
+        let mut terms = self.dyn_terms_of(plan, &links)?;
+        let expected = self.dyn_expected(&charges, &mut terms, &links, &splits, plan, false, false, None)?;
+        let interest = charges.iter().map(|c| c.interest).sum::<f64>() + expected.iter().map(|c| c.interest).sum::<f64>();
+        Ok((terms.principal_amount, interest))
+    }
+
     /// PayPlanEdit.IssueChargesDueForDynamicPaymentPlans for one plan: the charges whose dates have come are added.
     pub fn dyn_issue_charges_due(&mut self, plan: &PayPlan) -> Result<()> {
         if !plan.is_dynamic {
@@ -600,8 +740,10 @@ impl Session {
         let prepaid: f64 = splits.iter().filter(|s| s.unearned_type == prepay_type).map(|s| s.split_amt).sum();
         let due_today: Vec<&PayPlanCharge> = charges.iter().filter(|c| c.charge_date == next && !c.note.contains("Down Payment")).collect();
         if next == today && !due_today.is_empty() {
+            // Any prepayments are applied to the charges due today.
+            let due: Vec<PayPlanCharge> = due_today.into_iter().cloned().collect();
             if prepaid > EPS {
-                return not_built("Applying prepayments to a dynamic payment plan's charges");
+                self.dyn_apply_prepayment(plan.guarantor, prepaid, &due, &splits, 0, false)?;
             }
             return Ok(());
         }
@@ -638,11 +780,13 @@ impl Session {
             next = next_period_date(plan.date_pay_plan_start, period, plan.charge_frequency.0);
             missable -= 1;
         }
-        if !new_charges.is_empty() && prepaid > EPS {
-            return not_built("Applying prepayments to a dynamic payment plan's charges");
-        }
+        let mut inserted = vec![];
         for mut c in new_charges {
             self.db.insert(&mut c)?;
+            inserted.push(c);
+        }
+        if prepaid > EPS {
+            self.dyn_apply_prepayment(plan.guarantor, prepaid, &inserted, &splits, 0, false)?;
         }
         Ok(())
     }
@@ -1090,7 +1234,60 @@ impl Session {
     /// `changed_ok`: Yes to "The payment plan terms have been changed..." when Create Schedule wasn't used.
     /// Ok(false) when that question is to be asked.
     pub fn dyn_save(&mut self, v: &mut DynView, f: &mut DynFields, changed_ok: bool) -> Result<bool> {
-        if v.plan.is_closed {
+        self.dyn_save_with(v, f, changed_ok, false)
+    }
+
+    /// Close Plan (butCloseOut_Click, after "Closing out this payment plan will remove interest from all future charges
+    /// and make them due immediately.  Do you want to continue?"): PayPlanEdit.CloseOutDynamicPaymentPlan. Production
+    /// never charged is detached; the rest gets a "Close Out Charge" for what remains, prepayments are applied, the
+    /// plan is closed and saved with its terms, and future charges become due today.
+    pub fn dyn_close_out(&mut self, v: &mut DynView, f: &mut DynFields) -> Result<()> {
+        if self.db.select_one::<PayPlan>(v.plan.pay_plan_num)?.is_none() {
+            return fail("This payment plan has been deleted by another user.");
+        }
+        if f.apr.trim().is_empty() {
+            f.apr = "0".into();
+        }
+        self.dyn_terms_from_ui(v, f, true, true)?;
+        let today = self.today();
+        let charges_db = self.db.select::<PayPlanCharge>("WHERE PayPlanNum = ?", (v.plan.pay_plan_num,))?;
+        // GetCloseoutChargesForDynamicPaymentPlan.
+        let links = v.links.clone();
+        let fam = self.family_of(v.plan.pat_num)?;
+        let mut closing: Vec<PayPlanCharge> = vec![];
+        for e in self.dyn_with_remaining(&links, &charges_db)? {
+            if !charges_db.iter().any(|c| c.link_type == e.link_type && c.f_key == e.pri_key) {
+                v.links.retain(|l| !(l.link_type == e.link_type && l.f_key == e.pri_key));
+                v.prod.retain(|x| !(x.link_type == e.link_type && x.pri_key == e.pri_key));
+                continue;
+            }
+            let plan = v.plan.clone();
+            closing.push(self.dyn_debit(&plan, &fam, e.prov_num, e.clinic_num, e.amount_remaining, 0.0, today, "Close Out Charge", e.pri_key, e.link_type));
+        }
+        let splits = self.db.select::<PaySplit>("WHERE PayPlanNum = ?", (v.plan.pay_plan_num,))?;
+        let hidden = self.dyn_prepaid(&splits)?;
+        let (pat, num) = (v.plan.pat_num, v.plan.pay_plan_num);
+        self.dyn_apply_prepayment(pat, hidden, &closing, &splits, num, true)?;
+        v.plan.is_closed = true;
+        self.dyn_save_with(v, f, true, true)?;
+        for mut c in closing {
+            self.db.insert(&mut c)?;
+        }
+        for c in charges_db.iter().filter(|c| c.charge_date > today) {
+            let mut n = c.clone();
+            n.charge_date = today;
+            self.db.update(&n, c)?;
+        }
+        // CreditCards.RemoveRecurringCharges.
+        self.db.execute(
+            "UPDATE creditcard SET PayPlanNum=0,ChargeAmt=0,DateStart='0001-01-01',DateStop='0001-01-01',ChargeFrequency='' WHERE PayPlanNum = ?",
+            (num,),
+        )?;
+        Ok(())
+    }
+
+    fn dyn_save_with(&mut self, v: &mut DynView, f: &mut DynFields, changed_ok: bool, closing: bool) -> Result<bool> {
+        if v.plan.is_closed && !closing {
             v.plan.is_closed = false;
             return Ok(true);
         }
@@ -1101,7 +1298,7 @@ impl Session {
             f.apr = "0".into();
         }
         let mut terms = self.dyn_terms_from_ui(v, f, true, true)?;
-        if !v.created_schedule {
+        if !v.created_schedule && !closing {
             if !changed_ok {
                 return Ok(false);
             }

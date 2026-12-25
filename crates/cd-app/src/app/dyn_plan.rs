@@ -24,6 +24,7 @@ pub(super) struct DynPlanWindow {
 }
 
 const FREQUENCIES: [&str; 5] = ["Weekly", "Every Other Week", "Specific Day of Month", "Monthly", "Quarterly"];
+const CONFIRM_CLOSE: &str = "Closing out this payment plan will remove interest from all future charges and make them due immediately.  Do you want to continue?";
 const CONFIRM_DELETE: &str = "Delete payment plan? All debits and credits will also be deleted, and all recurring charges associated to the payment plan will stop and their settings will be cleared.";
 const CONFIRM_REMOVE: &str = "The selected item will be permanently deleted from the Payment Plan.\r\nThis cannot be undone. Continue?";
 const CONFIRM_CHANGED: &str = "The payment plan terms have been changed. You should use the Create Schedule button before saving. Continue anyway?";
@@ -97,7 +98,12 @@ impl Main {
                 Some(true) => {
                     w.confirm = None;
                     w.error = None;
-                    if text == CONFIRM_DELETE {
+                    if text == CONFIRM_CLOSE {
+                        match s.dyn_close_out(&mut w.view, &mut w.fields) {
+                            Ok(()) => closed = true,
+                            Err(e) => w.error = Some(e.0),
+                        }
+                    } else if text == CONFIRM_DELETE {
                         match s.dyn_delete(&w.view, &w.fields) {
                             Ok(()) => closed = true,
                             Err(e) => w.error = Some(e.0),
@@ -184,6 +190,7 @@ impl Main {
             return Ok(());
         }
         let (mut create, mut save, mut cancel, mut delete, mut add, mut remove) = (false, false, false, false, false, false);
+        let mut close_plan = false;
         let mut change_guar = false;
         let guar_name = s.db.select_one::<cd_model::Patient>(w.view.plan.guarantor).ok().flatten().map(|p| cd_core::format::patient_lf(&p)).unwrap_or_default();
         let mut commit_override: Option<(usize, String)> = None;
@@ -348,7 +355,7 @@ impl Main {
             ui.horizontal(|ui| {
                 if !v.is_new {
                     delete = ui.add_enabled(!v.plan.is_closed, Button::new("Delete")).clicked();
-                    ui.add_enabled(false, Button::new("Close Plan")).on_disabled_hover_text("Closing a dynamic payment plan is not built yet in this program.");
+                    close_plan = ui.add_enabled(!v.plan.is_closed, Button::new("Close Plan")).clicked();
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     cancel = ui.add(Button::new("Cancel").min_size(vec2(75.0, 24.0))).clicked();
@@ -410,6 +417,9 @@ impl Main {
         }
         if delete {
             w.confirm = Some(CONFIRM_DELETE);
+        }
+        if close_plan {
+            w.confirm = Some(CONFIRM_CLOSE);
         }
         if save {
             w.error = None;

@@ -1,5 +1,5 @@
 //! Dynamic payment plans on cdtest (to compare with the reference program):
-//! dyn_plan dynplan "pat|procs|firstDate|apr|freq|periodPay|count|down|tp|lock"... or dyn_plan dynopen payPlanNum...
+//! dyn_plan dynplan "pat|procs|firstDate|apr|freq|periodPay|count|down|tp|lock"... or dyn_plan dynopen|dynclose payPlanNum...
 use cd_core::{auth, open};
 use cd_db::Settings;
 
@@ -8,6 +8,15 @@ fn main() {
     let mut s = auth::log_on(open(&settings).unwrap(), "admin", "").map_err(|e| e.1).unwrap();
     let mode = std::env::args().nth(1).unwrap_or_default();
     for a in std::env::args().skip(2) {
+        if mode == "dynclose" {
+            // The window opened, then Close Plan answered Yes.
+            let (mut v, mut f) = s.dyn_plan_open(a.parse().unwrap()).unwrap();
+            match s.dyn_close_out(&mut v, &mut f) {
+                Ok(()) => println!("closed {a}"),
+                Err(e) => println!("refused {a}: {}", e.0),
+            }
+            continue;
+        }
         if mode == "dynopen" {
             match s.dyn_plan_open(a.parse().unwrap()) {
                 Ok(_) => println!("opened {a}"),
