@@ -4,7 +4,7 @@ use cd_core::appt_break::BreakTo;
 use cd_core::appt_edit::{ApptChanges, ApptEdit};
 use cd_core::grid::Grid;
 use cd_core::Session;
-use cd_model::{ApptStatus, EnumPermType, SecurityLog};
+use cd_model::{ApptStatus, EnumPermType, Patient, PatientStatus, SecurityLog};
 use eframe::egui::{self, pos2, vec2, Align2, Button, Color32, ComboBox, FontId, Rect, RichText, Sense, Stroke, StrokeKind, TextEdit, Ui, UiBuilder};
 
 const WIDTH: f32 = 1230.0;
@@ -20,6 +20,8 @@ pub(super) struct ApptEditForm {
     audit: Option<Vec<SecurityLog>>,
     /// The Commlog window was asked for.
     pub wants_commlog: bool,
+    /// Pinboard (butPin_Click): saved, then onto the pinboard.
+    pub pin_clicked: bool,
     /// An unscheduled appointment being scheduled at this operatory and time once saved.
     pub schedule_into: Option<(i64, chrono::NaiveDateTime)>,
     /// A new appointment Save already wrote but kept open (a procedure is required): Close takes it away again.
@@ -78,7 +80,7 @@ impl ApptEditForm {
 
     fn with(edit: ApptEdit, changes: ApptChanges) -> ApptEditForm {
         let last_status = changes.status;
-        ApptEditForm { freq_text: String::new(), edit, changes, show_auto_comm: true, audit: None, wants_commlog: false, schedule_into: None, saved_new: None, question: None, info: None, breaking: None, last_status }
+        ApptEditForm { pin_clicked: false, freq_text: String::new(), edit, changes, show_auto_comm: true, audit: None, wants_commlog: false, schedule_into: None, saved_new: None, question: None, info: None, breaking: None, last_status }
     }
 
     fn is_new(&self) -> bool {
@@ -419,6 +421,13 @@ impl ApptEditForm {
         }
     }
 
+    /// An appointment already inserted as new (NOTE for Patient): the window treats it as new, and Cancel deletes it.
+    pub fn open_inserted_new(session: &mut Session, apt_num: i64) -> cd_core::Result<ApptEditForm> {
+        let mut form = ApptEditForm::open(session, apt_num)?;
+        form.saved_new = Some(apt_num);
+        Ok(form)
+    }
+
     /// A new appointment at an operatory and time, not saved until Save.
     pub fn open_new(session: &mut Session, pat_num: i64, op_num: i64, at: chrono::NaiveDateTime) -> cd_core::Result<ApptEditForm> {
         session.db.ensure_connected()?;
@@ -542,7 +551,21 @@ impl ApptEditForm {
                     }
                 }
                 ui.put(at(1137.0, 556.0, 92.0, 24.0), Button::new("To Task List")).on_hover_text(NOT_BUILT);
-                ui.put(at(1137.0, 582.0, 92.0, 24.0), Button::new("Pinboard")).on_hover_text(NOT_BUILT);
+                if ui.put(at(1137.0, 582.0, 92.0, 24.0), Button::new("Pinboard")).clicked() {
+                    let st = self.edit.appt.apt_status;
+                    let pat = session.db.select_one::<Patient>(self.edit.appt.pat_num).ok().flatten().unwrap_or_default();
+                    if (st == ApptStatus::UnschedList || st == ApptStatus::Planned) && (pat.pat_status == PatientStatus::Archived || pat.pat_status == PatientStatus::Deceased) {
+                        result = Err(format!("Appointments cannot be scheduled for {} patients.", pat.pat_status.name().to_lowercase()));
+                    } else if let Err(e) = session.require(EnumPermType::AppointmentMove) {
+                        result = Err(e.0);
+                    } else {
+                        self.pin_clicked = true;
+                        match self.save(session) {
+                            Ok(c) => closed = c,
+                            Err(e) => result = Err(e),
+                        }
+                    }
+                }
                 let delete = ui.scope_builder(UiBuilder::new().max_rect(at(1137.0, 608.0, 92.0, 24.0)), |ui| {
                     ui.add_enabled(self.edit.can_delete, Button::new("Delete").min_size(vec2(92.0, 24.0)))
                 });
@@ -553,6 +576,7 @@ impl ApptEditForm {
                 }
                 let save = ui.put(at(1138.0, 662.0, 91.0, 24.0), egui::Button::new(RichText::new("Save").strong()).fill(widgets::ACCENT.gamma_multiply(0.25)));
                 if save.clicked() {
+                    self.pin_clicked = false;
                     match self.save(session) {
                         Ok(c) => closed = c,
                         Err(e) => result = Err(e),

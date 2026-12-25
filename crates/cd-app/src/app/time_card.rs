@@ -14,13 +14,22 @@ pub(super) struct TimeCardWindow {
     pub adjust: Option<(TimeAdjustView, TimeAdjustFields)>,
     pub sub_error: Option<String>,
     pub confirm_delete: bool,
+    /// The employees the previous/next buttons step through (the list the window was opened from), sorted by last
+    /// name (from the time card Manage window) or first name; shown with TimecardsEditAll.
+    pub browse: Vec<cd_model::Employee>,
+    pub by_last: bool,
+    pub can_browse: bool,
 }
 
 impl Main {
     pub(super) fn open_time_card(&mut self, employee_num: i64, breaks: bool) -> Outcome<()> {
         self.session.db.ensure_connected().map_err(|e| e.to_string())?;
         match self.session.time_card_open(employee_num, breaks) {
-            Ok(view) => self.time_card = Some(Box::new(TimeCardWindow { view, selected: None, error: None, clock: None, adjust: None, sub_error: None, confirm_delete: false })),
+            Ok(view) => {
+                let browse = self.manage_ui.emps.iter().map(|e| e.0.clone()).collect();
+                let can_browse = self.session.time_card_can_browse();
+                self.time_card = Some(Box::new(TimeCardWindow { view, selected: None, error: None, clock: None, adjust: None, sub_error: None, confirm_delete: false, browse, by_last: false, can_browse }));
+            }
             Err(e) => self.manage_ui.message = Some(e.0),
         }
         Ok(())
@@ -42,6 +51,8 @@ impl Main {
         let v = &mut w.view;
         let (mut close, mut left, mut right, mut save_note) = (false, false, false, false);
         let mut breaks: Option<bool> = None;
+        let (mut print, mut browse_prev, mut browse_next) = (false, false, false);
+        let can_browse = w.can_browse && !w.browse.is_empty();
         if v.breaks {
             // timerUpdateBreak: a break still going counts up.
             ctx.request_repaint_after(std::time::Duration::from_secs(1));
@@ -49,7 +60,15 @@ impl Main {
         }
         egui::Modal::new(egui::Id::unique("time_card")).show(ctx, |ui| {
             ui.set_min_width(1000.0);
-            ui.label(RichText::new(&v.title).strong().size(15.0));
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(&v.title).strong().size(15.0));
+                if can_browse {
+                    ui.separator();
+                    ui.label("Employee");
+                    browse_prev = ui.button("<").on_hover_text("Previous employee").clicked();
+                    browse_next = ui.button(">").on_hover_text("Next employee").clicked();
+                }
+            });
             ui.horizontal(|ui| {
                 left = ui.button("<").on_hover_text("Previous pay period").clicked();
                 let p = &v.periods[v.period];
@@ -111,14 +130,29 @@ impl Main {
                     calc_daily = ui.button("Calc Daily").on_hover_text("Daily overtime, rate 2 and 3 hours and overbreaks from the time card rules").clicked();
                     calc_week = ui.button("Calc Week OT").on_hover_text("Weekly overtime past 40 hours").clicked();
                 }
-                ui.add_enabled(false, Button::new("Print")).on_disabled_hover_text("Printing time cards is not built yet in this program.");
+                print = ui.button("Print").clicked();
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     close = ui.add(Button::new("Close").min_size(vec2(75.0, 24.0))).clicked();
                     save_note = ui.add(Button::new("Save").min_size(vec2(75.0, 24.0))).on_hover_text("Save the pay period note").clicked();
                 });
             });
         });
-        w.error = w.error.take().filter(|_| !(left || right || breaks.is_some()));
+        w.error = w.error.take().filter(|_| !(left || right || breaks.is_some() || browse_prev || browse_next));
+        if browse_prev || browse_next {
+            let list = w.browse.clone();
+            if let Err(e) = s.time_card_browse(&mut w.view, &list, w.by_last, browse_prev) {
+                w.error = Some(e.0);
+            }
+            return Ok(());
+        }
+        if print {
+            // butPrint_Click: the note is saved, then the time card printed ("Time card for ... printed").
+            let r = s.time_card_save_note(&mut w.view).map_err(|e| e.0).and_then(|_| print_time_card(s, &w.view));
+            if let Err(e) = r {
+                w.error = Some(e);
+            }
+            return Ok(());
+        }
         let r = if left || right {
             s.time_card_move(v, right)
         } else if let Some(b) = breaks {
@@ -527,6 +561,7 @@ impl Main {
             return Ok(());
         }
         let (mut close, mut left, mut right, mut daily, mut weekly, mut clear_manual, mut clear_auto) = (false, false, false, false, false, false, false);
+        let (mut print_sel, mut print_all) = (false, false);
         let mut open: Option<usize> = None;
         egui::Modal::new(egui::Id::unique("time_manage")).show(ctx, |ui| {
             ui.set_min_width(900.0);
@@ -569,9 +604,9 @@ impl Main {
                 weekly = ui.button("Weekly Calcs").clicked();
                 clear_manual = ui.button("Clear Manual").clicked();
                 clear_auto = ui.button("Clear Auto").clicked();
-                for b in ["Print Selected", "Print All", "Export"] {
-                    ui.add_enabled(false, Button::new(b)).on_disabled_hover_text("Not built yet in this program.");
-                }
+                print_sel = ui.button("Print Selected").clicked();
+                print_all = ui.button("Print All").clicked();
+                ui.add_enabled(false, Button::new("Export")).on_disabled_hover_text("Not built yet in this program.");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     close = ui.add(Button::new("Close").min_size(vec2(75.0, 24.0))).clicked();
                 });
@@ -606,6 +641,15 @@ impl Main {
                 }
             }
         }
+        if print_sel || print_all {
+            // butPrintSelected_Click / butPrintAll_Click: one page per employee, "Employee time cards printed".
+            let emps: Vec<i64> = if print_all { w.rows.iter().map(|r| r.employee_num).collect() } else { w.selected.iter().filter_map(|i| w.rows.get(*i)).map(|r| r.employee_num).collect() };
+            if emps.is_empty() {
+                w.notice = Some(if print_all { "No time cards to print.".into() } else { "No employees selected, please select one or more employees or click 'Print All' to print all employees.".into() });
+            } else if let Err(e) = print_time_cards(&mut self.session, &emps, w.period) {
+                w.error = Some(e);
+            }
+        }
         if clear_manual {
             w.question = Some(("This cannot be undone. Would you like to continue?".into(), 2));
         }
@@ -614,12 +658,17 @@ impl Main {
         }
         let period = w.period;
         let open_emp = open.and_then(|i| w.rows.get(i)).map(|r| r.employee_num);
+        let emp_nums: Vec<i64> = w.rows.iter().map(|r| r.employee_num).collect();
         if close {
             self.time_manage = None;
         }
         if let Some(emp) = open_emp {
             match self.session.time_card_open_at(emp, period) {
-                Ok(view) => self.time_card = Some(Box::new(TimeCardWindow { view, selected: None, error: None, clock: None, adjust: None, sub_error: None, confirm_delete: false })),
+                Ok(view) => {
+                    let browse: Vec<cd_model::Employee> = emp_nums.iter().filter_map(|n| self.session.db.select_one::<cd_model::Employee>(*n).ok().flatten()).collect();
+                    let can_browse = self.session.time_card_can_browse();
+                    self.time_card = Some(Box::new(TimeCardWindow { view, selected: None, error: None, clock: None, adjust: None, sub_error: None, confirm_delete: false, browse, by_last: true, can_browse }));
+                }
                 Err(e) => {
                     if let Some(w) = &mut self.time_manage {
                         w.error = Some(e.0);
@@ -629,4 +678,31 @@ impl Main {
         }
         Ok(())
     }
+}
+
+/// FormTimeCard's Print: the pages on the default printer, with the Printing log entry.
+pub(super) fn print_time_card(s: &mut cd_core::Session, v: &TimeCardView) -> Result<(), String> {
+    super::printing::check()?;
+    let clinics = s.db.pref("EasyNoClinics").ok().flatten().as_deref() == Some("0");
+    let doc = cd_core::time_card_print::time_card_print_doc(v, clinics);
+    let title = cd_core::time_card_print::time_card_print_title(v);
+    let target = s.print_target(0, &super::printing::installed()).map_err(|e| e.0)?;
+    let paper = super::printing::Paper { size: None, landscape: false };
+    let text = title.clone();
+    let mut log = || s.print_log(0, &text).map_err(|e| e.0);
+    super::printing::print(&doc, &title, 1, &target, paper, &mut log)?;
+    Ok(())
+}
+
+/// The time card Manage window's Print Selected and Print All.
+pub(super) fn print_time_cards(s: &mut cd_core::Session, emps: &[i64], period: usize) -> Result<(), String> {
+    super::printing::check()?;
+    let doc = s.time_cards_print_doc(emps, period).map_err(|e| e.0)?;
+    let title = "Employee time cards printed".to_string();
+    let target = s.print_target(0, &super::printing::installed()).map_err(|e| e.0)?;
+    let paper = super::printing::Paper { size: None, landscape: false };
+    let text = title.clone();
+    let mut log = || s.print_log(0, &text).map_err(|e| e.0);
+    super::printing::print(&doc, &title, 1, &target, paper, &mut log)?;
+    Ok(())
 }

@@ -2130,6 +2130,61 @@ impl Session {
     }
 
     /// The rows the Outstanding Charges grid shows (grouped by nothing): (entry, cells). Show All keeps paid ones.
+    /// The Outstanding Charges grid grouped (comboGroupBy: Provider, or Clinic and Provider): one row per provider and
+    /// patient (and clinic), with the entries' indices (FillChargesHelper). The patient column shows with the None box.
+    pub fn payment_group_rows(&mut self, f: &PaymentForm, show_all: bool, by_clinic: bool, show_patient: bool) -> Result<Vec<(Vec<usize>, Vec<String>)>> {
+        let today = self.today();
+        let shown: Vec<usize> = (0..f.entries.len())
+            .filter(|&i| {
+                let e = &f.entries[i];
+                let show = if let Some(fx) = e.faux() { !((is_zero(e.amount_end) && e.date > today) || fx.is_offset) } else { f.family.contains(&e.pat_num) && !e.is_tp() };
+                let complete = match &e.kind {
+                    PayKind::Proc(p) => p.proc_status == ProcStat::C,
+                    _ => true,
+                };
+                show && complete && (show_all || !is_zero(e.amount_end))
+            })
+            .collect();
+        let mut keys: Vec<(i64, i64, i64)> = vec![];
+        for &i in &shown {
+            let e = &f.entries[i];
+            let k = (e.prov_num, e.pat_num, if by_clinic { e.clinic_num } else { 0 });
+            if !keys.contains(&k) {
+                keys.push(k);
+            }
+        }
+        let mut rows = vec![];
+        for k in keys {
+            let idx: Vec<usize> = shown.iter().copied().filter(|&i| {
+                let e = &f.entries[i];
+                (e.prov_num, e.pat_num, if by_clinic { e.clinic_num } else { 0 }) == k
+            }).collect();
+            let mut cells = vec![self.db.select_one::<Provider>(k.0)?.map(|p| p.abbr).unwrap_or_default()];
+            if show_patient {
+                let pat = self.db.select_one::<Patient>(k.1)?.unwrap_or_default();
+                cells.push(crate::format::name_lf(&pat.l_name, &pat.f_name, "", &pat.middle_i));
+            }
+            if by_clinic {
+                cells.push(self.db.select_one::<Clinic>(k.2)?.map(|c| c.abbr).unwrap_or_default());
+            }
+            let limit = if by_clinic { 9 } else { 10 };
+            let mut codes: Vec<String> = vec![];
+            for &i in &idx {
+                let PayKind::Proc(p) = &f.entries[i].kind else { continue };
+                if codes.len() >= limit {
+                    codes.push("(...)".into());
+                    break;
+                }
+                let c = self.db.select_one::<ProcedureCode>(p.code_num)?.map(|c| c.proc_code).unwrap_or_default();
+                codes.push(if p.proc_status == ProcStat::TP { format!("(TP){c}") } else { c });
+            }
+            cells.push(codes.join(", "));
+            cells.push(f2(idx.iter().map(|&i| f.entries[i].amount_end).sum()));
+            rows.push((idx, cells));
+        }
+        Ok(rows)
+    }
+
     pub fn payment_charge_rows(&mut self, f: &PaymentForm, show_all: bool) -> Result<Vec<(usize, Vec<String>)>> {
         let mut rows = vec![];
         let today = self.today();
@@ -2663,7 +2718,7 @@ impl Session {
 }
 
 /// The same split: by number once saved, otherwise by its values.
-fn same_split(a: &PaySplit, b: &PaySplit) -> bool {
+pub(crate) fn same_split(a: &PaySplit, b: &PaySplit) -> bool {
     if a.split_num > 0 || b.split_num > 0 {
         return a.split_num == b.split_num;
     }

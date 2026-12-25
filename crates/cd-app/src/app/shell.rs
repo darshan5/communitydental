@@ -141,6 +141,7 @@ pub(super) struct Main {
     /// A slot double-clicked on the book, waiting for the patient to be chosen.
     pub pending_slot: Option<(i64, chrono::NaiveDateTime)>,
     pub ask: Option<Ask>,
+    pub unsched_pick: Option<UnschedPick>,
     /// A message to read and close, as the original's message boxes.
     pub info: Option<String>,
     pub about: bool,
@@ -215,7 +216,17 @@ pub(super) enum AskAction {
     UseUnscheduled(i64, i64, chrono::NaiveDateTime),
     /// Make a new appointment for the patient at the slot.
     MakeNew(i64, i64, chrono::NaiveDateTime),
-    Nothing,
+    /// Several unscheduled appointments: FormUnschedListPatient picks one (patient, op, time).
+    Choose(i64, i64, chrono::NaiveDateTime),
+}
+
+/// FormUnschedListPatient: the patient's unscheduled appointments to pick from, for the slot (op, time).
+pub(super) struct UnschedPick {
+    pub rows: Vec<cd_model::Appointment>,
+    pub sel: Option<usize>,
+    pub op: i64,
+    pub at: chrono::NaiveDateTime,
+    pub title: String,
 }
 
 pub(super) struct CommlogForm {
@@ -310,6 +321,7 @@ impl Main {
             book_break: None,
             pending_slot: None,
             ask: None,
+            unsched_pick: None,
             info: None,
             about: false,
             log_off_after: (minutes > 0).then(|| Duration::from_secs(minutes * 60)),
@@ -458,6 +470,7 @@ impl Main {
         self.show_spell_setup(ui.ctx());
         result = result.and(self.show_commlog(ui.ctx()));
         result = result.and(self.show_ask(ui.ctx()));
+        result = result.and(self.show_unsched_pick(ui.ctx()));
         self.show_info(ui.ctx());
         self.show_about(ui.ctx());
         let title = match &self.patient {
@@ -1205,11 +1218,12 @@ impl Main {
         let wants_commlog = std::mem::take(&mut form.wants_commlog);
         let placed = form.edit.is_new || form.schedule_into.is_some();
         let into = form.schedule_into;
+        let pin_clicked = form.pin_clicked;
         if wants_commlog && self.patient.is_some() {
             self.open_commlog();
         }
         match closed {
-            Some(super::appt_edit::Closed::Saved(num)) if self.pin_next_saved => {
+            Some(super::appt_edit::Closed::Saved(num)) if self.pin_next_saved || pin_clicked => {
                 self.appt_edit = None;
                 self.pin_next_saved = false;
                 self.module = Module::Appointments;
@@ -1300,7 +1314,7 @@ impl Main {
         // Pinboard appointments don't count as unscheduled here.
         unsched.retain(|a| !self.schedule.pinboard.iter().any(|p| p.apt_num == a.apt_num));
         if !unsched.is_empty() {
-            let yes = if unsched.len() == 1 { AskAction::UseUnscheduled(unsched[0].apt_num, op_num, at) } else { AskAction::Nothing };
+            let yes = if unsched.len() == 1 { AskAction::UseUnscheduled(unsched[0].apt_num, op_num, at) } else { AskAction::Choose(pat_num, op_num, at) };
             self.ask = Some(Ask {
                 text: "This patient has an unscheduled appointment, would you like to use an existing unscheduled appointment?".into(),
                 yes,
@@ -1328,8 +1342,9 @@ impl Main {
         let Some(a) = a else { return Ok(()) };
         self.schedule.selected_apt = apt_num;
         if !self.session.appt_start_is_free(&a).map_err(|e| e.to_string())? {
+            self.info = Some("Appointment start time would overlap another appointment.  Moving appointment to pinboard.".into());
             self.session.send_to_unscheduled(apt_num).map_err(|e| e.to_string())?;
-            self.info = Some("Appointment start time would overlap another appointment.  Moving appointment to the unscheduled list (the pinboard is not built yet).".into());
+            self.add_to_pinboard(apt_num)?;
             return Ok(());
         }
         if self.session.fit_appt(apt_num).map_err(|e| e.to_string())? {
@@ -1374,6 +1389,43 @@ impl Main {
             Some(super::appts_other::OthersAction::Recall(pat_num)) => {
                 return result.and(self.open_recalls(pat_num));
             }
+            Some(super::appts_other::OthersAction::SchedRecall) | Some(super::appts_other::OthersAction::SchedFamily) => {
+                let family = matches!(action, Some(super::appts_other::OthersAction::SchedFamily));
+                let (pat, slot) = (form.data.patient.pat_num, form.slot);
+                let made = if family { self.session.others_schedule_family(pat) } else { self.session.others_schedule_recall(pat, slot) };
+                let made = made.map_err(|e| e.0)?;
+                self.info = made.notice.clone();
+                if made.apt_nums.is_empty() {
+                    return result;
+                }
+                self.others = None;
+                self.module = Module::Appointments;
+                if made.scheduled {
+                    // OtherResult.CreateNew: the appointment is on the clicked spot.
+                    if let Some(a) = self.session.db.select_one::<cd_model::Appointment>(made.apt_nums[0]).map_err(|e| e.to_string())? {
+                        self.schedule.date = a.apt_date_time.date();
+                        self.schedule.selected_apt = a.apt_num;
+                    }
+                } else {
+                    for n in &made.apt_nums {
+                        self.add_to_pinboard(*n)?;
+                    }
+                    if let Some(d) = made.date {
+                        self.schedule.date = d;
+                    }
+                }
+                self.after_change()?;
+            }
+            Some(super::appts_other::OthersAction::Note) => {
+                let (pat, slot) = (form.data.patient.pat_num, form.slot);
+                let num = self.session.others_new_note(pat, slot).map_err(|e| e.0)?;
+                self.others = None;
+                self.module = Module::Appointments;
+                // OK: to the pinboard (NewToPinBoard), or on the clicked spot (CreateNew).
+                self.pin_next_saved = slot.is_none();
+                let form = super::appt_edit::ApptEditForm::open_inserted_new(&mut self.session, num).map_err(|e| e.to_string())?;
+                self.appt_edit = Some(Box::new(form));
+            }
             Some(super::appts_other::OthersAction::Edit(apt_num)) => {
                 let form = super::appt_edit::ApptEditForm::open(&mut self.session, apt_num).map_err(|e| e.to_string())?;
                 self.appt_edit = Some(Box::new(form));
@@ -1414,8 +1466,68 @@ impl Main {
                 Ok(())
             }
             AskAction::MakeNew(pat, op, at) => self.new_appointment(pat, op, at),
-            AskAction::Nothing => Err("Choosing among several unscheduled appointments is not built yet in this program.".into()),
+            AskAction::Choose(pat, op, at) => {
+                let rows = self.session.unsched_appts(pat).map_err(|e| e.to_string())?;
+                let p = self.session.db.select_one::<cd_model::Patient>(pat).map_err(|e| e.to_string())?.unwrap_or_default();
+                self.unsched_pick = Some(UnschedPick { rows, sel: None, op, at, title: format!(" {}", cd_core::format::patient_lf(&p)) });
+                Ok(())
+            }
         }
+    }
+
+    /// FormUnschedListPatient: pick the unscheduled appointment to use (OK or double-click); Cancel does nothing.
+    fn show_unsched_pick(&mut self, ctx: &egui::Context) -> Outcome<()> {
+        let Some(pick) = &mut self.unsched_pick else { return Ok(()) };
+        let (mut ok, mut cancel, mut msg) = (false, false, None);
+        egui::Modal::new(Id::unique("unsched_pick")).show(ctx, |ui| {
+            ui.set_width(720.0);
+            ui.label(RichText::new(&pick.title).strong());
+            let mut g = cd_core::grid::Grid::new("", &[("Date", 65.0), ("AptStatus", 90.0), ("UnschedStatus", 110.0), ("Prov", 80.0), ("Procedures", 150.0), ("Notes", 200.0)]);
+            for a in &pick.rows {
+                let prov = self.session.db.select_one::<cd_model::Provider>(a.prov_num).ok().flatten().map(|p| p.abbr).unwrap_or_default();
+                // UnschedStatus.ToString(): the definition's number, as 24.3 shows it.
+                g.add(cd_core::grid::cells([cd_core::format::short_date(a.apt_date_time.date()), a.apt_status.name().to_string(), a.unsched_status.to_string(), prov, a.proc_descript.clone(), a.note.clone()]));
+            }
+            let r = super::widgets::grid_with(ui, "unsched_pick_grid", &g, |i| pick.sel == Some(i));
+            if let Some(i) = r.clicked {
+                pick.sel = Some(i);
+            }
+            if let Some(i) = r.double_clicked {
+                pick.sel = Some(i);
+                ok = true;
+            }
+            ui.horizontal(|ui| {
+                if ui.button("OK").clicked() {
+                    if pick.sel.is_none() {
+                        msg = Some("Please select an unscheduled appointment to use.".to_string());
+                    } else {
+                        ok = true;
+                    }
+                }
+                cancel = ui.button("Cancel").clicked();
+            });
+        });
+        if let Some(m) = msg {
+            self.info = Some(m);
+            return Ok(());
+        }
+        if cancel {
+            self.unsched_pick = None;
+            return Ok(());
+        }
+        if ok {
+            let pick = self.unsched_pick.take().unwrap();
+            let apt_num = pick.rows[pick.sel.unwrap()].apt_num;
+            if pick.op == 0 {
+                self.pin_next_saved = true;
+                let form = super::appt_edit::ApptEditForm::open(&mut self.session, apt_num).map_err(|e| e.to_string())?;
+                self.appt_edit = Some(Box::new(form));
+            } else {
+                let form = super::appt_edit::ApptEditForm::open_unscheduled(&mut self.session, apt_num, pick.op, pick.at).map_err(|e| e.to_string())?;
+                self.appt_edit = Some(Box::new(form));
+            }
+        }
+        Ok(())
     }
 
     fn show_info(&mut self, ctx: &egui::Context) {

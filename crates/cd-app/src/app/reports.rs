@@ -36,12 +36,15 @@ pub(super) struct ReportsState {
     pub(super) dialog: Option<Box<dyn ReportDialog>>,
     pub(super) output: Option<ReportOutput>,
     pub(super) notice: Option<String>,
+    /// Opened for one report from elsewhere (Accounting's Reports menu): closing it closes everything, without the
+    /// Standard Reports list.
+    pub(super) standalone: bool,
 }
 
 impl Main {
     pub(super) fn open_reports(&mut self) -> Outcome<()> {
         let list = self.session.reports_more_open().map_err(|e| e.0)?;
-        self.reports = Some(Box::new(ReportsState { list, dialog: None, output: None, notice: None }));
+        self.reports = Some(Box::new(ReportsState { list, dialog: None, output: None, notice: None, standalone: false }));
         Ok(())
     }
 
@@ -57,6 +60,10 @@ impl Main {
                     st.notice = None;
                 }
             });
+            return Ok(());
+        }
+        if st.standalone && st.dialog.is_none() && st.output.is_none() {
+            self.reports = None;
             return Ok(());
         }
         // The report viewer.

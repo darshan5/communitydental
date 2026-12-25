@@ -11,6 +11,8 @@ pub(super) struct DepositsState {
     pub selected: Option<usize>,
     pub edit: Option<(DepositView, DepositFields)>,
     pub question: Option<String>,
+    /// The question came from Print (true) or PDF (false), which go on after Yes.
+    pub pending_print: Option<bool>,
     pub confirm_delete: bool,
     pub error: Option<String>,
     /// The amount and check number searches (rows that match show bold and red).
@@ -102,9 +104,18 @@ fn show_edit(s: &mut cd_core::Session, d: &mut DepositsState, ctx: &egui::Contex
         });
         match answer {
             None => {}
-            Some(false) => d.question = None,
+            Some(false) => {
+                d.question = None;
+                d.pending_print = None;
+            }
             Some(true) => {
                 d.question = None;
+                if let Some(print) = d.pending_print.take() {
+                    if let Err(e) = s.deposit_print_save(v, f, true).map_err(|e| e.0).and_then(|_| print_slip(s, v, print)) {
+                        d.error = Some(e);
+                    }
+                    return Ok(());
+                }
                 match s.deposit_save(v, f, true) {
                     Ok(_) => done = true,
                     Err(e) => d.error = Some(e.0),
@@ -147,6 +158,7 @@ fn show_edit(s: &mut cd_core::Session, d: &mut DepositsState, ctx: &egui::Contex
         return Ok(());
     }
     let (mut save, mut cancel, mut delete, mut refresh) = (false, false, false, false);
+    let mut print: Option<bool> = None;
     egui::Modal::new(egui::Id::unique("deposit_edit")).show(ctx, |ui| {
         ui.set_min_width(1000.0);
         ui.label(RichText::new("Edit Deposit Slip").strong().size(15.0));
@@ -167,6 +179,17 @@ fn show_edit(s: &mut cd_core::Session, d: &mut DepositsState, ctx: &egui::Contex
                     ui.label("Batch #");
                     ui.add(TextEdit::singleline(&mut f.batch).desired_width(120.0));
                     ui.end_row();
+                    // ShowAutoDeposit: the Auto Deposit account (Setup, Definitions, Auto Deposit Account).
+                    if !v.auto_accounts.is_empty() {
+                        ui.label("Auto Deposit Account");
+                        let name = v.auto_account.and_then(|i| v.auto_accounts.get(i)).map(|x| x.1.clone()).unwrap_or_default();
+                        egui::ComboBox::from_id_salt("dep_auto").width(180.0).selected_text(name).show_ui(ui, |ui| {
+                            for (i, a) in v.auto_accounts.iter().enumerate() {
+                                ui.selectable_value(&mut v.auto_account, Some(i), &a.1);
+                            }
+                        });
+                        ui.end_row();
+                    }
                     // Linked to accounting: the account a new deposit goes into, or where an existing one went.
                     if v.is_new && !v.deposit_accounts.is_empty() {
                         ui.label("Deposit into Account");
@@ -259,14 +282,33 @@ fn show_edit(s: &mut cd_core::Session, d: &mut DepositsState, ctx: &egui::Contex
         }
         ui.horizontal(|ui| {
             delete = ui.add_enabled(v.can_edit, Button::new("Delete")).clicked();
-            ui.add_enabled(false, Button::new("Print")).on_disabled_hover_text("Printing deposit slips is not built yet in this program.");
-            ui.add_enabled(false, Button::new("PDF")).on_disabled_hover_text("Deposit slip PDFs are not built yet in this program.");
+            if ui.button("Print").clicked() {
+                print = Some(true);
+            }
+            if ui.button("PDF").clicked() {
+                print = Some(false);
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 cancel = ui.add(Button::new("Cancel").min_size(vec2(75.0, 24.0))).clicked();
                 save = ui.add_enabled(v.can_edit, Button::new(RichText::new("Save").strong()).min_size(vec2(75.0, 24.0))).clicked();
             });
         });
     });
+    if let Some(p) = print {
+        d.error = None;
+        match s.deposit_print_save(v, f, false) {
+            Ok(Some(q)) => {
+                d.question = Some(q);
+                d.pending_print = Some(p);
+            }
+            Ok(None) => {
+                if let Err(e) = print_slip(s, v, p) {
+                    d.error = Some(e);
+                }
+            }
+            Err(e) => d.error = Some(e.0),
+        }
+    }
     if refresh {
         d.error = None;
         if let Err(e) = s.deposit_refresh(v, f) {
@@ -297,4 +339,22 @@ fn show_edit(s: &mut cd_core::Session, d: &mut DepositsState, ctx: &egui::Contex
         d.rows = s.deposit_list().unwrap_or_default();
     }
     Ok(())
+}
+
+/// FormDepositEdit's Print and PDF after the save: the deposit slip sheet (CreateAndFillSheet), printed
+/// (SheetPrinting.Print: "... sheet from ... printed") or made into a PDF opened with the computer's PDF program.
+pub(super) fn print_slip(s: &mut cd_core::Session, v: &DepositView, print: bool) -> Result<(), String> {
+    let f = s.deposit_slip(v.deposit.deposit_num).map_err(|e| e.0)?;
+    if print {
+        let title = format!("{} sheet from {} printed", f.sheet.description, cd_core::format::short_date_raw(f.sheet.date_time_sheet.date()));
+        super::sheets_fill::print_sheets(s, std::slice::from_ref(&f), 0, &title, 0)?;
+        return Ok(());
+    }
+    let bytes = s.sheet_pdf(&f);
+    let dir = std::env::temp_dir().join("communitydental");
+    let _ = std::fs::create_dir_all(&dir);
+    let name = format!("{:08x}", (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0) as u64) & 0xffff_ffff);
+    let path = dir.join(format!("{name}.pdf"));
+    std::fs::write(&path, bytes).map_err(|e| format!("An error has occurred while trying to create this document\r\n{e}"))?;
+    super::printing::open_file(&path.to_string_lossy())
 }

@@ -123,6 +123,7 @@ impl Main {
         }
         // FormSupplyInventory.
         let (mut close, mut add, mut open_supplies, mut open_orders, mut open_equipment, mut open_suppliers) = (false, false, false, false, false, false);
+        let mut open_cats = false;
         let mut edit: Option<usize> = None;
         egui::Modal::new(egui::Id::unique("supply_inventory")).show(ctx, |ui| {
             ui.set_min_width(520.0);
@@ -130,7 +131,7 @@ impl Main {
                 ui.label(RichText::new("Supply Inventory").strong().size(15.0));
                 ui.separator();
                 open_suppliers = ui.button("Suppliers").clicked();
-                ui.add_enabled(false, Button::new("Categories")).on_disabled_hover_text("Supply categories are edited in Setup, Definitions, which is not built yet in this program.");
+                open_cats = ui.button("Categories").clicked();
             });
             ui.horizontal(|ui| {
                 open_supplies = ui.add(Button::new("Supplies").min_size(vec2(100.0, 26.0))).clicked();
@@ -197,6 +198,10 @@ impl Main {
         }
         if close {
             self.supplies = None;
+        }
+        if open_cats {
+            // FormDefinitions on Supply Categories (DefEdit, "Definitions." when it closes).
+            self.open_defs_at(cd_model::DefCat::SupplyCats);
         }
         Ok(())
     }

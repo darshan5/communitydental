@@ -34,6 +34,9 @@ pub(super) struct TreatPlanView {
     pub preauths: Vec<(i64, String, String, String)>,
     /// PreAuth with more than one plan: the choices (FormInsPlanSelectFam), the procedures, the picked row and relationship.
     pub preauth_pick: Option<PreauthPick>,
+    /// FillSummary: the family and individual insurance benefits (rows of name, primary, secondary), or None when the
+    /// patient has a discount plan (24.3 shows the discount plan box instead).
+    pub benefits: Option<(Vec<[String; 3]>, Vec<[String; 3]>)>,
 }
 
 pub(super) struct PreauthPick {
@@ -93,8 +96,13 @@ impl TreatPlanView {
             edit: None,
             preauths: vec![],
             preauth_pick: None,
+            benefits: None,
         };
         v.preauths = s.preauth_list(pat_num)?;
+        let discount = !s.db.select::<cd_model::DiscountPlanSub>("WHERE PatNum = ?", (pat_num,))?.is_empty();
+        if !discount {
+            v.benefits = Some((s.tp_benefits_table(pat_num, true)?, s.tp_benefits_table(pat_num, false)?));
+        }
         v.fill(s)?;
         Ok(v)
     }
@@ -553,8 +561,25 @@ impl Main {
                         }
                     });
                     ui.add_space(6.0);
-                    ui.add(egui::Button::new("Ins Rem").small()).on_hover_text(NOT_BUILT);
-                    ui.weak("Family and individual insurance benefits: not built yet.");
+                    // Ins Rem shows only in Canada in 24.3; the family and individual insurance boxes (FillSummary).
+                    if let Some((fam, ind)) = &v.benefits {
+                        for (title, rows) in [("Family Insurance", fam), ("Individual Insurance", ind)] {
+                            ui.add_space(4.0);
+                            ui.strong(title);
+                            egui::Grid::new(("tp_ben", title)).striped(true).show(ui, |ui| {
+                                ui.label("");
+                                ui.label("Primary");
+                                ui.label("Secondary");
+                                ui.end_row();
+                                for r in rows.iter() {
+                                    ui.label(&r[0]);
+                                    ui.label(&r[1]);
+                                    ui.label(&r[2]);
+                                    ui.end_row();
+                                }
+                            });
+                        }
+                    }
                 });
             });
         });

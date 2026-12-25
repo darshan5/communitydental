@@ -30,6 +30,8 @@ pub(super) struct AcctState {
     pub selected: Option<usize>,
     pub stack: Vec<AcctWin>,
     pub error: Option<String>,
+    /// A report opened from the Reports menu is showing (this window waits behind it).
+    pub in_report: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -53,18 +55,26 @@ impl Main {
         }
         let today = self.session.today();
         let rows = self.session.accounting_chart(today, false).map_err(|e| e.0)?;
-        self.accounting = Some(Box::new(AcctState { date: cd_core::format::short_date_raw(today), inactive: false, rows, selected: None, stack: vec![], error: None }));
+        self.accounting = Some(Box::new(AcctState { date: cd_core::format::short_date_raw(today), inactive: false, rows, selected: None, stack: vec![], error: None, in_report: false }));
         Ok(())
     }
 
     pub(super) fn show_accounting(&mut self, ctx: &egui::Context) -> Outcome<()> {
+        let reports_open = self.reports.is_some();
         let Some(st) = &mut self.accounting else { return Ok(()) };
+        if st.in_report {
+            if reports_open {
+                return Ok(());
+            }
+            st.in_report = false;
+        }
         let s = &mut self.session;
         if !st.stack.is_empty() {
             show_top(s, st, ctx);
             return Ok(());
         }
         let (mut close, mut add, mut edit, mut refill, mut setup, mut lock) = (false, false, false, false, false, false);
+        let mut report: Option<u8> = None;
         let mut open: Option<usize> = None;
         egui::Modal::new(egui::Id::unique("accounting")).show(ctx, |ui| {
             ui.set_min_width(620.0);
@@ -75,9 +85,20 @@ impl Main {
                 edit = ui.button("Edit").clicked();
                 setup = ui.button("Setup").clicked();
                 lock = ui.button("Lock").clicked();
-                for b in ["Export .txt", "Export .csv", "Reports"] {
+                for b in ["Export .txt", "Export .csv"] {
                     ui.add_enabled(false, Button::new(b)).on_disabled_hover_text("Not built yet in this program.");
                 }
+                ui.menu_button("Reports", |ui| {
+                    ui.add_enabled(false, Button::new("General Ledger Detail")).on_disabled_hover_text("Not built yet in this program.");
+                    if ui.button("Balance Sheet").clicked() {
+                        report = Some(0);
+                        ui.close();
+                    }
+                    if ui.button("Profit and Loss").clicked() {
+                        report = Some(1);
+                        ui.close();
+                    }
+                });
             });
             ui.horizontal(|ui| {
                 ui.label("As of");
@@ -153,6 +174,21 @@ impl Main {
         }
         if close {
             self.accounting = None;
+        }
+        if let Some(r) = report {
+            // The report windows default to this year's end (after June) or last year's.
+            let today = chrono::Local::now().date_naive();
+            let year = if chrono::Datelike::month(&today) > 6 { chrono::Datelike::year(&today) } else { chrono::Datelike::year(&today) - 1 };
+            let d = |m: u32, day: u32| cd_core::format::short_date_raw(chrono::NaiveDate::from_ymd_opt(year, m, day).unwrap());
+            let dialog: Box<dyn super::reports::ReportDialog> = if r == 0 {
+                Box::new(super::accounting_reports::BalanceSheetDialog { date: d(12, 31) })
+            } else {
+                Box::new(super::accounting_reports::ProfitLossDialog { from: d(1, 1), to: d(12, 31) })
+            };
+            self.reports = Some(Box::new(super::reports::ReportsState { list: Default::default(), dialog: Some(dialog), output: None, notice: None, standalone: true }));
+            if let Some(st) = &mut self.accounting {
+                st.in_report = true;
+            }
         }
         Ok(())
     }

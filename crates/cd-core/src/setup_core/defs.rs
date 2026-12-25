@@ -171,8 +171,13 @@ impl Session {
 
     /// The window was closed: 24.3's "Definitions" entry.
     pub fn defs_closed_log(&mut self) -> Result<()> {
+        self.defs_closed_log_text("Definitions")
+    }
+
+    /// The closing entry with the caller's text (Supply Inventory's Categories writes "Definitions.").
+    pub fn defs_closed_log_text(&mut self, text: &str) -> Result<()> {
         let user = self.user.clone();
-        security_log::write(&mut self.db, &user, EnumPermType::DefEdit, 0, "Definitions", 0)
+        security_log::write(&mut self.db, &user, EnumPermType::DefEdit, 0, text, 0)
     }
 
     /// The category's definitions in order, as DefL.FillGridDefs shows them.

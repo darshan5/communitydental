@@ -76,12 +76,27 @@ pub(super) struct Entry {
     pub code: String,
     /// The date box (empty for today).
     pub date: String,
+    /// Today checked: the date box follows today (checkToday).
+    pub today: bool,
+    /// Diagnosis, priority and prognosis definitions picked (0: none).
+    pub dx: i64,
+    pub priority: i64,
+    pub prognosis: i64,
+    /// The three definition lists (Diagnosis, TxPriorities, Prognosis), loaded when first shown.
+    pub defs: Option<[Vec<(i64, String)>; 3]>,
     pub error: Option<String>,
+}
+
+impl Entry {
+    /// The date for charting: empty (today) when Today is checked.
+    pub fn tx_date(&self) -> String {
+        if self.today { String::new() } else { self.date.clone() }
+    }
 }
 
 impl Default for Entry {
     fn default() -> Entry {
-        Entry { status: cd_model::ProcStat::TP, teeth: vec![], surf_pressed: [false; 6], surf: String::new(), code: String::new(), date: String::new(), error: None }
+        Entry { status: cd_model::ProcStat::TP, teeth: vec![], surf_pressed: [false; 6], surf: String::new(), code: String::new(), date: String::new(), today: true, dx: 0, priority: 0, prognosis: 0, defs: None, error: None }
     }
 }
 
@@ -782,10 +797,10 @@ impl Chart {
                 flush(ui, &mut items, &mut clicked);
             });
         }
-        ui.weak("Diagnosis, priority, prognosis and the date are not built yet.");
+        self.entry_dx_row(ui, session);
         if let Some((button, quick)) = clicked {
             let e = &mut self.entry;
-            let tx = EnterTx { auto_answers: None, auto_asked: Default::default(), auto_used: Default::default(), status: e.status, date: String::new(), priority: 0, dx: 0, prognosis: 0, teeth: e.teeth.clone(), surf: e.surf.clone() };
+            let tx = EnterTx { auto_answers: None, auto_asked: Default::default(), auto_used: Default::default(), status: e.status, date: e.tx_date(), priority: e.priority, dx: e.dx, prognosis: e.prognosis, teeth: e.teeth.clone(), surf: e.surf.clone() };
             session.db.ensure_connected().map_err(|x| x.to_string())?;
             match session.proc_button_questions(self.patient.pat_num, button, quick, &tx) {
                 Ok(q) if !q.is_empty() => {
@@ -798,7 +813,7 @@ impl Chart {
         }
         let e = &mut self.entry;
         if enter {
-            let tx = EnterTx { auto_answers: None, auto_asked: Default::default(), auto_used: Default::default(), status: e.status, date: String::new(), priority: 0, dx: 0, prognosis: 0, teeth: e.teeth.clone(), surf: e.surf.clone() };
+            let tx = EnterTx { auto_answers: None, auto_asked: Default::default(), auto_used: Default::default(), status: e.status, date: e.tx_date(), priority: e.priority, dx: e.dx, prognosis: e.prognosis, teeth: e.teeth.clone(), surf: e.surf.clone() };
             session.db.ensure_connected().map_err(|x| x.to_string())?;
             let code = e.code.clone();
             match session.enter_typed_code(self.patient.pat_num, &code, &tx) {
@@ -819,7 +834,8 @@ impl Chart {
         self.pending_tx = Some(tx.answered(vec![]));
         // ClearButtons, and the chart refills without the selection.
         let e = &mut self.entry;
-        *e = Entry { status: e.status, ..Entry::default() };
+        // The status, date and the diagnosis, priority and prognosis picks stay, as in 24.3.
+        *e = Entry { status: e.status, date: std::mem::take(&mut e.date), today: e.today, dx: e.dx, priority: e.priority, prognosis: e.prognosis, defs: e.defs.take(), ..Entry::default() };
         self.refresh(session).map_err(|x| x.to_string())?;
         Ok(())
     }
@@ -836,6 +852,58 @@ impl Chart {
 
     /// FrmAutoCodeLessIntrusive: "... is the recommended procedure code for this procedure.  Change procedure code and
     /// fee?" Yes / No, one question at a time; the code or button is charted once all are answered.
+    /// Enter Treatment's date box with Today, the Diagnosis list and the Priority and Prognosis combos
+    /// (FillDxProcImage, textDate_Leave).
+    fn entry_dx_row(&mut self, ui: &mut egui::Ui, session: &mut Session) {
+        let e = &mut self.entry;
+        if e.defs.is_none() {
+            let mut load = |cat: cd_model::DefCat| -> Vec<(i64, String)> {
+                session.db.select::<cd_model::Def>("WHERE Category = ? AND IsHidden = 0 ORDER BY ItemOrder", (cat.0,)).map(|v| v.into_iter().map(|d| (d.def_num, d.item_name)).collect()).unwrap_or_default()
+            };
+            e.defs = Some([load(cd_model::DefCat::Diagnosis), load(cd_model::DefCat::TxPriorities), load(cd_model::DefCat::Prognosis)]);
+        }
+        let today = session.today();
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Date");
+            if ui.checkbox(&mut e.today, "Today").changed() && e.today {
+                e.date = cd_core::format::short_date(today);
+            }
+            if e.today {
+                e.date = cd_core::format::short_date(today);
+            }
+            let r = ui.add_enabled(!e.today, egui::TextEdit::singleline(&mut e.date).desired_width(80.0));
+            if r.lost_focus() && !e.today {
+                match cd_core::format::parse_short_date(&e.date) {
+                    None => e.error = Some("Please enter a valid date.".into()),
+                    Some(d) if d > today && session.db.pref("FutureTransDatesAllowed").ok().flatten().as_deref() != Some("1") => {
+                        e.error = Some("Procedure cannot be set for future date.".into());
+                        e.date = cd_core::format::short_date(today);
+                    }
+                    Some(_) => {}
+                }
+            }
+            let defs = e.defs.as_ref().unwrap();
+            let name = |list: &Vec<(i64, String)>, n: i64, none: &str| list.iter().find(|d| d.0 == n).map_or(none.to_string(), |d| d.1.clone());
+            egui::ComboBox::from_id_salt("chart_dx").selected_text(name(&defs[0], e.dx, "")).width(120.0).show_ui(ui, |ui| {
+                for (n, t) in &defs[0] {
+                    ui.selectable_value(&mut e.dx, *n, t);
+                }
+            });
+            egui::ComboBox::from_id_salt("chart_priority").selected_text(name(&defs[1], e.priority, "no priority")).width(110.0).show_ui(ui, |ui| {
+                ui.selectable_value(&mut e.priority, 0, "no priority");
+                for (n, t) in &defs[1] {
+                    ui.selectable_value(&mut e.priority, *n, t);
+                }
+            });
+            egui::ComboBox::from_id_salt("chart_prognosis").selected_text(name(&defs[2], e.prognosis, "no prognosis")).width(110.0).show_ui(ui, |ui| {
+                ui.selectable_value(&mut e.prognosis, 0, "no prognosis");
+                for (n, t) in &defs[2] {
+                    ui.selectable_value(&mut e.prognosis, *n, t);
+                }
+            });
+        });
+    }
+
     fn show_auto_questions(&mut self, ctx: &egui::Context, session: &mut Session) -> Outcome<()> {
         let mut answer: Option<bool> = None;
         let text = if let Some(a) = &self.auto_ask {

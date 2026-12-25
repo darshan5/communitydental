@@ -253,6 +253,36 @@ impl Session {
         self.split_refresh(e, window_splits)
     }
 
+    /// butAttachAdjust_Click's FormAdjustSelect: the patient's adjustments not on a procedure, with what each has left
+    /// (less splits of other payments, then less this payment's other splits). Rows: the adjustment, Amt Orig,
+    /// Amt Avail.
+    pub fn split_adjust_choices(&mut self, e: &SplitEdit, window_splits: &[PaySplit]) -> Result<Vec<(Adjustment, f64, f64)>> {
+        let adjs = self.db.select::<Adjustment>("WHERE PatNum IN (?)", (e.split.pat_num,))?;
+        let nums: Vec<String> = adjs.iter().map(|a| a.adj_num.to_string()).collect();
+        let db_splits = if nums.is_empty() { vec![] } else { self.db.select::<PaySplit>(&format!("WHERE AdjNum IN ({})", nums.join(",")), ())? };
+        let mut out = vec![];
+        for a in adjs.into_iter().filter(|a| a.proc_num == 0) {
+            let orig = a.adj_amt;
+            let mut avail = orig;
+            avail -= db_splits.iter().filter(|x| x.adj_num == a.adj_num && x.pay_num != e.split.pay_num).map(|x| x.split_amt).sum::<f64>();
+            // The current payment's splits, but not this one (could be new, could be modified).
+            avail -= window_splits.iter().filter(|x| x.adj_num == a.adj_num && !crate::payment::same_split(x, &e.copy)).map(|x| x.split_amt).sum::<f64>();
+            out.push((a, orig, avail));
+        }
+        Ok(out)
+    }
+
+    /// The adjustment picked: its provider and clinic, no unearned type, the payment plan off.
+    pub fn split_attach_adjust(&mut self, e: &mut SplitEdit, adj: Adjustment, window_splits: &[PaySplit]) -> Result<()> {
+        e.split.prov_num = adj.prov_num;
+        e.split.clinic_num = adj.clinic_num;
+        e.split.unearned_type = 0;
+        e.split.pay_plan_num = 0;
+        e.split.pay_plan_charge_num = 0;
+        e.adj = Some(adj);
+        self.split_refresh(e, window_splits)
+    }
+
     /// checkPatOtherFam_Click: Some(patient) picked in Select Patient checks the box; None unchecks it (the split goes
     /// back to the current patient, or the family's first). Unless Edit Anyway, the procedure and plan come off.
     pub fn split_other_family(&mut self, e: &mut SplitEdit, f: &PaymentForm, picked: Option<i64>) -> Result<()> {

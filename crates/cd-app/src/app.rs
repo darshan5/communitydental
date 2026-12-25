@@ -23,6 +23,8 @@ mod pay_plan;
 mod pay_plan_more;
 mod dyn_plan;
 mod manage;
+#[cfg(test)]
+mod manage_more_test;
 mod deposit;
 mod time_card;
 mod supplies;
@@ -79,6 +81,7 @@ mod recall_list;
 mod spell;
 mod schedule;
 mod accounting;
+mod accounting_reports;
 mod backup;
 mod tooth_draw;
 mod treat_plan;
@@ -366,3 +369,5 @@ mod pay_more_test;
 mod plan_more_test;
 #[cfg(test)]
 mod dyn_plan_more_test;
+#[cfg(test)]
+mod controls_test;

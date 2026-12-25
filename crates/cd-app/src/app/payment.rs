@@ -47,6 +47,9 @@ pub(super) struct PaymentWindow {
     pub plan_pick: Option<super::pay_plan_pick::PlanPick>,
     /// Transfer mode's Outstanding Charges rows (grouped by patient and provider).
     pub transfer_rows: Vec<(Vec<usize>, Vec<String>)>,
+    /// comboGroupBy: 0 None, 1 Provider, 2 Clinic and Provider; and the grouped rows (entry indices, cells).
+    pub group_by: usize,
+    pub group_rows: Vec<(Vec<usize>, Vec<String>)>,
     /// "Performing a transfer will overwrite all Current Payment Splits.  Continue?"
     pub confirm_transfer: bool,
     /// The transfer's errors and warnings (MsgBoxCopyPaste), one at a time.
@@ -67,6 +70,8 @@ pub(super) struct SplitWindow {
     pub plan_pick: Option<super::pay_plan_pick::PlanPick>,
     /// "Is from another family" was checked: Select Patient picks the patient (the payment window waits).
     pub pick_requested: bool,
+    /// FormAdjustSelect for the adjustment's Attach: (adjustment, Amt Orig, Amt Avail) rows and the selected one.
+    pub adj_pick: Option<(Vec<(cd_model::Adjustment, f64, f64)>, Option<usize>)>,
 }
 
 impl PaymentWindow {
@@ -96,6 +101,8 @@ impl PaymentWindow {
             split: None,
             plan_pick: None,
             transfer_rows: vec![],
+            group_by: 0,
+            group_rows: vec![],
             confirm_transfer: false,
             notices: vec![],
             tp_allowed: false,
@@ -111,6 +118,7 @@ impl PaymentWindow {
         self.charge_rows = s.payment_charge_rows(&self.form, self.show_all)?;
         self.tp_rows = if self.tp_allowed { s.payment_tp_rows(&self.form)? } else { vec![] };
         self.transfer_rows = if self.form.transfer { s.payment_transfer_rows(&self.form, self.show_all)? } else { vec![] };
+        self.group_rows = if self.grouped() { s.payment_group_rows(&self.form, self.show_all, self.group_by == 2, self.form.transfer)? } else { vec![] };
         self.split_rows = s.payment_split_rows(&self.form)?;
         self.sel_charges.clear();
         self.sel_splits.clear();
@@ -131,7 +139,16 @@ impl PaymentWindow {
         if self.tp_tab { &self.tp_rows } else { &self.charge_rows }
     }
 
+    /// Grouping applies to the Outstanding Charges tab only.
+    fn grouped(&self) -> bool {
+        self.group_by > 0 && !self.tp_tab && !self.form.transfer
+    }
+
     fn charges_for_pay(&self) -> Vec<usize> {
+        if self.grouped() {
+            let rows: Vec<&(Vec<usize>, Vec<String>)> = if self.sel_charges.is_empty() { self.group_rows.iter().collect() } else { self.sel_charges.iter().map(|&i| &self.group_rows[i]).collect() };
+            return rows.into_iter().flat_map(|r| r.0.iter().copied()).collect();
+        }
         if self.sel_charges.is_empty() {
             self.rows().iter().map(|r| r.0).collect()
         } else {
@@ -440,7 +457,19 @@ impl PaymentWindow {
                         if self.form.transfer {
                             ui.label("Grouped by Provider");
                         } else {
-                            ui.add_enabled(false, Button::new("Group By").small()).on_disabled_hover_text(NOT_BUILT);
+                            let clinics = s.db.pref("EasyNoClinics").ok().flatten().as_deref() == Some("0");
+                            let names = ["None", "Provider", "Clinic and Provider"];
+                            let before = self.group_by;
+                            ui.add_enabled_ui(!self.tp_tab, |ui| {
+                                egui::ComboBox::from_id_salt("pay_group_by").selected_text(names[self.group_by]).width(130.0).show_ui(ui, |ui| {
+                                    for (i, n) in names.iter().enumerate().take(if clinics { 3 } else { 2 }) {
+                                        ui.selectable_value(&mut self.group_by, i, *n);
+                                    }
+                                });
+                            });
+                            if self.group_by != before {
+                                refill = true;
+                            }
                         }
                     });
                     if self.form.transfer {
@@ -460,9 +489,26 @@ impl PaymentWindow {
                             ui.label(format!("Total: {}", cd_core::account::f2(total)));
                         });
                     }
-                    let mut g = cd_core::grid::Grid::new("", &[("Date", 65.0), ("Patient", 140.0), ("Prov", 45.0), ("Code", 55.0), ("Tth", 30.0), ("Type", 170.0), ("AmtOrig", 65.0), ("AmtEnd", 65.0)]);
-                    for (_, cells) in self.rows() {
-                        g.add(cd_core::grid::cells(cells.clone()));
+                    let grouped = self.grouped();
+                    let mut g = if grouped {
+                        let mut cols: Vec<(&str, f32)> = vec![("Prov", 110.0)];
+                        if self.group_by == 2 {
+                            cols = vec![("Prov", 100.0), ("Clinic", 60.0)];
+                        }
+                        cols.push(("Codes", 400.0));
+                        cols.push(("Amt End", 70.0));
+                        let mut g = cd_core::grid::Grid::new("", &cols);
+                        for (_, cells) in &self.group_rows {
+                            g.add(cd_core::grid::cells(cells.clone()));
+                        }
+                        g
+                    } else {
+                        cd_core::grid::Grid::new("", &[("Date", 65.0), ("Patient", 140.0), ("Prov", 45.0), ("Code", 55.0), ("Tth", 30.0), ("Type", 170.0), ("AmtOrig", 65.0), ("AmtEnd", 65.0)])
+                    };
+                    if !grouped {
+                        for (_, cells) in self.rows() {
+                            g.add(cd_core::grid::cells(cells.clone()));
+                        }
                     }
                     if !self.form.transfer {
                     ui.allocate_ui(vec2(740.0, 260.0), |ui| {
@@ -480,10 +526,16 @@ impl PaymentWindow {
                             }
                         }
                     });
-                    let total: f64 = if self.sel_charges.is_empty() { self.rows().iter().map(|r| self.form.entries[r.0].amount_end).sum() } else { self.sel_charges.iter().map(|&i| self.form.entries[self.rows()[i].0].amount_end).sum() };
+                    let total: f64 = if grouped {
+                        self.charges_for_pay().iter().map(|&i| self.form.entries[i].amount_end).sum()
+                    } else if self.sel_charges.is_empty() {
+                        self.rows().iter().map(|r| self.form.entries[r.0].amount_end).sum()
+                    } else {
+                        self.sel_charges.iter().map(|&i| self.form.entries[self.rows()[i].0].amount_end).sum()
+                    };
                     ui.horizontal(|ui| {
                         pay = ui.add_enabled(editable, Button::new("Pay").min_size(vec2(75.0, 24.0))).on_hover_text("Splits for the selected charges, or all when none are selected").clicked();
-                        partial = ui.add_enabled(editable && !self.sel_charges.is_empty(), Button::new("Add Partial").min_size(vec2(85.0, 24.0))).clicked();
+                        partial = ui.add_enabled(editable && !self.sel_charges.is_empty() && !grouped, Button::new("Add Partial").min_size(vec2(85.0, 24.0))).clicked();
                         ui.label(format!("Total: {}", cd_core::account::f2(total)));
                     });
                     }
@@ -571,6 +623,7 @@ impl PaymentWindow {
                             picker: None,
                             plan_pick: None,
                             pick_requested: false,
+                            adj_pick: None,
                             error: None,
                         },
                         which,
@@ -776,6 +829,53 @@ impl PaymentWindow {
         let which = *which;
         let mut outcome: Option<Option<cd_model::PaySplit>> = None;
         let mut cancel = false;
+        if let Some((rows, sel)) = &mut w.adj_pick {
+            // FormAdjustSelect: the current split's amount, each adjustment's original and available amounts.
+            let (mut ok, mut close, mut dbl) = (false, false, false);
+            let split_amt = -w.amount.trim().replace(['$', ','], "").parse::<f64>().unwrap_or(0.0);
+            egui::Modal::new(egui::Id::unique("split_adj_select")).show(ctx, |ui| {
+                ui.set_width(460.0);
+                ui.label(RichText::new("Select Adjustment").strong().size(15.0));
+                ui.label(format!("Current Split: {}", cd_core::format::currency(split_amt)));
+                let mut g = cd_core::grid::Grid::new("Adjustments", &[("Date", 70.0), ("Prov", 80.0), ("Amt Orig", 70.0), ("Amt Avail", 70.0)]);
+                for (a, orig, avail) in rows.iter() {
+                    let prov = s.db.select_one::<cd_model::Provider>(a.prov_num).ok().flatten().map(|p| p.abbr).unwrap_or_default();
+                    g.add(cd_core::grid::cells([cd_core::format::short_date(a.adj_date), prov, cd_core::account::f2(*orig), cd_core::account::f2(*avail)]));
+                }
+                let r = widgets::grid_with(ui, "split_adj_grid", &g, |i| *sel == Some(i));
+                if let Some(i) = r.clicked {
+                    *sel = Some(i);
+                }
+                if let Some(i) = r.double_clicked {
+                    *sel = Some(i);
+                    dbl = true;
+                }
+                if let Some(i) = *sel {
+                    let (_, orig, avail) = &rows[i];
+                    ui.label(format!(
+                        "Original: {}   Used: {}   Available: {}   End: {}",
+                        cd_core::format::currency(*orig),
+                        cd_core::format::currency(-(orig - avail)),
+                        cd_core::format::currency(*avail),
+                        cd_core::format::currency(avail + split_amt)
+                    ));
+                }
+                ui.horizontal(|ui| {
+                    ok = ui.button("OK").clicked();
+                    close = ui.button("Cancel").clicked();
+                });
+            });
+            if ok && sel.is_none() {
+                w.error = Some("Please select an adjustment first or close this window.".into());
+            } else if ok || dbl {
+                let adj = rows[sel.unwrap()].0.clone();
+                w.adj_pick = None;
+                s.split_attach_adjust(&mut w.edit, adj, &self.form.splits).map_err(|e| e.to_string())?;
+            } else if close {
+                w.adj_pick = None;
+            }
+            return Ok(());
+        }
         if let Some((picker, sel)) = &mut w.picker {
             let mut ok = false;
             let mut close = false;
@@ -890,6 +990,7 @@ impl PaymentWindow {
             let mut save = false;
             let mut delete = false;
             let mut attach = false;
+            let mut attach_adj = false;
             let mut detach = false;
             let mut plan_click = None;
             let mut other_fam_click: Option<bool> = None;
@@ -1000,7 +1101,7 @@ impl PaymentWindow {
                             ui.set_width(380.0);
                             ui.label(RichText::new("Adjustment").strong());
                             ui.horizontal(|ui| {
-                                ui.add_enabled(false, Button::new("Attach")).on_disabled_hover_text(NOT_BUILT);
+                                attach_adj = ui.add_enabled(e.adj.is_none() && e.proc.is_none(), Button::new("Attach")).clicked();
                                 if ui.add_enabled(e.adj.is_some(), Button::new("Detach")).clicked() {
                                     e.adj = None;
                                     e.split.pay_plan_num = 0;
@@ -1028,6 +1129,12 @@ impl PaymentWindow {
                 let pat = w.edit.split.pat_num;
                 match s.proc_picker_cur(pat, None, &self.form.splits) {
                     Ok(p) => w.picker = Some((p, None)),
+                    Err(e) => w.error = Some(e.0),
+                }
+            }
+            if attach_adj {
+                match s.split_adjust_choices(&w.edit, &self.form.splits) {
+                    Ok(rows) => w.adj_pick = Some((rows, None)),
                     Err(e) => w.error = Some(e.0),
                 }
             }

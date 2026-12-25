@@ -44,7 +44,7 @@ struct ImageEdit {
     hidden: bool,
 }
 
-struct DefsWin {
+pub(super) struct DefsWin {
     cats: Vec<CatOptions>,
     cat: usize,
     rows: Vec<DefRow>,
@@ -56,12 +56,15 @@ struct DefsWin {
     parent_pick: Option<Vec<Def>>,
     ask: Option<Ask>,
     notice: Option<String>,
+    /// The closing log entry's text: "Definitions" from the Setup menu, "Definitions." from Supply Inventory's
+    /// Categories.
+    log_text: &'static str,
 }
 
 /// The group's open windows.
 #[derive(Default)]
 pub(super) struct State {
-    defs: Option<Box<DefsWin>>,
+    pub(super) defs: Option<Box<DefsWin>>,
 }
 
 fn rgb(c: i32) -> Color32 {
@@ -91,7 +94,7 @@ impl Main {
             match self.session.defs_open() {
                 Ok(()) => {
                     let cats = categories();
-                    let mut w = DefsWin { cats, cat: 0, rows: vec![], selected: None, changed: false, edit: None, blockout: None, image: None, parent_pick: None, ask: None, notice: None };
+                    let mut w = DefsWin { cats, cat: 0, rows: vec![], selected: None, changed: false, edit: None, blockout: None, image: None, parent_pick: None, ask: None, notice: None, log_text: "Definitions" };
                     // 24.3 opens on Account Colors.
                     w.cat = w.cats.iter().position(|c| c.cat.0 == 0).unwrap_or(0);
                     if let Err(e) = refill(&mut self.session, &mut w) {
@@ -101,6 +104,23 @@ impl Main {
                 }
                 Err(e) => self.info = Some(e.0),
             }
+        }
+    }
+
+    /// FormDefinitions opened on one category from elsewhere (Supply Inventory's Categories: DefEdit permission, then
+    /// "Definitions." in the log when it closes).
+    pub(super) fn open_defs_at(&mut self, cat: cd_model::DefCat) {
+        match self.session.defs_open() {
+            Ok(()) => {
+                let cats = categories();
+                let mut w = DefsWin { cats, cat: 0, rows: vec![], selected: None, changed: false, edit: None, blockout: None, image: None, parent_pick: None, ask: None, notice: None, log_text: "Definitions." };
+                w.cat = w.cats.iter().position(|c| c.cat == cat).unwrap_or(0);
+                if let Err(e) = refill(&mut self.session, &mut w) {
+                    self.info = Some(e);
+                }
+                self.setup_core.defs = Some(Box::new(w));
+            }
+            Err(e) => self.info = Some(e.0),
         }
     }
 
@@ -435,7 +455,7 @@ impl Main {
         }
         if !open || close {
             let changed = w.changed;
-            if let Err(e) = s.defs_close(changed).and_then(|_| s.defs_closed_log()) {
+            if let Err(e) = s.defs_close(changed).and_then(|_| s.defs_closed_log_text(w.log_text)) {
                 self.info = Some(e.0);
             }
             self.setup_core.defs = None;

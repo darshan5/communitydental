@@ -157,6 +157,34 @@ impl Session {
         self.time_card_fill(v)
     }
 
+    /// Whether the previous/next employee buttons show (TimecardsEditAll, asked silently).
+    pub fn time_card_can_browse(&mut self) -> bool {
+        self.require(EnumPermType::TimecardsEditAll).is_ok()
+    }
+
+    /// butBrowseEmp_Click: the note is saved, then the previous or next employee of the list the window was opened
+    /// from (sorted by last name from the Manage window's time cards, by first name from the module; wrapping).
+    pub fn time_card_browse(&mut self, v: &mut TimeCardView, list: &[Employee], by_last: bool, prev: bool) -> Result<()> {
+        if list.is_empty() {
+            return Ok(());
+        }
+        self.time_card_save_note(v)?;
+        let mut sorted = list.to_vec();
+        if by_last {
+            crate::dotnet_sort::sort_by(&mut sorted, |a, b| crate::format::compare_codes(&a.l_name, &b.l_name));
+        } else {
+            crate::dotnet_sort::sort_by(&mut sorted, |a, b| crate::format::compare_codes(&a.f_name, &b.f_name));
+        }
+        let n = sorted.len() as i64;
+        let mut idx = 0i64;
+        if let Some(i) = sorted.iter().position(|e| e.employee_num == v.employee.employee_num) {
+            idx = if prev { i as i64 - 1 } else { i as i64 + 1 };
+            idx = (idx + n) % n;
+        }
+        v.employee = sorted[idx as usize].clone();
+        self.time_card_fill(v)
+    }
+
     /// The Time Card and Breaks radio buttons.
     pub fn time_card_show_breaks(&mut self, v: &mut TimeCardView, breaks: bool) -> Result<()> {
         v.breaks = breaks && v.allow_break;

@@ -29,6 +29,12 @@ pub(super) enum OthersAction {
     Pin(i64),
     /// A double click in the family list: that patient's recalls.
     Recall(i64),
+    /// Schedule Recall.
+    SchedRecall,
+    /// Entire Family (schedule the family's recalls).
+    SchedFamily,
+    /// NOTE for Patient.
+    Note,
 }
 
 impl OthersForm {
@@ -90,7 +96,9 @@ impl OthersForm {
                     self.selected = Some(i);
                 }
             });
-            ui.put(at(308.0, 588.0, 125.0, 24.0), Button::new("Entire Family")).on_hover_text(NOT_BUILT);
+            if ui.put(at(308.0, 588.0, 125.0, 24.0), Button::new("Entire Family")).clicked() {
+                action = Some(OthersAction::SchedFamily);
+            }
             if ui.put(at(31.0, 620.0, 125.0, 24.0), Button::new("Go To Appt")).clicked() {
                 match self.selected {
                     None => result = Err("Please select appointment first.".into()),
@@ -110,8 +118,12 @@ impl OthersForm {
                     }
                 }
             }
-            ui.put(at(308.0, 620.0, 125.0, 24.0), Button::new("Schedule Recall")).on_hover_text(NOT_BUILT);
-            ui.put(at(442.0, 620.0, 125.0, 24.0), Button::new("NOTE for Patient")).on_hover_text(NOT_BUILT);
+            if ui.put(at(308.0, 620.0, 125.0, 24.0), Button::new("Schedule Recall")).clicked() {
+                action = Some(OthersAction::SchedRecall);
+            }
+            if ui.put(at(442.0, 620.0, 125.0, 24.0), Button::new("NOTE for Patient")).clicked() {
+                action = Some(OthersAction::Note);
+            }
             if ui.put(at(576.0, 620.0, 125.0, 24.0), Button::new("Create New Appt")).clicked() {
                 action = Some(OthersAction::MakeNew);
             }

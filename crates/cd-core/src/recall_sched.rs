@@ -114,6 +114,11 @@ impl Session {
 
     /// AppointmentL.CreateRecallApt (recall_num -1: the patient's first prophy or perio recall, if not disabled).
     pub fn create_recall_apt(&mut self, pat: &Patient, recall_num: i64) -> Result<i64> {
+        self.create_recall_apt_at(pat, recall_num, cd_model::table::MIN_DATETIME)
+    }
+
+    /// CreateRecallApt with dateAppt: the appointment's time (and so its procedures' date) when given.
+    pub fn create_recall_apt_at(&mut self, pat: &Patient, recall_num: i64, date_appt: chrono::NaiveDateTime) -> Result<i64> {
         let recalls = self.db.select::<Recall>("WHERE recall.PatNum IN (?)", (pat.pat_num,))?;
         let (prophy, perio) = (self.rs_pref_long("RecallTypeSpecialProphy")?, self.rs_pref_long("RecallTypeSpecialPerio")?);
         let recall = if recall_num > 0 {
@@ -135,7 +140,7 @@ impl Session {
             return fail(format!("Recall has already been scheduled for {}", crate::format::short_date(recall.date_scheduled)));
         }
         let procs = self.recall_type_procs(recall.recall_type_num)?;
-        self.fill_appointment_for_recall(&recall, &recalls, pat, procs)
+        self.fill_appointment_for_recall(&recall, &recalls, pat, procs, date_appt)
     }
 
     /// RecallTypes.GetProcs.
@@ -251,8 +256,8 @@ impl Session {
 
     /// Appointments.FillAppointmentForRecall: the appointment (inserted with its history entry), its procedures with fees,
     /// notes and estimates, then its procedure description.
-    fn fill_appointment_for_recall(&mut self, recall: &Recall, recalls: &[Recall], pat: &Patient, mut procs: Vec<String>) -> Result<i64> {
-        let mut a = Appointment { pat_num: pat.pat_num, apt_status: ApptStatus::UnschedList, ..Default::default() };
+    fn fill_appointment_for_recall(&mut self, recall: &Recall, recalls: &[Recall], pat: &Patient, mut procs: Vec<String>, date_appt: chrono::NaiveDateTime) -> Result<i64> {
+        let mut a = Appointment { pat_num: pat.pat_num, apt_status: ApptStatus::UnschedList, apt_date_time: date_appt, ..Default::default() };
         a.prov_num = if pat.pri_prov == 0 { self.rs_pref_long("PracticeDefaultProv")? } else { pat.pri_prov };
         a.prov_hyg = pat.sec_prov;
         if a.prov_hyg != 0 {
@@ -300,7 +305,7 @@ impl Session {
         for code_text in &procs {
             let code = self.db.select::<ProcedureCode>("WHERE ProcCode = ?", (code_text.clone(),))?.into_iter().next().unwrap_or_default();
             let mut p = Procedure { pat_num: pat.pat_num, apt_num: a.apt_num, code_num: code.code_num, unit_qty: 1, icd_version: icd, ..Default::default() };
-            p.proc_date = today;
+            p.proc_date = if date_appt.year() > 1800 { date_appt.date() } else { today };
             p.date_tp = today;
             p.prov_num = pat.pri_prov;
             p.clinic_num = pat.clinic_num;

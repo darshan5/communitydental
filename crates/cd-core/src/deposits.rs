@@ -35,6 +35,10 @@ pub struct DepositView {
     pub deposit_accounts: Vec<(i64, String)>,
     pub deposit_account: usize,
     pub deposited_into: Option<String>,
+    /// ShowAutoDeposit: the Auto Deposit definitions offered (DefCat AutoDeposit, not hidden) and the one chosen (the
+    /// deposit's own when it is among them); empty when the setting is off.
+    pub auto_accounts: Vec<(i64, String)>,
+    pub auto_account: Option<usize>,
 }
 
 /// The deposit window's boxes.
@@ -80,9 +84,6 @@ impl Session {
             "2" => return not_built("Deposits with QuickBooks Online"),
             _ => {}
         }
-        if self.db.pref("ShowAutoDeposit")?.as_deref() == Some("1") {
-            return not_built("Deposits with automatic deposit accounts");
-        }
         if self.db.pref("EasyNoClinics")?.as_deref() == Some("0") {
             return not_built("Deposits with clinics");
         }
@@ -126,8 +127,20 @@ impl Session {
             bank: v.deposit.bank_account_info.clone(),
             ..Default::default()
         };
+        self.deposit_auto_accounts(&mut v)?;
         self.deposit_fill(&mut v, start)?;
         Ok((v, f))
+    }
+
+    /// The Auto Deposit combo (comboDepositAccountNum) when ShowAutoDeposit is on: the definitions, with the
+    /// deposit's own selected (SetSelectedDefNum: nothing selected when it isn't among them).
+    fn deposit_auto_accounts(&mut self, v: &mut DepositView) -> Result<()> {
+        if self.db.pref("ShowAutoDeposit")?.as_deref() != Some("1") {
+            return Ok(());
+        }
+        v.auto_accounts = self.db.select::<Def>("WHERE Category = ? AND IsHidden = 0 ORDER BY ItemOrder", (DefCat::AutoDeposit.0,))?.into_iter().map(|d| (d.def_num, d.item_name)).collect();
+        v.auto_account = v.auto_accounts.iter().position(|a| a.0 == v.deposit.deposit_account_num);
+        Ok(())
     }
 
     /// Double-click a deposit: what is on it, read only but for the date, bank account, memo and batch.
@@ -149,6 +162,7 @@ impl Session {
         let can_edit = self.require_dated(EnumPermType::DepositSlips, d.date_deposit, 0, -1.0).is_ok();
         let f = DepositFields { date: crate::format::short_date_raw(d.date_deposit), bank: d.bank_account_info.clone(), memo: d.memo.clone(), batch: d.batch.clone(), ..Default::default() };
         let mut v = DepositView { old: d.clone(), deposit: d, can_edit, saved: true, deposited_into, ..Default::default() };
+        self.deposit_auto_accounts(&mut v)?;
         self.deposit_fill(&mut v, cd_model::table::MIN_DATE)?;
         Ok((v, f))
     }
@@ -245,6 +259,16 @@ impl Session {
     /// Save (SaveToDB and butSave_Click). Ok(Some(question)) asks "No more than 32 items will fit on a deposit slip.
     /// Continue anyway?" (Yes calls again with `many_ok`).
     pub fn deposit_save(&mut self, v: &mut DepositView, f: &DepositFields, many_ok: bool) -> Result<Option<String>> {
+        self.deposit_save_inner(v, f, many_ok, true)
+    }
+
+    /// SaveToDB alone (before Print or PDF): the deposit saved and, when new, its payments and checks attached; no
+    /// log entry and no accounting transaction (those come with Save).
+    pub fn deposit_save_db(&mut self, v: &mut DepositView, f: &DepositFields, many_ok: bool) -> Result<Option<String>> {
+        self.deposit_save_inner(v, f, many_ok, false)
+    }
+
+    fn deposit_save_inner(&mut self, v: &mut DepositView, f: &DepositFields, many_ok: bool, finish: bool) -> Result<Option<String>> {
         let date = crate::format::parse_short_date(&f.date).ok_or_else(|| crate::Error("Please fix data entry errors first.".into()))?;
         let (count, amount) = v.totals();
         if v.is_new && count == 0 {
@@ -281,6 +305,9 @@ impl Session {
         d.bank_account_info = f.bank.clone();
         d.memo = f.memo.clone();
         d.batch = f.batch.clone();
+        if let Some(a) = v.auto_account.and_then(|i| v.auto_accounts.get(i)) {
+            d.deposit_account_num = a.0;
+        }
         if v.is_new {
             d.amount = amount;
         }
@@ -293,6 +320,9 @@ impl Session {
         v.deposit = d.clone();
         v.saved = true;
         let user = self.user.clone();
+        if !v.is_new && !finish {
+            return Ok(None);
+        }
         if !v.is_new {
             security_log::write(&mut self.db, &user, EnumPermType::DepositSlips, 0, &format!("{} {}", crate::format::short_date_raw(d.date_deposit), crate::format::currency(d.amount)), 0)?;
             return Ok(None);
@@ -311,6 +341,9 @@ impl Session {
                 c.deposit_num = d.deposit_num;
                 self.db.update(c, &old)?;
             }
+        }
+        if !finish {
+            return Ok(None);
         }
         // Deposits linked to accounting: a transaction from the deposit account chosen to the income account.
         if !v.deposit_accounts.is_empty() && d.amount > 0.0 {
