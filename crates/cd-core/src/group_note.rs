@@ -17,6 +17,13 @@ pub struct GroupNote {
     /// Whether any grouped procedure is complete (or existing), for the delete entry and permission.
     pub attached_to_completed: bool,
     pub can_edit: bool,
+    /// The note is locked (24.3's Lock): Save and Delete off, Append and Invalidate instead.
+    pub locked: bool,
+    /// An invalidated (deleted) note: nothing can be changed.
+    pub invalid: bool,
+    /// The Lock button (EC, ProcLockingIsAllowed on, not locked) and whether it is enabled (global date lock).
+    pub can_lock: bool,
+    pub lock_enabled: bool,
     /// The procedure grid (FillProcedures), with the ProcedureGroupNote display fields.
     pub grid: crate::grid::Grid,
 }
@@ -131,9 +138,6 @@ impl Session {
     /// Opens an existing group note (double-click in the progress notes).
     pub fn group_note_open(&mut self, group_num: i64) -> Result<GroupNote> {
         let Some(g) = self.db.select_one::<Procedure>(group_num)? else { return fail("Group note not found.") };
-        if g.is_locked {
-            return fail("Locked group notes are not built yet in this program. Use the original program for this note.");
-        }
         let items = self.db.select::<ProcGroupItem>("WHERE GroupNum = ? ORDER BY ProcGroupItemNum", (group_num,))?;
         let mut procs = vec![];
         for it in &items {
@@ -148,12 +152,18 @@ impl Session {
         let (note, user, signed) = self.group_latest_note(g.proc_num)?;
         let attached = procs.iter().any(|p| matches!(p.proc_status, ProcStat::C | ProcStat::EO | ProcStat::EC));
         let (perm, date) = if attached { (EnumPermType::ProcCompleteNote, g.proc_date) } else { (EnumPermType::ProcDelete, g.date_entry_c) };
-        let mut can_edit = self.require_dated(perm, date, 0, -1.0).is_ok();
+        let locked = g.is_locked;
+        let invalid = g.proc_status == ProcStat::D;
+        // FormProcGroup_Load: a locked note skips the permission check (its Save and Delete are off anyway).
+        let mut can_edit = !locked && !invalid && self.require_dated(perm, date, 0, -1.0).is_ok();
         if signed && !(self.permissions(EnumPermType::GroupNoteEditSigned)?.len() > 0 || user == self.user.user_num) {
             can_edit = false;
         }
+        let can_lock = g.proc_status == ProcStat::EC && self.db.pref("ProcLockingIsAllowed")?.as_deref() == Some("1") && !locked;
+        let lock_perm = if matches!(g.proc_status, ProcStat::EO | ProcStat::EC) { EnumPermType::ProcExistingEdit } else { EnumPermType::ProcCompleteEdit };
+        let lock_enabled = can_lock && can_edit && self.global_date_lock(lock_perm, g.proc_date).is_ok();
         let grid = self.group_note_grid(&procs)?;
-        Ok(GroupNote { group: g, old_note: note, note_user: user, signed, is_new, procs, items, attached_to_completed: attached, can_edit, grid })
+        Ok(GroupNote { group: g, old_note: note, note_user: user, signed, is_new, procs, items, attached_to_completed: attached, can_edit, locked, invalid, can_lock, lock_enabled, grid })
     }
 
     /// FillProcedures: one column per display field, the saved ones or the defaults.
@@ -191,15 +201,33 @@ impl Session {
 
     /// Save: the note (its author becomes the user when it changed), then with aggregating notes on, the procedures'
     /// own unsigned notes are cleared.
+    /// A changed note clears a signed note's signature (textNotes_TextChanged), so the new note row is unsigned and
+    /// under the user, as for an unsigned note.
     pub fn group_note_save(&mut self, v: &GroupNote, note: &str) -> Result<()> {
-        if note != v.old_note && v.signed {
-            return fail("Changing a signed group note is not built yet in this program. Use the original program for this note.");
+        self.group_note_save_as(v, note, false)
+    }
+
+    /// Lock (butLock_Click): the note saved as for Save, and the group note marked locked.
+    pub fn group_note_lock(&mut self, v: &GroupNote, note: &str) -> Result<()> {
+        self.group_note_save_as(v, note, true)
+    }
+
+    fn group_note_save_as(&mut self, v: &GroupNote, note: &str, lock: bool) -> Result<()> {
+        if lock {
+            // Procedures.Update: the row first, then its note.
+            if let Some(old) = self.db.select_one::<Procedure>(v.group.proc_num)? {
+                let mut n = old.clone();
+                n.is_locked = true;
+                self.db.update(&n, &old)?;
+            }
         }
         if note != v.old_note {
             let mut n = ProcNote { pat_num: v.group.pat_num, proc_num: v.group.proc_num, user_num: self.user.user_num, note: note.to_string(), ..Default::default() };
             self.db.insert(&mut n)?;
         }
-        if self.db.pref("ProcGroupNoteDoesAggregate")?.as_deref() == Some("1") {
+        // ControlChart clears the procedures' own notes only after a new group note's window (not when an existing one
+        // is opened from the progress notes).
+        if v.is_new && self.db.pref("ProcGroupNoteDoesAggregate")?.as_deref() == Some("1") {
             for p in &v.procs {
                 let (n, user, signed) = self.group_latest_note(p.proc_num)?;
                 if !n.trim().is_empty() && !signed {
@@ -209,6 +237,24 @@ impl Session {
             }
         }
         Ok(())
+    }
+
+    /// Invalidate (butInvalidate_Click), shown for a locked note: ProcDelete for its entry date and GroupNoteEditSigned,
+    /// then Procedures.Delete and 24.3's entry (no status: group notes are always EC).
+    pub fn group_note_invalidate(&mut self, v: &GroupNote) -> Result<()> {
+        self.require_dated(EnumPermType::ProcDelete, v.group.date_entry_c, 0, -1.0)?;
+        self.require(EnumPermType::GroupNoteEditSigned)?;
+        self.proc_delete(v.group.proc_num)?;
+        let code = self.db.select_one::<ProcedureCode>(v.group.code_num)?.map(|c| c.proc_code).unwrap_or_default();
+        let text = format!("Invalidated: {}, {}", code, short_date(v.group.proc_date));
+        let user = self.user.clone();
+        security_log::write(&mut self.db, &user, EnumPermType::ProcDelete, v.group.pat_num, &text, 0)
+    }
+
+    /// Append (FormProcNoteAppend with the group note), shown for a locked note.
+    pub fn group_note_append(&mut self, v: &GroupNote, appended: &str) -> Result<()> {
+        let code = self.db.select_one::<ProcedureCode>(v.group.code_num)?.map(|c| c.proc_code).unwrap_or_default();
+        self.proc_note_append(&v.group, &code, &v.old_note, v.note_user, v.signed, appended)
     }
 
     /// Delete: the group note and its items, with 24.3's entry.

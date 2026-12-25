@@ -322,6 +322,7 @@ impl Session {
         }
         let as_tx = EnterTx { status, ..tx.clone() };
         self.add_proc_helper(pat_num, &mut p, &code, &as_tx)?;
+        self.chart_ortho_complete(&p)?;
         // AddProcHelper's end: FrmAutoCodeLessIntrusive when a different code is recommended (asked once it is in).
         let mandibular = !p.tooth_range.is_empty() && p.tooth_range.split(',').any(|t| !is_maxillary(t));
         let recommended = self.recommended_code_num(&p, &code, mandibular, false)?;
@@ -436,6 +437,7 @@ impl Session {
             return Ok(vec![]);
         }
         self.add_proc_helper(pat_num, &mut p, &code, tx)?;
+        self.chart_ortho_complete(&p)?;
         // AddProcHelper's end: FrmAutoCodeLessIntrusive when a different code is recommended (asked once it is in).
         let recommended = self.recommended_code_num_as(&p, &code, mandibular, false, additional)?;
         if recommended != p.code_num && self.auto_answer(tx) {
@@ -507,6 +509,16 @@ impl Session {
             });
         }
         Self::arch_surface_from_code(code)
+    }
+
+    /// ControlChart.AddProcHelper after the insert: Procedures.SetOrthoProcComplete for a procedure charted complete
+    /// (does nothing unless it is an ortho placement or debond code).
+    fn chart_ortho_complete(&mut self, p: &Procedure) -> Result<()> {
+        if p.proc_status != ProcStat::C {
+            return Ok(());
+        }
+        let code = self.db.select_one::<ProcedureCode>(p.code_num)?.unwrap_or_default();
+        self.set_ortho_proc_complete(p, &code)
     }
 
     /// Sales tax adjustments with Transworld collections turned on (TsiTransLogs) are not ported.

@@ -559,14 +559,25 @@ impl Session {
             }
         }
         if f.sheets_eforms {
-            if self.db.pref("ShowFeaturePatientClone")?.as_deref() == Some("1") {
-                return Err(crate::Error("Sheets of patient clones in the progress notes are not built yet in this program.".into()));
-            }
             let sigs = |s: &mut Session, sql: &str| -> Result<Vec<Vec<cd_model::table::Val>>> { Ok(s.db.rows(sql, ())?) };
+            // With patient clones on, every sheet of any clone or the master of the clones (Patients.GetClonePatNumsAll),
+            // the clones' first names in front of their sheets' descriptions.
+            let clones_on = self.db.pref("ShowFeaturePatientClone")?.as_deref() == Some("1");
+            let mut clone_names: std::collections::HashMap<i64, String> = std::collections::HashMap::new();
+            let mut pat_where = format!("sheet.PatNum={pat_num}");
+            if clones_on {
+                let clones = self.clone_pat_nums_all(pat_num)?;
+                pat_where += &format!(" OR PatNum IN({})", clones.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(","));
+                for c in clones {
+                    if let Some(p) = self.db.select_one::<Patient>(c)? {
+                        clone_names.insert(c, p.f_name);
+                    }
+                }
+            }
             let sheet_sql = format!(
                 "SELECT PatNum,Description,sheet.SheetNum,sheet.DocNum,sheet.IsDeleted,DateTimeSheet,SheetType,AVG(CASE WHEN FieldValue!='' THEN 1 ELSE 0 END) AS SigPresent \
                  FROM sheet LEFT JOIN sheetfield ON sheet.SheetNum=sheetfield.SheetNum AND sheetfield.FieldType=9 \
-                 WHERE (sheet.PatNum={pat_num}) AND SheetType!=5 AND SheetType!=12 AND IsDeleted=0 \
+                 WHERE ({pat_where}) AND SheetType!=5 AND SheetType!=12 AND IsDeleted=0 \
                  GROUP BY sheet.SheetNum,PatNum,Description,DateTimeSheet,SheetType ORDER BY DateTimeSheet"
             );
             for x in sigs(self, &sheet_sql)? {
@@ -577,7 +588,13 @@ impl Session {
                     r.date_tp = padded(d.date());
                     r.proc_date_text = padded(d.date());
                 }
-                r.description = x[1].as_str();
+                r.description = String::new();
+                if clones_on && x[0].as_i64() != pat_num {
+                    if let Some(f) = clone_names.get(&x[0].as_i64()).filter(|f| !f.trim().is_empty()) {
+                        r.description = format!("({f}) ");
+                    }
+                }
+                r.description += &x[1].as_str();
                 if x[4].as_i64() == 1 {
                     r.description += " (deleted)";
                 }
@@ -951,5 +968,32 @@ impl ProgRow {
         } else {
             self.note.clone()
         }
+    }
+}
+
+impl Session {
+    /// Patients.GetClonePatNumsAll: the master of the patient's clones (the patient itself when not a clone) and every
+    /// patient linked from it by clone links, recursively (PatientLinks.GetPatNumsLinkedFromRecursive).
+    pub(crate) fn clone_pat_nums_all(&mut self, pat_num: i64) -> Result<Vec<i64>> {
+        let linked_to = |s: &mut Session, to: i64| -> Result<Vec<i64>> {
+            Ok(s.db.rows("SELECT PatNumFrom FROM patientlink WHERE PatNumTo = ? AND LinkType = 2", (to,))?.iter().map(|r| r[0].as_i64()).collect())
+        };
+        let from = linked_to(self, pat_num)?;
+        let original = from.first().copied().unwrap_or(pat_num);
+        let mut list = vec![original];
+        self.add_linked_from(original, &mut list)?;
+        Ok(list)
+    }
+
+    fn add_linked_from(&mut self, from: i64, list: &mut Vec<i64>) -> Result<()> {
+        let tos: Vec<i64> = self.db.rows("SELECT PatNumTo FROM patientlink WHERE PatNumFrom = ? AND LinkType = 2", (from,))?.iter().map(|r| r[0].as_i64()).collect();
+        for to in tos {
+            if list.contains(&to) {
+                continue;
+            }
+            list.push(to);
+            self.add_linked_from(to, list)?;
+        }
+        Ok(())
     }
 }

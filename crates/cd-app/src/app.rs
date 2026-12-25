@@ -343,6 +343,8 @@ mod recall_sched_test;
 #[cfg(test)]
 mod small_gaps_test;
 #[cfg(test)]
+mod small_refusals_test;
+#[cfg(test)]
 mod claim_more_test;
 #[cfg(test)]
 mod proc_more_test;

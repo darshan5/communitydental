@@ -1222,42 +1222,48 @@ impl Session {
     /// under the user's name, unsigned. 24.3's SignatureCleared alert goes to the note's last author when they
     /// subscribe to it and a signed note changes hands.
     pub fn proc_edit_append(&mut self, v: &ProcEdit, appended: &str) -> Result<()> {
+        let code = v.code.proc_code.clone();
+        self.proc_note_append(&v.proc, &code, &v.note, v.note_user, v.signed, appended)
+    }
+
+    /// FormProcNoteAppend's Save, shared by procedures and group notes.
+    pub(crate) fn proc_note_append(&mut self, proc: &Procedure, proc_code: &str, old_note: &str, note_user: i64, signed: bool, appended: &str) -> Result<()> {
         let now = chrono::Local::now().naive_local();
         let user = self.user.clone();
         let note = format!(
             "{}\r\n{} {} {}:  {}",
-            v.note,
+            old_note,
             crate::format::short_date(now.date()),
             now.format("%-I:%M %p"),
             user.user_name,
             appended
         );
-        if v.note_user != user.user_num && v.signed {
+        if note_user != user.user_num && signed {
             let subscribed = self.db.rows(
                 "SELECT COUNT(*) FROM alertsub WHERE UserNum = ? AND Type = ?",
-                (v.note_user, AlertType::SignatureCleared.0),
+                (note_user, AlertType::SignatureCleared.0),
             )?;
             if subscribed.first().is_some_and(|r| r[0].as_i64() > 0) {
-                let kind = if v.code.proc_code == "~GRP~" { "Group" } else { "Procedure" };
+                let kind = if proc_code == "~GRP~" { "Group" } else { "Procedure" };
                 let description = format!(
                     "Locked {kind} Note Changed for PatNum: {} Date: {} Procedure Code: {}",
-                    v.proc.pat_num,
-                    crate::format::short_date(v.proc.proc_date),
-                    v.code.proc_code
+                    proc.pat_num,
+                    crate::format::short_date(proc.proc_date),
+                    proc_code
                 );
                 let mut a = AlertItem {
                     actions: ActionType(ActionType::MarkAsRead.0 | ActionType::Delete.0),
                     description,
                     severity: SeverityType::Low,
                     type_: AlertType::SignatureCleared,
-                    user_num: v.note_user,
-                    clinic_num: v.proc.clinic_num,
+                    user_num: note_user,
+                    clinic_num: proc.clinic_num,
                     ..Default::default()
                 };
                 self.db.insert(&mut a)?;
             }
         }
-        let mut n = ProcNote { pat_num: v.proc.pat_num, proc_num: v.proc.proc_num, user_num: user.user_num, note, ..Default::default() };
+        let mut n = ProcNote { pat_num: proc.pat_num, proc_num: proc.proc_num, user_num: user.user_num, note, ..Default::default() };
         self.db.insert(&mut n)?;
         Ok(())
     }

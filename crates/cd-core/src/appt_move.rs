@@ -546,6 +546,8 @@ impl Session {
         let mut old_for_update = old.clone();
         old_for_update.apt_status = old_status;
         if self.db.update(&a, &old_for_update)? {
+            // Signalods.SetInvalidAppt in Appointments.Update, then the caller's history entry.
+            self.set_invalid_appt(&a, &old_for_update)?;
             self.history_entry_for(a.apt_num, HistAppointmentAction::Changed)?;
         }
         // Appointments.TryAddPerVisitProcCodesToAppt, right after the update (it changes the appointment's description).
@@ -735,6 +737,8 @@ impl Session {
         }
         a.confirmed = first_confirmed;
         if self.db.update(&a, &old)? {
+            // Signalods.SetInvalidAppt in Appointments.Update, then the caller's history entry.
+            self.set_invalid_appt(&a, &old)?;
             self.history_entry_for(a.apt_num, HistAppointmentAction::Changed)?;
         }
         if !self.try_add_per_visit(&a, old.apt_status)?.is_empty() {

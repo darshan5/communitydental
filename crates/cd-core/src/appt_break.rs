@@ -77,9 +77,8 @@ impl Session {
         if !charting {
             return Ok(());
         }
-        if self.db.pref("SalesTaxDoAutomate")?.as_deref() == Some("1") {
-            return not_built("Charting a broken procedure with automatic sales tax (Setup, Preferences)");
-        }
+        // Automatic sales tax runs after FormProcBroken closes (proc_broken_after); only Transworld is not ported.
+        self.refuse_sales_tax_transworld()?;
         if self.db.pref("PrePayAllowedForTpProcs")?.as_deref() == Some("1") {
             let splits = self.db.query::<PaySplit>(
                 "SELECT paysplit.* FROM paysplit INNER JOIN procedurelog ON procedurelog.ProcNum = paysplit.ProcNum WHERE procedurelog.AptNum = ?",
@@ -211,7 +210,20 @@ impl Session {
         let text = format!("{} ({}), Fee: {}, {}", v.code.proc_code, p.proc_status.name(), currency(p.proc_fee), v.code.descript);
         let perm = if is_new { EnumPermType::ProcComplCreate } else { EnumPermType::ProcCompleteEdit };
         let user = self.user.clone();
-        security_log::write(&mut self.db, &user, perm, p.pat_num, &text, 0)
+        security_log::write(&mut self.db, &user, perm, p.pat_num, &text, 0)?;
+        if is_new {
+            self.proc_broken_after(p.proc_num)?;
+        }
+        Ok(())
+    }
+
+    /// BreakApptHelper after FormProcBroken closes, saved or cancelled: Procedures.AfterProcsSetComplete on the broken
+    /// procedure (the automatic sales tax adjustment). 24.3 runs it even when Cancel deleted the new procedure.
+    fn proc_broken_after(&mut self, proc_num: i64) -> Result<()> {
+        if let Some(p) = self.db.select_one::<Procedure>(proc_num)? {
+            self.after_procs_set_complete(&[p])?;
+        }
+        Ok(())
     }
 
     /// FormProcBroken's Cancel for a new one: Procedures.Delete (its estimates go, and it is marked deleted).
@@ -221,7 +233,7 @@ impl Session {
         self.db.execute("UPDATE procedurelog SET ProcNumLab = 0 WHERE ProcNumLab = ?", (proc_num,))?;
         let reset = if p.date_complete == self.today() { ", DateComplete = '0001-01-01'" } else { "" };
         self.db.execute(&format!("UPDATE procedurelog SET ProcStatus = ?, AptNum = 0, PlannedAptNum = 0{reset} WHERE ProcNum = ?"), (ProcStat::D.0, proc_num))?;
-        Ok(())
+        self.proc_broken_after(proc_num)
     }
 
     /// The commlog FrmCommItem opens with when BrokenApptCommLog is on: (commlog type, note).
