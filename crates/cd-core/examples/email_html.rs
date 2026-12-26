@@ -1,4 +1,4 @@
-//! HTML email, to compare with 24.3's (scripts/oracle/EmailRef.cs modes xhtml, contains, validate, replyimg, display).
+//! HTML email, to compare with 24.3's (scripts/oracle/EmailRef.cs modes xhtml, contains, validate, replyimg, display, showimg, table).
 //! Read only.
 use cd_core::Session;
 use cd_db::{Db, Settings};
@@ -50,6 +50,21 @@ fn main() {
             } else if d.error.is_some() {
                 println!("html=ERR");
             }
+        }
+        "showimg" => {
+            let m = s.db.select_one::<EmailMessage>(args[1].parse::<i64>().unwrap()).unwrap().unwrap();
+            let d = s.email_display(&m);
+            let r = s.email_show_images(&m, &d.html.unwrap_or_default()).unwrap();
+            println!("html={}", e(&r.html));
+            println!("images={}", r.images.iter().map(|x| x.0.clone()).collect::<Vec<_>>().join(","));
+            println!("unsafe={}", if r.unsafe_parts { "True" } else { "False" });
+        }
+        "table" => {
+            let t = cd_core::markup_table::parse(&read(&args[1])).unwrap();
+            println!("names={}", e(&t.names.join("|")));
+            println!("widths={}", t.widths.iter().map(|w| w.to_string()).collect::<Vec<_>>().join(","));
+            println!("rows={}", t.rows.len());
+            println!("markup={}", e(&cd_core::markup_table::generate(&t)));
         }
         _ => eprintln!("unknown mode"),
     }

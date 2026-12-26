@@ -41,6 +41,9 @@ pub struct State {
     pub ref_pat_pick: Option<(String, Vec<(i64, String)>, Option<usize>)>,
     pub ref_edit: Option<cd_core::referrals::ReferralEdit>,
     pub ref_same_ask: bool,
+    /// The last patient the edit window saved (for windows that open it and read its result: the screening group's
+    /// patient list).
+    pub saved_pat: Option<i64>,
 }
 
 /// FrmPatientRaceEthnicity on screen.
@@ -536,6 +539,7 @@ impl Main {
                 let n = e.pat.pat_num;
                 let is_new = e.is_new;
                 self.patient_add.edit = None;
+                self.patient_add.saved_pat = Some(n);
                 if !is_new {
                     // GlobalFormOpenDental.PatientSelected and the module filled again.
                     if let Some(p) = self.session.db.select_one::<Patient>(n).map_err(|e| e.to_string())? {

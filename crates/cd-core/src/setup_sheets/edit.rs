@@ -925,8 +925,17 @@ pub enum FieldWin {
     PatImage(PatImageWin),
     Grid(GridWin),
     Special(SpecialWin),
+    /// FormSheetFieldChart: a screen chart's type.
+    ScreenChart(ChartWin),
     /// A field type not editable yet: shown read only.
     Other(SheetFieldDef),
+}
+
+/// The screen chart window (FormSheetFieldChart): permanent or primary teeth.
+#[derive(Clone, Debug)]
+pub struct ChartWin {
+    pub field: SheetFieldDef,
+    pub primary: bool,
 }
 
 /// The signature box window (FormSheetFieldSigBox), for patient and practice signature boxes.
@@ -1450,6 +1459,12 @@ impl FieldWin {
                 })
             }
             T::Special => FieldWin::Special(special_window(sheet, f, is_new)),
+            T::ScreenChart => {
+                let mut field = f.clone();
+                field.field_value = crate::screening::chart_field_load(&f.field_value);
+                let primary = field.field_value.starts_with('1');
+                FieldWin::ScreenChart(ChartWin { field, primary })
+            }
             _ => FieldWin::Other(f.clone()),
         }
     }
@@ -1768,6 +1783,11 @@ pub fn field_save(win: &FieldWin, sheet: &mut Sheet) -> std::result::Result<Shee
             f.reportable_name = w.reportable.clone();
             f.ui_label_mobile = w.ui_label.clone();
             f.field_value = format!("{};{}", w.selected.clone().unwrap_or_default(), w.options.join("|"));
+            Ok(f)
+        }
+        FieldWin::ScreenChart(w) => {
+            let mut f = w.field.clone();
+            f.field_value = crate::screening::chart_field_save(&w.field.field_value, w.primary);
             Ok(f)
         }
         FieldWin::Other(f) => Ok(f.clone()),

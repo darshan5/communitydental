@@ -27,6 +27,9 @@ mod rx_routing_test;
 #[path = "sheets_fill/import.rs"]
 pub mod import;
 
+#[path = "sheets_fill/combo_chart.rs"]
+pub mod combo_chart;
+
 #[path = "sheets_fill/kiosk.rs"]
 pub mod kiosk;
 #[cfg(test)]
@@ -69,6 +72,9 @@ pub struct State {
     pub kiosk: kiosk::KioskUi,
     /// A payment plan's sheet saved its signature (Save, Print or PDF): the plan as saved, for the plan window.
     pub pp_saved: Option<cd_model::PayPlan>,
+    /// The sheet as the fill window last closed with OK (saved), or None when it closed after deleting it (SheetCur
+    /// null): for the screening group window, which reads the saved sheet.
+    pub last_ok: Option<Option<Filled>>,
 }
 
 pub struct FormsWin {
@@ -792,6 +798,7 @@ fn delete(st: &mut State, s: &mut Session) {
     }
     st.fill = None;
     st.closed_ok = true;
+    st.last_ok = Some(None);
     refresh_forms(st, s);
 }
 
@@ -825,6 +832,7 @@ fn save(st: &mut State, s: &mut Session, close: bool, asked: bool) {
                 st.notice = Some(e.0);
             }
         }
+        st.last_ok = Some(Some(w.f.clone()));
         st.fill = None;
         st.closed_ok = true;
     } else {
@@ -881,6 +889,7 @@ fn output(st: &mut State, s: &mut Session, pdf: bool) {
             st.notice = Some(e.0);
         }
     }
+    st.last_ok = Some(Some(f.clone()));
     st.fill = None;
     st.closed_ok = true;
     refresh_forms(st, s);
@@ -1345,6 +1354,11 @@ fn canvas(ui: &mut egui::Ui, w: &mut FillWin, editable: bool) {
                     x += (wd + 23 + 16) as f32;
                 }
             }
+            T::ComboBox => {
+                let hover = resp.hover_pos().is_some_and(|p| r.contains(p));
+                combo_chart::draw_combo(&painter, r, f, editable, hover);
+            }
+            T::ScreenChart => combo_chart::draw_chart(&painter, origin, f),
             T::MobileHeader | T::Parameter => {}
             _ => {
                 painter.rect_stroke(r, 0.0, Stroke::new(1.0, Color32::from_gray(200)), StrokeKind::Inside);
@@ -1371,10 +1385,24 @@ fn canvas(ui: &mut egui::Ui, w: &mut FillWin, editable: bool) {
     if !editable {
         return;
     }
+    // A combo box's or screen chart box's menu takes the clicks while it is open.
+    if combo_chart::show_menu(ui.ctx(), origin, &mut w.f) {
+        return;
+    }
     let (pressed, down, released, latest) = ui.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_down(), i.pointer.primary_released(), i.pointer.interact_pos()));
     if pressed && resp.hovered() {
         let Some(p) = latest else { return };
         let (x, y) = to_doc(p);
+        if let Some(m) = combo_chart::chart_hit(&w.f.fields, x, y) {
+            // The screen chart is a control over the sheet: its boxes open their menus, the rest of it takes the click.
+            if let Some((i, text)) = w.editing.take() {
+                w.f.set_text(i, &text);
+            }
+            if m.tooth.is_some() {
+                combo_chart::set_menu(ui.ctx(), Some(m));
+            }
+            return;
+        }
         // Typing stops when the user clicks elsewhere.
         if let Some((i, text)) = w.editing.take() {
             let f = &w.f.fields[i];
@@ -1406,6 +1434,12 @@ fn canvas(ui: &mut egui::Ui, w: &mut FillWin, editable: bool) {
         };
         match w.f.fields[i].field_type {
             T::CheckBox => w.f.check(i),
+            T::ComboBox => {
+                // CreateFloatingComboOptions: the options under the box, and ClearSigs.
+                w.f.clear_sigs();
+                let f = &w.f.fields[i];
+                combo_chart::set_menu(ui.ctx(), Some(combo_chart::Menu { field: i, tooth: None, at: (f.x_pos, f.y_pos + f.height) }));
+            }
             T::InputField if cd_core::auto_note_compose::has_prompt(&w.f.fields[i].field_value) => {
                 // CreateFloatingTextBox: an input field with auto note prompts opens FrmAutoNoteCompose first.
                 let value = w.f.fields[i].field_value.clone();

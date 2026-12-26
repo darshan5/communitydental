@@ -24,7 +24,12 @@ pub(super) struct EmailState {
     pub(super) selected: Vec<i64>,
     preview: Option<(EmailMessage, Vec<String>)>,
     /// How the previewed message shows (DisplayEmail): its HTML, or its text.
-    display: Option<EmailDisplay>,
+    pub(super) display: Option<EmailDisplay>,
+    /// Show Images: the pictures of the previewed message, whether they were asked for, and the remote pictures
+    /// still coming in.
+    pub(super) imgs: super::email_tools::HtmlImages,
+    images_shown: bool,
+    remote: Option<std::sync::mpsc::Receiver<(String, Vec<u8>)>>,
     pick: Option<PatPick>,
     search_pat_name: String,
     ask_delete: bool,
@@ -50,9 +55,17 @@ pub(super) struct EditHtmlState {
     /// The selection in the markup box, in characters.
     sel: (usize, usize),
     /// Where to put the cursor on the next frame after a button changed the text.
-    put_cursor: Option<usize>,
+    pub(super) put_cursor: Option<usize>,
     link: Option<(String, String)>,
     pub(super) notice: Option<String>,
+    /// Setup: the master template window.
+    pub(super) master: Option<super::email_tools::MasterState>,
+    /// Image: the image picker.
+    pub(super) picker: Option<super::email_tools::PickerState>,
+    /// Table (or a double click in a table): the table editor.
+    pub(super) table: Option<super::email_tools::TableState>,
+    /// The email images the preview draws.
+    imgs: super::email_tools::HtmlImages,
 }
 
 /// The compose window (FormEmailMessageEdit for a new message).
@@ -86,7 +99,7 @@ impl Main {
         }
         self.session.db.ensure_connected().map_err(|e| e.to_string())?;
         let v = self.session.inbox_open().map_err(|e| e.0)?;
-        self.email = Some(Box::new(EmailState { v, selected: vec![], preview: None, display: None, pick: None, search_pat_name: String::new(), ask_delete: false, notice: None, compose: None }));
+        self.email = Some(Box::new(EmailState { v, selected: vec![], preview: None, display: None, imgs: Default::default(), images_shown: false, remote: None, pick: None, search_pat_name: String::new(), ask_delete: false, notice: None, compose: None }));
         Ok(())
     }
 
@@ -201,6 +214,7 @@ impl Main {
         let mut clicked: Option<(i64, bool)> = None;
         let mut show_in_click: Option<usize> = None;
         let mut link_click: Option<String> = None;
+        let mut show_images = false;
         let rows = if st.v.sent_tab { st.v.sent_rows() } else { st.v.inbox_rows() };
         let title = format!("Email Client for {}", st.v.address().address.email_username);
         egui::Window::new(title).id(egui::Id::unique("email_client")).default_size([1150.0, 720.0]).open(&mut open).show(ctx, |ui| {
@@ -341,12 +355,16 @@ impl Main {
                     }
                 });
                 let shown = st.display.as_ref();
-                if shown.is_some_and(|d| d.has_images) {
-                    ui.label(RichText::new("This message has images or other parts; they are listed as placeholders.").weak());
+                // butShowImages: offered when the message has picture parts (or, here, remote pictures, which are
+                // never fetched before the button is pressed).
+                let can_show = !st.images_shown && shown.and_then(|d| d.html.as_ref()).is_some_and(|h| shown.is_some_and(|d| d.has_images) || !cd_core::email::remote_image_srcs(h).is_empty());
+                if can_show && ui.button("Show Images").clicked() {
+                    show_images = true;
                 }
+                let imgs = &mut st.imgs;
                 egui::ScrollArea::vertical().id_salt("email_body").show(ui, |ui| match shown.and_then(|d| d.html.as_ref()) {
                     Some(h) => {
-                        if let Some(url) = show_html(ui, h) {
+                        if let Some(url) = super::email_tools::show_html_images(ui, h, Some(imgs)) {
                             link_click = Some(url);
                         }
                     }
@@ -383,6 +401,9 @@ impl Main {
                     match s.inbox_open_message(&mut st.v, one) {
                         Ok(p) => {
                             st.display = p.as_ref().map(|(m, _)| s.email_display(m));
+                            st.imgs.clear();
+                            st.images_shown = false;
+                            st.remote = None;
                             if let Some(err) = st.display.as_ref().and_then(|d| d.error.clone()) {
                                 st.notice = Some(err);
                             }
@@ -396,6 +417,27 @@ impl Main {
         if let Some(url) = link_click {
             if let Err(e) = super::printing::open_file(&url) {
                 st.notice = Some(e);
+            }
+        }
+        if show_images {
+            show_message_images(s, st);
+        }
+        if let Some(rx) = &st.remote {
+            let mut done = false;
+            loop {
+                match rx.try_recv() {
+                    Ok((src, b)) => st.imgs.add(&src, b),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        done = true;
+                        break;
+                    }
+                }
+            }
+            if done {
+                st.remote = None;
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
             }
         }
         if let Some(i) = show_in_click {
@@ -833,49 +875,60 @@ pub(super) fn show_compose(ctx: &egui::Context, s: &mut cd_core::Session, cs: &m
 /// HTML shown as text (the program has no browser): headings and bold kept, links clickable, images as
 /// placeholders. Returns a link clicked.
 pub(super) fn show_html(ui: &mut egui::Ui, html: &str) -> Option<String> {
-    use cd_core::html_text::Run;
-    let mut clicked = None;
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing.x = 0.0;
-        for r in cd_core::html_text::render(html) {
-            match r {
-                Run::Text { text, bold, italic, heading } => {
-                    let mut t = RichText::new(text.replace('\t', "    "));
-                    if bold {
-                        t = t.strong();
-                    }
-                    if italic {
-                        t = t.italics();
-                    }
-                    if heading > 0 {
-                        t = t.size(match heading {
-                            1 => 20.0,
-                            2 => 17.0,
-                            _ => 15.0,
-                        });
-                    }
-                    ui.label(t);
+    super::email_tools::show_html_images(ui, html, None)
+}
+
+/// Show Images (butShowImages_Click): the message's picture parts put beside its HTML (inline ones linked by name),
+/// a warning for parts that are not pictures, and its remote pictures fetched in the background.
+fn show_message_images(s: &mut cd_core::Session, st: &mut EmailState) {
+    let (Some((m, _)), Some(d)) = (&st.preview, &mut st.display) else { return };
+    let Some(html) = d.html.clone() else { return };
+    st.images_shown = true;
+    if d.has_images {
+        match s.email_show_images(m, &html) {
+            Ok(shown) => {
+                d.html = Some(shown.html);
+                for (name, b) in shown.images {
+                    st.imgs.add(&name, b);
                 }
-                Run::Link { text, href } => {
-                    if ui.link(text).on_hover_text(&href).clicked() {
-                        clicked = Some(href);
-                    }
+                if shown.unsafe_parts {
+                    st.notice = Some(cd_core::email::UNSAFE_PARTS.into());
                 }
-                Run::Image(n) => {
-                    ui.label(RichText::new(format!("[image: {n}]")).weak());
-                }
-                Run::Break => ui.end_row(),
+            }
+            Err(e) => {
+                st.notice = Some(e.0);
+                return;
             }
         }
-    });
-    clicked
+    }
+    let remote: Vec<String> = cd_core::email::remote_image_srcs(d.html.as_deref().unwrap_or("")).into_iter().filter(|u| !st.imgs.has(u)).collect();
+    if !remote.is_empty() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for u in remote.into_iter().take(50) {
+                if let Ok(b) = cd_core::email::fetch_remote_image(&u) {
+                    if tx.send((u, b)).is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+        st.remote = Some(rx);
+    }
+}
+
+/// The selection (characters a..b) replaced by text; the cursor after it.
+fn replace_sel(text: &str, a: usize, b: usize, ins: &str) -> (String, usize) {
+    let c: Vec<char> = text.chars().collect();
+    let (a, b) = (a.min(c.len()), b.min(c.len()));
+    (c[..a].iter().collect::<String>() + ins + &c[b..].iter().collect::<String>(), a + ins.chars().count())
 }
 
 /// OpenEditHtmlWindow.
 fn open_edit_html(s: &mut cd_core::Session, cs: &mut ComposeState) {
     let e = s.edit_html_open(&cs.c);
     let n = e.markup.chars().count();
-    cs.edit_html = Some(EditHtmlState { shown: e.markup.clone(), e, sel: (n, n), put_cursor: None, link: None, notice: None });
+    cs.edit_html = Some(EditHtmlState { shown: e.markup.clone(), e, sel: (n, n), put_cursor: None, link: None, notice: None, master: None, picker: None, table: None, imgs: super::email_tools::HtmlImages::local() });
 }
 
 /// The Edit HTML window (FormEmailEdit): the markup on the left, its preview on the right, the markup buttons, the
@@ -925,21 +978,78 @@ fn show_edit_html(ctx: &egui::Context, s: &mut cd_core::Session, cs: &mut Compos
         }
         return;
     }
+    if let Some(m) = &mut st.master {
+        let mut notice = None;
+        let r = super::email_tools::show_master(ctx, s, m, &mut notice);
+        if notice.is_some() {
+            st.notice = notice;
+        }
+        if r.is_some() {
+            st.master = None;
+        }
+        return;
+    }
+    if let Some(p) = &mut st.picker {
+        if let Some(r) = super::email_tools::show_picker(ctx, p) {
+            st.picker = None;
+            if let Some(name) = r {
+                // Image_Click: the image goes in at the cursor, replacing nothing.
+                let ins = cd_core::email::image_insert_text(&name, st.e.is_raw);
+                let (a, _) = st.sel;
+                let (out, cur) = cd_core::markup::add_tag(&st.e.markup, a, 0, &ins, "");
+                st.e.markup = out;
+                st.put_cursor = Some(cur);
+            }
+        }
+        return;
+    }
+    if let Some(t) = &mut st.table {
+        if let Some(done) = super::email_tools::show_table(ctx, t) {
+            let at = t.at;
+            st.table = None;
+            if let super::email_tools::TableDone::Ok(m) = done {
+                match at {
+                    // TableOrDoubleClick: the table replaced, or removed.
+                    Some(at) => {
+                        st.e.markup = cd_core::markup_table::replace_table(&st.e.markup, at, m.map(|x| x.replace("\r\n", "\n")).as_deref());
+                        st.put_cursor = Some(at.0.min(st.e.markup.chars().count()));
+                    }
+                    None => {
+                        if let Some(m) = m {
+                            let (a, _) = st.sel;
+                            let (out, cur) = cd_core::markup::add_tag(&st.e.markup, a, 0, &m.replace("\r\n", "\n"), "");
+                            st.e.markup = out;
+                            st.put_cursor = Some(cur);
+                        }
+                    }
+                }
+            }
+        }
+        return;
+    }
     let mut open = true;
     let (mut save, mut cancel) = (false, false);
     let mut tag: Option<(&str, &str)> = None;
     let mut insert: Option<String> = None;
+    let (mut setup, mut image) = (false, false);
+    // The cursor, and whether the Table button (not a double click) asked.
+    let mut table_click: Option<(usize, bool)> = None;
+    let mut clip: Option<&str> = None;
     let raw = st.e.is_raw;
     egui::Window::new("Edit HTML Email").id(egui::Id::unique("edit_html")).default_size([1100.0, 680.0]).open(&mut open).show(ctx, |ui| {
         ui.horizontal(|ui| {
-            ui.add_enabled(false, Button::new("Setup")).on_disabled_hover_text("The email master template window is not built yet in this program.");
+            if ui.button("Setup").clicked() {
+                setup = true;
+            }
             if ui.button("Link").on_hover_text("External link").clicked() {
                 st.link = Some((String::new(), String::new()));
             }
-            if ui.add_enabled(!raw, Button::new("Table")).on_hover_text("A new table (edit it as text; the table editor is not built yet)").clicked() {
-                insert = Some(cd_core::markup::NEW_TABLE.to_string());
+            if ui.add_enabled(!raw, Button::new("Table")).clicked() {
+                table_click = Some((st.sel.0, true));
             }
-            ui.add_enabled(false, Button::new("Image")).on_disabled_hover_text("Adding images is not built yet in this program.");
+            if ui.button("Image").clicked() {
+                image = true;
+            }
             ui.menu_button("Autograph", |ui| {
                 for a in &autographs {
                     if ui.button(&a.description).clicked() {
@@ -977,7 +1087,40 @@ fn show_edit_html(ctx: &egui::Context, s: &mut cd_core::Session, cs: &mut Compos
         ui.columns(2, |cols| {
             egui::ScrollArea::vertical().id_salt("edit_html_text").max_height(h).show(&mut cols[0], |ui| {
                 let id = egui::Id::unique("edit_html_markup");
-                let out = TextEdit::multiline(&mut st.e.markup).id(id).code_editor().desired_width(f32::INFINITY).desired_rows(30).show(ui);
+                if ui.memory(|m| m.has_focus(id)) {
+                    // textContentEmail_KeyPress: no typing inside a table; a tab is three spaces.
+                    let blocked = cd_core::markup_table::typing_blocked(&st.e.markup, st.sel.0);
+                    let mut refused = false;
+                    ui.input_mut(|i| {
+                        let mut out = Vec::with_capacity(i.events.len());
+                        for ev in i.events.drain(..) {
+                            let typing = matches!(&ev, egui::Event::Text(_) | egui::Event::Paste(_))
+                                || matches!(&ev, egui::Event::Key { key: egui::Key::Enter | egui::Key::Backspace | egui::Key::Tab, pressed: true, .. });
+                            if blocked && typing {
+                                refused = true;
+                                continue;
+                            }
+                            if matches!(&ev, egui::Event::Key { key: egui::Key::Tab, pressed: true, modifiers, .. } if !modifiers.any()) {
+                                out.push(egui::Event::Text("   ".into()));
+                                continue;
+                            }
+                            if matches!(&ev, egui::Event::Key { key: egui::Key::Tab, .. }) {
+                                continue;
+                            }
+                            out.push(ev);
+                        }
+                        i.events = out;
+                    });
+                    if refused {
+                        st.notice = Some(cd_core::markup_table::NO_DIRECT_EDIT.into());
+                    }
+                }
+                let out = TextEdit::multiline(&mut st.e.markup).id(id).code_editor().lock_focus(true).desired_width(f32::INFINITY).desired_rows(30).show(ui);
+                if out.response.double_clicked() {
+                    if let Some(r) = out.cursor_range {
+                        table_click = Some((r.primary.index.into(), false));
+                    }
+                }
                 if let Some(at) = st.put_cursor.take() {
                     let mut state = out.state.clone();
                     state.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(at))));
@@ -991,7 +1134,7 @@ fn show_edit_html(ctx: &egui::Context, s: &mut cd_core::Session, cs: &mut Compos
             });
             egui::ScrollArea::vertical().id_salt("edit_html_preview").max_height(h).show(&mut cols[1], |ui| match &st.e.preview {
                 Some(p) => {
-                    show_html(ui, p);
+                    super::email_tools::show_html_images(ui, p, Some(&mut st.imgs));
                 }
                 None => {
                     ui.label(RichText::new("The markup cannot be shown as HTML yet.").weak());
@@ -999,10 +1142,79 @@ fn show_edit_html(ctx: &egui::Context, s: &mut cd_core::Session, cs: &mut Compos
             });
         });
         ui.horizontal(|ui| {
-            save = ui.add(Button::new("Save").min_size(vec2(75.0, 24.0))).clicked();
-            cancel = ui.add(Button::new("Cancel").min_size(vec2(75.0, 24.0))).clicked();
+            for l in ["Cut", "Copy", "Paste", "Undo"] {
+                if ui.button(l).clicked() {
+                    clip = Some(l);
+                }
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                cancel = ui.add(Button::new("Cancel").min_size(vec2(75.0, 24.0))).clicked();
+                save = ui.add(Button::new("Save").min_size(vec2(75.0, 24.0))).clicked();
+            });
         });
     });
+    if setup {
+        // Setup_Click.
+        match s.email_master_template() {
+            Ok(text) => st.master = Some(super::email_tools::MasterState { text }),
+            Err(e) => st.notice = Some(e.0),
+        }
+    }
+    if image {
+        // Image_Click: the email images folder, then the picker.
+        match s.email_image_path().and_then(super::email_tools::PickerState::new) {
+            Ok(p) => st.picker = Some(p),
+            Err(e) => st.notice = Some(format!("Unable to find Email Images folder\r\n{e}")),
+        }
+    }
+    if let Some((idx, from_button)) = table_click {
+        // Table_Click / a double click: the table at the cursor, else (from the button) a new one.
+        match cd_core::markup_table::table_at(&st.e.markup, idx) {
+            Some(at) => {
+                let text: String = st.e.markup.chars().skip(at.0).take(at.1).collect();
+                st.table = Some(super::email_tools::TableState::open(&text, Some(at)));
+            }
+            None if from_button => {
+                st.table = Some(super::email_tools::TableState::open(cd_core::markup::NEW_TABLE, None));
+            }
+            None => {}
+        }
+    }
+    if let Some(l) = clip {
+        let id = egui::Id::unique("edit_html_markup");
+        let (a, b) = st.sel;
+        let chars: Vec<char> = st.e.markup.chars().collect();
+        let selected: String = chars[a.min(chars.len())..b.min(chars.len())].iter().collect();
+        match l {
+            "Copy" => ctx.copy_text(selected),
+            "Cut" => {
+                ctx.copy_text(selected);
+                let (out, cur) = replace_sel(&st.e.markup, a, b, "");
+                st.e.markup = out;
+                st.put_cursor = Some(cur);
+            }
+            "Paste" => {
+                if let Ok(t) = arboard::Clipboard::new().and_then(|mut c| c.get_text()) {
+                    let t = t.replace("\r\n", "\n");
+                    let (out, cur) = replace_sel(&st.e.markup, a, b, &t);
+                    st.e.markup = out;
+                    st.put_cursor = Some(cur);
+                }
+            }
+            _ => {
+                if let Some(mut state) = TextEdit::load_state(ctx, id) {
+                    let mut undoer = state.undoer();
+                    let range = state.cursor.char_range().unwrap_or_default();
+                    if let Some((r, text)) = undoer.undo(&(range, st.e.markup.clone())) {
+                        st.e.markup = text.clone();
+                        st.put_cursor = Some(r.primary.index.into());
+                    }
+                    state.set_undoer(undoer);
+                    state.store(ctx, id);
+                }
+            }
+        }
+    }
     if let Some((o, c)) = tag {
         let (a, b) = st.sel;
         let (out, cur) = cd_core::markup::add_tag(&st.e.markup, a, b - a, o, c);

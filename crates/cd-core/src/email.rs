@@ -825,6 +825,8 @@ struct MimePart {
     content_type: String,
     encoding: String,
     disposition: String,
+    /// The Content-ID header as it stands.
+    content_id: String,
     body: String,
 }
 
@@ -871,7 +873,7 @@ fn mime_leaves(raw: &str, out: &mut Vec<MimePart>) {
             return;
         }
     }
-    out.push(MimePart { content_type: ct, encoding: get("content-transfer-encoding"), disposition: get("content-disposition"), body });
+    out.push(MimePart { content_type: ct, encoding: get("content-transfer-encoding"), disposition: get("content-disposition"), content_id: get("content-id"), body });
 }
 
 /// ProcessMimeTextPart: base64 text decoded, soft line breaks joined, "=XX" decoded.
@@ -1784,6 +1786,173 @@ impl Session {
             _ => d.html = Some(d.body.clone()),
         }
         d
+    }
+}
+
+/// Show Images (butShowImages_Click / ParseAndSaveAttachement): the shown HTML with inline images' "cid:" links
+/// pointing at their file names, and the images to show beside it.
+#[derive(Clone, Debug, Default)]
+pub struct ShownImages {
+    pub html: String,
+    /// (file name, bytes) of each image 24.3 saves beside the page.
+    pub images: Vec<(String, Vec<u8>)>,
+    /// A part was not an image: 24.3 says "This message contains some elements that may not be safe and will not be
+    /// loaded."
+    pub unsafe_parts: bool,
+}
+
+/// The message for parts that are not images.
+pub const UNSAFE_PARTS: &str = "This message contains some elements that may not be safe and will not be loaded.";
+
+impl Session {
+    /// Show Images for a received message: its application/octet-stream parts then its image parts; a part whose
+    /// name is not an image's is skipped (and flagged), an inline part's "cid:{Content-ID}" becomes its file name,
+    /// and a base64 part's image is taken from its saved attachment when that reads, else from the part itself.
+    pub fn email_show_images(&mut self, m: &EmailMessage, html: &str) -> Result<ShownImages> {
+        let leaves = readable_leaves(&m.raw_email_in);
+        let mut parts: Vec<&MimePart> = leaves.iter().filter(|p| p.content_type.contains("application/octet-stream")).collect();
+        parts.extend(leaves.iter().filter(|p| p.content_type.contains("image/")));
+        let attaches = self.db.select::<EmailAttach>("WHERE EmailMessageNum = ?", (m.email_message_num,))?;
+        let mut out = ShownImages { html: html.to_string(), ..Default::default() };
+        for p in parts {
+            let cid = p.content_id.replace(['<', '>'], "");
+            let Some(name) = mime_image_file_name(p) else { return fail("Object reference not set to an instance of an object.") };
+            if !has_image_extension(&name) {
+                out.unsafe_parts = true;
+                continue;
+            }
+            if p.disposition.to_lowercase().contains("inline") {
+                out.html = out.html.replace(&format!("cid:{cid}"), &name);
+            }
+            // SaveMimeImageToFile: nothing for a part that isn't base64.
+            if !p.encoding.to_lowercase().contains("base64") {
+                continue;
+            }
+            let saved = attaches.iter().find(|a| a.displayed_file_name.trim().eq_ignore_ascii_case(name.trim())).cloned();
+            let mut bytes = None;
+            if let Some(a) = saved.filter(|a| !a.actual_file_name.is_empty()) {
+                if let Ok(path) = self.attach_file_path(&a) {
+                    bytes = std::fs::read(path).ok().filter(|b| is_image_bytes(b));
+                }
+            }
+            if bytes.is_none() {
+                use base64::Engine;
+                let clean: String = p.body.chars().filter(|c| !c.is_whitespace()).collect();
+                bytes = base64::engine::general_purpose::STANDARD.decode(clean).ok().filter(|b| is_image_bytes(b));
+            }
+            if let Some(b) = bytes {
+                out.images.retain(|(n, _)| !n.eq_ignore_ascii_case(&name));
+                out.images.push((name, b));
+            }
+        }
+        Ok(out)
+    }
+
+    /// The email master template (FrmEmailMasterTemplate's text).
+    pub fn email_master_template(&mut self) -> Result<String> {
+        Ok(self.db.pref("EmailMasterTemplate")?.unwrap_or_default())
+    }
+
+    /// FrmEmailMasterTemplate's Save: the preference written when it changed, with a Prefs signal.
+    pub fn email_master_template_save(&mut self, text: &str) -> Result<()> {
+        let cur = self.db.pref("EmailMasterTemplate")?.unwrap_or_default();
+        if cur != text {
+            self.db.execute("UPDATE preference SET ValueString = ? WHERE PrefName = 'EmailMasterTemplate'", (text,))?;
+            let mut sig = Signalod { i_type: InvalidType::Prefs, f_key_type: "Undefined".into(), ..Default::default() };
+            self.db.insert(&mut sig)?;
+        }
+        Ok(())
+    }
+}
+
+/// Whether bytes start as a picture 24.3's Bitmap would read (PNG, JPEG, GIF, BMP, TIFF, ICO).
+fn is_image_bytes(b: &[u8]) -> bool {
+    b.starts_with(&[0x89, b'P', b'N', b'G'])
+        || b.starts_with(&[0xFF, 0xD8])
+        || b.starts_with(b"GIF8")
+        || b.starts_with(b"BM")
+        || b.starts_with(b"II*\0")
+        || b.starts_with(b"MM\0*")
+        || b.starts_with(&[0, 0, 1, 0])
+}
+
+/// The remote (http or https) image addresses of shown HTML: fetched only when the user presses Show Images.
+pub fn remote_image_srcs(html: &str) -> Vec<String> {
+    let mut v: Vec<String> = vec![];
+    for r in crate::html_text::render(html) {
+        if let crate::html_text::Run::Image { src, .. } = r {
+            let low = src.to_lowercase();
+            if (low.starts_with("http://") || low.starts_with("https://")) && !v.contains(&src) {
+                v.push(src);
+            }
+        }
+    }
+    v
+}
+
+/// One remote image, fetched for Show Images (at most 10 MB, 15 seconds).
+pub fn fetch_remote_image(url: &str) -> std::result::Result<Vec<u8>, String> {
+    use std::io::Read;
+    let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(std::time::Duration::from_secs(15))).build().into();
+    let resp = agent.get(url).call().map_err(|e| e.to_string())?;
+    let mut buf = vec![];
+    resp.into_body().into_reader().take(10 * 1024 * 1024).read_to_end(&mut buf).map_err(|e| e.to_string())?;
+    if !is_image_bytes(&buf) {
+        return Err("not an image".into());
+    }
+    Ok(buf)
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The image picker of the Edit HTML window (FormImagePicker over the email images folder).
+
+/// ImageHelper.HasImageExtension.
+pub fn is_image_file_name(name: &str) -> bool {
+    has_image_extension(name)
+}
+
+/// FillGrid: the image files of the folder whose names hold the search text (case ignored), as full paths in the
+/// folder's order (by name).
+pub fn image_picker_list(folder: &str, search: &str) -> std::result::Result<Vec<String>, String> {
+    let rd = std::fs::read_dir(folder).map_err(|e| e.to_string())?;
+    let mut v: Vec<String> = rd.filter_map(|e| e.ok()).filter(|e| e.path().is_file()).map(|e| e.path().to_string_lossy().into_owned()).collect();
+    v.sort();
+    let s = search.to_lowercase();
+    Ok(v.into_iter()
+        .filter(|p| {
+            let name = std::path::Path::new(p).file_name().map(|x| x.to_string_lossy().to_lowercase()).unwrap_or_default();
+            (s.is_empty() || name.contains(&s)) && has_image_extension(p)
+        })
+        .collect())
+}
+
+/// Import, one file: `Ok(Ok(name))` copied in under its own name, `Ok(Err(name))` when that name is taken (24.3 then
+/// asks for a new file name), `Err` when the copy failed.
+pub fn image_picker_import(folder: &str, source: &str) -> std::result::Result<std::result::Result<String, String>, String> {
+    let name = std::path::Path::new(source).file_name().map(|x| x.to_string_lossy().into_owned()).unwrap_or_default();
+    let dest = crate::images::combine(&[folder, &name]);
+    if std::path::Path::new(&dest).exists() {
+        return Ok(Err(name));
+    }
+    std::fs::copy(source, &dest).map_err(|e| e.to_string())?;
+    Ok(Ok(name))
+}
+
+/// Import under the new name typed: "File name cannot be blank or in use." when it is.
+pub fn image_picker_import_as(folder: &str, source: &str, new_name: &str) -> std::result::Result<String, String> {
+    if new_name.trim().is_empty() || std::path::Path::new(&crate::images::combine(&[folder, new_name])).exists() {
+        return Err("File name cannot be blank or in use.".into());
+    }
+    std::fs::copy(source, crate::images::combine(&[folder, new_name])).map_err(|e| e.to_string())?;
+    Ok(new_name.to_string())
+}
+
+/// Image_Click's insertion: `<img src="name" />` in raw HTML, else `[[img:name]]`.
+pub fn image_insert_text(name: &str, raw: bool) -> String {
+    if raw {
+        format!("<img src=\"{name}\" />")
+    } else {
+        format!("[[img:{name}]]")
     }
 }
 

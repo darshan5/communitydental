@@ -7,8 +7,8 @@
 pub enum Run {
     Text { text: String, bold: bool, italic: bool, heading: u8 },
     Link { text: String, href: String },
-    /// An image: its alternate text or file name.
-    Image(String),
+    /// An image: its alternate text or file name, and its source as written.
+    Image { name: String, src: String },
     /// A line break.
     Break,
 }
@@ -239,7 +239,7 @@ impl R {
                 let src = attr(raw, "src").unwrap_or_default();
                 let name = alt.unwrap_or_else(|| src.rsplit(['/', '\\']).next().unwrap_or("").trim_start_matches("cid:").to_string());
                 self.end_link_keep();
-                self.runs.push(Run::Image(name));
+                self.runs.push(Run::Image { name, src });
                 self.line_start = false;
                 self.space = false;
             }
@@ -312,7 +312,7 @@ pub fn plain(html: &str) -> String {
                     s += &format!("{text} <{href}>");
                 }
             }
-            Run::Image(n) => s += &format!("[image: {n}]"),
+            Run::Image { name, .. } => s += &format!("[image: {name}]"),
             Run::Break => s += "\n",
         }
     }

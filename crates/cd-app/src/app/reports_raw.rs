@@ -31,6 +31,10 @@ pub(super) fn open(name: &str, s: &mut Session) -> Option<Result<Box<dyn ReportD
                 result: None,
                 notice: None,
             }),
+            RawReport::Screening => {
+                let (from, to) = report_raw::screening_raw_dates(s.today());
+                Box::new(ScreeningDialog { from: cd_core::format::short_date(from), to: cd_core::format::short_date(to), result: None, notice: None })
+            }
             RawReport::PatientNotes => Box::new(NotesDialog {
                 phrase: String::new(),
                 result: None,
@@ -489,5 +493,63 @@ impl ReportDialog for NotesDialog {
     }
     fn closed(&mut self, s: &mut Session) {
         let _ = s.report_raw_closed(RawReport::PatientNotes);
+    }
+}
+
+/// Public Health > Raw Screening Data (FormRpPHRawScreen): two dates, then the screenings in the query window.
+struct ScreeningDialog {
+    from: String,
+    to: String,
+    result: Option<OldWindow>,
+    notice: Option<String>,
+}
+
+impl ReportDialog for ScreeningDialog {
+    fn title(&self) -> String {
+        "Raw Screening Data".into()
+    }
+    fn show(&mut self, ui: &mut egui::Ui, s: &mut Session, close: &mut bool) -> Option<Result<ReportOutput, String>> {
+        notice(ui, &mut self.notice);
+        if let Some(w) = &mut self.result {
+            ui.label("The result is open in the User Query window.");
+            if w.show(ui.ctx(), s, &mut self.notice) {
+                // butOK_Click closes the window after the query window.
+                self.result = None;
+                *close = true;
+            }
+            return None;
+        }
+        egui::Grid::new("rph_dates").num_columns(2).show(ui, |ui| {
+            ui.label("From");
+            ui.add(TextEdit::singleline(&mut self.from).desired_width(100.0));
+            ui.end_row();
+            ui.label("To");
+            ui.add(TextEdit::singleline(&mut self.to).desired_width(100.0));
+            ui.end_row();
+        });
+        ui.separator();
+        ui.horizontal(|ui| {
+            if ui.add(Button::new("OK").min_size(vec2(80.0, 26.0))).clicked() {
+                let p = cd_core::format::parse_short_date;
+                match (p(&self.from), p(&self.to)) {
+                    (Some(a), Some(b)) if b < a => self.notice = Some("End date cannot be before start date.".into()),
+                    (Some(a), Some(b)) => {
+                        let medical = cd_core::clinics_reports::is_medical(&mut s.db, cd_core::clinics::current()).unwrap_or(false);
+                        match OldWindow::submit(s, &report_raw::screening_raw_sql(a, b, medical)) {
+                            Ok(w) => self.result = Some(w),
+                            Err(e) => self.notice = Some(e),
+                        }
+                    }
+                    _ => self.notice = Some("Please fix data entry errors first.".into()),
+                }
+            }
+            if ui.add(Button::new("Cancel").min_size(vec2(80.0, 26.0))).clicked() {
+                *close = true;
+            }
+        });
+        None
+    }
+    fn closed(&mut self, s: &mut Session) {
+        let _ = s.report_raw_closed(RawReport::Screening);
     }
 }

@@ -253,6 +253,10 @@ impl Session {
 
     /// Procedures.Update for a procedure being completed: the discount adjustment, the date completed, the row, and a
     /// new note row when the note changed.
+    pub(crate) fn update_proc_completing_pub(&mut self, p: &mut Procedure, old: &Procedure, note: &ProcNote, note_old: &(String, i64, bool, String), ortho_linked: bool) -> Result<()> {
+        self.update_proc_completing(p, old, note, note_old, ortho_linked)
+    }
+
     fn update_proc_completing(&mut self, p: &mut Procedure, old: &Procedure, note: &ProcNote, note_old: &(String, i64, bool, String), ortho_linked: bool) -> Result<()> {
         if old.proc_status != ProcStat::C && p.proc_status == ProcStat::C && !ortho_linked {
             p.discount_plan_amt = self.dp_create_adjustment(p)?;

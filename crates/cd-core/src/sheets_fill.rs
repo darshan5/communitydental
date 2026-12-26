@@ -128,7 +128,7 @@ fn static_tags(fields: &[SheetField]) -> Vec<String> {
 /// What this port can't fill yet for a definition, as a message (None when it can).
 pub fn unsupported(def: &setup_sheets::Sheet, in_db_images: bool) -> Option<String> {
     let t = def.def.sheet_type;
-    if ![SheetTypeEnum::PatientForm, SheetTypeEnum::MedicalHistory, SheetTypeEnum::Consent, SheetTypeEnum::ExamSheet, SheetTypeEnum::PatientLetter, SheetTypeEnum::ReferralSlip, SheetTypeEnum::ReferralLetter].contains(&t) {
+    if ![SheetTypeEnum::PatientForm, SheetTypeEnum::MedicalHistory, SheetTypeEnum::Consent, SheetTypeEnum::ExamSheet, SheetTypeEnum::PatientLetter, SheetTypeEnum::ReferralSlip, SheetTypeEnum::ReferralLetter, SheetTypeEnum::Screening].contains(&t) {
         return Some(format!("Filling {} sheets is not built yet in this program.", setup_sheets::type_description(t)));
     }
     let fields: Vec<SheetField> = def.fields.iter().map(field_from_def).collect();
@@ -144,7 +144,7 @@ pub fn unsupported(def: &setup_sheets::Sheet, in_db_images: bool) -> Option<Stri
             SheetFieldType::Grid if !grids::PROC_GRIDS.contains(&f.field_name.as_str()) && !(t == SheetTypeEnum::ReferralLetter && f.field_name == referral_letter::COMPLETED_GRID) => Some("grids"),
             // Referral letters draw the tooth chart and its legend (DrawFieldSpecial); other special fields draw nothing there.
             SheetFieldType::Special if t != SheetTypeEnum::ReferralLetter => Some("special fields"),
-            SheetFieldType::ScreenChart => Some("screening charts"),
+            SheetFieldType::ScreenChart if t != SheetTypeEnum::Screening => Some("screening charts"),
             SheetFieldType::Image if f.field_name != "Patient Info.gif" && in_db_images => Some("images while images are stored in the database"),
             _ => None,
         };
@@ -715,6 +715,10 @@ impl Session {
 
     /// FillPatientImages: each patient image field gets the newest unmounted document of its category (FieldName) or
     /// the newest mount of it ("MountNum:n"), whichever was made later; blank when the patient has neither.
+    pub(crate) fn fill_patient_images_pub(&mut self, f: &mut Filled, pat: &Patient) -> Result<()> {
+        self.fill_patient_images(f, pat)
+    }
+
     fn fill_patient_images(&mut self, f: &mut Filled, pat: &Patient) -> Result<()> {
         if !f.fields.iter().any(|x| x.field_type == SheetFieldType::PatImage) {
             return Ok(());
@@ -1128,6 +1132,10 @@ impl Session {
         f.sheet.internal_note = f.note.clone();
         f.sheet.show_in_terminal = show;
         f.sheet.date_t_sheet_edited = chrono::Local::now().naive_local().with_nanosecond_zero();
+        // FillFieldsFromScreenings: each screen chart's value as its control writes it back.
+        for x in f.fields.iter_mut().filter(|x| x.field_type == SheetFieldType::ScreenChart) {
+            x.field_value = crate::screening::Chart::parse(&x.field_value).value();
+        }
         if f.is_new {
             let mut s = f.sheet.clone();
             s.sheet_num = 0;
@@ -1243,6 +1251,9 @@ impl Session {
     /// DeleteSheet after its questions: marks the sheet deleted, takes it off the kiosk, logs.
     pub fn sheet_fill_delete(&mut self, f: &Filled) -> Result<()> {
         let s = &f.sheet;
+        if s.sheet_type == SheetTypeEnum::Screening {
+            self.db.execute("DELETE FROM screen WHERE SheetNum = ?", (s.sheet_num,))?;
+        }
         self.db.execute("UPDATE sheet SET IsDeleted=1,ShowInTerminal=0 WHERE SheetNum = ?", (s.sheet_num,))?;
         if s.pat_num > 0 && s.show_in_terminal > 0 {
             self.db.execute("UPDATE sheet SET ShowInTerminal=ShowInTerminal-1 WHERE PatNum = ? AND IsDeleted=0 AND ShowInTerminal > ?", (s.pat_num, s.show_in_terminal))?;
@@ -1324,6 +1335,19 @@ pub fn hit_test(fields: &[SheetField], x: i32, y: i32) -> Option<usize> {
     })
 }
 
+/// SheetFields.GetComboSelectedOption: the selected option, blank when the value has no ';'.
+pub fn combo_selected(f: &SheetField) -> String {
+    let parts: Vec<&str> = f.field_value.split(';').collect();
+    if parts.len() > 1 { parts[0].to_string() } else { String::new() }
+}
+
+/// SheetFields.GetComboMenuItems: the options of a combo box.
+pub fn combo_items(f: &SheetField) -> Vec<String> {
+    let parts: Vec<&str> = f.field_value.split(';').collect();
+    let all = if parts.len() > 1 { parts[1] } else { parts[0] };
+    all.split('|').map(String::from).collect()
+}
+
 /// The text a floating text box writes back: a RichTextBox keeps line feeds only.
 pub fn edited_text(text: &str) -> String {
     text.replace("\r\n", "\n").replace('\r', "\n")
@@ -1337,6 +1361,21 @@ impl Filled {
             s.changed = true;
             s.invalid = false;
         }
+    }
+
+    /// A pick from a combo box's menu (menuItemCombo_Click, SheetFields.SetComboFieldValue): the option, then the
+    /// options as they were. (Opening the menu cleared the signatures.)
+    pub fn set_combo(&mut self, i: usize, option: &str) {
+        let v = &self.fields[i].field_value;
+        let parts: Vec<&str> = v.split(';').collect();
+        let all = if parts.len() > 1 { parts[1] } else { parts[0] };
+        self.fields[i].field_value = format!("{option};{all}");
+    }
+
+    /// A pick in a screen chart's surface box: the chart's value written back (the chart is its own control, so
+    /// the signatures stay).
+    pub fn set_chart(&mut self, i: usize, chart: &crate::screening::Chart) {
+        self.fields[i].field_value = chart.value();
     }
 
     /// A click on a check box.

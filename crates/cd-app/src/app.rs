@@ -44,6 +44,7 @@ mod claim_print;
 #[cfg(test)]
 mod claim_print_test;
 mod email;
+mod email_tools;
 mod letter_merge;
 mod eras;
 mod rx;
@@ -87,6 +88,7 @@ mod ortho_case_test;
 #[cfg(test)]
 mod ortho_chart_test;
 mod sheets_fill;
+mod screening;
 mod auto_note_compose;
 mod printing;
 mod patient_add;
@@ -428,3 +430,5 @@ mod medical_claims_test;
 mod report_print_test;
 #[cfg(test)]
 mod email_html_merge_test;
+#[cfg(test)]
+mod email_html_tools_test;

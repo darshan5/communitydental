@@ -667,12 +667,33 @@ pub fn patient_notes_sql(phrase: &str) -> String {
     s
 }
 
+/// FormRpPHRawScreen's dates as it opens: the first and last day of last month.
+pub fn screening_raw_dates(today: NaiveDate) -> (NaiveDate, NaiveDate) {
+    let first = NaiveDate::from_ymd_opt(today.year(), today.month(), 1).unwrap();
+    let last = first.pred_opt().unwrap();
+    (NaiveDate::from_ymd_opt(last.year(), last.month(), 1).unwrap(), last)
+}
+
+/// FormRpPHRawScreen's query: the screenings of the groups dated from..to with their group, school and county (the
+/// six dental columns left out for a medical practice or clinic).
+pub fn screening_raw_sql(from: NaiveDate, to: NaiveDate, medical: bool) -> String {
+    let mut q = "SELECT SGDate,ProvName,County,county.CountyCode,\r\n\t\t\t\tsite.Description AS schoolName,site.Note AS schoolCode,site.PlaceService,screen.GradeLevel,Age,Birthdate,RaceOld,Gender,Urgency,".to_string();
+    if !medical {
+        q += "HasCaries,EarlyChildCaries,CariesExperience,ExistingSealants,NeedsSealants,MissingAllTeeth,";
+    }
+    q += "Comments \r\n\t\t\t\tFROM screen\r\n\t\t\t\tLEFT JOIN screengroup ON screengroup.ScreenGroupNum=screen.ScreenGroupNum\r\n\t\t\t\tLEFT JOIN site ON screengroup.GradeSchool=site.Description\r\n\t\t\t\tLEFT JOIN county ON screengroup.County=county.CountyName\r\n\t\t\t\tWHERE SGDate >= ";
+    q += &format!("'{}' AND SGDate <= '{}'", from.format("%Y-%m-%d"), to.format("%Y-%m-%d"));
+    q
+}
+
 /// Which of these reports a Standard Reports name is.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum RawReport {
     Patients,
     PatientNotes,
     Referrals,
+    /// Public Health > Raw Screening Data (FormRpPHRawScreen).
+    Screening,
 }
 
 impl RawReport {
@@ -681,6 +702,7 @@ impl RawReport {
             "ODPatientsRaw" => Some(RawReport::Patients),
             "ODPatientNotes" => Some(RawReport::PatientNotes),
             "ODReferralsRaw" => Some(RawReport::Referrals),
+            "ODRawScreeningData" => Some(RawReport::Screening),
             _ => None,
         }
     }
@@ -690,6 +712,7 @@ impl RawReport {
             RawReport::Patients => "Patients - Raw report run.",
             RawReport::PatientNotes => "Patient Notes report run.",
             RawReport::Referrals => "Referrals - Raw report run.",
+            RawReport::Screening => "PH Raw Screening",
         }
     }
 }

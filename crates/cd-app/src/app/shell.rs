@@ -111,6 +111,7 @@ pub(super) struct Main {
     pub setup_misc: super::setup_misc::State,
     pub clinics: super::clinics::State,
     pub bluebook: super::bluebook::State,
+    pub screening: super::screening::State,
     pub mounts: super::mounts::State,
     pub sheets_fill: super::sheets_fill::State,
     pub referrals: super::referrals::State,
@@ -314,6 +315,7 @@ impl Main {
             setup_misc: Default::default(),
             clinics: Default::default(),
             bluebook: Default::default(),
+            screening: Default::default(),
             mounts: Default::default(),
             sheets_fill: Default::default(),
             referrals: Default::default(),
@@ -485,6 +487,7 @@ impl Main {
         result = result.and(self.ortho_chart_show(ui.ctx()));
         result = result.and(self.user_query_show(ui.ctx()));
         result = result.and(self.sheets_fill_show(ui.ctx()));
+        result = result.and(self.screening_show(ui.ctx()));
         match self.patient_add_show(ui.ctx()) {
             Ok(Some(n)) => result = result.and(self.patient_add_finish(n)),
             Ok(None) => {}
@@ -597,6 +600,12 @@ impl Main {
                 }
                 ui.menu_button("Tools", |ui| {
                     self.kiosk_menu(ui, busy);
+                    // The public health items hide with EasyHidePublicHealth.
+                    let hide = self.session.db.pref("EasyHidePublicHealth").ok().flatten().is_some_and(|v| v == "1");
+                    if !hide && ui.add_enabled(!busy, Button::new("Public Health Screening")).clicked() {
+                        self.screening_open();
+                        ui.close();
+                    }
                 });
                 ui.menu_button("Help", |ui| {
                     if ui.button("About").clicked() {
@@ -1834,6 +1843,8 @@ pub enum PickFor {
     PayPlanGuarantor,
     /// The ERA claim picker's patient (FormEtrans835ClaimSelect's butPatFind).
     EraClaimPatient,
+    /// The screening group's Add Pat.
+    ScreenPat,
 }
 
 impl Main {
@@ -1843,6 +1854,7 @@ impl Main {
             PickFor::SplitOtherFam => self.split_other_fam_picked(pat_num),
             PickFor::PayPlanGuarantor => self.pay_plan_guarantor_picked(pat_num),
             PickFor::EraClaimPatient => self.era_claim_patient_picked(pat_num),
+            PickFor::ScreenPat => self.screening_pat_picked(pat_num),
         }
     }
 }

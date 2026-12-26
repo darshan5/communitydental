@@ -100,6 +100,14 @@ impl EditorWin {
             }
             return None;
         }
+        if t == T::ScreenChart {
+            // butScreenChart_Click: the chart is added at once, with no window.
+            match cd_core::screening::new_chart_field(&self.e.sheet.fields) {
+                Ok(f) => self.e.add_from_window(f),
+                Err(m) => return Some(m.into()),
+            }
+            return None;
+        }
         if (t == T::Image || t == T::PatImage) && self.images_in_db {
             return Some("Not allowed because not using AtoZ folder".into());
         }
@@ -175,7 +183,7 @@ const TYPE_LABELS: &[(T, &str)] = &[
 
 /// The field types this part of the port adds and edits.
 fn editable(t: T) -> bool {
-    matches!(t, T::OutputText | T::InputField | T::StaticText | T::CheckBox | T::Image | T::Line | T::Rectangle | T::SigBox | T::SigBoxPractice | T::ComboBox | T::PatImage | T::Grid | T::Special)
+    matches!(t, T::OutputText | T::InputField | T::StaticText | T::CheckBox | T::Image | T::Line | T::Rectangle | T::SigBox | T::SigBoxPractice | T::ComboBox | T::PatImage | T::Grid | T::Special | T::ScreenChart)
 }
 
 pub(super) fn show(ctx: &egui::Context, st: &mut State, s: &mut Session) -> Result<(), String> {
@@ -787,6 +795,12 @@ fn canvas(ui: &mut egui::Ui, ew: &mut EditorWin, ctrl: bool, edit_field: &mut Op
                 painter.line_segment([a + vec2(-3.0, 0.0), a + vec2(0.0, 3.0)], Stroke::new(1.0, Color32::DARK_GRAY));
                 painter.line_segment([a + vec2(0.0, 3.0), a + vec2(3.0, 0.0)], Stroke::new(1.0, Color32::DARK_GRAY));
             }
+            T::ScreenChart => {
+                // DrawScreenChart: the outline and its caption.
+                let c = if sel { Color32::RED } else { Color32::from_gray(120) };
+                painter.rect_stroke(r, 0.0, Stroke::new(1.0, c), StrokeKind::Inside);
+                text_at(&painter, &cd_core::screening::chart_caption(&f), c, 8.25, false, 0);
+            }
             T::Image => match ew.texture(ui.ctx(), &f.field_name) {
                 Some(tex) => {
                     painter.image(tex.id(), r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
@@ -882,6 +896,7 @@ fn show_field_win(ctx: &egui::Context, st: &mut State, s: &mut Session) -> Resul
         FieldWin::PatImage(_) => "Edit Patient Image",
         FieldWin::Grid(_) => "Edit Grid",
         FieldWin::Special(_) => "Edit Special Field",
+        FieldWin::ScreenChart(_) => "Edit Screen Chart",
         FieldWin::Other(_) => "Field",
     };
     let mut open = true;
@@ -1301,6 +1316,13 @@ fn show_field_win(ctx: &egui::Context, st: &mut State, s: &mut Session) -> Resul
                     if !w.info.is_empty() {
                         ui.label(&w.info);
                     }
+                }
+                FieldWin::ScreenChart(w) => {
+                    ui.group(|ui| {
+                        ui.label("Chart Type");
+                        ui.radio_value(&mut w.primary, false, "Permanent Teeth");
+                        ui.radio_value(&mut w.primary, true, "Primary Teeth");
+                    });
                 }
                 FieldWin::Other(f) => {
                     ui.label(format!("{} ({})", f.field_name, sh::field_type_description(f.field_type)));

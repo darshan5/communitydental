@@ -592,6 +592,7 @@ pub fn layout_ex(sheet: &Sheet, fields: Vec<PField>, mode: Mode, image: &dyn Fn(
                     let font = if sheet.font_name.is_empty() { "Courier New" } else { &sheet.font_name };
                     draw_text(&mut ops, mode, &choice, font, h * 0.58, false, [0, 0, 0], (x, y, w, h), Align::Left);
                 }
+                SheetFieldType::ScreenChart => draw_screen_chart(&mut ops, mode, f, y_pos),
                 SheetFieldType::SigBox | SheetFieldType::SigBoxPractice => {
                     // GetSigImage: a white picture of the box less its border, the strokes 2 pixels wide.
                     let (sw, sh) = (w - 2.0, h - 2.0);
@@ -627,6 +628,72 @@ pub fn layout_ex(sheet: &Sheet, fields: Vec<PField>, mode: Mode, image: &dyn Fn(
         y_pos += hp - (bottom + top);
     }
     Doc { pages }
+}
+
+/// Text centered in a box given in points (StringFormat Center/Center), on one line.
+fn center_text(ops: &mut Vec<Op>, text: &str, font: &str, size: f32, c: Rgb, rect: (f32, f32, f32, f32)) {
+    if text.is_empty() {
+        return;
+    }
+    let (rx, ry, rw, rh) = rect;
+    let w = text_width(text, font, size, false);
+    let line = measure::line_height(font, size, false) * 0.72;
+    let x = rx + rw / 2.0 - w / 2.0;
+    let y = ry + (rh - line) / 2.0 + ascent_ratio(font, false) * size;
+    ops.push(Op::Text(TextRun { x, y, size, font: font.to_string(), bold: false, color: c, text: text.to_string(), clip: None, advances: None }));
+}
+
+/// SheetDrawingJob.DrawFieldScreenChart: the eight columns of a permanent chart (2-5 and 12-15 over 31-28 and
+/// 21-18), each molar box split into its three surfaces, defaults ("d", "m", "ling", "buc") in light gray. The printer
+/// draws in the sheet's pixels with lines between the surfaces, the PDF in points with a box per surface and a font
+/// sized from the tooth's height. The font is GenericMonospace's description, which isn't a font name, so GDI+ and
+/// PdfSharp fall back to the default sans serif.
+fn draw_screen_chart(ops: &mut Vec<Op>, mode: Mode, f: &SheetField, y_pos: i32) {
+    let vals: Vec<&str> = f.field_value.get(2..).unwrap_or("").split(';').collect();
+    let font = "Microsoft Sans Serif";
+    let black: Rgb = [0, 0, 0];
+    let gray: Rgb = [211, 211, 211];
+    let surface = |v: &str, defaults: [&str; 2]| if defaults.contains(&v) { gray } else { black };
+    // Everything in points: (x, y, tooth width, tooth height, label height, font size, line width, surface width).
+    let (mut x, y, tw, th, size, lw, sw) = match mode {
+        Mode::Print => (p(f.x_pos as f32), p((f.y_pos - y_pos - 15) as f32), p((f.width / 8) as f32), p(((f.height / 2) - 10) as f32), 10.0, p(1.0), p(0.5)),
+        Mode::Pdf => {
+            let th = p(((f.height / 2) - 20) as f32);
+            (p(f.x_pos as f32), p((f.y_pos - y_pos - 15) as f32), p((f.width / 8) as f32), th, th - 20.0, 1.0, 0.5)
+        }
+    };
+    let lh = if mode == Mode::Print { p(15.0) } else { 15.0 };
+    let get = |i: usize| -> Vec<&str> { vals.get(i).copied().unwrap_or("").split(',').collect() };
+    let at = |l: &[&str], k: usize| l.get(k).copied().unwrap_or("").to_string();
+    for i in 0..8usize {
+        let (top_n, bot_n) = if i < 4 { (i + 2, 31 - i) } else { (i + 8, 25 - i) };
+        let top = get(i);
+        let bot = get(vals.len().saturating_sub(i + 1));
+        center_text(ops, &top_n.to_string(), font, size, black, (x, y, tw, lh));
+        center_text(ops, &bot_n.to_string(), font, size, black, (x, y + 2.0 * th + lh, tw, lh));
+        ops.push(Op::Rect { x, y: y + lh, w: tw, h: th, width: lw, color: black });
+        ops.push(Op::Rect { x, y: y + lh + th, w: tw, h: th, width: lw, color: black });
+        if !(2..=5).contains(&i) {
+            for (row, vals) in [(0.0, &top), (th, &bot)] {
+                let ty = y + lh + row;
+                if mode == Mode::Print {
+                    ops.push(Op::Line { x1: x, y1: ty + th / 2.0, x2: x + tw, y2: ty + th / 2.0, width: sw, color: black });
+                    ops.push(Op::Line { x1: x + tw / 2.0, y1: ty, x2: x + tw / 2.0, y2: ty + th / 2.0, width: sw, color: black });
+                } else {
+                    ops.push(Op::Rect { x, y: ty, w: tw / 2.0, h: th / 2.0, width: sw, color: black });
+                    ops.push(Op::Rect { x: x + tw / 2.0, y: ty, w: tw / 2.0, h: th / 2.0, width: sw, color: black });
+                }
+                let (a, b, c) = (at(vals, 0), at(vals, 1), at(vals, 2));
+                center_text(ops, &a, font, size, surface(&a, ["d", "m"]), (x, ty, tw / 2.0, th / 2.0));
+                center_text(ops, &b, font, size, surface(&b, ["d", "m"]), (x + tw / 2.0, ty, tw / 2.0, th / 2.0));
+                center_text(ops, &c, font, size, surface(&c, ["ling", "buc"]), (x, ty + th / 2.0, tw, th / 2.0));
+            }
+        } else {
+            center_text(ops, &at(&top, 2), font, size, black, (x, y + lh, tw, th));
+            center_text(ops, &at(&bot, 2), font, size, black, (x, y + lh + th, tw, th));
+        }
+        x += tw;
+    }
 }
 
 /// The print situation for a sheet (SheetPrintingJob.TryPrint), PrintSituation's value.
