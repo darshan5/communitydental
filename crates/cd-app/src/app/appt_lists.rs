@@ -1,6 +1,6 @@
 //! The appointment toolbar's Lists window (FrmApptLists) and the lists it opens here: Recall (the recall list), the
 //! Confirmation List (FormConfirmList) and the ASAP List (FormASAP); plus Setup > Appointments > Appointment Field Defs
-//! (FormApptFieldDefs, FrmApptFieldDefEdit). Planned Tracker, Unscheduled, Radiology and Ins Verify are not built.
+//! (FormApptFieldDefs, FrmApptFieldDefEdit). The other lists are in appt_lists2.
 use super::shell::{Main, Module};
 use super::widgets;
 use super::Outcome;
@@ -21,6 +21,8 @@ pub(super) struct State {
     pub(super) asap: Option<Box<AsapState>>,
     pub(super) field_defs: Option<Box<FieldDefsState>>,
     pub(super) notice: Option<String>,
+    /// The Planned Tracker, Unscheduled, Radiology and Ins Verify lists and the lists' Setup windows.
+    pub(super) more: super::appt_lists2::State,
 }
 
 pub(super) struct ConfirmState {
@@ -158,7 +160,7 @@ impl Main {
                 ui.add_space(4.0);
                 for (i, (name, text)) in LIST_CHOICES.iter().enumerate() {
                     ui.horizontal(|ui| {
-                        let built = matches!(i, 0 | 1 | 4);
+                        let built = true;
                         let b = ui.add_enabled(built, Button::new(*name).min_size(vec2(110.0, 26.0)));
                         if built && b.clicked() {
                             pick = Some(i);
@@ -180,13 +182,18 @@ impl Main {
             match pick {
                 Some(0) => self.open_recall_list()?,
                 Some(1) => self.open_confirm_list()?,
+                Some(2) => self.open_track_next()?,
+                Some(3) => self.open_unsched_list()?,
                 Some(4) => self.open_asap_list()?,
+                Some(5) => self.open_rad_list()?,
+                Some(6) => self.open_ins_verify()?,
                 _ => {}
             }
         }
         self.confirm_list_show(ctx)?;
         self.asap_list_show(ctx)?;
         self.field_defs_show(ctx)?;
+        self.appt_lists2_show(ctx)?;
         Ok(())
     }
 

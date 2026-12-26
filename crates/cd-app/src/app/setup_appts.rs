@@ -85,6 +85,7 @@ impl Main {
                 self.appt_field_defs_open();
                 ui.close();
             }
+            self.setup_appt_lists_menu(ui);
             if ui.button("Appointment Rules").clicked() {
                 self.appt_rules_open();
                 ui.close();

@@ -220,3 +220,118 @@ fn appointment_lists_confirmations_asap_and_field_defs() {
     let err = main(&mut h).session.appt_field_def_delete(&def).unwrap_err().0;
     assert!(err.starts_with("Not allowed to delete. Already in use by 1 appointments, including \r\nZzaltest, Dee2027-03-04 10:00:00"), "{err}");
 }
+
+/// The Planned Tracker, Unscheduled List, Radiology list, Insurance Verification list, Make Recall and the lists'
+/// Setup windows, with fixtures of their own (patient 9687, appointments 99686-99688).
+struct Guard2 {
+    _turn: std::sync::MutexGuard<'static, ()>,
+}
+const PAT3: i64 = 9687;
+impl Guard2 {
+    fn new() -> Guard2 {
+        let turn = printing::TEST_TURN.lock().unwrap_or_else(|e| e.into_inner());
+        let g = Guard2 { _turn: turn };
+        g.clean();
+        let mut d = Db::connect(&settings()).unwrap();
+        for sql in [
+            "CREATE TEMPORARY TABLE kp AS SELECT * FROM patient WHERE PatNum=17".to_string(),
+            format!("UPDATE kp SET PatNum={PAT3},Guarantor={PAT3},LName='Zzaltwo',FName='Fay',Preferred='',MiddleI='',SuperFamily=0,PatStatus=0,ClinicNum=0,SiteNum=0"),
+            "INSERT INTO patient SELECT * FROM kp".into(),
+            "CREATE TEMPORARY TABLE ka AS SELECT * FROM appointment WHERE AptNum=11".into(),
+            format!("UPDATE ka SET AptNum=99686,PatNum={PAT3},AptStatus=6,AptDateTime=CONCAT(CURDATE(),' 00:00:00'),Priority=0,ClinicNum=0,NextAptNum=0,Note='zzal2 planned',UnschedStatus=0,IsHygiene=0,ProvNum=1"),
+            "INSERT INTO appointment SELECT * FROM ka".into(),
+            format!("UPDATE ka SET AptNum=99687,AptStatus=3,AptDateTime=CONCAT(CURDATE()-INTERVAL 3 DAY,' 09:00:00'),Note='zzal2 note'"),
+            "INSERT INTO appointment SELECT * FROM ka".into(),
+        ] {
+            d.execute(&sql, ()).unwrap();
+        }
+        *printing::HOOK.lock().unwrap() = Some(vec![]);
+        g
+    }
+    fn clean(&self) {
+        let mut d = Db::connect(&settings()).unwrap();
+        for sql in [
+            format!("DELETE FROM histappointment WHERE AptNum IN (99686,99687,99688)"),
+            format!("DELETE FROM appointment WHERE AptNum IN (99686,99687,99688)"),
+            format!("DELETE FROM commlog WHERE PatNum={PAT3}"),
+            format!("DELETE FROM patient WHERE PatNum={PAT3}"),
+            format!("DELETE l, h FROM securitylog l LEFT JOIN securityloghash h ON h.SecurityLogNum=l.SecurityLogNum WHERE l.PatNum={PAT3}"),
+        ] {
+            let _ = d.execute(&sql, ());
+        }
+    }
+}
+impl Drop for Guard2 {
+    fn drop(&mut self) {
+        *printing::HOOK.lock().unwrap() = None;
+        self.clean();
+    }
+}
+
+#[test]
+fn appointment_lists_planned_unsched_radiology_ins_verify_and_setups() {
+    let _g = Guard2::new();
+    let mut h = started();
+    main(&mut h).switch_module(Module::Appointments).unwrap();
+    h.run_steps(4);
+
+    // ---- Planned Tracker: today's planned appointment shows. ----
+    press(&mut h, "Lists");
+    press(&mut h, "Planned Tracker");
+    assert!(has(&h, "Planned Appointment Tracker"), "the Planned Tracker window");
+    let rows: Vec<(i64, Vec<String>)> = main(&mut h).appt_lists.more.track.as_ref().unwrap().v.rows.iter().map(|r| (r.0.apt_num, r.1.clone())).collect();
+    let mine = rows.iter().find(|r| r.0 == 99686).expect("the planned appointment in the tracker");
+    assert_eq!(mine.1[0], "Zzaltwo, Fay");
+    assert_eq!(mine.1[5], "zzal2 planned");
+    main(&mut h).appt_lists.more.track = None;
+
+    // ---- Unscheduled List: the appointment, then Delete with its note question answered No. ----
+    press(&mut h, "Lists");
+    press(&mut h, "Unscheduled");
+    assert!(has(&h, "Unscheduled List"), "the Unscheduled List window");
+    let idx = main(&mut h).appt_lists.more.unsched.as_ref().unwrap().v.rows.iter().position(|r| r.0.apt_num == 99687).expect("the unscheduled appointment");
+    assert_eq!(main(&mut h).appt_lists.more.unsched.as_ref().unwrap().v.rows[idx].1[2], "Unscheduled");
+    main(&mut h).appt_lists.more.unsched.as_mut().unwrap().selected = vec![idx];
+    // The toolbar's Delete is greyed out (no appointment chosen), so only the list's answers.
+    h.run_steps(4);
+    for b in h.get_all_by_role_and_label(Role::Button, "Delete") {
+        b.click();
+    }
+    h.run_steps(4);
+    assert!(has(&h, "Save appointment note in CommLog?\n\nzzal2 note"), "the note question");
+    press(&mut h, "No");
+    assert_eq!(one(&mut h, "SELECT COUNT(*) FROM appointment WHERE AptNum=99687"), "0");
+    assert_eq!(one(&mut h, &format!("SELECT COUNT(*) FROM commlog WHERE PatNum={PAT3}")), "0");
+    assert_eq!(one(&mut h, &format!("SELECT LogText FROM securitylog WHERE PatNum={PAT3} AND FKey=99687")), "Appointment deleted from the Unscheduled list.");
+    main(&mut h).appt_lists.more.unsched = None;
+
+    // ---- Radiology and Ins Verify open. ----
+    press(&mut h, "Lists");
+    press(&mut h, "Radiology");
+    assert!(has(&h, "Radiology Orders"));
+    main(&mut h).appt_lists.more.rad = None;
+    press(&mut h, "Lists");
+    press(&mut h, "Ins Verify");
+    assert!(has(&h, "Insurance Verification List"));
+    assert!(has(&h, "Verify Insurance Benefits"));
+    main(&mut h).appt_lists.more.ins = None;
+
+    // ---- Make Recall with the planned appointment still outstanding... none here: only planned, which Make Recall
+    // ignores, so it goes on to make the recall appointment or refuse. The patient has outstanding when scheduled. ----
+    main(&mut h).select_patient_num(PAT3).unwrap();
+    assert!(!main(&mut h).session.has_outstanding_appts_no_planned(PAT3).unwrap());
+    main(&mut h).session.db.execute(&format!("UPDATE appointment SET AptStatus=3 WHERE AptNum=99686 AND PatNum={PAT3}"), ()).unwrap();
+    assert!(main(&mut h).session.has_outstanding_appts_no_planned(PAT3).unwrap());
+    press(&mut h, "Make Recall");
+    assert!(main(&mut h).others.is_some(), "the patient's other appointments instead");
+    main(&mut h).others = None;
+
+    // ---- The Setup windows open from their data. ----
+    let v = main(&mut h).session.confirm_setup_open().unwrap();
+    assert_eq!(v.rows.len(), 7);
+    let v = main(&mut h).session.ins_verify_setup_open().unwrap();
+    assert_eq!(v.days[0], one(&mut h, "SELECT ValueString FROM preference WHERE PrefName='InsVerifyBenefitEligibilityDays'"));
+    let v = main(&mut h).session.asap_setup_open().unwrap();
+    assert_eq!(v.rows.len(), 4);
+    assert_eq!(v.rows[0].0, "Text manual");
+}

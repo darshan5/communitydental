@@ -1,6 +1,8 @@
 //! The rules of the practice, on top of its tables. Where the code comes from: see NOTICE.
 pub mod appt_edit;
 pub mod appt_lists;
+pub mod appt_lists2;
+pub mod ins_verify;
 pub mod appt_fields;
 pub mod automation;
 pub mod appts_other;
@@ -236,3 +238,5 @@ pub(crate) fn proc_edit_strip(note: &str) -> String {
     out + rest
 }
 pub mod account_more2;
+pub mod merge_tools;
+pub mod dbm;

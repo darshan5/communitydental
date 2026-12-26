@@ -431,7 +431,7 @@ impl Session {
     }
 
     /// PatientNotes.Refresh for the patient: the patient's and the guarantor's rows made when missing, then the patient's.
-    fn patient_note_refresh(&mut self, pat_num: i64) -> Result<PatientNote> {
+    pub(crate) fn patient_note_refresh(&mut self, pat_num: i64) -> Result<PatientNote> {
         let guarantor = self.db.select_one::<Patient>(pat_num)?.map_or(pat_num, |p| p.guarantor);
         self.patient_note_rows(pat_num, guarantor)?;
         Ok(self.db.select::<PatientNote>("WHERE PatNum = ?", (pat_num,))?.pop().unwrap_or(PatientNote { pat_num, ortho_months_treat_override: -1, ..Default::default() }))
@@ -439,7 +439,7 @@ impl Session {
 
     /// PatientNotes.Update: the crud's whole-row update (FamFinancial, SecDateTEntry and SecDateTEdit left out); the
     /// guarantor's FamFinancial written back as read changes nothing.
-    fn patient_note_update(&mut self, n: &PatientNote) -> Result<()> {
+    pub(crate) fn patient_note_update(&mut self, n: &PatientNote) -> Result<()> {
         self.db.execute(
             "UPDATE patientnote SET ApptPhone=?,Medical=?,Service=?,MedicalComp=?,Treatment=?,ICEName=?,ICEPhone=? WHERE PatNum=?",
             (cd_db::scrub(&n.appt_phone), cd_db::clean_note(&n.medical), cd_db::clean_note(&n.service), cd_db::clean_note(&n.medical_comp), cd_db::clean_note(&n.treatment), n.ice_name.clone(), n.ice_phone.clone(), n.pat_num),

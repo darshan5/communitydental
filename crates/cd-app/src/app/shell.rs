@@ -119,6 +119,7 @@ pub(super) struct Main {
     pub lists_more2: super::lists_more2::State,
     pub appt_lists: super::appt_lists::State,
     pub tools: super::tools::State,
+    pub tools_more: super::tools_more::State,
     pub acct_more: super::account_more2::State,
     pub discount_plans: super::discount_plans::State,
     pub medical: super::medical::State,
@@ -332,6 +333,7 @@ impl Main {
             lists_more2: Default::default(),
             appt_lists: Default::default(),
             tools: Default::default(),
+            tools_more: Default::default(),
             acct_more: Default::default(),
             discount_plans: Default::default(),
             medical: Default::default(),
@@ -502,6 +504,7 @@ impl Main {
         result = result.and(self.lists_more2_show(ui.ctx()));
         result = result.and(self.appt_lists_show(ui.ctx()));
         result = result.and(self.tools_show(ui.ctx()));
+        result = result.and(self.tools_more_show(ui.ctx()));
         result = result.and(self.show_acct_more(ui.ctx()));
         result = result.and(self.discount_plans_show(ui.ctx()));
         result = result.and(self.medical_show(ui.ctx()));
@@ -626,7 +629,10 @@ impl Main {
                     self.clinics_main_menu(ui);
                 }
                 ui.menu_button("Tools", |ui| {
+                    self.tools_more_misc_menu(ui, busy);
+                    ui.separator();
                     self.tools_menu_top(ui, busy);
+                    self.tools_more_dbm_menu(ui, busy);
                     self.kiosk_menu(ui, busy);
                     self.tools_menu_mid(ui, busy);
                     // The public health items hide with EasyHidePublicHealth.
@@ -1889,6 +1895,10 @@ pub enum PickFor {
     ScreenPat,
     /// The audit trail's Find.
     AuditPat,
+    /// Merge Patients' patient to merge into.
+    MergeInto,
+    /// Merge Patients' patient to merge from.
+    MergeFrom,
     /// The saved treatment plan's responsible party.
     TpRespParty,
 }
@@ -1902,6 +1912,8 @@ impl Main {
             PickFor::EraClaimPatient => self.era_claim_patient_picked(pat_num),
             PickFor::ScreenPat => self.screening_pat_picked(pat_num),
             PickFor::AuditPat => self.tools_audit_pat_picked(pat_num),
+            PickFor::MergeInto => self.tools_more_pat_picked(pat_num, true),
+            PickFor::MergeFrom => self.tools_more_pat_picked(pat_num, false),
             PickFor::TpRespParty => self.tp_party_picked(pat_num),
         }
     }

@@ -8,7 +8,6 @@ use cd_core::appt_toolbar::BookBreak;
 use cd_core::Session;
 use eframe::egui::{self, vec2, Button, Id, RichText};
 
-const NOT_BUILT: &str = "Not built yet in this program.";
 
 /// A message box one of the buttons shows, and what each answer leads to.
 pub(super) struct BookQuestion {
@@ -78,7 +77,9 @@ impl Main {
             if ui.add(Button::new("Make Appt").small()).on_hover_text("Make Appointment").clicked() {
                 clicked = Some("Make");
             }
-            ui.add_enabled(false, Button::new("Make Recall").small()).on_disabled_hover_text(format!("Make Recall. {NOT_BUILT}"));
+            if ui.add(Button::new("Make Recall").small()).on_hover_text("Make Recall").clicked() {
+                clicked = Some("Recall");
+            }
             ui.separator();
             for (name, tip) in [("Unsched", "Send to Unscheduled List"), ("Break", "Break Appointment"), ("Complete", ""), ("Delete", "")] {
                 let r = ui.add_enabled(on, Button::new(name).small());
@@ -119,6 +120,26 @@ impl Main {
                     return Ok(());
                 }
                 self.make_appointment(p.pat_num, 0, cd_model::table::MIN_DATETIME)
+            }
+            "Recall" => {
+                // butMakeRecall_Click.
+                let Some(p) = self.patient.clone() else { return Err("Please select a patient first.".into()) };
+                match self.session.make_recall(p.pat_num).map_err(|e| e.0)? {
+                    cd_core::appt_lists2::MakeRecall::Others => {
+                        let form = super::appts_other::OthersForm::open(&mut self.session, p.pat_num, None).map_err(|e| e.to_string())?;
+                        self.others = Some(Box::new(form));
+                    }
+                    cd_core::appt_lists2::MakeRecall::Made(made) => {
+                        for n in &made.apt_nums {
+                            self.add_to_pinboard(*n)?;
+                        }
+                        if let Some(d) = made.date {
+                            self.schedule.date = d;
+                        }
+                        self.after_change()?;
+                    }
+                }
+                Ok(())
             }
             "Unsched" => {
                 let recall = self.session.book_unsched_check(apt).map_err(|e| e.to_string())?;
