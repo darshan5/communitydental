@@ -184,6 +184,7 @@ impl Main {
         let Some(v) = self.account.as_mut() else { return Ok(()) };
         let mut refill = false;
         let mut edit_patient = false;
+        let mut pat_field: Option<(String, i64)> = None;
         let mut choose: Option<(i64, bool)> = None;
         let mut adjustment = false;
         let mut adj_multi = false;
@@ -433,7 +434,7 @@ impl Main {
                 });
                 ui.add_space(4.0);
                 ui.label(RichText::new("Fin Note").small().strong());
-                let r = super::spell::note(ui, &mut v.fin, |t| t.desired_rows(6).desired_width(side));
+                let r = super::spell::note_qp(ui, &mut v.fin, super::note_box::NoteOpts::qp(20), |t| t.desired_rows(6).desired_width(side));
                 if r.lost_focus() {
                     if let Err(e) = v.save_notes(session) {
                         v.error = Some(e.to_string());
@@ -491,7 +492,7 @@ impl Main {
                     if let Some(i) = r.double_clicked {
                         match g.rows[i].tag.as_str() {
                             cd_core::pt_info::tag::PAT_FIELD_DEF | cd_core::pt_info::tag::PAT_FIELD => {
-                                v.error = Some("Editing patient fields is not built yet in this program.".to_string());
+                                pat_field = Some((g.rows[i].tag.clone(), g.rows[i].key));
                             }
                             _ => edit_patient = true,
                         }
@@ -621,6 +622,15 @@ impl Main {
                 }
             };
             return r;
+        }
+        if let Some((tag, key)) = pat_field {
+            // gridPatInfo_CellDoubleClick: the reception terminal check, then PatFieldL.OpenPatField.
+            match self.session.pat_in_use_at_terminal(patient.pat_num) {
+                Ok(true) => self.info = Some("Patient is currently entering info at a reception terminal.  Please try again later.".into()),
+                Ok(false) => self.note_tools_open_pat_field(&tag, key, patient.pat_num, false),
+                Err(e) => self.info = Some(e.0),
+            }
+            return Ok(());
         }
         if edit_patient {
             // gridPatInfo_CellDoubleClick: the patient edit window (with the reception terminal check).

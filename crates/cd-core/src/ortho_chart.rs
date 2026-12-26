@@ -862,7 +862,7 @@ impl Session {
     }
 
     /// gridPat: PatFieldL.AddPatFieldsToGrid at the ortho chart location.
-    fn ortho_pat_fields(&mut self, pat_num: i64) -> Result<Grid> {
+    pub fn ortho_pat_fields(&mut self, pat_num: i64) -> Result<Grid> {
         let mut g = Grid::default();
         g.columns.push(crate::grid::GridColumn { heading: "Field".into(), width: 150.0 });
         g.columns.push(crate::grid::GridColumn { heading: "Value".into(), width: 200.0 });

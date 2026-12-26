@@ -787,7 +787,7 @@ fn show_edit(ctx: &egui::Context, w: &mut TaskEditWin) -> EditAct {
                 // Right: description and notes.
                 ui.vertical(|ui| {
                     ui.label("Description");
-                    super::spell::note_enabled(ui, e.can_edit_text && !e.deleted, &mut e.descript, |t| t.desired_width(f32::INFINITY).desired_rows(7));
+                    super::spell::note_qp_enabled(ui, e.can_edit_text && !e.deleted, &mut e.descript, super::note_box::NoteOpts::qp_auto(27), |t| t.desired_width(f32::INFINITY).desired_rows(7));
                     ui.horizontal(|ui| {
                         if ui.add_enabled(e.can_edit_text && !e.deleted && !e.is_read_only, Button::new("Auto Note")).clicked() {
                             w.compose = Some((ComposeFor::Append, super::auto_note_compose::ComposeWin::new(Default::default())));
@@ -935,7 +935,7 @@ fn show_edit(ctx: &egui::Context, w: &mut TaskEditWin) -> EditAct {
                 ui.label(&n.user);
                 ui.end_row();
             });
-            super::spell::note(ui, &mut n.text, |t| t.desired_width(440.0).desired_rows(6));
+            super::spell::note_qp(ui, &mut n.text, super::note_box::NoteOpts::qp_auto(27), |t| t.desired_width(440.0).desired_rows(6));
             ui.horizontal(|ui| {
                 if ui.button("Auto Note").clicked() {
                     open_compose = true;

@@ -27,6 +27,7 @@ impl Main {
         let Some(f) = &self.family else { return Ok(()) };
         let mut pick = None;
         let mut edit: Option<(i64, bool)> = None;
+        let mut pat_field: Option<(String, i64)> = None;
         // gridPat's Referral rows: the patient's referrals window.
         let mut referrals = false;
         // As in the original: family members and recall across the top, patient information down the left, insurance beside it.
@@ -57,6 +58,8 @@ impl Main {
                     edit = Some((f.patient.pat_num, true));
                 } else if f.patient_grid.rows[i].tag == "Referral" {
                     referrals = true;
+                } else if matches!(f.patient_grid.rows[i].tag.as_str(), "PatFieldDef" | "PatField") {
+                    pat_field = Some((f.patient_grid.rows[i].tag.clone(), f.patient_grid.rows[i].key));
                 }
             }
         });
@@ -84,6 +87,9 @@ impl Main {
         }
         if referrals {
             self.referrals_open(patient.pat_num);
+        }
+        if let Some((tag, key)) = pat_field {
+            self.note_tools_open_pat_field(&tag, key, patient.pat_num, false);
         }
         match edit {
             Some((num, terminal)) => self.patient_edit_existing(num, terminal),

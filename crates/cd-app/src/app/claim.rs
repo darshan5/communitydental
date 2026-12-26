@@ -859,7 +859,7 @@ impl Main {
                     ));
                 });
                 ui.label(if preauth { "Preauth Note (this will show on the preauth when submitted)" } else { "Claim Note" });
-                super::spell::note(ui, &mut f.note, |t| t.desired_width(960.0).desired_rows(3));
+                super::spell::note_qp(ui, &mut f.note, super::note_box::NoteOpts::qp(5), |t| t.desired_width(960.0).desired_rows(3));
                 ui.horizontal(|ui| {
                     // groupEnterPayment is off on a new claim.
                     ui.label(if preauth { "Enter Estimate" } else { "Enter Payment" });

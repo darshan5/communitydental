@@ -128,7 +128,9 @@ fn chart_and_account_patient_information() {
     assert_eq!(g.rows.iter().find(|r| r.cells[0].text == "Zzpikit Field").map(|r| r.tag.as_str()), Some(cd_core::pt_info::tag::PAT_FIELD));
     assert!(g.rows.iter().all(|r| r.cells[0].text != "Zzpikit"), "PatFields adds no row of its own");
     double_click(&mut h, "Zzpikit Field");
-    assert!(main(&mut h).info.as_deref().is_some_and(|m| m.contains("patient fields")) || h.state().message.as_ref().is_some_and(|m| m.0.contains("patient fields")), "{:?}", main(&mut h).info);
+    // A field whose definition is gone opens FormPatFieldEdit on it.
+    assert_eq!(main(&mut h).note_tools.pat_field.as_ref().map(|e| e.field.field_value.clone()).as_deref(), Some("kit value"), "{:?}", main(&mut h).info);
+    main(&mut h).note_tools.pat_field = None;
     main(&mut h).info = None;
     h.state_mut().message = None;
     double_click(&mut h, "Zzpikit Bill");

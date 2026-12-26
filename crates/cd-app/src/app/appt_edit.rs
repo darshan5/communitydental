@@ -658,7 +658,7 @@ impl ApptEditForm {
                 }
                 // Note.
                 ui.put(at(301.0, 568.0, 197.0, 16.0), egui::Label::new(&self.edit.note_label));
-                super::spell::note_at(ui, at(302.0, 587.0, 387.0, 109.0), &mut self.changes.note, |t| t.desired_rows(5));
+                super::spell::note_qp_at(ui, at(302.0, 587.0, 387.0, 109.0), &mut self.changes.note, super::note_box::NoteOpts::qp_auto(2), |t| t.desired_rows(5));
             });
         });
         // As in the original, the window closes only by its own buttons, never by a click beside it.

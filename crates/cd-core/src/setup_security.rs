@@ -333,6 +333,10 @@ pub struct UserEdit {
     pub clinic_multi: Vec<bool>,
     pub alert_clinics: Vec<bool>,
     alert_all_old: Vec<AlertSub>,
+    /// Opened from Setup > Security > Add User (FormUserEdit's isFromAddUser), and whether the user is a SecurityAdmin
+    /// there (without it the password button is hidden, a reset is required and only the default group is allowed).
+    pub from_add_user: bool,
+    pub add_user_admin: bool,
 }
 
 /// Global Security Settings.
@@ -747,6 +751,8 @@ impl Session {
             clinic_multi,
             alert_clinics,
             alert_all_old: alert_old_copy,
+            from_add_user: false,
+            add_user_admin: true,
             user: u,
         })
     }
@@ -839,7 +845,7 @@ impl Session {
         if e.is_new && e.user.user_name != e.user.user_name.trim_end() {
             return fail("User Name cannot end with white space.");
         }
-        if e.is_new && self.sec_pref_bool("PasswordsMustBeStrong")? && e.password_typed.as_deref().is_none_or(|p| p.trim().is_empty()) {
+        if !e.from_add_user && e.is_new && self.sec_pref_bool("PasswordsMustBeStrong")? && e.password_typed.as_deref().is_none_or(|p| p.trim().is_empty()) {
             return fail("Password may not be blank when the strong password feature is turned on.");
         }
         if e.clinics_on && e.clinic_default.is_none() {
@@ -847,6 +853,13 @@ impl Session {
         }
         if e.selected_groups.is_empty() {
             return fail("Users must have at least one user group associated. Please select a user group to continue.");
+        }
+        if e.from_add_user && !e.add_user_admin {
+            let def: i64 = self.db.pref("DefaultUserGroup")?.and_then(|s| s.trim().parse().ok()).unwrap_or(0);
+            if e.selected_groups.len() != 1 || !e.selected_groups.contains(&def) {
+                e.selected_groups = vec![def];
+                return fail("This user must be assigned to the default user group.");
+            }
         }
         if !(e.logoff.is_empty() || e.logoff.parse::<i32>().is_ok_and(|m| m >= 0)) {
             return fail("Invalid 'Automatic logoff time in minutes'.\r\nMust be blank, 0, or a positive integer.");

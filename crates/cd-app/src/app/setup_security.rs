@@ -91,7 +91,10 @@ impl Main {
             });
             return Ok(());
         }
-        let Some(v) = &mut st.view else { return Ok(()) };
+        // Add User and Global Security Settings also open on their own (Setup > Security > Add User).
+        if st.view.is_none() && st.user.is_none() && st.password.is_none() && !st.ask_unlock && st.global.is_none() && st.lock.is_none() {
+            return Ok(());
+        }
         let max = ctx.content_rect().size() - vec2(20.0, 40.0);
 
         // The password window.
@@ -114,9 +117,9 @@ impl Main {
             if save {
                 let text = p.text.clone();
                 match p.for_copy {
-                    Some(from) => match s.security_user_copy(v, from, &text) {
-                        Ok(_) => st.password = None,
-                        Err(e) => st.notice = Some(e.0),
+                    Some(from) => match st.view.as_mut().map(|v| s.security_user_copy(v, from, &text)) {
+                        Some(Err(e)) => st.notice = Some(e.0),
+                        _ => st.password = None,
                     },
                     None => {
                         if let Some(u) = &mut st.user {
@@ -169,10 +172,14 @@ impl Main {
                     ui.add(TextEdit::singleline(&mut u.user.user_name).desired_width(220.0));
                     ui.end_row();
                     ui.label("Password");
+                    // Add User without SecurityAdmin: no password or unlock button, and a reset is required.
+                    let limited = u.from_add_user && !u.add_user_admin;
                     ui.horizontal(|ui| {
                         let set = !u.user.password.is_empty() || u.password_typed.is_some();
-                        pw = ui.button(if set { "Change Password" } else { "Create Password" }).clicked();
-                        if u.user.failed_attempts > 0 || u.user.date_t_fail.and_utc().timestamp() > 0 {
+                        if !limited {
+                            pw = ui.button(if set { "Change Password" } else { "Create Password" }).clicked();
+                        }
+                        if !limited && (u.user.failed_attempts > 0 || u.user.date_t_fail.and_utc().timestamp() > 0) {
                             unlock = ui.add_enabled(!u.is_new, Button::new("Unlock")).clicked();
                         }
                     });
@@ -186,7 +193,7 @@ impl Main {
                     ui.label("");
                     ui.horizontal(|ui| {
                         ui.checkbox(&mut u.user.is_hidden, "Is Hidden");
-                        ui.checkbox(&mut u.user.is_password_reset_required, "Require password reset");
+                        ui.add_enabled(!limited, egui::Checkbox::new(&mut u.user.is_password_reset_required, "Require password reset"));
                     });
                     ui.end_row();
                     ui.label("Clinic");
@@ -287,7 +294,7 @@ impl Main {
                 match s.security_user_save(u) {
                     Ok(()) => {
                         st.user = None;
-                        if let Err(e) = s.security_refresh(v) {
+                        if let Some(Err(e)) = st.view.as_mut().map(|v| s.security_refresh(v)) {
                             st.notice = Some(e.0);
                         }
                     }
@@ -299,7 +306,7 @@ impl Main {
             return Ok(());
         }
         // The user group window.
-        if let Some((g, is_new)) = &mut st.group {
+        if let (Some((g, is_new)), Some(v)) = (&mut st.group, st.view.as_mut()) {
             let mut open = true;
             let (mut save, mut delete, mut cancel) = (false, false, false);
             egui::Window::new("User Group").id(egui::Id::unique("ss_grp")).resizable(false).open(&mut open).show(ctx, |ui| {
@@ -329,7 +336,7 @@ impl Main {
             return Ok(());
         }
         // The date window.
-        if let Some(d) = &mut st.dates {
+        if let (Some(d), Some(v)) = (&mut st.dates, st.view.as_mut()) {
             let mut open = true;
             let (mut save, mut cancel) = (false, false);
             egui::Window::new("Edit Permissions").id(egui::Id::unique("ss_dates")).resizable(false).open(&mut open).show(ctx, |ui| {
@@ -363,7 +370,7 @@ impl Main {
             return Ok(());
         }
         // The adjustment types picker.
-        if let Some(a) = &mut st.adj {
+        if let (Some(a), Some(v)) = (&mut st.adj, st.view.as_mut()) {
             let mut open = true;
             let (mut ok, mut cancel) = (false, false);
             egui::Window::new("Adjustment Types Denied").id(egui::Id::unique("ss_adj")).max_size(max).open(&mut open).show(ctx, |ui| {
@@ -564,6 +571,7 @@ impl Main {
         }
 
         // The Security window.
+        let Some(v) = &mut st.view else { return Ok(()) };
         let mut open = true;
         let mut close = false;
         let mut action: Option<Action> = None;

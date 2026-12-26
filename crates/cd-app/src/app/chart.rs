@@ -984,7 +984,7 @@ impl super::shell::Main {
             chart.refresh(&mut self.session).map_err(|e| e.to_string())?;
             return Ok(());
         }
-        let Some((t, _key)) = chart.pt_info_click.take() else { return Ok(()) };
+        let Some((t, key)) = chart.pt_info_click.take() else { return Ok(()) };
         match t.as_str() {
             tag::NONE | tag::DOB => {
                 chart.pt_info_waiting = true;
@@ -1002,7 +1002,7 @@ impl super::shell::Main {
                 chart.pt_info_waiting = true;
                 self.medical_open(pat, t);
             }
-            tag::PAT_FIELD_DEF | tag::PAT_FIELD => self.info = Some("Editing patient fields is not built yet in this program.".into()),
+            tag::PAT_FIELD_DEF | tag::PAT_FIELD => self.note_tools_open_pat_field(&t, key, pat, false),
             tag::PORTAL => self.info = Some("The patient portal window is not built yet in this program.".into()),
             tag::PAYOR_TYPES => self.info = Some("The payor types window is not built yet in this program.".into()),
             _ => self.info = Some("This window is not built yet in this program.".into()),

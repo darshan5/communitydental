@@ -154,7 +154,7 @@ impl Main {
                 });
                 ui.label(RichText::new("Notes").strong());
                 let before = w.note.clone();
-                super::spell::note_enabled(ui, v.can_edit, &mut w.note, |t| t.desired_width(620.0).desired_rows(8));
+                super::spell::note_qp_enabled(ui, v.can_edit, &mut w.note, super::note_box::NoteOpts::qp_auto(1), |t| t.desired_width(620.0).desired_rows(8));
                 // textNotes_TextChanged: a change clears the original signature.
                 if w.note != before && !sig.changed {
                     sig.clear();

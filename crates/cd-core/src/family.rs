@@ -437,7 +437,9 @@ impl Session {
                 Some(f) if def.field_type == PatFieldType::Currency => currency(f.field_value.trim().parse().unwrap_or(0.0)),
                 Some(f) => f.field_value.clone(),
             };
-            grid.add(cells([def.field_name.clone(), text])).tag = "PatFieldDef".into();
+            let row = grid.add(cells([def.field_name.clone(), text]));
+            row.tag = "PatFieldDef".into();
+            row.key = def.pat_field_def_num;
         }
         if !ctx.pref_bool("DisplayRenamedPatFields") {
             return Ok(());

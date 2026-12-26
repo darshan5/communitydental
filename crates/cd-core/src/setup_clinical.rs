@@ -250,6 +250,32 @@ impl Session {
         Ok(v)
     }
 
+    /// FrmQuickPaste in selection mode (an ODtextBox's Ctrl+Q): nothing editable; the category whose "default for"
+    /// list holds the box's type is selected (QuickPasteCats.GetDefaultType), else the first; the last note selected.
+    pub fn quick_paste_open_select(&mut self, qp_type: i32) -> Result<QuickPasteView> {
+        let cats = self.db.select::<QuickPasteCat>("ORDER BY ItemOrder", ())?;
+        let notes = self.db.select::<QuickPasteNote>("ORDER BY ItemOrder", ())?;
+        let mut v = QuickPasteView { cats_old: cats.clone(), cats, notes_old: notes.clone(), notes, can_edit: false, ..Default::default() };
+        v.fill_cats();
+        v.cat_index = if v.cats.is_empty() {
+            None
+        } else if qp_type == 0 {
+            Some(0)
+        } else {
+            Some(v.cats.iter().position(|c| !c.default_for_types.is_empty() && c.default_for_types.split(',').any(|t| t == qp_type.to_string())).unwrap_or(0))
+        };
+        v.fill_main();
+        Ok(v)
+    }
+
+    /// QuickPasteNotes.Substitute: each "?abbr" standing alone (whitespace or the ends either side) in the text is
+    /// replaced by its note, for the notes of the categories defaulted for the type (or the first category).
+    pub fn quick_paste_substitute(&mut self, text: &str, qp_type: i32) -> Result<String> {
+        let cats = self.db.select::<QuickPasteCat>("ORDER BY ItemOrder", ())?;
+        let notes = self.db.select::<QuickPasteNote>("ORDER BY ItemOrder", ())?;
+        Ok(quick_paste_substitute_in(&cats, &notes, text, qp_type))
+    }
+
     /// The category window's Save: refused without a description; a new category is saved at once and placed at the
     /// selected position.
     pub fn quick_paste_cat_save(&mut self, v: &mut QuickPasteView, mut c: QuickPasteCat, description: &str, types: &[i32]) -> Result<()> {
@@ -335,5 +361,62 @@ impl Session {
             self.db.insert(&mut sig)?;
         }
         Ok(())
+    }
+}
+
+/// QuickPasteNotes.Substitute over the categories and notes as read (each in item order).
+pub fn quick_paste_substitute_in(all: &[QuickPasteCat], notes: &[QuickPasteNote], text: &str, qp_type: i32) -> String {
+    let t = qp_type.to_string();
+    let mut cats: Vec<&QuickPasteCat> = all.iter().filter(|c| !c.default_for_types.is_empty() && c.default_for_types.split(',').any(|x| x.trim() == t)).collect();
+    if cats.is_empty() {
+        match all.first() {
+            Some(c) => cats.push(c),
+            None => return text.to_string(),
+        }
+    }
+    cats.sort_by_key(|c| c.item_order);
+    let mut out = text.to_string();
+    for c in cats {
+        for n in notes.iter().filter(|n| n.quick_paste_cat_num == c.quick_paste_cat_num) {
+            if n.abbreviation.is_empty() {
+                continue;
+            }
+            out = replace_abbr(&out, &format!("?{}", n.abbreviation), &n.note);
+        }
+    }
+    out
+}
+
+/// Regex.Replace with (?<!\S)\?abbr(?!\S): every occurrence not touching a non-whitespace character on either side.
+fn replace_abbr(text: &str, pat: &str, note: &str) -> String {
+    let mut out = String::new();
+    let mut i = 0;
+    let b = text;
+    while i < b.len() {
+        if b[i..].starts_with(pat) {
+            let before_ok = b[..i].chars().next_back().map_or(true, |c| c.is_whitespace());
+            let end = i + pat.len();
+            let after_ok = b[end..].chars().next().map_or(true, |c| c.is_whitespace());
+            if before_ok && after_ok {
+                out.push_str(note);
+                i = end;
+                continue;
+            }
+        }
+        let ch = b[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+#[cfg(test)]
+mod qp_tests {
+    #[test]
+    fn abbr_alone_only() {
+        assert_eq!(super::replace_abbr("a ?hi b", "?hi", "HELLO"), "a HELLO b");
+        assert_eq!(super::replace_abbr("?hi", "?hi", "X"), "X");
+        assert_eq!(super::replace_abbr("x?hi ?hix ?hi\n", "?hi", "X"), "x?hi ?hix X\n");
+        assert_eq!(super::replace_abbr("?hi ?hi", "?hi", "X"), "X X");
     }
 }

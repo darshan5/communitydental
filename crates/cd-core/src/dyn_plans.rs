@@ -745,7 +745,7 @@ impl Session {
     }
 
     /// GetPayPlanChargesForDynamicPaymentPlanSchedule: the charges in the database and those still expected.
-    fn dyn_schedule(&mut self, plan: &PayPlan, is_new: bool, terms: &DynTerms, charges_db: &[PayPlanCharge], links: &[PayPlanLink], splits: &[PaySplit]) -> Result<Vec<PayPlanCharge>> {
+    pub(crate) fn dyn_schedule(&mut self, plan: &PayPlan, is_new: bool, terms: &DynTerms, charges_db: &[PayPlanCharge], links: &[PayPlanLink], splits: &[PaySplit]) -> Result<Vec<PayPlanCharge>> {
         let mut out: Vec<PayPlanCharge> = charges_db.to_vec();
         let mut t = terms.clone();
         if is_new && t.down_payment != 0.0 {
@@ -1305,6 +1305,18 @@ impl Session {
             f.apr = "0".into();
         }
         self.dyn_terms_from_ui(v, f, true, true)?;
+        self.dyn_close_out_core(v, f)
+    }
+
+    /// Tools > Misc Tools > Close Payment Plans on a dynamic plan: PayPlanEdit.CloseOutDynamicPaymentPlan with the
+    /// plan's own terms, not locking it.
+    pub(crate) fn dyn_close_out_tool(&mut self, pay_plan_num: i64) -> Result<()> {
+        let (mut v, mut f) = self.dyn_plan_open(pay_plan_num)?;
+        v.lock_checked = false;
+        self.dyn_close_out_core(&mut v, &mut f)
+    }
+
+    fn dyn_close_out_core(&mut self, v: &mut DynView, f: &mut DynFields) -> Result<()> {
         let today = self.today();
         let charges_db = self.db.select::<PayPlanCharge>("WHERE PayPlanNum = ?", (v.plan.pay_plan_num,))?;
         // GetCloseoutChargesForDynamicPaymentPlan.

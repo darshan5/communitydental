@@ -116,9 +116,9 @@ pub(super) struct State {
 
 /// The Misc Tools items 24.3 lists, with whether this program has built them.
 const MISC_TOOLS: &[(&str, bool)] = &[
-    ("Close Payment Plans", false),
-    ("Clear Duplicate Blockouts", false),
-    ("Create A to Z Folders", false),
+    ("Close Payment Plans", true),
+    ("Clear Duplicate Blockouts", true),
+    ("Create A to Z Folders", true),
     ("Database Maintenance Pat", false),
     ("Merge Billing Types", true),
     ("Merge Discount Plans", true),
@@ -129,7 +129,7 @@ const MISC_TOOLS: &[(&str, bool)] = &[
     ("Merge Referrals", true),
     ("Move Subscribers", false),
     ("Patient Status Setter", false),
-    ("Procedure Lock Tool", false),
+    ("Procedure Lock Tool", true),
     ("Service Manager", false),
     ("Shutdown All Workstations", false),
     ("Telephone Numbers", false),
@@ -140,11 +140,20 @@ impl Main {
     /// Tools > Misc Tools.
     pub(super) fn tools_more_misc_menu(&mut self, ui: &mut egui::Ui, busy: bool) {
         ui.menu_button("Misc Tools", |ui| {
+            let proc_lock_allowed = self.session.db.pref("ProcLockingIsAllowed").ok().flatten().as_deref() == Some("1");
             for (name, built) in MISC_TOOLS {
+                // _menuItemProcLockTool is only shown when procedure locking is allowed.
+                if *name == "Procedure Lock Tool" && !proc_lock_allowed {
+                    continue;
+                }
                 let r = ui.add_enabled(!busy && *built, Button::new(*name));
                 let r = if *built { r } else { r.on_disabled_hover_text("Not built yet in this program.") };
                 if r.clicked() {
-                    self.tools_more_open(name);
+                    if super::note_tools::MISC_BUILT.contains(name) {
+                        self.note_tools_misc_open(name);
+                    } else {
+                        self.tools_more_open(name);
+                    }
                     ui.close();
                 }
             }

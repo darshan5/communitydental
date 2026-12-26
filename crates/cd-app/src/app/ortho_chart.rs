@@ -99,6 +99,8 @@ pub struct State {
     pub appt_item: Option<(Instant, Option<String>)>,
     /// The setup window opened from Setup > Display Fields has closed (its log entry and refresh follow).
     pub display_closed: bool,
+    /// A patient field row double-clicked: (tag, key, patient), opened by the main window.
+    pub pat_field: Option<(String, i64, i64)>,
 }
 
 fn btn(ui: &mut egui::Ui, text: &str, enabled: bool) -> bool {
@@ -378,6 +380,9 @@ impl Main {
         if std::mem::take(&mut self.ortho_chart.display_closed) {
             self.setup_display.closed = true;
         }
+        if let Some((tag, key, pat)) = self.ortho_chart.pat_field.take() {
+            self.note_tools_open_pat_field(&tag, key, pat, true);
+        }
         if chart_closed {
             // ModuleSelected(patNum): the Chart module shows the patient again.
             if let Some(c) = self.chart.as_mut() {
@@ -408,6 +413,7 @@ fn show_chart(ctx: &egui::Context, st: &mut State, s: &mut Session, closed: &mut
     let (mut change_user, mut sig_cleared) = (false, false);
     let mut commit: Option<(usize, usize, String, bool)> = None;
     let mut msg: Option<String> = None;
+    let mut st_pat_field: Option<(String, i64, i64)> = None;
     let title = wn.w.tabs[0].tab_name.clone();
     egui::Window::new(title).id(egui::Id::unique("oc_win")).open(&mut open).collapsible(false).default_size([1080.0, 640.0]).max_size(ctx.content_rect().size() - vec2(40.0, 60.0)).show(ctx, |ui| {
         ui.horizontal(|ui| {
@@ -527,8 +533,12 @@ fn show_chart(ctx: &egui::Context, st: &mut State, s: &mut Session, closed: &mut
             });
             ui.vertical(|ui| {
                 let r = grid_box(ui, "oc_pat", &wn.w.pat_fields, vec2(360.0, (avail.y - 110.0).clamp(160.0, 360.0)), |_| false);
-                if r.double_clicked.is_some() && unlocked {
-                    msg = Some("Editing patient fields from the ortho chart is not built yet in this program.".into());
+                // gridPat_CellDoubleClick: PatFieldL.OpenPatField from the ortho chart, then FillGridPat.
+                if let Some(i) = r.double_clicked {
+                    let row = &wn.w.pat_fields.rows[i];
+                    if matches!(row.tag.as_str(), "PatFieldDef" | "PatField") {
+                        st_pat_field = Some((row.tag.clone(), row.key, wn.w.pat.pat_num));
+                    }
                 }
                 if wn.w.show_case_info {
                     ui.weak("The ortho case information grid is not built yet in this program.");
@@ -677,6 +687,9 @@ fn show_chart(ctx: &egui::Context, st: &mut State, s: &mut Session, closed: &mut
     }
     if let Some(m) = msg {
         st.notice = Some(m);
+    }
+    if st_pat_field.is_some() {
+        st.pat_field = st_pat_field;
     }
     Ok(())
 }

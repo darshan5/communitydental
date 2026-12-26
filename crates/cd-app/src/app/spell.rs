@@ -45,6 +45,25 @@ pub fn note_at(ui: &mut egui::Ui, rect: egui::Rect, text: &mut String, build: im
 
 /// As [`note`], with a text color.
 pub fn note_colored(ui: &mut egui::Ui, text: &mut String, color: Option<Color32>, build: impl FnOnce(TextEdit) -> TextEdit) -> egui::Response {
+    note_full(ui, text, color, super::note_box::NoteOpts::default(), build)
+}
+
+/// As [`note`], for a box with its own quick paste type and (when 24.3's box has HasAutoNotes) Insert Auto Note.
+pub fn note_qp(ui: &mut egui::Ui, text: &mut String, opts: super::note_box::NoteOpts, build: impl FnOnce(TextEdit) -> TextEdit) -> egui::Response {
+    note_full(ui, text, None, opts, build)
+}
+
+/// As [`note_qp`], greyed out (read only) unless `enabled`.
+pub fn note_qp_enabled(ui: &mut egui::Ui, enabled: bool, text: &mut String, opts: super::note_box::NoteOpts, build: impl FnOnce(TextEdit) -> TextEdit) -> egui::Response {
+    ui.add_enabled_ui(enabled, |ui| note_qp(ui, text, opts, build)).inner
+}
+
+/// As [`note_qp`], filling a rectangle.
+pub fn note_qp_at(ui: &mut egui::Ui, rect: egui::Rect, text: &mut String, opts: super::note_box::NoteOpts, build: impl FnOnce(TextEdit) -> TextEdit) -> egui::Response {
+    ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| note_qp(ui, text, opts, |t| build(t).desired_width(rect.width()))).inner
+}
+
+fn note_full(ui: &mut egui::Ui, text: &mut String, color: Option<Color32>, opts: super::note_box::NoteOpts, build: impl FnOnce(TextEdit) -> TextEdit) -> egui::Response {
     let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, wrap: f32| {
         let s = buf.as_str();
         let font = FontSelection::default().resolve(ui.style());
@@ -76,11 +95,14 @@ pub fn note_colored(ui: &mut egui::Ui, text: &mut String, color: Option<Color32>
         });
         ui.ctx().data_mut(|d| d.insert_temp(id, word));
     }
+    super::note_box::after_show(ui, text, &out, opts);
     let word: Option<(usize, usize)> = ui.ctx().data(|d| d.get_temp(id)).flatten();
-    if let Some((a, b)) = word.filter(|(a, b)| *b <= text.len() && text.is_char_boundary(*a) && text.is_char_boundary(*b)) {
-        let w = text[a..b].to_string();
-        let mut replace: Option<String> = None;
-        resp.context_menu(|ui| {
+    let word = word.filter(|(a, b)| *b <= text.len() && text.is_char_boundary(*a) && text.is_char_boundary(*b));
+    let mut replace: Option<String> = None;
+    let enabled = ui.is_enabled();
+    resp.context_menu(|ui| {
+        if let Some((a, b)) = word {
+            let w = text[a..b].to_string();
             let sugg = SPELLER.lock().unwrap().as_ref().map(|s| s.suggest(&w)).unwrap_or_default();
             if sugg.is_empty() {
                 ui.add_enabled(false, egui::Button::new("No Spelling Suggestions"));
@@ -100,11 +122,13 @@ pub fn note_colored(ui: &mut egui::Ui, text: &mut String, color: Option<Color32>
                 ACTIONS.lock().unwrap().push(SpellAct::Disable);
                 ui.close();
             }
-        });
-        if let Some(r) = replace {
-            text.replace_range(a..b, &r);
-            ui.ctx().data_mut(|d| d.remove::<Option<(usize, usize)>>(id));
+            ui.separator();
         }
+        super::note_box::menu(ui, resp.id, text, opts, enabled);
+    });
+    if let (Some(r), Some((a, b))) = (replace, word) {
+        text.replace_range(a..b, &r);
+        ui.ctx().data_mut(|d| d.remove::<Option<(usize, usize)>>(id));
     }
     resp
 }

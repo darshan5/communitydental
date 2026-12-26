@@ -473,7 +473,7 @@ impl PaymentWindow {
                         });
                     }
                     let l = ui.label("Note");
-                    super::spell::note_enabled(ui, editable, &mut self.input.note, |t| t.desired_rows(4).desired_width(320.0)).labelled_by(l.id);
+                    super::spell::note_qp_enabled(ui, editable, &mut self.input.note, super::note_box::NoteOpts::qp(15), |t| t.desired_rows(4).desired_width(320.0)).labelled_by(l.id);
                     ui.horizontal(|ui| {
                         for b in ["Add Card", "X-Charge", "PayConnect", "PaySimple", "Recurring", "Print Receipt"] {
                             ui.add_enabled(false, Button::new(b).small()).on_disabled_hover_text(NOT_BUILT);

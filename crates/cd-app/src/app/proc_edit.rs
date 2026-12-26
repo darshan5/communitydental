@@ -683,7 +683,7 @@ impl ProcEditWindow {
                     ui.set_max_width(450.0);
                     ui.label(RichText::new("Notes").strong());
                     let before = f.note.clone();
-                    super::spell::note_enabled(ui, can_note, &mut f.note, |t| t.desired_width(440.0).desired_rows(7));
+                    super::spell::note_qp_enabled(ui, can_note, &mut f.note, super::note_box::NoteOpts::qp_auto(1), |t| t.desired_width(440.0).desired_rows(7));
                     // textNotes_TextChanged: a change clears the original signature.
                     if f.note != before && !sig.changed {
                         sig.clear();

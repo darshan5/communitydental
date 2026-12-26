@@ -181,7 +181,7 @@ impl AdjustForm {
                     }
                     ui.add_space(4.0);
                     let l = ui.label("Note");
-                    super::spell::note_enabled(ui, editable, &mut inp.note, |t| t.desired_rows(5).desired_width(240.0)).labelled_by(l.id);
+                    super::spell::note_qp_enabled(ui, editable, &mut inp.note, super::note_box::NoteOpts::qp(4), |t| t.desired_rows(5).desired_width(240.0)).labelled_by(l.id);
                 });
                 // The types.
                 ui.vertical(|ui| {

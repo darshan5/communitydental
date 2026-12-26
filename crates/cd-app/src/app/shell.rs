@@ -117,9 +117,11 @@ pub(super) struct Main {
     pub referrals: super::referrals::State,
     pub lists_more: super::lists_more::State,
     pub lists_more2: super::lists_more2::State,
+    pub setup_more2: super::setup_more2::State,
     pub appt_lists: super::appt_lists::State,
     pub tools: super::tools::State,
     pub tools_more: super::tools_more::State,
+    pub note_tools: super::note_tools::State,
     pub acct_more: super::account_more2::State,
     pub discount_plans: super::discount_plans::State,
     pub medical: super::medical::State,
@@ -331,9 +333,11 @@ impl Main {
             referrals: Default::default(),
             lists_more: Default::default(),
             lists_more2: Default::default(),
+            setup_more2: Default::default(),
             appt_lists: Default::default(),
             tools: Default::default(),
             tools_more: Default::default(),
+            note_tools: Default::default(),
             acct_more: Default::default(),
             discount_plans: Default::default(),
             medical: Default::default(),
@@ -502,9 +506,11 @@ impl Main {
         result = result.and(self.referrals_show(ui.ctx()));
         result = result.and(self.lists_more_show(ui.ctx()));
         result = result.and(self.lists_more2_show(ui.ctx()));
+        result = result.and(self.setup_more2_show(ui.ctx()));
         result = result.and(self.appt_lists_show(ui.ctx()));
         result = result.and(self.tools_show(ui.ctx()));
         result = result.and(self.tools_more_show(ui.ctx()));
+        result = result.and(self.note_tools_show(ui.ctx()));
         result = result.and(self.show_acct_more(ui.ctx()));
         result = result.and(self.discount_plans_show(ui.ctx()));
         result = result.and(self.medical_show(ui.ctx()));
@@ -551,6 +557,7 @@ impl Main {
                 ui.menu_button("File", |ui| {
                     if !busy {
                         self.file_user_menu(ui);
+                        self.file_more2_menu(ui);
                     }
                     if ui.add_enabled(!busy, Button::new("Exit")).on_disabled_hover_text(FINISH_FIRST).clicked() {
                         ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
@@ -612,6 +619,7 @@ impl Main {
                         self.msg_setup_menu(ui);
                         self.setup_sheets_menu(ui, false);
                         self.setup_misc_menu(ui, false);
+                        self.setup_more2_menu(ui);
                         self.clinics_setup_menu(ui);
                         self.mounts_menu(ui);
                         ui.separator();
@@ -1328,7 +1336,7 @@ impl Main {
                 ui.end_row();
             });
             let label = ui.label("Note");
-            super::spell::note(ui, &mut form.note, |t| t.desired_rows(8).desired_width(f32::INFINITY)).labelled_by(label.id);
+            super::spell::note_qp(ui, &mut form.note, super::note_box::NoteOpts::qp(3), |t| t.desired_rows(8).desired_width(f32::INFINITY)).labelled_by(label.id);
             ui.horizontal(|ui| {
                 save = ui.add_enabled(!form.note.trim().is_empty(), Button::new("Save")).clicked();
                 close = ui.button("Cancel").clicked();

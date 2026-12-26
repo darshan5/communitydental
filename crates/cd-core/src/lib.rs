@@ -99,6 +99,8 @@ pub mod sheets_print;
 pub mod referrals;
 pub mod lists_more;
 pub mod lists_more2;
+pub mod pat_field_edit;
+pub mod misc_tools;
 pub mod repeat_charges;
 pub mod tools_charges;
 pub mod audit_trail;
@@ -240,3 +242,4 @@ pub(crate) fn proc_edit_strip(note: &str) -> String {
 pub mod account_more2;
 pub mod merge_tools;
 pub mod dbm;
+pub mod setup_more2;

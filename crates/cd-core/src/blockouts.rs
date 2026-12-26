@@ -166,7 +166,7 @@ impl Session {
     }
 
     /// Signalods.SetInvalidSched for schedules: today's only, one signal per operatory, then one per provider.
-    fn set_invalid_sched(&mut self, list: &[Blockout]) -> Result<()> {
+    pub(crate) fn set_invalid_sched(&mut self, list: &[Blockout]) -> Result<()> {
         let today = chrono::Local::now().date_naive();
         let server = self.db.now()?.date();
         let is_today = |d: NaiveDate| d == today || d == server;

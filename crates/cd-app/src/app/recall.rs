@@ -144,7 +144,7 @@ impl Main {
                     });
                     ui.end_row();
                     ui.label("Note");
-                    super::spell::note(ui, &mut e.note, |t| t.desired_width(280.0).desired_rows(3));
+                    super::spell::note_qp(ui, &mut e.note, super::note_box::NoteOpts::qp(24), |t| t.desired_width(280.0).desired_rows(3));
                     ui.end_row();
                 });
                 ui.separator();

@@ -96,9 +96,9 @@ impl Main {
                 ui.add_space(4.0);
                 ui.label(format!("{} - {}", form.view.code.proc_code, form.view.code.descript));
                 let l = ui.label("Procedure Notes");
-                super::spell::note(ui, &mut form.chart_note, |t| t.desired_rows(6).desired_width(f32::INFINITY)).labelled_by(l.id);
+                super::spell::note_qp(ui, &mut form.chart_note, super::note_box::NoteOpts::qp_auto(1), |t| t.desired_rows(6).desired_width(f32::INFINITY)).labelled_by(l.id);
                 let l = ui.label("Account Notes");
-                super::spell::note(ui, &mut form.account_note, |t| t.desired_rows(4).desired_width(f32::INFINITY)).labelled_by(l.id);
+                super::spell::note_qp(ui, &mut form.account_note, super::note_box::NoteOpts::qp(4), |t| t.desired_rows(4).desired_width(f32::INFINITY)).labelled_by(l.id);
                 if let Some(e) = &form.error {
                     ui.colored_label(egui::Color32::DARK_RED, e);
                 }
