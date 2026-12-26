@@ -497,9 +497,9 @@ impl Main {
                 let r = s
                     .dyn_terms_from_ui(&w.view, &w.fields, true, true)
                     .and_then(|t| s.pay_plan_terms_dyn(&w.view, &w.fields, &t, &rows))
-                    .and_then(|r| Ok(r.doc(s.report_wrap_columns()?)));
+                    .and_then(|r| Ok((r, s.report_wrap_columns()?)));
                 match r {
-                    Ok(doc) => w.terms = Some(super::pay_plan::TermsPreview::new(doc)),
+                    Ok((r, wrap)) => w.terms = Some(super::pay_plan::TermsPreview::new(r, wrap)),
                     Err(e) => w.error = Some(e.0),
                 }
             }

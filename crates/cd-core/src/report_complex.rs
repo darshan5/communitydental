@@ -69,11 +69,13 @@ pub struct Font {
     pub name: String,
     pub size: f32,
     pub bold: bool,
+    /// FontStyle.Underline (a group title: IsUnderlined).
+    pub underline: bool,
 }
 
 impl Font {
     pub fn new(name: &str, size: f32, bold: bool) -> Font {
-        Font { name: name.into(), size, bold }
+        Font { name: name.into(), size, bold, underline: false }
     }
     /// new Font("Tahoma",9), ReportComplex's default.
     pub fn tahoma(size: f32, bold: bool) -> Font {
@@ -159,10 +161,17 @@ pub struct Query {
 impl Query {
     /// new QueryObject(title, table, font: Tahoma 9, isCentered): the group title measured (plus 2 each way).
     pub fn new(title: &str, centered: bool) -> Query {
-        let font = Font::tahoma(9.0, false);
+        Query::with_font(title, centered, &Font::tahoma(9.0, false))
+    }
+
+    /// new QueryObject(title, ..., font): the group title in the given font (the AddQuery overloads that take one).
+    pub fn with_font(title: &str, centered: bool, font: &Font) -> Query {
+        let font = font.clone();
         let (w, h) = measure_string(title, &font, 0);
+        // The Group Title is IsUnderlined: drawn with FontStyle.Underline added.
+        let ufont = Font { underline: true, ..font.clone() };
         Query {
-            title: TextObj::new("Group Title", (0, 0), ((w / 96.0 * 100.0 + 2.0) as i32, (h / 96.0 * 100.0 + 2.0) as i32), title, &font, MIDDLE_LEFT),
+            title: TextObj::new("Group Title", (0, 0), ((w / 96.0 * 100.0 + 2.0) as i32, (h / 96.0 * 100.0 + 2.0) as i32), title, &ufont, MIDDLE_LEFT),
             columns: vec![],
             rows: vec![],
             centered,
@@ -287,12 +296,21 @@ pub struct Report {
     pub footer: Vec<TextObj>,
     pub footer_h: i32,
     pub queries: Vec<Query>,
+    /// The page footer's objects (AddPageFooterText) and height, printed at the bottom of every page.
+    pub page_footer: Vec<TextObj>,
+    pub page_footer_h: i32,
+    /// AddPageNum: "Page n" at the left of the page footer in this box.
+    pub page_num: Option<TextObj>,
+    /// AddGridLines: light gray boxes around each cell.
+    pub grid_lines: bool,
+    /// ReportName (the Printing log entry's text and the Export file name).
+    pub name: String,
 }
 
 impl Report {
     /// new ReportComplex(hasGridLines: false, isLandscape).
     pub fn new(landscape: bool) -> Report {
-        Report { landscape, header: vec![], header_h: 0, footer: vec![], footer_h: 0, queries: vec![] }
+        Report { landscape, header: vec![], header_h: 0, footer: vec![], footer_h: 0, queries: vec![], page_footer: vec![], page_footer_h: 0, page_num: None, grid_lines: false, name: String::new() }
     }
 
     fn center_x(&self, w: i32) -> i32 {
@@ -326,6 +344,33 @@ impl Report {
         }
     }
 
+    /// AddPageNum(font): a 150-wide box at the left of the page footer; the footer at least that tall.
+    pub fn add_page_num(&mut self, font: &Font) {
+        let h = (measure_string("anytext", font, 0).1 / 96.0 * 100.0 + 2.0) as i32;
+        if self.page_footer_h == 0 {
+            self.page_footer_h = h;
+        }
+        self.page_num = Some(TextObj::new("PageNum", (0, 0), (150, h), "", font, MIDDLE_LEFT));
+    }
+
+    /// AddFooterText: the page width less 50 each side, under the report footer's last object.
+    pub fn add_footer_text(&mut self, name: &str, text: &str, font: &Font, padding: i32, align: Align) {
+        let w = if self.landscape { 1100 - 100 } else { 850 - 100 };
+        let h = (measure_string(text, font, 0).1 / 96.0 * 100.0 + 2.0) as i32;
+        let y = self.footer.iter().map(|o| o.y + o.h).max().unwrap_or(0).max(0);
+        self.footer.push(TextObj::new(name, (50, y + padding), (w, h), text, font, align));
+        self.footer_h += h + padding;
+    }
+
+    /// AddPageFooterText: as AddFooterText, in the page footer.
+    pub fn add_page_footer_text(&mut self, name: &str, text: &str, font: &Font, padding: i32, align: Align) {
+        let w = if self.landscape { 1100 - 100 } else { 850 - 100 };
+        let h = (measure_string(text, font, 0).1 / 96.0 * 100.0 + 2.0) as i32;
+        let y = self.page_footer.iter().map(|o| o.y + o.h).max().unwrap_or(0).max(0);
+        self.page_footer.push(TextObj::new(name, (50, y + padding), (w, h), text, font, align));
+        self.page_footer_h += h + padding;
+    }
+
     fn paper(&self) -> (i32, i32) {
         if self.landscape {
             (1100, 850)
@@ -346,11 +391,13 @@ impl Report {
 
     /// The pages, each with the drawn objects listed for the layout dump.
     fn print(&self, wrap: bool) -> Vec<(Vec<Op>, Vec<String>)> {
-        let heights: Vec<Vec<i32>> = self.queries.iter().map(|q| q.row_heights(wrap)).collect();
         let (pw, ph) = self.paper();
         let (left, top, bottom) = (30, 50, 50);
         let printable = ph - top - bottom;
         let y_limit = ph - bottom;
+        // maxGridCellHeight (the first page's, the smallest): no cell taller than a page holds.
+        let max_cell = printable - self.footer_h - self.header_h;
+        let heights: Vec<Vec<i32>> = self.queries.iter().map(|q| q.row_heights(wrap).into_iter().map(|h| h.min(max_cell)).collect()).collect();
         let mut st = State { header_done: false, done: false, rows_printed: 0, printed: vec![false; self.queries.len()], rem: 0 };
         let mut pages = vec![];
         while !st.done && pages.len() < 500 {
@@ -370,13 +417,24 @@ impl Report {
                     break;
                 }
             }
-            st.rem = y_limit - y;
+            st.rem = y_limit - y - self.page_footer_h;
             y += self.print_queries(&mut st, &heights, &mut ops, &mut log, pw, x, y);
             if st.rem - self.footer_h > 0 {
                 for o in &self.footer {
                     draw_obj(&mut ops, &mut log, o, (x + o.x) as f32, (y + o.y) as f32, o.w as f32, o.h as f32, o.align);
                 }
                 st.done = true;
+            }
+            // The page footer, at the bottom of every page.
+            if self.page_footer_h > 0 || self.page_num.is_some() {
+                let fy = y_limit - self.page_footer_h;
+                for o in &self.page_footer {
+                    draw_obj(&mut ops, &mut log, o, (x + o.x) as f32, (fy + o.y) as f32, o.w as f32, o.h as f32, o.align);
+                }
+                if let Some(o) = &self.page_num {
+                    let pn = TextObj { text: format!("Page {}", pages.len() + 1), ..o.clone() };
+                    draw_obj(&mut ops, &mut log, &pn, (x + o.x) as f32, (fy + o.y) as f32, o.w as f32, o.h as f32, o.align);
+                }
             }
             pages.push((ops, log));
         }
@@ -455,6 +513,10 @@ impl Report {
                     }
                     for (k, c) in q.columns.iter().enumerate() {
                         let o = &c.detail;
+                        if self.grid_lines {
+                            // DrawRectangle(LightGray, Rectangle.Round(layoutRect)).
+                            ops.push(Op::Rect { x: p((x + o.x) as f32), y: p(y as f32), w: p(o.w as f32), h: p(rh[i] as f32), width: p(1.0), color: [211, 211, 211] });
+                        }
                         let align = if c.kind == ColKind::Num { TOP_RIGHT } else { o.align };
                         let text = q.display(i, k);
                         let cell = TextObj { text, ..o.clone() };
@@ -503,12 +565,21 @@ impl Report {
         let mut out = vec![];
         out.push(format!("S|ReportHeader|{}", self.header_h));
         out.push(format!("S|ReportFooter|{}", self.footer_h));
-        let obj = |o: &TextObj| format!("{}|{},{}|{}x{}|{}|{}", o.name, o.x, o.y, o.w, o.h, o.align.name(), o.text.replace("\r\n", "\\n"));
+        if self.page_footer_h > 0 {
+            out.push(format!("S|PageFooter|{}", self.page_footer_h));
+        }
+        let obj = |o: &TextObj| format!("{}|{},{}|{}x{}|{}|{}", o.name, o.x, o.y, o.w, o.h, o.align.name(), o.text.replace("\r\n", "\\n").replace('\n', "\\n"));
         for o in &self.header {
             out.push(format!("O|ReportHeader|{}", obj(o)));
         }
         for o in &self.footer {
             out.push(format!("O|ReportFooter|{}", obj(o)));
+        }
+        for o in &self.page_footer {
+            out.push(format!("O|PageFooter|{}", obj(o)));
+        }
+        if let Some(o) = &self.page_num {
+            out.push(format!("O|PageFooter|{}", obj(o)));
         }
         for q in &self.queries {
             out.push(format!("Q|{}|{}", q.width, q.rows.len()));
@@ -575,12 +646,22 @@ pub fn draw_string(ops: &mut Vec<Op>, text: &str, font: &Font, (x, y, w, h): (f3
     let clip = [p(x), p(y), p(w), p(h)];
     let chars: Vec<char> = text.chars().collect();
     let mut start = 0usize;
+    // The lines wholly inside the box (at least the first): the last of them, with more text after it, is cut to
+    // the characters that fit (StringTrimming.Character, no LineLimit).
+    let fit = ((h + 0.01) / ls).floor().max(1.0) as usize;
+    let nlines = lines.len();
     for (k, n) in lines.into_iter().enumerate() {
-        let sub: String = chars[start..(start + n).min(chars.len())].iter().filter(|c| **c != '\r' && **c != '\n').collect::<String>().replace('\t', "    ");
+        let mut sub: String = chars[start..(start + n).min(chars.len())].iter().filter(|c| **c != '\r' && **c != '\n').collect::<String>().replace('\t', "    ");
+        let rest: String = chars[start.min(chars.len())..].iter().collect();
         start += n;
         let top = y0 + ls * k as f32;
         if top >= y + h {
             break;
+        }
+        let last = k + 1 == fit && nlines > fit;
+        if last {
+            let m = measure::fit_chars(&rest, &face, font.size, font.bold, w * 0.96);
+            sub = rest.chars().take(m).collect::<String>().replace('\t', "    ");
         }
         let adv = measure::gdi_advances(&sub, &face, font.size, font.bold);
         let tw: f32 = adv.iter().take(sub.trim_end().chars().count()).sum();
@@ -589,7 +670,23 @@ pub fn draw_string(ops: &mut Vec<Op>, text: &str, font: &Font, (x, y, w, h): (f3
             HAlign::Center => p(x + w / 2.0) - tw / 2.0,
             HAlign::Far => p(x + w - pad) - tw,
         };
+        if font.underline {
+            // The face's underline (position and thickness from its post table) under the text drawn.
+            if let Some((d, i, _)) = measure::face_for(&face, font.bold) {
+                if let Ok(f) = ttf_parser::Face::parse(d, i) {
+                    if let Some(u) = f.underline_metrics() {
+                        let k = font.size / f.units_per_em() as f32;
+                        let uy = p(top) + asc - u.position as f32 * k;
+                        let th = (u.thickness as f32 * k).max(0.5);
+                        ops.push(Op::Fill { x: tx, y: uy - th / 2.0, w: tw, h: th, color: [0, 0, 0], outline: None });
+                    }
+                }
+            }
+        }
         ops.push(Op::Text(TextRun { x: tx, y: p(top) + asc, size: font.size, font: face.clone(), bold: font.bold, color: [0, 0, 0], text: sub, clip: Some(clip), advances: Some(adv) }));
+        if last {
+            break;
+        }
     }
 }
 

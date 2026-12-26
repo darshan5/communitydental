@@ -47,60 +47,8 @@ pub(super) struct PayPlanWindow {
     pub terms: Option<TermsPreview>,
 }
 
-/// FormReportComplex for the Payment Plan Terms printout: the pages shown one at a time, Print and Close.
-pub(super) struct TermsPreview {
-    pub doc: cd_core::sheets_print::Doc,
-    pub page: usize,
-    pub error: Option<String>,
-    texture: Option<(usize, egui::TextureHandle)>,
-}
-
-impl TermsPreview {
-    pub fn new(doc: cd_core::sheets_print::Doc) -> TermsPreview {
-        TermsPreview { doc, page: 0, error: None, texture: None }
-    }
-
-    /// The preview window; false once it is closed. Print sends the pages to the printer with the Printing log
-    /// entry ("Report printed ", the report having no name).
-    pub fn show(&mut self, ctx: &egui::Context, s: &mut cd_core::Session) -> bool {
-        let mut open = true;
-        let mut close = false;
-        let pages = self.doc.pages.len().max(1);
-        if self.texture.as_ref().map(|t| t.0) != Some(self.page) {
-            if let Some(pg) = self.doc.pages.get(self.page) {
-                let img = cd_core::raster::render(pg, 1.0, pg.width.ceil() as u32, pg.height.ceil() as u32);
-                let ci = egui::ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.as_raw());
-                self.texture = Some((self.page, ctx.load_texture("pp_terms_page", ci, egui::TextureOptions::LINEAR)));
-            }
-        }
-        egui::Window::new("Report").id(egui::Id::unique("pp_terms_preview")).collapsible(false).resizable(false).open(&mut open).show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                if ui.button("Print").clicked() {
-                    self.error = super::printing::print_logged(s, &self.doc, "Report printed ", false, 0).err();
-                }
-                if ui.add_enabled(self.page > 0, Button::new("<")).clicked() {
-                    self.page -= 1;
-                }
-                ui.label(format!("{} / {}", self.page + 1, pages));
-                if ui.add_enabled(self.page + 1 < pages, Button::new(">")).clicked() {
-                    self.page += 1;
-                }
-                if ui.button("Close").clicked() {
-                    close = true;
-                }
-            });
-            if let Some(e) = &self.error {
-                ui.colored_label(Color32::from_rgb(200, 40, 40), e);
-            }
-            if let Some((_, t)) = &self.texture {
-                egui::ScrollArea::vertical().max_height(760.0).show(ui, |ui| {
-                    ui.add(egui::Image::new(t).fit_to_exact_size(vec2(612.0, 792.0)));
-                });
-            }
-        });
-        open && !close
-    }
-}
+/// FormReportComplex for the Payment Plan Terms printout: the shared report preview.
+pub(super) type TermsPreview = super::report_preview::ReportPreview;
 
 pub(super) struct ChargeEdit {
     pub index: Option<usize>,
@@ -708,9 +656,9 @@ impl Main {
                     } else {
                         // The classic report (ReportComplex) in its preview window.
                         let rows = w.totals.rows.clone();
-                        let r = s.pay_plan_terms_pat(&w.view, &w.fields, &rows).and_then(|r| Ok(r.doc(s.report_wrap_columns()?)));
+                        let r = s.pay_plan_terms_pat(&w.view, &w.fields, &rows).and_then(|r| Ok((r, s.report_wrap_columns()?)));
                         match r {
-                            Ok(doc) => w.terms = Some(TermsPreview::new(doc)),
+                            Ok((r, wrap)) => w.terms = Some(TermsPreview::new(r, wrap)),
                             Err(e) => w.error = Some(e.0),
                         }
                     }

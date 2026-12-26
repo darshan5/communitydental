@@ -49,6 +49,7 @@ mod rx;
 mod rx_manage;
 mod perio;
 mod reports;
+mod report_preview;
 mod images;
 mod mounts;
 mod setup_core;
@@ -420,3 +421,5 @@ mod pp_terms_test;
 mod era_print_email_test;
 #[cfg(test)]
 mod medical_claims_test;
+#[cfg(test)]
+mod report_print_test;

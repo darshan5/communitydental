@@ -1,0 +1,168 @@
+//! The report preview (FormReportComplex) for a standard report: a report of 120 payment rows shows on its pages
+//! with "Page n" at the bottom, the page arrows move between them, Zoom In, Zoom Out and "100" change the zoom, Wrap
+//! Text lays the rows out again, Export writes 24.3's text, Print sends the pages to the test hook with the Printing
+//! log entry "Report printed Daily Payments", and Close closes the preview. Reports only read; this test's own log on
+//! and Printing log entries (with their hashes) are removed afterwards.
+use super::printing::{HOOK, TEST_TURN};
+use super::shell::Main;
+use super::{App, Screen};
+use cd_core::report::{col, col_r, ReportOutput, ReportTable};
+use cd_core::sheets_print::Op;
+use cd_db::{Db, Settings};
+use eframe::egui::accesskit::Role;
+use egui_kittest::{kittest::Queryable, Harness};
+
+type Ui = Harness<'static, App>;
+
+fn settings() -> Settings {
+    Settings { server: "127.0.0.1".into(), database: "cdtest".into(), user: "root".into(), password: String::new() }
+}
+fn started() -> Ui {
+    let mut app = App::new(None);
+    app.folder = std::env::temp_dir().join("cd-test-report-print");
+    app.connect(settings());
+    let mut h = Harness::builder().with_size([1360.0, 900.0]).with_step_dt(0.02).build_ui_state(|ui, app: &mut App| app.show(ui), app);
+    h.run_steps(3);
+    h.get_by_role_and_label(Role::Button, "Log on").click();
+    h.run_steps(4);
+    h
+}
+fn main(h: &mut Ui) -> &mut Main {
+    match &mut h.state_mut().screen {
+        Screen::Main(m) => m,
+        _ => panic!("not logged on"),
+    }
+}
+fn press(h: &mut Ui, label: &str) {
+    h.run_steps(3);
+    h.get_all_by_role_and_label(Role::Button, label).last().unwrap_or_else(|| panic!("no button {label}")).click();
+    h.run_steps(3);
+}
+fn preview(h: &mut Ui) -> &mut super::report_preview::ReportPreview {
+    &mut main(h).reports.as_mut().expect("the reports").preview.as_mut().expect("the preview").1
+}
+
+struct Guard {
+    max_log: i64,
+    started: String,
+}
+impl Drop for Guard {
+    fn drop(&mut self) {
+        let Ok(mut d) = Db::connect(&settings()) else { return };
+        let _ = d.execute(
+            &format!(
+                "DELETE l, h FROM securitylog l LEFT JOIN securityloghash h ON h.SecurityLogNum = l.SecurityLogNum WHERE l.SecurityLogNum > {} AND l.PatNum = 0 AND l.LogDateTime >= '{}' AND l.LogText IN ('Report printed Daily Payments', 'User: Admin has logged on.')",
+                self.max_log, self.started
+            ),
+            (),
+        );
+        *HOOK.lock().unwrap() = None;
+    }
+}
+
+fn report() -> ReportOutput {
+    ReportOutput {
+        title: "Daily Payments".into(),
+        subtitles: vec!["Test Practice".into(), "All Providers".into()],
+        tables: vec![ReportTable {
+            title: "Patient Payments".into(),
+            columns: vec![col("Date", 90.0), col("Paying Patient", 150.0), col("Note", 120.0), col_r("Amount", 90.0)],
+            rows: (0..120)
+                .map(|i| vec!["12/1/2026".into(), format!("Zzrp, Pat {i}"), if i == 0 { "A long note that wraps onto more lines".into() } else { String::new() }, "10.00".into()])
+                .collect(),
+            totals: Some(vec![String::new(), String::new(), String::new(), "1,200.00".into()]),
+        }],
+        footer: vec!["Total Patient Payments:\t$1,200.00".into()],
+    }
+}
+
+#[test]
+fn a_report_previews_pages_exports_and_prints() {
+    let _prefs = crate::app::setup_prefs::prefs_test::TURN.lock().unwrap_or_else(|e| e.into_inner());
+    let _sheets = crate::app::setup_sheets::sheets_test::TURN.lock().unwrap_or_else(|e| e.into_inner());
+    let _turn = TEST_TURN.lock().unwrap_or_else(|e| e.into_inner());
+    *HOOK.lock().unwrap() = Some(vec![]);
+    let mut d = Db::connect(&settings()).unwrap();
+    let max_log = d.rows("SELECT IFNULL(MAX(SecurityLogNum),0) FROM securitylog", ()).unwrap()[0][0].as_i64();
+    let started_at = d.rows("SELECT DATE_FORMAT(NOW(),'%Y-%m-%d %H:%i:%s')", ()).unwrap()[0][0].as_str().to_string();
+    let _g = Guard { max_log, started: started_at };
+    let wrap_pref = d.rows("SELECT ValueString FROM preference WHERE PrefName = 'ReportsWrapColumns'", ()).unwrap().first().map(|r| r[0].as_str() == "1").unwrap_or(false);
+    let mut h = started();
+    main(&mut h).open_reports().unwrap();
+    main(&mut h).reports.as_mut().unwrap().output = Some(report());
+    h.run_steps(4);
+    let pages = {
+        let p = preview(&mut h);
+        assert_eq!(p.wrap, wrap_pref, "Wrap Text starts as ReportsWrapColumns says");
+        assert!(p.zoom.is_some(), "the zoom that fits a page");
+        p.doc.pages.len()
+    };
+    assert!(pages >= 3, "120 rows run over pages: {pages}");
+    let texts = |p: &super::report_preview::ReportPreview, i: usize| -> Vec<String> {
+        p.doc.pages[i].ops.iter().filter_map(|o| if let Op::Text(t) = o { Some(t.text.clone()) } else { None }).collect()
+    };
+    {
+        let p = preview(&mut h);
+        let first = texts(p, 0);
+        for t in ["Daily Payments", "Test Practice", "Patient Payments", "Paying Patient", "Zzrp, Pat 0", "Page 1"] {
+            assert!(first.contains(&t.to_string()), "page 1 shows {t}: {first:?}");
+        }
+        let last = texts(p, pages - 1);
+        assert!(last.contains(&"1,200.00".to_string()) && last.contains(&"Total Patient Payments: $1,200.00".to_string()), "{last:?}");
+        assert!(last.contains(&format!("Page {pages}")));
+        assert!(p.doc.pages[0].ops.iter().any(|o| matches!(o, Op::Rect { color: [211, 211, 211], .. })), "the grid lines");
+    }
+    // The page arrows.
+    press(&mut h, ">");
+    assert_eq!(preview(&mut h).page, 1);
+    press(&mut h, "<");
+    press(&mut h, "<");
+    assert_eq!(preview(&mut h).page, 0, "no page before the first");
+    // Zoom.
+    let z = preview(&mut h).zoom.unwrap();
+    press(&mut h, "Zoom In");
+    assert_eq!(preview(&mut h).zoom.unwrap(), z * 2.0);
+    press(&mut h, "Zoom Out");
+    press(&mut h, "Zoom Out");
+    assert_eq!(preview(&mut h).zoom.unwrap(), z / 2.0);
+    press(&mut h, "100");
+    h.run_steps(2);
+    assert!((preview(&mut h).zoom.unwrap() - z).abs() < 0.01, "back to the page's height");
+    // Wrap Text: the long note takes more lines in the first row.
+    let rows_before = preview(&mut h).doc.pages[0].ops.len();
+    press(&mut h, "Wrap Text");
+    {
+        let p = preview(&mut h);
+        assert_eq!(p.wrap, !wrap_pref);
+        assert_ne!(p.doc.pages[0].ops.len(), rows_before, "laid out again");
+    }
+    press(&mut h, "Wrap Text");
+    assert_eq!(preview(&mut h).wrap, wrap_pref);
+    // Export, to a file of the test's own.
+    let path = std::env::temp_dir().join("rp_export_test.txt");
+    preview(&mut h).export_to = Some(path.clone());
+    press(&mut h, "Export");
+    assert_eq!(preview(&mut h).notice.as_deref(), Some("File created successfully"));
+    let text = std::fs::read_to_string(&path).unwrap();
+    let _ = std::fs::remove_file(&path);
+    let lines: Vec<&str> = text.split("\r\n").collect();
+    assert_eq!(lines[0], "Patient Payments");
+    assert_eq!(lines[1], "Date\tPaying Patient\tNote\tAmount");
+    assert_eq!(lines[2], "12/1/2026\tZzrp, Pat 0\tA long note that wraps onto more lines\t10.00");
+    assert_eq!(lines[3], "12/1/2026\tZzrp, Pat 1\t\t10.00", "a blank cell is just its tab");
+    assert_eq!(lines[122], " \t \t \t1,200.00\t", "the totals line");
+    press(&mut h, "OK");
+    // Print: the test hook, with the Printing log entry.
+    press(&mut h, "Print");
+    let jobs = HOOK.lock().unwrap().clone().unwrap();
+    assert_eq!(jobs.len(), 1, "one print job");
+    assert_eq!((jobs[0].title.as_str(), jobs[0].pages, jobs[0].landscape), ("Report printed Daily Payments", pages, false));
+    let logged = d
+        .rows(&format!("SELECT COUNT(*) FROM securitylog WHERE SecurityLogNum > {max_log} AND LogText = 'Report printed Daily Payments' AND PatNum = 0"), ())
+        .unwrap()[0][0]
+        .as_i64();
+    assert_eq!(logged, 1, "the Printing log entry");
+    press(&mut h, "Close");
+    let st = main(&mut h).reports.as_ref().unwrap();
+    assert!(st.output.is_none() && st.preview.is_none(), "the preview closed");
+}

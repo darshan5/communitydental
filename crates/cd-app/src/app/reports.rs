@@ -35,6 +35,9 @@ pub(super) struct ReportsState {
     pub(super) list: ReportsMore,
     pub(super) dialog: Option<Box<dyn ReportDialog>>,
     pub(super) output: Option<ReportOutput>,
+    /// The report shown in the report preview (FormReportComplex), laid out from `output` with the title it was
+    /// made for.
+    pub(super) preview: Option<(String, super::report_preview::ReportPreview)>,
     pub(super) notice: Option<String>,
     /// Opened for one report from elsewhere (Accounting's Reports menu): closing it closes everything, without the
     /// Standard Reports list.
@@ -44,7 +47,7 @@ pub(super) struct ReportsState {
 impl Main {
     pub(super) fn open_reports(&mut self) -> Outcome<()> {
         let list = self.session.reports_more_open().map_err(|e| e.0)?;
-        self.reports = Some(Box::new(ReportsState { list, dialog: None, output: None, notice: None, standalone: false }));
+        self.reports = Some(Box::new(ReportsState { list, dialog: None, output: None, preview: None, notice: None, standalone: false }));
         Ok(())
     }
 
@@ -55,7 +58,7 @@ impl Main {
         let d = super::reports_monthly::open_with(name, s, false).or_else(|| super::reports_more::open_with(name, s, false)).or_else(|| super::reports_more2::open_with(name, s, false));
         match d {
             Some(Ok(d)) => {
-                self.reports = Some(Box::new(ReportsState { list: Default::default(), dialog: Some(d), output: None, notice: None, standalone: true }));
+                self.reports = Some(Box::new(ReportsState { list: Default::default(), dialog: Some(d), output: None, preview: None, notice: None, standalone: true }));
                 Ok(())
             }
             Some(Err(e)) => Err(e),
@@ -81,72 +84,27 @@ impl Main {
             self.reports = None;
             return Ok(());
         }
-        // The report viewer.
+        // The report preview (FormReportComplex), the report laid out as 24.3 prints it.
+        if st.output.is_none() {
+            st.preview = None;
+        }
         if let Some(out) = &st.output {
-            let mut open = true;
-            let mut export = false;
-            egui::Window::new(&out.title).id(egui::Id::unique("report_view")).default_size([1000.0, 700.0]).open(&mut open).show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    export = ui.button("Export").on_hover_text("Save as a tab-separated text file").clicked();
-                    ui.add_enabled(false, Button::new("Print")).on_disabled_hover_text("Printing reports is not built yet in this program.");
-                });
-                ui.separator();
-                egui::ScrollArea::both().show(ui, |ui| {
-                    ui.vertical_centered(|ui| {
-                        ui.label(RichText::new(&out.title).strong().size(18.0));
-                        for t in &out.subtitles {
-                            ui.label(t);
-                        }
-                    });
-                    for (ti, t) in out.tables.iter().enumerate() {
-                        ui.add_space(8.0);
-                        if !t.title.is_empty() {
-                            ui.label(RichText::new(&t.title).strong());
-                        }
-                        egui::Grid::new(("report_table", ti)).striped(true).spacing([10.0, 3.0]).show(ui, |ui| {
-                            for c in &t.columns {
-                                let w = c.width.max(30.0);
-                                ui.add_sized([w, 18.0], egui::Label::new(RichText::new(&c.heading).strong()));
-                            }
-                            ui.end_row();
-                            let row = |ui: &mut egui::Ui, cells: &[String], bold: bool| {
-                                for (i, c) in t.columns.iter().enumerate() {
-                                    let text = cells.get(i).cloned().unwrap_or_default();
-                                    let text = if bold { RichText::new(text).strong() } else { RichText::new(text) };
-                                    let layout = if c.right { egui::Layout::right_to_left(egui::Align::Center) } else { egui::Layout::left_to_right(egui::Align::Center) };
-                                    ui.allocate_ui_with_layout(vec2(c.width.max(30.0), 18.0), layout, |ui| {
-                                        ui.label(text);
-                                    });
-                                }
-                                ui.end_row();
-                            };
-                            for r in &t.rows {
-                                row(ui, r, false);
-                            }
-                            if let Some(tot) = &t.totals {
-                                row(ui, tot, true);
-                            }
-                        });
+            if st.preview.as_ref().map(|p| p.0 != out.title).unwrap_or(true) {
+                let wrap = match s.report_wrap_columns() {
+                    Ok(w) => w,
+                    Err(e) => {
+                        st.notice = Some(e.0);
+                        st.output = None;
+                        return Ok(());
                     }
-                    if !out.footer.is_empty() {
-                        ui.add_space(8.0);
-                        for f in &out.footer {
-                            ui.label(RichText::new(f).strong());
-                        }
-                    }
-                });
-            });
-            if export {
-                if let Some(path) = rfd_save(&out.title) {
-                    if let Err(e) = std::fs::write(&path, out.to_text()) {
-                        st.notice = Some(e.to_string());
-                    } else {
-                        st.notice = Some(format!("Exported to {}", path.display()));
-                    }
-                }
+                };
+                let r = cd_core::report_print::report_from_output(out, &out.title);
+                st.preview = Some((out.title.clone(), super::report_preview::ReportPreview::new(r, wrap)));
             }
+            let open = st.preview.as_mut().unwrap().1.show(ctx, s);
             if !open {
                 st.output = None;
+                st.preview = None;
             }
             return Ok(());
         }
@@ -233,11 +191,4 @@ impl Main {
         }
         Ok(())
     }
-}
-
-/// Where to save an export: a file named after the report in the user's documents folder (no file dialog yet).
-fn rfd_save(title: &str) -> Option<std::path::PathBuf> {
-    let dir = std::env::var_os("USERPROFILE").map(|p| std::path::PathBuf::from(p).join("Documents")).unwrap_or_else(std::env::temp_dir);
-    let name: String = title.chars().map(|c| if c.is_alphanumeric() || c == ' ' { c } else { '_' }).collect();
-    Some(dir.join(format!("{name}.txt")))
 }
