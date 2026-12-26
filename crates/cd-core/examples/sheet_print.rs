@@ -6,6 +6,8 @@
 //!   rx|rxi <rxNum> <out.pdf>     the Rx sheet FormRxEdit's Print makes (rxi: the patient instructions)
 //!   routing <aptNum> <out.pdf>   the appointment's routing slip
 //!   era <etransNum> <out.pdf>    the ERA window's Print/Preview
+//!   docimg <in> <cropX> <cropY> <cropW> <cropH> <degrees> <flip Y/N> <wMin> <wMax> <out.png>  a patient image's settings applied
+//!   rletter <def> <pat> <ref> <chart.png> <out.pdf>  a new referral letter's PDF with the given tooth chart picture
 use cd_core::sheets_print::{self, Mode};
 use cd_core::Session;
 use cd_db::{Db, Settings};
@@ -23,6 +25,23 @@ fn main() {
             let mode = if args[0] == "pdf" { Mode::Pdf } else { Mode::Print };
             let doc = s.sheet_layout(&f, mode);
             std::fs::write(&args[2], sheets_print::pdf::write(&doc, &f.sheet.description)).unwrap();
+        }
+        "docimg" => {
+            let n = |i: usize| args[i].parse::<i32>().unwrap();
+            let d = Document { crop_x: n(2), crop_y: n(3), crop_w: n(4), crop_h: n(5), degrees_rotated: args[6].parse().unwrap(), is_flipped: args[7] == "Y", windowing_min: n(8), windowing_max: n(9), ..Default::default() };
+            let raw = image::open(&args[1]).unwrap().to_rgba8();
+            let out = cd_core::images::apply_document_settings(&d, &raw);
+            out.save(&args[10]).unwrap();
+            println!("{}x{}", out.width(), out.height());
+        }
+        "rletter" => {
+            let pick = cd_core::sheets_fill::PickDef { sheet: s.sheet_load(args[1].parse().unwrap()).unwrap().unwrap() };
+            let mut f = s.referral_letter_create(&pick, args[2].parse().unwrap(), args[3].parse().unwrap(), None, None).unwrap();
+            if f.chart.is_some() {
+                f.chart = Some(std::sync::Arc::new(image::open(&args[4]).unwrap().to_rgba8()));
+            }
+            let doc = s.sheet_layout(&f, Mode::Pdf);
+            std::fs::write(&args[5], sheets_print::pdf::write(&doc, &f.sheet.description)).unwrap();
         }
         "heights" => {
             let f = s.sheet_open(args[1].parse().unwrap()).unwrap().unwrap();

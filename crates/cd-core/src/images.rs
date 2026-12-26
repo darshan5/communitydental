@@ -958,3 +958,95 @@ mod tests {
         assert_eq!(group_thousands(1234567), "1,234,567");
     }
 }
+
+/// ImageHelper.CalcSizeFit without a canvas: the size of the rectangle holding the image turned by the angle.
+pub fn calc_size_fit(w: i32, h: i32, degrees: f32) -> (i32, i32) {
+    let (s, c) = (degrees as f64).to_radians().sin_cos();
+    let (s, c) = (s as f32, c as f32);
+    let (ulx, uly) = (-(w as f32) / 2.0, -(h as f32) / 2.0);
+    let (llx, lly) = (-(w as f32) / 2.0, h as f32 / 2.0);
+    let rot = |x: f32, y: f32| (x * c - y * s, x * s + y * c);
+    let (a, b) = (rot(ulx, uly), rot(llx, lly));
+    let wr = (a.0.abs() * 2.0).max(b.0.abs() * 2.0);
+    let hr = (a.1.abs() * 2.0).max(b.1.abs() * 2.0);
+    (dotnet_round(wr), dotnet_round(hr))
+}
+
+fn dotnet_round(v: f32) -> i32 {
+    (v as f64).round_ties_even() as i32
+}
+
+/// ImageHelper.ApplyDocumentSettingsToImage with all settings, as sheets draw a patient image: the crop area (or the
+/// whole turned image) on a transparent picture, the image moved by the crop offset, turned, flipped, then the
+/// brightness/contrast function applied to every byte (alpha too, as 24.3 does).
+pub fn apply_document_settings(d: &Document, raw: &image::RgbaImage) -> image::RgbaImage {
+    let (rw, rh) = (raw.width() as i32, raw.height() as i32);
+    let (w, h) = if d.crop_w > 0 && d.crop_h > 0 { (d.crop_w, d.crop_h) } else { calc_size_fit(rw, rh, d.degrees_rotated) };
+    let mut out = image::RgbaImage::new(w.max(1) as u32, h.max(1) as u32);
+    let (s, c) = (d.degrees_rotated as f64).to_radians().sin_cos();
+    let right = (d.degrees_rotated.rem_euclid(90.0)).abs() < 1e-4;
+    for y in 0..out.height() {
+        for x in 0..out.width() {
+            // Device point back through the transforms: the crop centre, the crop offset, the turn, the flip, then
+            // the image's corner (24.3's integer halves).
+            let px = x as f64 + 0.5 - (w / 2) as f64 + d.crop_x as f64;
+            let py = y as f64 + 0.5 - (h / 2) as f64 - d.crop_y as f64;
+            let mut sx = px * c + py * s;
+            let sy = -px * s + py * c;
+            if d.is_flipped {
+                sx = -sx;
+            }
+            let (sx, sy) = (sx + (rw / 2) as f64, sy + (rh / 2) as f64);
+            let px_out = if right {
+                let (ix, iy) = (sx.floor() as i64, sy.floor() as i64);
+                if ix < 0 || iy < 0 || ix >= rw as i64 || iy >= rh as i64 {
+                    continue;
+                }
+                *raw.get_pixel(ix as u32, iy as u32)
+            } else {
+                // Other angles: bilinear, as GDI+ draws by default.
+                let (fx, fy) = (sx - 0.5, sy - 0.5);
+                let (x0, y0) = (fx.floor(), fy.floor());
+                let (tx, ty) = (fx - x0, fy - y0);
+                let mut acc = [0f64; 4];
+                for (dx, dy, wgt) in [(0, 0, (1.0 - tx) * (1.0 - ty)), (1, 0, tx * (1.0 - ty)), (0, 1, (1.0 - tx) * ty), (1, 1, tx * ty)] {
+                    let (ix, iy) = (x0 as i64 + dx, y0 as i64 + dy);
+                    if ix < 0 || iy < 0 || ix >= rw as i64 || iy >= rh as i64 {
+                        continue;
+                    }
+                    let p = raw.get_pixel(ix as u32, iy as u32);
+                    let a = p[3] as f64 * wgt;
+                    for k in 0..3 {
+                        acc[k] += p[k] as f64 * a;
+                    }
+                    acc[3] += a;
+                }
+                if acc[3] <= 0.0 {
+                    continue;
+                }
+                image::Rgba([(acc[0] / acc[3]).round() as u8, (acc[1] / acc[3]).round() as u8, (acc[2] / acc[3]).round() as u8, acc[3].round().min(255.0) as u8])
+            };
+            out.put_pixel(x, y, px_out);
+        }
+    }
+    if d.windowing_max != 0 && !(d.windowing_max == 255 && d.windowing_min == 0) {
+        // As 24.3's x86 build works it out (matched against its output over whole ranges): the byte's value and the
+        // two inputs are floats, the difference and quotient at double precision, the result kept as a float, then
+        // scaled at double precision and rounded to even.
+        let (lo, hi) = ((d.windowing_min as f32 / 255.0) as f64, (d.windowing_max as f32 / 255.0) as f64);
+        for p in out.pixels_mut() {
+            for k in 0..4 {
+                let v = (p[k] as f32 / 255.0) as f64;
+                let r: f32 = if v <= lo {
+                    0.0
+                } else if v >= hi {
+                    1.0
+                } else {
+                    ((v - lo) / (hi - lo)) as f32
+                };
+                p[k] = (255.0 * r as f64).round_ties_even() as u8;
+            }
+        }
+    }
+    out
+}

@@ -40,7 +40,8 @@ pub struct TpSheetPlan {
 }
 
 /// TextRenderer.MeasureText of the legend's words in Arial 9 points (GDI's widths, padding included).
-const LEGEND_WORDS: [(&str, i32); 4] = [("Existing", 50), ("Complete", 61), ("Referred Out", 77), ("Treatment Planned", 112)];
+/// The legend's words with their widths (TextRenderer.MeasureText in Arial 9).
+pub const LEGEND_WORDS: [(&str, i32); 4] = [("Existing", 50), ("Complete", 61), ("Referred Out", 77), ("Treatment Planned", 112)];
 
 /// Money as decimal.ToString("F") shows it: two places, half away from zero, no negative zero.
 fn f2(x: f64) -> String {
@@ -528,7 +529,7 @@ impl Session {
 
     /// The ChartGraphicColors definitions the legend uses (the shown ones, in order): treatment planned, complete,
     /// existing complete, existing, referred out.
-    fn tp_legend_colors(&mut self) -> Result<[[u8; 3]; 5]> {
+    pub(crate) fn tp_legend_colors(&mut self) -> Result<[[u8; 3]; 5]> {
         let defs = self.db.select::<Def>("WHERE Category = ? AND IsHidden = 0 ORDER BY ItemOrder", (DefCat::ChartGraphicColors.0,))?;
         let mut out = [[0u8; 3]; 5];
         for (i, d) in defs.iter().take(5).enumerate() {
@@ -547,7 +548,6 @@ impl Session {
 
     /// The chart state for the treatment plan's picture.
     pub fn tp_tooth_chart_state(&mut self, tp: &TpSheetPlan, show_completed: bool) -> Result<crate::tooth_chart::ToothChartState> {
-        use crate::tooth_chart::PaintProc;
         let pat_num = tp.plan.pat_num;
         let all = self.db.select::<Procedure>("WHERE PatNum = ? AND ProcStatus != 6 ORDER BY ProcDate", (pat_num,))?;
         let codes: std::collections::HashMap<i64, ProcedureCode> = self.db.select::<ProcedureCode>("", ())?.into_iter().map(|c| (c.code_num, c)).collect();
@@ -570,18 +570,20 @@ impl Session {
             d.code_num = code_num;
             list.push(d);
         }
-        // CompareProcListFiltered: by date, then by status (List.Sort).
-        let idx = |s: ProcStat| match s {
-            ProcStat::Cn => 0,
-            ProcStat::TP => 1,
-            ProcStat::R => 2,
-            ProcStat::EO => 3,
-            ProcStat::EC => 4,
-            ProcStat::C => 5,
-            ProcStat::D => 6,
-            _ => 0,
-        };
-        crate::dotnet_sort::sort_by(&mut list, |a, b| if a.proc_date != b.proc_date { a.proc_date.cmp(&b.proc_date) } else { idx(a.proc_status).cmp(&idx(b.proc_status)) });
+        self.procs_chart_state(pat_num, list)
+    }
+
+    /// GetToothChartHelper's drawing for a list of procedures: sorted by CompareProcListFiltered (List.Sort) and
+    /// painted on the patient's chart with the sheet colors.
+    pub(crate) fn procs_chart_state(&mut self, pat_num: i64, mut list: Vec<Procedure>) -> Result<crate::tooth_chart::ToothChartState> {
+        sort_proc_list_filtered(&mut list);
+        self.sorted_procs_chart_state(pat_num, &list)
+    }
+
+    /// The chart for procedures already in CompareProcListFiltered order.
+    pub(crate) fn sorted_procs_chart_state(&mut self, pat_num: i64, list: &[Procedure]) -> Result<crate::tooth_chart::ToothChartState> {
+        use crate::tooth_chart::PaintProc;
+        let codes: std::collections::HashMap<i64, ProcedureCode> = self.db.select::<ProcedureCode>("", ())?.into_iter().map(|c| (c.code_num, c)).collect();
         let procs: Vec<PaintProc> = list
             .iter()
             .map(|x| PaintProc {
@@ -654,7 +656,22 @@ impl Session {
 
 /// SheetPrinting.DrawScaledImage: the picture kept in proportion inside the field (GetBoundingBox), its sides in whole
 /// points for the PDF.
-fn draw_scaled_image(ops: &mut Vec<Op>, mode: Mode, x: i32, y: i32, width: i32, height: i32, img: &std::sync::Arc<image::RgbaImage>) {
+/// List.Sort with CompareProcListFiltered: by date, then by status (Cn, TP, R, EO, EC, C, D).
+pub(crate) fn sort_proc_list_filtered(list: &mut [Procedure]) {
+    let idx = |s: ProcStat| match s {
+        ProcStat::Cn => 0,
+        ProcStat::TP => 1,
+        ProcStat::R => 2,
+        ProcStat::EO => 3,
+        ProcStat::EC => 4,
+        ProcStat::C => 5,
+        ProcStat::D => 6,
+        _ => 0,
+    };
+    crate::dotnet_sort::sort_by(list, |a, b| if a.proc_date != b.proc_date { a.proc_date.cmp(&b.proc_date) } else { idx(a.proc_status).cmp(&idx(b.proc_status)) });
+}
+
+pub(crate) fn draw_scaled_image(ops: &mut Vec<Op>, mode: Mode, x: i32, y: i32, width: i32, height: i32, img: &std::sync::Arc<image::RgbaImage>) {
     let (cw, ch) = (img.width() as i32, img.height() as i32);
     if cw == 0 || ch == 0 {
         return;
@@ -671,7 +688,7 @@ fn draw_scaled_image(ops: &mut Vec<Op>, mode: Mode, x: i32, y: i32, width: i32, 
 }
 
 /// SheetPrinting.DrawToothChartLegend for a sheet: four colored squares with their words, centered on the sheet.
-fn draw_legend(ops: &mut Vec<Op>, mode: Mode, y: i32, width: i32, y_print: i32, colors: &[[u8; 3]; 5]) {
+pub(crate) fn draw_legend(ops: &mut Vec<Op>, mode: Mode, y: i32, width: i32, y_print: i32, colors: &[[u8; 3]; 5]) {
     let total: i32 = LEGEND_WORDS.iter().map(|w| w.1).sum();
     let mut x = 0.5 * (width - (total + 123)) as f32;
     let yp = (y - y_print) as f32;

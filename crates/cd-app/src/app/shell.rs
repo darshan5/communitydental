@@ -644,6 +644,20 @@ impl Main {
                     if ui.add_enabled(!busy, Button::new("Letter")).clicked() {
                         self.sheets_fill_letter(p);
                     }
+                    // The Letter button's menu: the patient's referrals, each making a referral letter.
+                    ui.add_enabled_ui(!busy, |ui| {
+                        ui.menu_button("v", |ui| {
+                            ui.add_enabled(false, Button::new("Merge")).on_disabled_hover_text("Letter merges are not built yet in this program.");
+                            ui.separator();
+                            ui.label("Referrals:");
+                            for r in self.sheets_fill_letter_referrals(p) {
+                                if ui.button(&r.text).clicked() {
+                                    self.sheets_fill_referral_letter(p, r.referral_num);
+                                    ui.close();
+                                }
+                            }
+                        });
+                    });
                     if ui.add_enabled(!busy, Button::new("Forms")).clicked() {
                         self.sheets_fill_open(p);
                     }

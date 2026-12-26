@@ -191,8 +191,13 @@ impl Session {
     pub fn sheet_fill_grids(&mut self, fields: &[SheetField], params: &[(String, String)]) -> Result<Vec<(String, Grid)>> {
         let list = params.iter().find(|(n, _)| n == "ListProcNums").map(|(_, v)| v.clone());
         let mut out = vec![];
-        for f in fields.iter().filter(|f| f.field_type == SheetFieldType::Grid && PROC_GRIDS.contains(&f.field_name.as_str())) {
+        for f in fields.iter().filter(|f| f.field_type == SheetFieldType::Grid && (PROC_GRIDS.contains(&f.field_name.as_str()) || f.field_name == super::referral_letter::COMPLETED_GRID)) {
             if out.iter().any(|(n, _): &(String, Grid)| *n == f.field_name) {
+                continue;
+            }
+            if f.field_name == super::referral_letter::COMPLETED_GRID {
+                let g = self.referral_letter_grid(f, params)?;
+                out.push((f.field_name.clone(), g));
                 continue;
             }
             let (font, size) = Grid::font_for(&f.font_name, f.font_size);

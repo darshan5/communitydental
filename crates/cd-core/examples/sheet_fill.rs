@@ -266,6 +266,39 @@ fn main() {
                 Err(e) => println!("MSG|{}", e.0),
             }
         }
+        "rimage" => {
+            let nums: Vec<i64> = if args[2] == "-" { vec![] } else { args[2].split(',').map(|x| x.parse().unwrap()).collect() };
+            let img = s.letter_chart_image(args[1].parse().unwrap(), &nums).unwrap();
+            img.save(&args[3]).unwrap();
+            println!("{}x{}", img.width(), img.height());
+        }
+        "lrefs" => {
+            for r in s.letter_referrals(args[1].parse().unwrap()).unwrap() {
+                println!("{}|{}", r.referral_num, esc(&r.text));
+            }
+        }
+        "rletter" => {
+            let n: i64 = args[1].parse().unwrap();
+            let pick = sheets_fill::PickDef { sheet: s.sheet_load(n).unwrap().unwrap() };
+            let procs: Option<Vec<i64>> = if args[4] == "-" { None } else { Some(args[4].split(',').map(|x| x.parse().unwrap()).collect()) };
+            let apt = if args[5] == "-" { None } else { Some(args[5].parse().unwrap()) };
+            match s.referral_letter_create(&pick, args[2].parse().unwrap(), args[3].parse().unwrap(), procs.as_deref(), apt) {
+                Ok(f) => {
+                    if let Some((_, v)) = f.params.iter().find(|(n, _)| n == "CompletedProcs") {
+                        println!("completed|{v}");
+                    }
+                    for x in f.fields.iter().filter(|x| x.field_type == cd_model::SheetFieldType::Grid) {
+                        if let Some((_, g)) = f.grids.iter().find(|(n, _)| *n == x.field_name) {
+                            for r in &g.rows {
+                                println!("grid|{}|{}", x.field_name, r.cells.iter().map(|c| esc(c)).collect::<Vec<_>>().join("|"));
+                            }
+                        }
+                    }
+                    window(&mut s, f, &args[6..], None)
+                }
+                Err(e) => println!("MSG|{}", e.0),
+            }
+        }
         "pickfor" => {
             let t = (0..60).map(SheetTypeEnum).find(|t| t.name() == args[1]).unwrap();
             for p in s.sheet_picker_for(t).unwrap() {

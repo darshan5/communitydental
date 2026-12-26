@@ -9,6 +9,7 @@ pub mod static_text;
 pub mod import;
 pub mod grids;
 pub mod kiosk;
+pub mod referral_letter;
 
 use crate::format::{date_time, name_first, name_fl, short_date_raw, short_time};
 use crate::setup_sheets::{self, internal_sheet};
@@ -94,6 +95,10 @@ pub struct Filled {
     pub grids: Vec<(String, crate::sheets_print::grid::Grid)>,
     /// A payment plan's sheet (Sign & Print): the plan and what its signature signs; not saved as a sheet.
     pub pay_plan: Option<crate::pay_plans::sheet::PpSheet>,
+    /// A referral letter's tooth chart picture (the toothChartImg parameter: made with the letter, never saved).
+    pub chart: Option<std::sync::Arc<image::RgbaImage>>,
+    /// A referral letter's legend colors (the first five chart graphic colors) when it shows the legend.
+    pub legend: Option<[[u8; 3]; 5]>,
 }
 
 /// EnumStaticTextField's names (a [name] that isn't one of these is left as typed).
@@ -123,7 +128,7 @@ fn static_tags(fields: &[SheetField]) -> Vec<String> {
 /// What this port can't fill yet for a definition, as a message (None when it can).
 pub fn unsupported(def: &setup_sheets::Sheet, in_db_images: bool) -> Option<String> {
     let t = def.def.sheet_type;
-    if ![SheetTypeEnum::PatientForm, SheetTypeEnum::MedicalHistory, SheetTypeEnum::Consent, SheetTypeEnum::ExamSheet, SheetTypeEnum::PatientLetter, SheetTypeEnum::ReferralSlip].contains(&t) {
+    if ![SheetTypeEnum::PatientForm, SheetTypeEnum::MedicalHistory, SheetTypeEnum::Consent, SheetTypeEnum::ExamSheet, SheetTypeEnum::PatientLetter, SheetTypeEnum::ReferralSlip, SheetTypeEnum::ReferralLetter].contains(&t) {
         return Some(format!("Filling {} sheets is not built yet in this program.", setup_sheets::type_description(t)));
     }
     let fields: Vec<SheetField> = def.fields.iter().map(field_from_def).collect();
@@ -131,13 +136,14 @@ pub fn unsupported(def: &setup_sheets::Sheet, in_db_images: bool) -> Option<Stri
     if !missing.is_empty() {
         return Some(format!("This sheet uses static text fields that are not built yet in this program: [{}]", missing.join("], [")));
     }
-    if fields.iter().any(|f| f.field_type == SheetFieldType::StaticText && f.field_value.contains("ExamSheet:")) && t == SheetTypeEnum::PatientLetter {
-        return Some("Exam sheet fields in patient letters are not built yet in this program.".into());
+    if fields.iter().any(|f| f.field_type == SheetFieldType::StaticText && f.field_value.contains("ExamSheet:")) && matches!(t, SheetTypeEnum::PatientLetter | SheetTypeEnum::ReferralLetter) {
+        return Some("Exam sheet fields in letters are not built yet in this program.".into());
     }
     for f in &fields {
         let why = match f.field_type {
-            SheetFieldType::Grid if !grids::PROC_GRIDS.contains(&f.field_name.as_str()) => Some("grids"),
-            SheetFieldType::Special => Some("special fields"),
+            SheetFieldType::Grid if !grids::PROC_GRIDS.contains(&f.field_name.as_str()) && !(t == SheetTypeEnum::ReferralLetter && f.field_name == referral_letter::COMPLETED_GRID) => Some("grids"),
+            // Referral letters draw the tooth chart and its legend (DrawFieldSpecial); other special fields draw nothing there.
+            SheetFieldType::Special if t != SheetTypeEnum::ReferralLetter => Some("special fields"),
             SheetFieldType::ScreenChart => Some("screening charts"),
             SheetFieldType::Image if f.field_name != "Patient Info.gif" && in_db_images => Some("images while images are stored in the database"),
             _ => None,
@@ -575,6 +581,9 @@ impl Session {
     /// The fill window's Load: the boxes at the top, growth of text fields, signatures checked against their key,
     /// and what the user may do.
     fn prepare(&mut self, f: &mut Filled) -> Result<()> {
+        if f.sheet.sheet_type == SheetTypeEnum::ReferralLetter && f.fields.iter().any(|x| x.field_type == SheetFieldType::Special && x.field_name == "toothChartLegend") {
+            f.legend = Some(self.tp_legend_colors()?);
+        }
         // Auto note references show the note's text.
         for x in f.fields.iter_mut() {
             if let Some(i) = x.field_value.find("AutoNoteNum:") {
@@ -678,6 +687,7 @@ impl Session {
                 }
             }
             SheetTypeEnum::ReferralSlip => self.fill_referral_slip(f, pat)?,
+            SheetTypeEnum::ReferralLetter => self.fill_referral_letter(f, pat)?,
             SheetTypeEnum::ExamSheet => {
                 let prov = self.formal_name(pat.pri_prov)?;
                 let race = if f.fields.iter().any(|x| x.field_name == "Race") { self.race_old(pat.pat_num)?.name() } else { "" };

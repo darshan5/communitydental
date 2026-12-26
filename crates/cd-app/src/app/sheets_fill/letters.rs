@@ -24,6 +24,15 @@ pub struct ApptChoice {
     pub pick: PickDef,
     pub appts: Vec<Appointment>,
     pub sel: Option<usize>,
+    /// A referral letter: the referral and the procedures picked for its procedure grids.
+    pub referral: Option<Referral>,
+}
+
+/// A referral letter being made: the referral, and FormSheetProcSelect's picks (None when cancelled).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Referral {
+    pub referral_num: i64,
+    pub procs: Option<Vec<i64>>,
 }
 
 pub(super) fn open_letter_picker(st: &mut State, s: &mut Session, pat_num: i64) {
@@ -63,22 +72,31 @@ pub(super) fn refresh_exams(st: &mut State, s: &mut Session) {
 
 /// The picker's OK for a letter: SetApptProcParamsForSheet, then the sheet.
 pub(super) fn letter_picked(st: &mut State, s: &mut Session, pick: PickDef, pat_num: i64) {
+    letter_appt_step(st, s, pick, pat_num, None)
+}
+
+/// SetApptProcParamsForSheet, then the letter (a patient letter, or a referral letter with its referral).
+pub(super) fn letter_appt_step(st: &mut State, s: &mut Session, pick: PickDef, pat_num: i64, referral: Option<Referral>) {
     if !needs_appointment(&pick) {
-        return create_letter(st, s, &pick, pat_num, None);
+        return create_letter(st, s, &pick, pat_num, None, referral.as_ref());
     }
     match s.letter_appointments(pat_num) {
-        Ok(appts) if appts.is_empty() => create_letter(st, s, &pick, pat_num, Some(0)),
+        Ok(appts) if appts.is_empty() => create_letter(st, s, &pick, pat_num, Some(0), referral.as_ref()),
         Ok(appts) if appts.len() == 1 => {
             let a = appts[0].apt_num;
-            create_letter(st, s, &pick, pat_num, Some(a))
+            create_letter(st, s, &pick, pat_num, Some(a), referral.as_ref())
         }
-        Ok(appts) => st.appt_choice = Some(ApptChoice { pat_num, pick, appts, sel: None }),
+        Ok(appts) => st.appt_choice = Some(ApptChoice { pat_num, pick, appts, sel: None, referral }),
         Err(e) => st.notice = Some(e.0),
     }
 }
 
-fn create_letter(st: &mut State, s: &mut Session, pick: &PickDef, pat_num: i64, apt: Option<i64>) {
-    match s.letter_create(pick, pat_num, apt) {
+fn create_letter(st: &mut State, s: &mut Session, pick: &PickDef, pat_num: i64, apt: Option<i64>, referral: Option<&Referral>) {
+    let made = match referral {
+        Some(r) => s.referral_letter_create(pick, pat_num, r.referral_num, r.procs.as_deref(), apt),
+        None => s.letter_create(pick, pat_num, apt),
+    };
+    match made {
         Ok(f) => st.fill = Some(FillWin { f, editing: None, drawing: None, copy_of: None, saved_label: false, pen: None, erase: false, compose: None, compose_signal: None }),
         Err(e) => st.notice = Some(e.0),
     }
@@ -140,12 +158,12 @@ pub(super) fn show_appt_choice(ctx: &egui::Context, st: &mut State, s: &mut Sess
     if !open || cancel {
         // Cancel: the letter is made without an appointment.
         let c = st.appt_choice.take().unwrap();
-        return create_letter(st, s, &c.pick, c.pat_num, None);
+        return create_letter(st, s, &c.pick, c.pat_num, None, c.referral.as_ref());
     }
     if ok {
         let c = st.appt_choice.take().unwrap();
         let a = c.appts[c.sel.unwrap()].apt_num;
-        create_letter(st, s, &c.pick, c.pat_num, Some(a));
+        create_letter(st, s, &c.pick, c.pat_num, Some(a), c.referral.as_ref());
     }
 }
 

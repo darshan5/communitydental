@@ -689,8 +689,9 @@ impl Session {
     }
 
     /// The patient image fields' files (SheetDrawingJob's PatImage path): a document's file in the patient's A to Z
-    /// folder. With images in the database 24.3 finds no file and draws nothing, and mounts aren't drawn here.
-    pub fn sheet_pat_image_paths(&mut self, fields: &[SheetField]) -> Vec<(i64, String)> {
+    /// folder, with the document (its crop, turn, flip and brightness/contrast are applied when drawn). With images in
+    /// the database 24.3 finds no file and draws nothing; mounts aren't drawn here.
+    pub fn sheet_pat_image_paths(&mut self, fields: &[SheetField]) -> Vec<(i64, String, Document)> {
         let atoz = match self.image_storage() {
             Ok(crate::images::Storage::LocalAtoZ(Some(p))) => p,
             _ => return vec![],
@@ -698,12 +699,11 @@ impl Session {
         let mut out = vec![];
         for x in fields.iter().filter(|x| x.field_type == SheetFieldType::PatImage) {
             let Ok(n) = x.field_value.trim().parse::<i64>() else { continue };
-            let rows = self.db.rows("SELECT document.FileName, patient.ImageFolder FROM document LEFT JOIN patient ON patient.PatNum=document.PatNum WHERE document.DocNum = ?", (n,)).unwrap_or_default();
-            if let Some(r) = rows.first() {
-                let (file, folder) = (r[0].as_str().to_string(), r[1].as_str().to_string());
-                let letter = folder.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default();
-                out.push((n, crate::images::combine(&[&atoz, &letter, &folder, &file])));
-            }
+            let Ok(Some(doc)) = self.db.select_one::<Document>(n) else { continue };
+            let folder = self.db.rows("SELECT ImageFolder FROM patient WHERE PatNum = ?", (doc.pat_num,)).unwrap_or_default().first().map(|r| r[0].as_str().to_string()).unwrap_or_default();
+            let letter = folder.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default();
+            let path = crate::images::combine(&[&atoz, &letter, &folder, &doc.file_name]);
+            out.push((n, path, doc));
         }
         out
     }
@@ -715,14 +715,33 @@ impl Session {
         let loader = move |x: &SheetField| -> Option<Arc<image::RgbaImage>> {
             if x.field_type == SheetFieldType::PatImage {
                 let n: i64 = x.field_value.trim().parse().ok()?;
-                let path = &paths.iter().find(|(d, _)| *d == n)?.1;
-                return image::open(path).ok().map(|i| Arc::new(i.to_rgba8()));
+                let (_, path, doc) = paths.iter().find(|(d, _, _)| *d == n)?;
+                // ApplyDocumentSettingsToImage with all the document's settings.
+                return image::open(path).ok().map(|i| Arc::new(crate::images::apply_document_settings(doc, &i.to_rgba8())));
             }
             base(x)
         };
         // The sheet's grids (its procedure grids), measured and drawn as DrawFieldGridHelper draws them.
         let grids = |fld: &SheetField| f.grids.iter().find(|(n, _)| *n == fld.field_name).map(|(_, g)| g.clone());
-        layout_with(&f.sheet, Self::sheet_print_fields(f), mode, &loader, &grids)
+        if f.sheet.sheet_type != SheetTypeEnum::ReferralLetter {
+            return layout_with(&f.sheet, Self::sheet_print_fields(f), mode, &loader, &grids);
+        }
+        // A referral letter's special fields (DrawFieldSpecial): the tooth chart picture made when the letter was
+        // made (none once reopened, as the picture isn't saved) and the legend.
+        let chart = f.chart.clone();
+        let legend = f.legend.unwrap_or([[0; 3]; 5]);
+        let width = f.sheet.width;
+        let special = |x: &SheetField, ops: &mut Vec<Op>, y_pos: i32| {
+            if x.field_name == "toothChartLegend" {
+                crate::treat_plan_print::draw_legend(ops, mode, x.y_pos, width, y_pos, &legend);
+            }
+            if x.field_name == "toothChart" {
+                if let Some(img) = &chart {
+                    crate::treat_plan_print::draw_scaled_image(ops, mode, x.x_pos, x.y_pos - y_pos, x.width, x.height, img);
+                }
+            }
+        };
+        layout_ex(&f.sheet, Self::sheet_print_fields(f), mode, &loader, &Extras { heights: &grids, draw: &grids, grid_x: &|_| None, special: &special })
     }
 
     /// The PDF button's file (SheetPrinting.CreatePdf) for a saved sheet as reloaded after saving.

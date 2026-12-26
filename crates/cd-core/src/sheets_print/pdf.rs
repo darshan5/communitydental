@@ -175,20 +175,10 @@ pub fn write(doc: &Doc, title: &str) -> Vec<u8> {
                         items.finish();
                         pos.finish();
                     } else if simulated {
-                        // A bold the font has no face for: stroked as well as filled, each character but a space a
-                        // fiftieth of an em further apart (as PdfSharp measures it).
+                        // A bold the font has no face for: stroked as well as filled, the glyphs at the regular
+                        // face's advances (PdfSharp writes the regular widths under the ",Bold" name).
                         c.set_stroke_rgb(r, g, b).set_line_width(t.size * 0.02).set_text_rendering_mode(pdf_writer::types::TextRenderingMode::FillStroke);
-                        c.set_char_spacing(t.size * 0.02);
-                        let mut pos = c.show_positioned();
-                        let mut items = pos.items();
-                        for (ch, pair) in t.text.chars().zip(bytes.chunks(2)) {
-                            items.show(Str(pair));
-                            if ch == ' ' {
-                                items.adjust(20.0);
-                            }
-                        }
-                        items.finish();
-                        pos.finish();
+                        c.show(Str(&bytes));
                     } else {
                         c.show(Str(&bytes));
                     }

@@ -43,6 +43,9 @@ mod sheets_special_test;
 #[cfg(test)]
 #[path = "sheets_fill/import_test.rs"]
 mod import_test;
+#[cfg(test)]
+#[path = "sheets_fill/sheets_screen_test.rs"]
+mod sheets_screen_test;
 
 #[derive(Default)]
 pub struct State {
@@ -87,6 +90,8 @@ pub struct ProcSelectWin {
     pub last: Option<Filled>,
     /// To Kiosk: each sheet is saved for the kiosk instead of opening in the fill window.
     pub kiosk: bool,
+    /// A referral letter's picks (menuLetter_Click): the referral; the letter goes on to its appointment step.
+    pub referral: Option<i64>,
 }
 
 pub struct PickerWin {
@@ -106,6 +111,8 @@ pub enum PickKind {
     Exam(i64),
     /// Pre-Fill when the sheet's definition isn't found: the sheet to pre-fill from.
     PreFill(i64),
+    /// A referral letter from the Letter menu: the patient and the referral.
+    ReferralLetter(i64, i64),
 }
 
 pub struct FillWin {
@@ -238,6 +245,19 @@ impl Main {
     /// The main toolbar's Letter button (toolButLetter_Click): a patient letter from the custom letters.
     pub(super) fn sheets_fill_letter(&mut self, pat_num: i64) {
         letters::open_letter_picker(&mut self.sheets_fill, &mut self.session, pat_num);
+    }
+
+    /// The Letter menu's referral items (menuLetter_Popup).
+    pub(super) fn sheets_fill_letter_referrals(&mut self, pat_num: i64) -> Vec<cd_core::sheets_fill::referral_letter::LetterReferral> {
+        self.session.letter_referrals(pat_num).unwrap_or_default()
+    }
+
+    /// A referral picked from the Letter menu (menuLetter_Click): the referral letter picker, custom letters only.
+    pub(super) fn sheets_fill_referral_letter(&mut self, pat_num: i64, referral_num: i64) {
+        match self.session.sheet_picker_for(cd_model::SheetTypeEnum::ReferralLetter) {
+            Ok(list) => self.sheets_fill.picker = Some(PickerWin { list, sel: vec![], search: String::new(), kind: PickKind::ReferralLetter(pat_num, referral_num) }),
+            Err(e) => self.sheets_fill.notice = Some(e.0),
+        }
     }
 
     /// The Chart's Exam Sheet button (Tool_ExamSheet_Click).
@@ -495,6 +515,7 @@ fn show_picker(ctx: &egui::Context, st: &mut State, s: &mut Session) {
             PickKind::Forms if consent => "Patient, Consent, and Medical History Forms",
             PickKind::Forms => "Patient Forms and Medical Histories",
             PickKind::Letter(_) => "PatientLetter",
+            PickKind::ReferralLetter(..) => "ReferralLetter",
             PickKind::Exam(_) => "ExamSheet",
             PickKind::PreFill(_) => p.list.first().map(|d| d.sheet.def.sheet_type.name()).unwrap_or("PatientForm"),
         });
@@ -512,7 +533,7 @@ fn show_picker(ctx: &egui::Context, st: &mut State, s: &mut Session) {
                 let r = ui.selectable_label(on, &d.sheet.def.description);
                 if r.clicked() {
                     // AllowMultiSelect: patient forms and exam sheets; a letter is one.
-                    if ui.input(|x| x.modifiers.ctrl) && !matches!(p.kind, PickKind::Letter(_) | PickKind::PreFill(_)) {
+                    if ui.input(|x| x.modifiers.ctrl) && !matches!(p.kind, PickKind::Letter(_) | PickKind::PreFill(_) | PickKind::ReferralLetter(..)) {
                         if on {
                             p.sel.retain(|x| *x != i);
                         } else {
@@ -570,6 +591,17 @@ fn show_picker(ctx: &egui::Context, st: &mut State, s: &mut Session) {
     match kind {
         PickKind::Letter(pat) => return letters::letter_picked(st, s, picks[0].clone(), pat),
         PickKind::Exam(pat) => return letters::exams_picked(st, s, &picks, pat),
+        PickKind::ReferralLetter(pat, referral) => {
+            // FormSheetProcSelect when the letter has procedure grids, then SetApptProcParamsForSheet.
+            if cd_core::sheets_fill::grids::has_proc_grids(&picks[0].sheet.fields) {
+                match s.sheet_proc_picks(pat) {
+                    Ok(rows) => st.proc_select = Some(ProcSelectWin { pat_num: pat, rows, sel: vec![], pending: picks, last: None, kiosk: false, referral: Some(referral) }),
+                    Err(e) => st.notice = Some(e.0),
+                }
+                return;
+            }
+            return letters::letter_appt_step(st, s, picks[0].clone(), pat, Some(letters::Referral { referral_num: referral, procs: None }));
+        }
         PickKind::PreFill(sheet_num) => {
             let Some(prev) = s.db.select_one::<Sheet>(sheet_num).ok().flatten() else { return };
             let mut prev = prev;
@@ -596,7 +628,7 @@ fn make_kiosk(st: &mut State, s: &mut Session, pat: i64, mut pending: Vec<PickDe
         asked = false;
         if cd_core::sheets_fill::grids::has_proc_grids(&pending[0].sheet.fields) {
             match s.sheet_proc_picks(pat) {
-                Ok(rows) => st.proc_select = Some(ProcSelectWin { pat_num: pat, rows, sel: vec![], pending, last: None, kiosk: true }),
+                Ok(rows) => st.proc_select = Some(ProcSelectWin { pat_num: pat, rows, sel: vec![], pending, last: None, kiosk: true, referral: None }),
                 Err(e) => st.notice = Some(e.0),
             }
             return;
@@ -629,7 +661,7 @@ fn make_sheets(st: &mut State, s: &mut Session, pat: i64, mut pending: Vec<PickD
     while !pending.is_empty() {
         if cd_core::sheets_fill::grids::has_proc_grids(&pending[0].sheet.fields) {
             match s.sheet_proc_picks(pat) {
-                Ok(rows) => st.proc_select = Some(ProcSelectWin { pat_num: pat, rows, sel: vec![], pending, last, kiosk: false }),
+                Ok(rows) => st.proc_select = Some(ProcSelectWin { pat_num: pat, rows, sel: vec![], pending, last, kiosk: false, referral: None }),
                 Err(e) => st.notice = Some(e.0),
             }
             return;
@@ -702,6 +734,10 @@ fn show_proc_select(ctx: &egui::Context, st: &mut State, s: &mut Session) {
     sel.sort();
     let procs: Vec<i64> = sel.iter().map(|i| w.rows[*i].proc_num).collect();
     let pick = w.pending.remove(0);
+    if let Some(referral_num) = w.referral {
+        let procs = if ok { Some(procs) } else { None };
+        return letters::letter_appt_step(st, s, pick, w.pat_num, Some(letters::Referral { referral_num, procs }));
+    }
     let made = if ok { s.sheet_create_with_procs(&pick, w.pat_num, Some(&procs)) } else { s.sheet_create(&pick, w.pat_num) };
     match made {
         Ok(f) => make_sheets(st, s, w.pat_num, w.pending, Some(f), w.kiosk),
@@ -805,6 +841,11 @@ fn output(st: &mut State, s: &mut Session, pdf: bool) {
         st.notice = Some(m);
         return;
     }
+    // A new referral letter with its procedures or tooth chart prints as it is (IsNewReferralLetterWithProcsOrChart):
+    // those aren't saved.
+    let keep = w.f.is_new
+        && w.f.sheet.sheet_type == cd_model::SheetTypeEnum::ReferralLetter
+        && w.f.fields.iter().any(|x| x.field_name == cd_core::sheets_fill::referral_letter::COMPLETED_GRID || x.field_name == "toothChart");
     if !w.f.read_only {
         if let Err(e) = s.sheet_fill_save(&mut w.f, false) {
             st.notice = Some(e.0);
@@ -812,7 +853,8 @@ fn output(st: &mut State, s: &mut Session, pdf: bool) {
         }
     }
     let copy_of = w.copy_of.clone();
-    let f = match s.sheet_open(w.f.sheet.sheet_num) {
+    let reread = if keep { Ok(Some(w.f.clone())) } else { s.sheet_open(w.f.sheet.sheet_num) };
+    let f = match reread {
         Ok(Some(f)) => f,
         Ok(None) => {
             st.notice = Some("The sheet has been deleted.".into());
@@ -1257,6 +1299,50 @@ fn canvas(ui: &mut egui::Ui, w: &mut FillWin, editable: bool) {
                     .collect();
                 for pair in pts.windows(2) {
                     painter.line_segment([pair[0], pair[1]], Stroke::new(2.0, Color32::BLACK));
+                }
+            }
+            T::Special if f.field_name == "toothChart" && w.f.chart.is_some() => {
+                // DrawFieldSpecial: the picture kept in proportion inside the field.
+                let img = w.f.chart.as_ref().unwrap();
+                let id = ui.scope_id().with(("rl_chart", std::sync::Arc::as_ptr(img) as usize));
+                let tex = match ui.ctx().data(|d| d.get_temp::<egui::TextureHandle>(id)) {
+                    Some(t) => t,
+                    None => {
+                        let ci = egui::ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.as_raw());
+                        let t = ui.ctx().load_texture("rl_chart", ci, egui::TextureOptions::LINEAR);
+                        ui.ctx().data_mut(|d| d.insert_temp(id, t.clone()));
+                        t
+                    }
+                };
+                let (cw, ch) = (img.width() as f32, img.height() as f32);
+                let s = (r.width() / cw).min(r.height() / ch);
+                let ir = Rect::from_center_size(r.center(), vec2(cw * s, ch * s));
+                painter.image(tex.id(), ir, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+            }
+            T::Special if f.field_name == "toothChartLegend" && w.f.legend.is_some() => {
+                // DrawToothChartLegend: centered on the sheet, a swatch before each word (Complete is half
+                // complete, half existing-current).
+                let cols = w.f.legend.unwrap();
+                let c32 = |c: [u8; 3]| Color32::from_rgb(c[0], c[1], c[2]);
+                let words = cd_core::treat_plan_print::LEGEND_WORDS;
+                let total: i32 = words.iter().map(|x| x.1).sum();
+                let mut x = 0.5 * (sheet.width - (total + 123)) as f32;
+                let y = f.y_pos as f32;
+                let sw = |x: f32, wd: f32, c: [u8; 3]| {
+                    painter.rect_filled(Rect::from_min_size(at(x, y), vec2(wd, 14.0)), 0.0, c32(c));
+                };
+                for (i, (text, wd)) in words.iter().enumerate() {
+                    match i {
+                        0 => sw(x, 14.0, cols[3]),
+                        1 => {
+                            sw(x, 7.0, cols[1]);
+                            sw(x + 7.0, 7.0, cols[2]);
+                        }
+                        2 => sw(x, 14.0, cols[4]),
+                        _ => sw(x, 14.0, cols[0]),
+                    }
+                    text_at(&painter, Rect::from_min_size(at(x + 16.0, y), vec2(*wd as f32 + 4.0, 14.0)), text, Color32::BLACK, 9.0, false, 0);
+                    x += (wd + 23 + 16) as f32;
                 }
             }
             T::MobileHeader | T::Parameter => {}
