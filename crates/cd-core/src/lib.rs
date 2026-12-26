@@ -2,6 +2,7 @@
 pub mod appt_edit;
 pub mod appt_lists;
 pub mod appt_panel;
+pub mod appt_search;
 pub mod main_window;
 pub mod appt_lists2;
 pub mod appt_more3;

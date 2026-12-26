@@ -11,6 +11,8 @@ use eframe::egui::{self, pos2, vec2, RichText, Align2, Color32, FontId, Painter,
 mod week;
 #[path = "appts_panel.rs"]
 pub(super) mod panel;
+#[path = "appts_search.rs"]
+pub(super) mod search;
 
 pub(super) struct Schedule {
     pub date: NaiveDate,
@@ -224,6 +226,8 @@ impl Main {
         if let Some(a) = self.draw_appt_panel(&mut panel_ui, p_start, p_end, &ops, &provs)? {
             self.panel_action(a)?;
         }
+        // The openings search's provider picker and the Advanced search window.
+        self.search_windows_show(ui.ctx())?;
         self.schedule.drawn = drawn;
         match picked {
             None => Ok(()),

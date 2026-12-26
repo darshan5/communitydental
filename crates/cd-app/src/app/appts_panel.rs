@@ -36,6 +36,9 @@ pub(in super::super) struct Panel {
     /// 0 Waiting, 1 Emp, 2 Prov, 3 Reminders.
     pub tab: usize,
     pub error: Option<String>,
+    /// The openings search box ("Openings in View") and the Advanced search window.
+    pub search: Option<super::search::SearchBox>,
+    pub adv: Option<super::search::AdvSearch>,
 }
 
 /// What a click in the panel asks for.
@@ -50,6 +53,10 @@ pub(in super::super) enum PanelAct {
     ClearPin,
     SchedDay,
     Reminder(i64),
+    Search,
+    AdvSearch,
+    /// A click in the search box, with the view's providers (for Providers / Hygienists).
+    SearchBox(super::search::SearchAct, Vec<i64>),
 }
 
 /// The days the calendar shows: six weeks from the Sunday on or before the month's first day.
@@ -172,11 +179,21 @@ impl Main {
                         act = Some(PanelAct::Refresh);
                     }
                 });
-                // butAdvSearch / butSearch: the openings search is not built.
+                // butAdvSearch / butSearch: the openings search.
                 ui.horizontal(|ui| {
-                    ui.add_enabled(false, egui::Button::new("Advanced").small()).on_disabled_hover_text("The advanced appointment search is not built yet.");
-                    ui.add_enabled(false, egui::Button::new("Search").small()).on_disabled_hover_text("Searching for openings is not built yet.");
+                    if ui.small_button("Advanced").on_hover_text("Search for openings by dates, providers and blockout types").clicked() {
+                        act = Some(PanelAct::AdvSearch);
+                    }
+                    if ui.small_button("Search").on_hover_text("Find the next openings for the pinboard appointment").clicked() {
+                        act = Some(PanelAct::Search);
+                    }
                 });
+                // groupSearch ("Openings in View"), right under its buttons so its results stay in sight.
+                if let Some(b) = p.search.as_mut() {
+                    if let Some(a) = super::search::draw_search_box(ui, b, PANEL_WIDTH - 12.0) {
+                        act = Some(PanelAct::SearchBox(a, provs.to_vec()));
+                    }
+                }
                 // comboView, as in the original: "none" first, then the views; the first twelve named after their keys.
                 ui.horizontal(|ui| {
                     ui.label("View");
@@ -250,6 +267,7 @@ impl Main {
                 if ui.button("Clear").on_hover_text("Clear the selected appointment off the pinboard").clicked() {
                     act = Some(PanelAct::ClearPin);
                 }
+
                 ui.separator();
                 // tabControl: Waiting, Emp, Prov, Reminders.
                 ui.horizontal(|ui| {
@@ -340,6 +358,9 @@ impl Main {
                 let _ = cd_core::security_log::write(&mut self.session.db, &user, cd_model::EnumPermType::Schedules, 0, "", 0);
                 self.schedule.day = None;
             }
+            PanelAct::Search => self.search_open()?,
+            PanelAct::AdvSearch => self.adv_search_open()?,
+            PanelAct::SearchBox(a, view_provs) => self.search_action(a, &view_provs)?,
             PanelAct::Reminder(task) => match self.session.task_edit_open(task) {
                 Ok(e) => self.tasks_push_edit(e)?,
                 Err(_) => self.info = Some("The task no longer exists.".into()),

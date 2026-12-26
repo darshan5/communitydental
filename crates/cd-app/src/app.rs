@@ -435,6 +435,8 @@ mod appt_week_test;
 #[cfg(test)]
 mod appt_panel_test;
 #[cfg(test)]
+mod appt_search_test;
+#[cfg(test)]
 mod appt_complete_more_test;
 #[cfg(test)]
 mod appt_rules_test;
