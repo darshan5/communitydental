@@ -229,7 +229,7 @@ impl Main {
                 }
             });
             for name in ["Installment Plan", "Repeating Charge"] {
-                ui.add(Button::new(name).small()).on_hover_text(NOT_BUILT);
+                ui.add_enabled(false, Button::new(name).small()).on_disabled_hover_text(NOT_BUILT);
             }
             // The Statement button prints a statement for the family; its drop-down holds the other kinds.
             statement = ui.add(Button::new("Statement").small()).on_hover_text("Print a statement for this family").clicked();
@@ -262,7 +262,7 @@ impl Main {
             })
             .response
             .on_hover_text("Other statements");
-            ui.add(Button::new("Quick Procs").small()).on_hover_text(NOT_BUILT);
+            ui.add_enabled(false, Button::new("Quick Procs").small()).on_disabled_hover_text(NOT_BUILT);
         });
         ui.add_space(2.0);
         // The aging panel.

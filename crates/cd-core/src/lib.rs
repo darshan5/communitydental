@@ -91,6 +91,7 @@ pub mod auto_note_compose;
 pub mod statements;
 pub mod sheets_print;
 pub mod referrals;
+pub mod lists_more;
 pub mod images;
 pub mod mounts;
 pub mod tasks;

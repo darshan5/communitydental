@@ -9,6 +9,8 @@ use eframe::egui::{self, vec2, Button, Color32, ComboBox, RichText, TextEdit};
 #[derive(Clone)]
 enum Ask {
     HidePlans(String),
+    /// checkIsGlobal_Click's Yes/No question; the box's new value is kept until the answer.
+    Global(bool),
 }
 
 #[derive(Default)]
@@ -84,6 +86,32 @@ impl Main {
                 }
                 return Ok(());
             }
+            if let Some(Ask::Global(checked)) = st.ask.clone() {
+                let q = if checked {
+                    "Checking this option will use the global HQ fees and hide any clinic or provider specific fees.  Are you sure?".to_string()
+                } else {
+                    "Unchecking this option will allow:\r\nFees to be different for other clinics or other providers for this same fee schedule. Are you sure?".to_string()
+                };
+                let mut answer = None;
+                egui::Modal::new(egui::Id::unique("sf_ask_global")).show(ctx, |ui| {
+                    ui.label(&q);
+                    ui.horizontal(|ui| {
+                        if ui.button("Yes").clicked() {
+                            answer = Some(true);
+                        }
+                        if ui.button("No").clicked() {
+                            answer = Some(false);
+                        }
+                    });
+                });
+                if let Some(yes) = answer {
+                    st.ask = None;
+                    if !yes {
+                        e.global = !checked;
+                    }
+                }
+                return Ok(());
+            }
             let mut open = true;
             let (mut save, mut cancel, mut hide_clicked) = (false, false, false);
             egui::Window::new("Fee Schedule").id(egui::Id::unique("sf_edit")).resizable(false).open(&mut open).show(ctx, |ui| {
@@ -104,7 +132,11 @@ impl Main {
                     hide_clicked = ui.checkbox(&mut e.hidden, "Hidden").changed();
                     ui.end_row();
                     ui.label("");
-                    ui.add_enabled(false, egui::Checkbox::new(&mut e.global, "Use Global Fees")).on_disabled_hover_text("Clinic and provider specific fees need clinics, which are not built yet in this program.");
+                    // Enabled at headquarters only (Clinics.ClinicNum==0), as 24.3; each click asks first.
+                    let hq = cd_core::clinics::current() == 0;
+                    if ui.add_enabled(hq, egui::Checkbox::new(&mut e.global, "Use Global Fees")).changed() {
+                        st.ask = Some(Ask::Global(e.global));
+                    }
                     ui.end_row();
                 });
                 ui.separator();

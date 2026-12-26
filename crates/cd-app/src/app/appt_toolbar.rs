@@ -68,7 +68,7 @@ impl Main {
             if ui.add(Button::new("Print").small()).on_hover_text("Print Appointments").clicked() {
                 clicked = Some("Print");
             }
-            ui.add(Button::new("Lists").small()).on_hover_text(format!("Appointment Lists. {NOT_BUILT}"));
+            ui.add_enabled(false, Button::new("Lists").small()).on_disabled_hover_text(format!("Appointment Lists. {NOT_BUILT}"));
             ui.separator();
             if ui.add_enabled(self.patient.is_some(), Button::new("Pat Appts").small()).on_hover_text("Patient Appointments").clicked() {
                 clicked = Some("PatAppts");
@@ -76,7 +76,7 @@ impl Main {
             if ui.add(Button::new("Make Appt").small()).on_hover_text("Make Appointment").clicked() {
                 clicked = Some("Make");
             }
-            ui.add(Button::new("Make Recall").small()).on_hover_text(format!("Make Recall. {NOT_BUILT}"));
+            ui.add_enabled(false, Button::new("Make Recall").small()).on_disabled_hover_text(format!("Make Recall. {NOT_BUILT}"));
             ui.separator();
             for (name, tip) in [("Unsched", "Send to Unscheduled List"), ("Break", "Break Appointment"), ("Complete", ""), ("Delete", "")] {
                 let r = ui.add_enabled(on, Button::new(name).small());

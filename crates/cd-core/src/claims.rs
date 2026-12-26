@@ -3109,7 +3109,7 @@ impl Session {
             }
         }
         match self.db.pref("ClaimZeroDollarProcBehavior")?.and_then(|v| v.parse::<i64>().ok()).unwrap_or(0) {
-            1 if list.iter().any(|p| p.proc_fee == 0.0) => return not_built("The $0 procedure warning when making a claim"),
+            1 if list.iter().any(|p| p.proc_fee == 0.0) => return not_built("The $0 procedure warning when making a preauthorization"),
             2 if list.iter().any(|p| p.proc_fee == 0.0) => return fail("You can't make a claim for a $0 procedure."),
             _ => {}
         }

@@ -57,6 +57,9 @@ pub struct ApptChanges {
     pub is_hygiene: bool,
     pub assistant: i64,
     pub time_locked: bool,
+    /// The Color button's colour (butColor.BackColor): 0 is none (butColorClear); choosing an appointment type takes its
+    /// colour.
+    pub color_override: i32,
     pub appt_type: i64,
     pub time_asked_to_arrive: String,
     pub time_arrived: String,
@@ -159,6 +162,7 @@ impl ApptEdit {
             is_hygiene: a.is_hygiene,
             assistant: a.assistant,
             time_locked: a.time_locked,
+            color_override: a.color_override,
             appt_type: a.appointment_type_num,
             time_asked_to_arrive: time(a.date_time_asked_to_arrive),
             time_arrived: time(a.date_time_arrived),
@@ -890,6 +894,7 @@ impl Session {
         appt.unsched_status = c.unsched_status;
         appt.confirmed = c.confirmed;
         appt.time_locked = c.time_locked;
+        appt.color_override = c.color_override;
         appt.note = c.note.clone();
         appt.prov_num = c.prov_num;
         appt.prov_hyg = c.prov_hyg;

@@ -115,6 +115,7 @@ pub(super) struct Main {
     pub mounts: super::mounts::State,
     pub sheets_fill: super::sheets_fill::State,
     pub referrals: super::referrals::State,
+    pub lists_more: super::lists_more::State,
     pub discount_plans: super::discount_plans::State,
     pub medical: super::medical::State,
     pub ortho_chart: super::ortho_chart::State,
@@ -319,6 +320,7 @@ impl Main {
             mounts: Default::default(),
             sheets_fill: Default::default(),
             referrals: Default::default(),
+            lists_more: Default::default(),
             discount_plans: Default::default(),
             medical: Default::default(),
             ortho_chart: Default::default(),
@@ -482,6 +484,7 @@ impl Main {
         result = result.and(self.bluebook_show(ui.ctx()));
         result = result.and(self.mounts_show(ui.ctx()));
         result = result.and(self.referrals_show(ui.ctx()));
+        result = result.and(self.lists_more_show(ui.ctx()));
         result = result.and(self.discount_plans_show(ui.ctx()));
         result = result.and(self.medical_show(ui.ctx()));
         result = result.and(self.ortho_chart_show(ui.ctx()));
@@ -537,6 +540,9 @@ impl Main {
                     if ui.add_enabled(!busy, Button::new("Discount Plans")).clicked() {
                         self.discount_plans_open();
                         ui.close();
+                    }
+                    if !busy {
+                        self.lists_more_menu(ui);
                     }
                     if !busy {
                         self.setup_core_menu(ui, true);

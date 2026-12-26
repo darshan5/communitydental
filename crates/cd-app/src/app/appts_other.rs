@@ -5,8 +5,6 @@ use cd_core::Session;
 use chrono::NaiveDateTime;
 use eframe::egui::{self, vec2, Button, Rect, RichText, Sense, TextEdit, Ui, UiBuilder};
 
-const NOT_BUILT: &str = "Not built yet in this program.";
-
 pub(super) struct OthersForm {
     pub data: ApptsOther,
     /// Where a new appointment goes, when the window was opened by a double click on the book.
@@ -79,8 +77,9 @@ impl OthersForm {
             ui.put(at(707.0, 36.0, 202.0, 36.0), TextEdit::multiline(&mut self.data.appt_mod_note.clone()).interactive(false));
             ui.put(at(542.0, 81.0, 163.0, 21.0), egui::Label::new(RichText::new("Family Urgent Financial Notes").small()));
             ui.put(at(707.0, 78.0, 202.0, 81.0), TextEdit::multiline(&mut self.data.fin_urgent_note.clone()).interactive(false));
+            // Display only, as 24.3 (checkDone.AutoCheck is false and nothing handles a click).
             let mut done = self.data.planned_done;
-            ui.put(at(12.0, 145.0, 168.0, 16.0), egui::Checkbox::new(&mut done, "Planned Appt Done")).on_hover_text(NOT_BUILT);
+            ui.put(at(12.0, 145.0, 168.0, 16.0), egui::Checkbox::new(&mut done, "Planned Appt Done"));
             let mut complete = self.show_complete_planned;
             if ui.put(at(182.0, 145.0, 251.0, 16.0), egui::Checkbox::new(&mut complete, "Show Completed Planned Appts")).changed() {
                 self.show_complete_planned = complete;

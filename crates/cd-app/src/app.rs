@@ -79,6 +79,7 @@ mod setup_misc;
 mod clinics;
 mod bluebook;
 mod referrals;
+mod lists_more;
 mod discount_plans;
 mod medical;
 mod ortho_chart;

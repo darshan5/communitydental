@@ -910,9 +910,6 @@ fn show_views(ctx: &egui::Context, st: &mut State, s: &mut Session) -> bool {
                             ui.label("View start time on load");
                             ui.add(TextEdit::singleline(&mut e.scroll_time).desired_width(70.0));
                             ui.end_row();
-                            ui.label("Clinic");
-                            ui.add_enabled(false, Button::new("none")).on_disabled_hover_text("Clinics are not built yet in this program.");
-                            ui.end_row();
                         });
                         ui.checkbox(&mut e.dynamic_scroll, "Dynamic start time based on schedule");
                         ui.checkbox(&mut e.bubbles_disabled, "Disable appointment bubbles");

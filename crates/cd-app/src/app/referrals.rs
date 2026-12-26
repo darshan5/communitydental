@@ -24,6 +24,8 @@ pub enum PickFor {
     Add(ReferralType),
     /// Change (referral) in the attachment window.
     Change,
+    /// Lists > Referrals: the picker not in selection mode (OK only closes; a referral added stays in the list).
+    List,
 }
 
 pub struct SelectWin {
@@ -117,6 +119,11 @@ impl Main {
             }
             Err(e) => self.referrals.notice = Some(e.0),
         }
+    }
+
+    /// Lists > Referrals (menuItemReferrals_Click): the referral list, not in selection mode.
+    pub(super) fn referrals_list_open(&mut self) {
+        open_select(&mut self.referrals, &mut self.session, PickFor::List);
     }
 
     /// A referral attachment's edit window, with the patient's referrals behind it (Referred Proc Tracking).
@@ -276,6 +283,7 @@ fn picked(st: &mut State, s: &mut Session, purpose: PickFor, r: &Referral) {
                 Err(e) => st.notice = Some(e.0),
             }
         }
+        PickFor::List => {}
         PickFor::Change => {
             if let Some(e) = st.attach.as_mut() {
                 if let Err(x) = s.ref_attach_change(e, r.referral_num) {
@@ -290,6 +298,7 @@ fn open_select(st: &mut State, s: &mut Session, purpose: PickFor) {
     let perm = match purpose {
         PickFor::Add(_) => s.require(cd_model::EnumPermType::RefAttachAdd),
         PickFor::Change => s.require(cd_model::EnumPermType::RefAttachAdd),
+        PickFor::List => Ok(()),
     };
     if let Err(e) = perm {
         st.notice = Some(e.0);
@@ -587,6 +596,7 @@ fn show_select(ctx: &egui::Context, st: &mut State, s: &mut Session) {
             Ok(()) => st.ask = Some((Ask::PatientSource, "Is the referral source an existing patient?".into())),
             Err(x) => st.notice = Some(x.0),
         },
+        Some("ok") if st.select.as_ref().is_some_and(|w| w.purpose == PickFor::List) => st.select = None,
         Some("ok") => {
             let Some(w) = st.select.as_ref() else { return };
             let Some(i) = w.sel else {
@@ -611,7 +621,10 @@ fn save_referral(st: &mut State, s: &mut Session, add_anyway: bool) {
             st.edit = Some(w);
         }
         Ok(None) => {
-            if w.from_add {
+            if w.from_add && st.select.as_ref().is_some_and(|x| x.purpose == PickFor::List) {
+                // Not in selection mode (FrmReferralSelect line 193): the list refills.
+                refresh_select(st, s);
+            } else if w.from_add {
                 // Selection mode: the saved referral is the one picked.
                 if let Some(sel) = st.select.take() {
                     picked(st, s, sel.purpose, &w.e.cur);

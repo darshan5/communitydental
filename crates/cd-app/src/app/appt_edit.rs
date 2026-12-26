@@ -498,7 +498,7 @@ impl ApptEditForm {
                 // Procedures.
                 let can_edit = self.edit.can_edit;
                 for (x, label) in [(691.0, "Delete"), (767.0, "Add")] {
-                    ui.put(at(x, 2.0, 75.0, 24.0), Button::new(label)).on_hover_text(NOT_BUILT);
+                    ui.add_enabled_ui(false, |ui| ui.put(at(x, 2.0, 75.0, 24.0), Button::new(label))).inner.on_disabled_hover_text(NOT_BUILT);
                 }
                 if ui.put(at(843.0, 2.0, 75.0, 24.0), Button::new("Attach All")).clicked() && can_edit {
                     let free: Vec<i64> = self.edit.procs.iter().filter(|p| p.apt_num == 0 || p.apt_num == self.edit.appt.apt_num).map(|p| p.proc_num).collect();
@@ -544,7 +544,7 @@ impl ApptEditForm {
                 if ui.put(at(1137.0, 426.0, 92.0, 24.0), Button::new("Comm")).clicked() {
                     self.wants_commlog = true;
                 }
-                ui.put(at(1137.0, 452.0, 92.0, 24.0), Button::new("Text")).on_hover_text(NOT_BUILT);
+                ui.add_enabled_ui(false, |ui| ui.put(at(1137.0, 452.0, 92.0, 24.0), Button::new("Text"))).inner.on_disabled_hover_text(NOT_BUILT);
                 if ui.put(at(1137.0, 530.0, 92.0, 24.0), Button::new("Audit Trail")).clicked() {
                     let num = self.edit.appt.apt_num;
                     match session.db.select::<SecurityLog>("WHERE FKey = ? ORDER BY LogDateTime, SecurityLogNum", (num,)) {
@@ -675,10 +675,10 @@ impl ApptEditForm {
         });
         label(ui, -3.0, 128.0, 106.0, "Provider");
         prov_combo(ui, at(105.0, 126.0, 106.0, 21.0), "ae_prov", e, &mut c.prov_num, false, enabled);
-        small_button(ui, at(213.0, 127.0, 18.0, 20.0), "...").on_hover_text(NOT_BUILT);
+        small_button_on(ui, at(213.0, 127.0, 18.0, 20.0), "...", false).on_disabled_hover_text(NOT_BUILT);
         label(ui, -3.0, 149.0, 106.0, "Hygienist");
         prov_combo(ui, at(105.0, 147.0, 106.0, 21.0), "ae_hyg", e, &mut c.prov_hyg, true, enabled);
-        small_button(ui, at(213.0, 148.0, 18.0, 20.0), "...").on_hover_text(NOT_BUILT);
+        small_button_on(ui, at(213.0, 148.0, 18.0, 20.0), "...", false).on_disabled_hover_text(NOT_BUILT);
         place(ui, at(-3.0, 170.0, 121.0, 16.0), |ui| {
             ui.add_enabled(enabled, egui::Checkbox::new(&mut c.is_hygiene, "Is Hygiene"));
         });
@@ -699,20 +699,40 @@ impl ApptEditForm {
             ui.add_enabled(enabled, egui::Checkbox::new(&mut c.time_locked, "Time Locked"));
         });
         label(ui, -3.0, 229.0, 106.0, "Color");
+        // butColor opens a colour picker (colorDialog); butColorClear ("none") sets Color.FromArgb(0).
         let swatch = at(105.0, 227.0, 21.0, 19.0);
-        let color = cd_core::schedule::rgb(e.appt.color_override).filter(|_| e.appt.color_override != 0);
-        ui.painter().rect(swatch, 2.0, color.map_or(Color32::from_gray(240), rgb), Stroke::new(1.0, Color32::GRAY), StrokeKind::Inside);
-        small_button(ui, at(128.0, 226.0, 39.0, 20.0), "none").on_hover_text(NOT_BUILT);
+        let argb = c.color_override as u32;
+        let mut col = if c.color_override == 0 { Color32::from_gray(240) } else { Color32::from_rgb((argb >> 16) as u8, (argb >> 8) as u8, argb as u8) };
+        place(ui, swatch, |ui| {
+            ui.add_enabled_ui(enabled, |ui| {
+                if ui.color_edit_button_srgba(&mut col).changed() {
+                    c.color_override = (0xFF00_0000u32 | (col.r() as u32) << 16 | (col.g() as u32) << 8 | col.b() as u32) as i32;
+                }
+            });
+        });
+        if c.color_override == 0 {
+            ui.painter().rect_stroke(swatch, 2.0, Stroke::new(1.0, Color32::GRAY), StrokeKind::Inside);
+        }
+        if small_button(ui, at(128.0, 226.0, 39.0, 20.0), "none").clicked() && enabled {
+            c.color_override = 0;
+        }
         label(ui, -3.0, 250.0, 106.0, "Appointment Type");
         place(ui, at(105.0, 248.0, 126.0, 21.0), |ui| {
             ui.add_enabled_ui(enabled, |ui| {
                 let current = e.appt_types.iter().find(|t| t.appointment_type_num == c.appt_type).map_or("none".to_string(), |t| t.appointment_type_name.clone());
+                let before = c.appt_type;
                 ComboBox::from_id_salt("ae_type").width(120.0).selected_text(current).show_ui(ui, |ui| {
                     ui.selectable_value(&mut c.appt_type, 0, "none");
                     for t in &e.appt_types {
                         ui.selectable_value(&mut c.appt_type, t.appointment_type_num, &t.appointment_type_name);
                     }
                 });
+                // AptTypeHelper: a type other than none, on an appointment that isn't a patient note, takes the type's colour.
+                if c.appt_type != before && c.appt_type != 0 && !matches!(e.appt.apt_status, ApptStatus::PtNote | ApptStatus::PtNoteCompleted) {
+                    if let Some(t) = e.appt_types.iter().find(|t| t.appointment_type_num == c.appt_type) {
+                        c.color_override = t.appointment_type_color;
+                    }
+                }
             });
         });
         for (y, text, field) in [
@@ -724,19 +744,19 @@ impl ApptEditForm {
             label(ui, -3.0, y + 2.0, 106.0, text);
             ui.put(at(105.0, y, 126.0, 20.0), TextEdit::singleline(field).interactive(enabled));
         }
-        small_button(ui, at(6.0, 354.0, 46.0, 20.0), "Lab").on_hover_text(NOT_BUILT);
+        small_button_on(ui, at(6.0, 354.0, 46.0, 20.0), "Lab", false).on_disabled_hover_text(NOT_BUILT);
         ui.put(at(54.0, 354.0, 177.0, 34.0), TextEdit::multiline(&mut e.lab.clone()).interactive(false));
         label(ui, -3.0, 392.0, 55.0, "InsPlan 1");
         ui.put(at(54.0, 390.0, 158.0, 20.0), TextEdit::singleline(&mut e.ins_plan1.clone()).interactive(false));
-        small_button(ui, at(213.0, 390.0, 18.0, 20.0), "...").on_hover_text(NOT_BUILT);
+        small_button_on(ui, at(213.0, 390.0, 18.0, 20.0), "...", false).on_disabled_hover_text(NOT_BUILT);
         label(ui, -3.0, 413.0, 55.0, "InsPlan 2");
         ui.put(at(54.0, 411.0, 158.0, 20.0), TextEdit::singleline(&mut e.ins_plan2.clone()).interactive(false));
-        small_button(ui, at(213.0, 411.0, 18.0, 20.0), "...").on_hover_text(NOT_BUILT);
+        small_button_on(ui, at(213.0, 411.0, 18.0, 20.0), "...", false).on_disabled_hover_text(NOT_BUILT);
         if !e.hide_dental_schools {
-            small_button(ui, at(6.0, 432.0, 46.0, 20.0), "Req").on_hover_text(NOT_BUILT);
+            small_button_on(ui, at(6.0, 432.0, 46.0, 20.0), "Req", false).on_disabled_hover_text(NOT_BUILT);
         }
         if e.show_ehr {
-            small_button(ui, at(6.0, 484.0, 46.0, 20.0), "Obs").on_hover_text(NOT_BUILT);
+            small_button_on(ui, at(6.0, 484.0, 46.0, 20.0), "Obs", false).on_disabled_hover_text(NOT_BUILT);
         }
     }
 
@@ -817,10 +837,15 @@ fn is_appt_perm(p: EnumPermType) -> bool {
 
 /// A button sized as the original's, with the little padding its small size allows.
 fn small_button(ui: &mut Ui, rect: Rect, text: &str) -> egui::Response {
+    small_button_on(ui, rect, text, true)
+}
+
+/// A small button that may be greyed (the ones not built yet).
+fn small_button_on(ui: &mut Ui, rect: Rect, text: &str, enabled: bool) -> egui::Response {
     let mut response = None;
     place(ui, rect, |ui| {
         ui.spacing_mut().button_padding = vec2(1.0, 0.0);
-        response = Some(ui.add_sized(rect.size(), Button::new(RichText::new(text).size(11.0))));
+        response = Some(ui.add_enabled_ui(enabled, |ui| ui.add_sized(rect.size(), Button::new(RichText::new(text).size(11.0)))).inner);
     });
     response.unwrap()
 }

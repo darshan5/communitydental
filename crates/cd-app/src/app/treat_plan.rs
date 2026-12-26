@@ -410,7 +410,8 @@ impl Main {
         // Toolbar, as in 24.3; the buttons that aren't built say so.
         ui.horizontal(|ui| {
             for name in ["PreAuth", "Discount", "Update Fees", "Save TP", "Print TP", "Preview", "Email TP", "Sign TP"] {
-                let r = ui.add_enabled(has_plans, egui::Button::new(name).small());
+                let built = !matches!(name, "Discount" | "Update Fees" | "Email TP");
+                let r = ui.add_enabled(has_plans && built, egui::Button::new(name).small());
                 if name == "Print TP" {
                     if r.on_hover_text("Print the selected plan, and keep a copy in the patient's images").clicked() {
                         print_clicked = true;
@@ -432,7 +433,7 @@ impl Main {
                         save_clicked = true;
                     }
                 } else {
-                    r.on_hover_text(NOT_BUILT);
+                    r.on_disabled_hover_text(NOT_BUILT);
                 }
             }
         });
@@ -467,7 +468,7 @@ impl Main {
                     if ui.add_enabled(has_plans, b("Save TP")).clicked() {
                         save_clicked = true;
                     }
-                    ui.add(b("eClipboard")).on_hover_text(NOT_BUILT);
+                    ui.add_enabled(false, b("eClipboard")).on_disabled_hover_text(NOT_BUILT);
                     if checks_frequency && ui.add(b("Refresh")).on_hover_text("Estimate again as of the date on the right").clicked() {
                         match cd_core::format::parse_short_date(&v.date_text) {
                             Some(d) => {
@@ -477,7 +478,7 @@ impl Main {
                             None => info = Some("Please enter a valid date.".into()),
                         }
                     }
-                    ui.add(b("Plan Appt")).on_hover_text(NOT_BUILT);
+                    ui.add_enabled(false, b("Plan Appt")).on_disabled_hover_text(NOT_BUILT);
                 });
             });
             // Show options.
