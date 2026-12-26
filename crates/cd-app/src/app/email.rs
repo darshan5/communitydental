@@ -5,7 +5,7 @@
 use super::shell::Main;
 use super::widgets;
 use super::Outcome;
-use cd_core::email::{Compose, InboxView, SHOW_IN};
+use cd_core::email::{Compose, EditHtml, EmailDisplay, InboxView, SHOW_IN};
 use cd_core::grid::{cells, Grid};
 use cd_model::{EmailAutograph, EmailMessage, EmailTemplate, Patient};
 use eframe::egui::{self, vec2, Button, ComboBox, RichText, TextEdit};
@@ -23,6 +23,8 @@ pub(super) struct EmailState {
     pub(super) v: InboxView,
     pub(super) selected: Vec<i64>,
     preview: Option<(EmailMessage, Vec<String>)>,
+    /// How the previewed message shows (DisplayEmail): its HTML, or its text.
+    display: Option<EmailDisplay>,
     pick: Option<PatPick>,
     search_pat_name: String,
     ask_delete: bool,
@@ -36,6 +38,21 @@ enum Ask {
     ReplaceWithTemplate,
     DeleteTemplate,
     DeleteAutograph,
+    /// An HTML autograph, or an HTML message: "Would you like to open the Edit HTML window?"
+    OpenEditHtml,
+}
+
+/// The Edit HTML window (FormEmailEdit).
+pub(super) struct EditHtmlState {
+    pub(super) e: EditHtml,
+    /// The text the preview was made from (24.3 refreshes it half a second after typing stops).
+    shown: String,
+    /// The selection in the markup box, in characters.
+    sel: (usize, usize),
+    /// Where to put the cursor on the next frame after a button changed the text.
+    put_cursor: Option<usize>,
+    link: Option<(String, String)>,
+    pub(super) notice: Option<String>,
 }
 
 /// The compose window (FormEmailMessageEdit for a new message).
@@ -48,6 +65,7 @@ pub(super) struct ComposeState {
     pub(super) notice: Option<String>,
     template_edit: Option<EmailTemplate>,
     autograph_edit: Option<EmailAutograph>,
+    pub(super) edit_html: Option<EditHtmlState>,
 }
 
 impl ComposeState {
@@ -56,7 +74,8 @@ impl ComposeState {
         Self::new(c)
     }
     fn new(c: Compose) -> Self {
-        Self { c, template: None, autograph: None, attach: None, ask: None, notice: None, template_edit: None, autograph_edit: None }
+        let notice = c.load_error.clone();
+        Self { c, template: None, autograph: None, attach: None, ask: None, notice, template_edit: None, autograph_edit: None, edit_html: None }
     }
 }
 
@@ -67,7 +86,7 @@ impl Main {
         }
         self.session.db.ensure_connected().map_err(|e| e.to_string())?;
         let v = self.session.inbox_open().map_err(|e| e.0)?;
-        self.email = Some(Box::new(EmailState { v, selected: vec![], preview: None, pick: None, search_pat_name: String::new(), ask_delete: false, notice: None, compose: None }));
+        self.email = Some(Box::new(EmailState { v, selected: vec![], preview: None, display: None, pick: None, search_pat_name: String::new(), ask_delete: false, notice: None, compose: None }));
         Ok(())
     }
 
@@ -181,6 +200,7 @@ impl Main {
         let mut address: Option<usize> = None;
         let mut clicked: Option<(i64, bool)> = None;
         let mut show_in_click: Option<usize> = None;
+        let mut link_click: Option<String> = None;
         let rows = if st.v.sent_tab { st.v.sent_rows() } else { st.v.inbox_rows() };
         let title = format!("Email Client for {}", st.v.address().address.email_username);
         egui::Window::new(title).id(egui::Id::unique("email_client")).default_size([1150.0, 720.0]).open(&mut open).show(ctx, |ui| {
@@ -320,9 +340,21 @@ impl Main {
                         ui.end_row();
                     }
                 });
-                egui::ScrollArea::vertical().id_salt("email_body").show(ui, |ui| {
-                    let mut body = m.body_text.replace("\r\n", "\n");
-                    ui.add(TextEdit::multiline(&mut body).desired_width(f32::INFINITY).interactive(false));
+                let shown = st.display.as_ref();
+                if shown.is_some_and(|d| d.has_images) {
+                    ui.label(RichText::new("This message has images or other parts; they are listed as placeholders.").weak());
+                }
+                egui::ScrollArea::vertical().id_salt("email_body").show(ui, |ui| match shown.and_then(|d| d.html.as_ref()) {
+                    Some(h) => {
+                        if let Some(url) = show_html(ui, h) {
+                            link_click = Some(url);
+                        }
+                    }
+                    None => {
+                        let text = shown.map(|d| d.body.clone()).unwrap_or_else(|| m.body_text.clone());
+                        let mut body = text.replace("\r\n", "\n");
+                        ui.add(TextEdit::multiline(&mut body).desired_width(f32::INFINITY).interactive(false));
+                    }
                 });
             }
         });
@@ -349,10 +381,21 @@ impl Main {
                 if !is_web {
                     let one = st.selected[0];
                     match s.inbox_open_message(&mut st.v, one) {
-                        Ok(p) => st.preview = p,
+                        Ok(p) => {
+                            st.display = p.as_ref().map(|(m, _)| s.email_display(m));
+                            if let Some(err) = st.display.as_ref().and_then(|d| d.error.clone()) {
+                                st.notice = Some(err);
+                            }
+                            st.preview = p;
+                        }
                         Err(e) => st.notice = Some(e.0),
                     }
                 }
+            }
+        }
+        if let Some(url) = link_click {
+            if let Err(e) = super::printing::open_file(&url) {
+                st.notice = Some(e);
             }
         }
         if let Some(i) = show_in_click {
@@ -455,20 +498,27 @@ pub(super) fn show_compose(ctx: &egui::Context, s: &mut cd_core::Session, cs: &m
         });
         return None;
     }
+    if cs.edit_html.is_some() {
+        show_edit_html(ctx, s, cs);
+        return None;
+    }
     if let Some(ask) = cs.ask {
         let text = match ask {
             Ask::ReplaceWithTemplate => "Replace existing e-mail text with text from the template?  Existing attachments will not be deleted.",
             Ask::DeleteTemplate => "Delete e-mail template?",
             Ask::DeleteAutograph => "Delete autograph?",
+            Ask::OpenEditHtml => "Adding an autograph to an email with images or HTML tags must be done from the Edit HTML window.\r\n\r\nWould you like to open the Edit HTML window?",
         };
+        let (yes, no) = if ask == Ask::OpenEditHtml { ("Yes", "No") } else { ("OK", "Cancel") };
         let mut answer = None;
         egui::Modal::new(egui::Id::unique("compose_ask")).show(ctx, |ui| {
+            ui.set_max_width(460.0);
             ui.label(text);
             ui.horizontal(|ui| {
-                if ui.button("OK").clicked() {
+                if ui.button(yes).clicked() {
                     answer = Some(true);
                 }
-                if ui.button("Cancel").clicked() {
+                if ui.button(no).clicked() {
                     answer = Some(false);
                 }
             });
@@ -477,6 +527,10 @@ pub(super) fn show_compose(ctx: &egui::Context, s: &mut cd_core::Session, cs: &m
             cs.ask = None;
             if a {
                 let r = match ask {
+                    Ask::OpenEditHtml => {
+                        open_edit_html(s, cs);
+                        Ok(())
+                    }
                     Ask::ReplaceWithTemplate => s.compose_insert_template(&mut cs.c, cs.template.unwrap_or(usize::MAX)),
                     Ask::DeleteTemplate => {
                         let n = cs.template.and_then(|i| cs.c.templates.get(i)).map(|t| t.email_template_num).unwrap_or(0);
@@ -561,6 +615,8 @@ pub(super) fn show_compose(ctx: &egui::Context, s: &mut cd_core::Session, cs: &m
     let (mut tpl_insert, mut tpl_add, mut tpl_edit, mut tpl_delete) = (false, false, false, false);
     let (mut ag_insert, mut ag_add, mut ag_edit, mut ag_delete) = (false, false, false, false);
     let (mut add_file, mut open_att, mut remove_att) = (false, false, false);
+    let (mut edit_html, mut edit_text) = (false, false);
+    let mut link_click: Option<String> = None;
     let title = if cs.c.is_composing() { "Email Message" } else { "Email Message (read only)" };
     egui::Window::new(title).id(egui::Id::unique("email_compose")).default_size([980.0, 640.0]).open(&mut open).show(ctx, |ui| {
         ui.horizontal_top(|ui| {
@@ -638,17 +694,27 @@ pub(super) fn show_compose(ctx: &egui::Context, s: &mut cd_core::Session, cs: &m
                         }
                     }
                 });
-                if cs.c.is_html {
-                    ui.label(RichText::new(if cs.c.is_raw_html { "Raw HTML (the HTML view and the Edit HTML window are not built yet; the markup is shown)" } else { "HTML (the HTML view and the Edit HTML window are not built yet; the markup is shown)" }).italics());
-                }
                 let h = ui.available_height() - 34.0;
                 egui::ScrollArea::vertical().id_salt("compose_body").max_height(h.max(120.0)).show(ui, |ui| {
-                    let mut body = cs.c.msg.body_text.replace("\r\n", "\n");
-                    if ui.add_enabled(composing, TextEdit::multiline(&mut body).desired_width(f32::INFINITY).desired_rows(18)).changed() {
-                        cs.c.msg.body_text = body.replace('\n', "\r\n");
+                    if cs.c.is_html {
+                        // The web browser view (InitializeHtmlEmail): the HTML shown as text.
+                        egui::Frame::new().fill(ui.visuals().extreme_bg_color).inner_margin(6.0).show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            if let Some(u) = show_html(ui, &cs.c.html_text) {
+                                link_click = Some(u);
+                            }
+                        });
+                    } else {
+                        let mut body = cs.c.msg.body_text.replace("\r\n", "\n");
+                        if ui.add_enabled(composing, TextEdit::multiline(&mut body).desired_width(f32::INFINITY).desired_rows(18)).changed() {
+                            cs.c.msg.body_text = body.replace('\n', "\r\n");
+                        }
                     }
                 });
                 ui.horizontal(|ui| {
+                    edit_html = ui.add_enabled(composing, Button::new("Edit HTML")).clicked();
+                    edit_text = ui.add_enabled(composing && cs.c.is_html, Button::new("Edit Text")).on_hover_text("Show the message as text").clicked();
+                    ui.separator();
                     send = ui.add_enabled(composing, Button::new("Send").min_size(vec2(75.0, 24.0))).clicked();
                     save = ui.add_enabled(composing && cs.c.can_save(), Button::new("Save").min_size(vec2(75.0, 24.0))).clicked();
                     cancel = ui.add(Button::new("Cancel").min_size(vec2(75.0, 24.0))).clicked();
@@ -686,7 +752,7 @@ pub(super) fn show_compose(ctx: &egui::Context, s: &mut cd_core::Session, cs: &m
         match cs.autograph {
             None => cs.notice = Some("Please select an autograph before inserting.".into()),
             Some(i) => match cd_core::Session::compose_insert_autograph(&mut cs.c, i) {
-                Ok(Some(m)) => cs.notice = Some(format!("{m}\r\n\r\nThe Edit HTML window is not built yet in this program.")),
+                Ok(Some(_)) => cs.ask = Some(Ask::OpenEditHtml),
                 Ok(None) => {}
                 Err(e) => cs.notice = Some(e.0),
             },
@@ -731,6 +797,18 @@ pub(super) fn show_compose(ctx: &egui::Context, s: &mut cd_core::Session, cs: &m
             }
         }
     }
+    if edit_html {
+        open_edit_html(s, cs);
+    }
+    if edit_text {
+        // ChangeViewToPlainText.
+        cs.c.is_html = false;
+    }
+    if let Some(u) = link_click {
+        if let Err(e) = super::printing::open_file(&u) {
+            cs.notice = Some(e);
+        }
+    }
     if send {
         if let Err(e) = s.compose_send(&cs.c) {
             cs.notice = Some(e.0);
@@ -750,4 +828,207 @@ pub(super) fn show_compose(ctx: &egui::Context, s: &mut cd_core::Session, cs: &m
         return Some(cs.c.changed);
     }
     None
+}
+
+/// HTML shown as text (the program has no browser): headings and bold kept, links clickable, images as
+/// placeholders. Returns a link clicked.
+pub(super) fn show_html(ui: &mut egui::Ui, html: &str) -> Option<String> {
+    use cd_core::html_text::Run;
+    let mut clicked = None;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        for r in cd_core::html_text::render(html) {
+            match r {
+                Run::Text { text, bold, italic, heading } => {
+                    let mut t = RichText::new(text.replace('\t', "    "));
+                    if bold {
+                        t = t.strong();
+                    }
+                    if italic {
+                        t = t.italics();
+                    }
+                    if heading > 0 {
+                        t = t.size(match heading {
+                            1 => 20.0,
+                            2 => 17.0,
+                            _ => 15.0,
+                        });
+                    }
+                    ui.label(t);
+                }
+                Run::Link { text, href } => {
+                    if ui.link(text).on_hover_text(&href).clicked() {
+                        clicked = Some(href);
+                    }
+                }
+                Run::Image(n) => {
+                    ui.label(RichText::new(format!("[image: {n}]")).weak());
+                }
+                Run::Break => ui.end_row(),
+            }
+        }
+    });
+    clicked
+}
+
+/// OpenEditHtmlWindow.
+fn open_edit_html(s: &mut cd_core::Session, cs: &mut ComposeState) {
+    let e = s.edit_html_open(&cs.c);
+    let n = e.markup.chars().count();
+    cs.edit_html = Some(EditHtmlState { shown: e.markup.clone(), e, sel: (n, n), put_cursor: None, link: None, notice: None });
+}
+
+/// The Edit HTML window (FormEmailEdit): the markup on the left, its preview on the right, the markup buttons, the
+/// autographs, Raw HTML, Save and Cancel.
+fn show_edit_html(ctx: &egui::Context, s: &mut cd_core::Session, cs: &mut ComposeState) {
+    let autographs = cs.c.autographs.clone();
+    let st = cs.edit_html.as_mut().unwrap();
+    if let Some(msg) = st.notice.clone() {
+        egui::Modal::new(egui::Id::unique("edit_html_notice")).show(ctx, |ui| {
+            ui.set_max_width(460.0);
+            ui.label(&msg);
+            if ui.add(Button::new("OK").min_size(vec2(75.0, 24.0))).clicked() {
+                st.notice = None;
+            }
+        });
+        return;
+    }
+    if let Some((url, text)) = &mut st.link {
+        let (mut ok, mut cancel) = (false, false);
+        egui::Modal::new(egui::Id::unique("edit_html_link")).show(ctx, |ui| {
+            ui.label(RichText::new("External Link").strong());
+            egui::Grid::new("ext_link").num_columns(2).show(ui, |ui| {
+                ui.label("URL");
+                ui.add(TextEdit::singleline(url).desired_width(360.0));
+                ui.end_row();
+                ui.label("Display Text");
+                ui.add(TextEdit::singleline(text).desired_width(360.0));
+                ui.end_row();
+            });
+            ui.horizontal(|ui| {
+                ok = ui.button("OK").clicked();
+                cancel = ui.button("Cancel").clicked();
+            });
+        });
+        if ok {
+            // Ext_Link_Click: the link replaces the selection; with both boxes blank the cursor goes inside href's quotes.
+            let ins = format!("<a href=\"{url}\">{text}</a>");
+            let blank = url.is_empty() && text.is_empty();
+            let (a, b) = st.sel;
+            let (out, _) = cd_core::markup::add_tag(&st.e.markup, a, b - a, &ins, "");
+            let after = a + ins.chars().count();
+            st.e.markup = out;
+            st.put_cursor = Some(if blank { a + 11 } else { after });
+            st.link = None;
+        } else if cancel {
+            st.link = None;
+        }
+        return;
+    }
+    let mut open = true;
+    let (mut save, mut cancel) = (false, false);
+    let mut tag: Option<(&str, &str)> = None;
+    let mut insert: Option<String> = None;
+    let raw = st.e.is_raw;
+    egui::Window::new("Edit HTML Email").id(egui::Id::unique("edit_html")).default_size([1100.0, 680.0]).open(&mut open).show(ctx, |ui| {
+        ui.horizontal(|ui| {
+            ui.add_enabled(false, Button::new("Setup")).on_disabled_hover_text("The email master template window is not built yet in this program.");
+            if ui.button("Link").on_hover_text("External link").clicked() {
+                st.link = Some((String::new(), String::new()));
+            }
+            if ui.add_enabled(!raw, Button::new("Table")).on_hover_text("A new table (edit it as text; the table editor is not built yet)").clicked() {
+                insert = Some(cd_core::markup::NEW_TABLE.to_string());
+            }
+            ui.add_enabled(false, Button::new("Image")).on_disabled_hover_text("Adding images is not built yet in this program.");
+            ui.menu_button("Autograph", |ui| {
+                for a in &autographs {
+                    if ui.button(&a.description).clicked() {
+                        insert = Some(a.autograph_text.clone());
+                        ui.close();
+                    }
+                }
+            });
+            ui.separator();
+            if ui.button(RichText::new("B").strong()).clicked() {
+                tag = Some(("<b>", "</b>"));
+            }
+            if ui.button(RichText::new("I").italics()).clicked() {
+                tag = Some(("<i>", "</i>"));
+            }
+            if ui.add_enabled(!raw, Button::new("Color")).clicked() {
+                tag = Some(("[[color:red|", "]]"));
+            }
+            if ui.add_enabled(!raw, Button::new("Font")).clicked() {
+                tag = Some(("[[font:courier|", "]]"));
+            }
+            for (l, o, c) in [("H1", "<h1>", "</h1>"), ("H2", "<h2>", "</h2>"), ("H3", "<h3>", "</h3>")] {
+                if ui.button(l).clicked() {
+                    tag = Some((o, c));
+                }
+            }
+            ui.separator();
+            if ui.checkbox(&mut st.e.is_raw, "Raw HTML").changed() {
+                s.edit_html_refresh(&mut st.e);
+                st.shown = st.e.markup.clone();
+            }
+        });
+        ui.separator();
+        let h = ui.available_height() - 36.0;
+        ui.columns(2, |cols| {
+            egui::ScrollArea::vertical().id_salt("edit_html_text").max_height(h).show(&mut cols[0], |ui| {
+                let id = egui::Id::unique("edit_html_markup");
+                let out = TextEdit::multiline(&mut st.e.markup).id(id).code_editor().desired_width(f32::INFINITY).desired_rows(30).show(ui);
+                if let Some(at) = st.put_cursor.take() {
+                    let mut state = out.state.clone();
+                    state.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(at))));
+                    state.store(ui.ctx(), id);
+                    out.response.request_focus();
+                    st.sel = (at, at);
+                } else if let Some(r) = out.cursor_range {
+                    let (a, b) = (r.primary.index.min(r.secondary.index), r.primary.index.max(r.secondary.index));
+                    st.sel = (a.into(), b.into());
+                }
+            });
+            egui::ScrollArea::vertical().id_salt("edit_html_preview").max_height(h).show(&mut cols[1], |ui| match &st.e.preview {
+                Some(p) => {
+                    show_html(ui, p);
+                }
+                None => {
+                    ui.label(RichText::new("The markup cannot be shown as HTML yet.").weak());
+                }
+            });
+        });
+        ui.horizontal(|ui| {
+            save = ui.add(Button::new("Save").min_size(vec2(75.0, 24.0))).clicked();
+            cancel = ui.add(Button::new("Cancel").min_size(vec2(75.0, 24.0))).clicked();
+        });
+    });
+    if let Some((o, c)) = tag {
+        let (a, b) = st.sel;
+        let (out, cur) = cd_core::markup::add_tag(&st.e.markup, a, b - a, o, c);
+        st.e.markup = out;
+        st.put_cursor = Some(cur);
+    }
+    if let Some(t) = insert {
+        // InsertAutograph / a new table: the text goes in at the cursor.
+        let (a, b) = st.sel;
+        let (out, cur) = cd_core::markup::add_tag(&st.e.markup, a, b - a, &t, "");
+        st.e.markup = out;
+        st.put_cursor = Some(cur);
+    }
+    if st.e.markup != st.shown {
+        s.edit_html_refresh(&mut st.e);
+        st.shown = st.e.markup.clone();
+    }
+    if save {
+        let mut e = st.e.clone();
+        match s.edit_html_save(&mut e, &mut cs.c) {
+            Ok(()) => cs.edit_html = None,
+            Err(err) => st.notice = Some(err.0),
+        }
+        return;
+    }
+    if cancel || !open {
+        cs.edit_html = None;
+    }
 }

@@ -44,6 +44,7 @@ mod claim_print;
 #[cfg(test)]
 mod claim_print_test;
 mod email;
+mod letter_merge;
 mod eras;
 mod rx;
 mod rx_manage;
@@ -423,3 +424,5 @@ mod era_print_email_test;
 mod medical_claims_test;
 #[cfg(test)]
 mod report_print_test;
+#[cfg(test)]
+mod email_html_merge_test;

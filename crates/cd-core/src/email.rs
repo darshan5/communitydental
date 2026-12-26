@@ -735,6 +735,10 @@ pub struct Compose {
     pub is_raw_html: bool,
     /// Saved at least once (DidEmailChange): the inbox is refreshed and a signal sent on close.
     pub changed: bool,
+    /// The HTML the view shows (EmailPreviewControl.HtmlText): the markup translated, or raw HTML as it is.
+    pub html_text: String,
+    /// 24.3's "Error loading HTML." when the view could not be shown as HTML on opening.
+    pub load_error: Option<String>,
 }
 
 impl Compose {
@@ -820,6 +824,7 @@ fn html_decode(s: &str) -> String {
 struct MimePart {
     content_type: String,
     encoding: String,
+    disposition: String,
     body: String,
 }
 
@@ -859,12 +864,14 @@ fn mime_leaves(raw: &str, out: &mut Vec<MimePart>) {
                 if p.starts_with("--") {
                     break;
                 }
+                // The line break before a boundary belongs to the boundary.
+                let p = p.strip_suffix("\r\n").unwrap_or(p);
                 mime_leaves(p.trim_start_matches(['\r', '\n']), out);
             }
             return;
         }
     }
-    out.push(MimePart { content_type: ct, encoding: get("content-transfer-encoding"), body });
+    out.push(MimePart { content_type: ct, encoding: get("content-transfer-encoding"), disposition: get("content-disposition"), body });
 }
 
 /// ProcessMimeTextPart: base64 text decoded, soft line breaks joined, "=XX" decoded.
@@ -927,18 +934,54 @@ fn reply_cc(reply: &mut EmailMessage, received: &EmailMessage, sender: &EmailAdd
     reply.cc_address = list.join(",");
 }
 
+/// GetMimePartsForMimeTypes' leaves: a message that cannot be read (Health.Direct refuses one without a sender
+/// address) has no parts.
+fn readable_leaves(raw: &str) -> Vec<MimePart> {
+    let mut leaves = vec![];
+    if !raw.is_empty() {
+        let (headers, _) = mime_split(raw);
+        if headers.iter().any(|h| h.0 == "from" && address_simple(&h.1).contains('@')) {
+            mime_leaves(raw, &mut leaves);
+        }
+    }
+    leaves
+}
+
+/// The image parts (image/ then application/octet-stream), as GetMimePartsForMimeTypes lists them.
+fn image_leaves(leaves: &[MimePart]) -> Vec<&MimePart> {
+    let mut v: Vec<&MimePart> = leaves.iter().filter(|p| p.content_type.contains("image/")).collect();
+    v.extend(leaves.iter().filter(|p| p.content_type.contains("application/octet-stream")));
+    v
+}
+
+/// EmailMessages.GetMimeImageFileName: the name= (or filename=) value of the content type, else of the disposition.
+fn mime_image_file_name(p: &MimePart) -> Option<String> {
+    fn from_field(field: &str) -> Option<String> {
+        let low = field.to_lowercase();
+        let start = match low.find("name=") {
+            Some(i) => i + 5,
+            None => low.find("filename=")? + 9,
+        };
+        let end = field.get(start + 1..).and_then(|r| r.find(';')).map(|i| i + start + 1);
+        let name = match end {
+            Some(e) => &field[start..=e],
+            None => &field[start..],
+        };
+        Some(name.replace('"', "").trim_end_matches(';').to_string())
+    }
+    from_field(&p.content_type).filter(|x| !x.is_empty()).or_else(|| from_field(&p.disposition))
+}
+
+/// ImageStore.HasImageExtension.
+fn has_image_extension(name: &str) -> bool {
+    let ext = std::path::Path::new(name).extension().map(|e| format!(".{}", e.to_string_lossy().to_lowercase())).unwrap_or_default();
+    [".jpg", ".jpeg", ".tga", ".bmp", ".tif", ".tiff", ".gif", ".emf", ".exif", ".ico", ".png", ".wmf", ".tig"].contains(&ext.as_str())
+}
+
 /// SetForwardOrReplyBody: the received body quoted with ">" under "On {date} {from} sent:".
 fn quoted_body(received: &EmailMessage) -> String {
     let header = format!("\r\n\r\n\r\nOn {} {} sent:\r\n", crate::format::date_time(received.msg_date_time), inline_decoded(&received.from_address));
-    // GetMimePartsForMimeTypes: a message that cannot be read (Health.Direct refuses one without a sender address)
-    // has no parts, and the stored body is used.
-    let mut leaves = vec![];
-    if !received.raw_email_in.is_empty() {
-        let (headers, _) = mime_split(&received.raw_email_in);
-        if headers.iter().any(|h| h.0 == "from" && address_simple(&h.1).contains('@')) {
-            mime_leaves(&received.raw_email_in, &mut leaves);
-        }
-    }
+    let leaves = readable_leaves(&received.raw_email_in);
     let html = leaves.iter().find(|p| p.content_type.contains("text/html"));
     let text = leaves.iter().find(|p| p.content_type.contains("text/plain"));
     let body = if let Some(h) = html {
@@ -992,16 +1035,18 @@ impl Session {
         self.require(EnumPermType::EmailSend)?;
         let Some(received) = self.db.select_one::<EmailMessage>(received_num)? else { return fail("Email has been deleted.") };
         let secure = is_type(received.sent_or_received.0, SECURE);
-        let reply = create_reply(&received, sender, reply_all || secure);
-        self.compose_open(reply, vec![], sender, secure)
+        let mut reply = create_reply(&received, sender, reply_all || secure);
+        let att = self.reply_images(&mut reply, &received)?;
+        self.compose_open(reply, att, sender, secure)
     }
 
     /// Forward (EmailMessages.CreateForward): from the account's user name.
     pub fn compose_forward(&mut self, received_num: i64, sender: &EmailAddress) -> Result<Compose> {
         self.require(EnumPermType::EmailSend)?;
         let Some(received) = self.db.select_one::<EmailMessage>(received_num)? else { return fail("Email has been deleted.") };
-        let fwd = create_forward(&received, sender);
-        self.compose_open(fwd, vec![], sender, false)
+        let mut fwd = create_forward(&received, sender);
+        let att = self.reply_images(&mut fwd, &received)?;
+        self.compose_open(fwd, att, sender, false)
     }
 }
 
@@ -1058,7 +1103,17 @@ impl Session {
         let autographs = self.db.select::<EmailAutograph>("ORDER BY Description", ())?;
         let is_raw_html = msg.html_type == EmailType::RawHtml;
         let is_html = msg.html_type != EmailType::Regular;
-        let mut c = Compose { msg, attachments, is_new, sender: sender.clone(), replying_to_secure, patient, templates, autographs, is_html, is_raw_html, changed: false };
+        let mut c = Compose { msg, attachments, is_new, sender: sender.clone(), replying_to_secure, patient, templates, autographs, is_html, is_raw_html, changed: false, html_text: String::new(), load_error: None };
+        if c.is_html {
+            // DisplayEmail: an HTML message opens in the HTML view; markup that cannot be translated opens as text.
+            match self.compose_html(&c) {
+                Ok(h) => c.html_text = h,
+                Err(e) => {
+                    c.is_html = false;
+                    c.load_error = Some(format!("Error loading HTML.\r\n{e}"));
+                }
+            }
+        }
         if c.is_composing() && c.is_new {
             if let Some(a) = self.compose_default_autograph(&c)? {
                 if !autograph_is_html(&a.autograph_text) {
@@ -1112,12 +1167,26 @@ impl Session {
             a.email_template_num = 0;
             a.email_attach_num = 0;
         }
+        let html = t.template_type != EmailType::Regular;
+        if html && t.template_type != EmailType::RawHtml {
+            self.inline_images_valid(&t.body_text)?;
+        }
         c.msg.subject = self.template_fields(&t.subject, c)?;
         c.msg.body_text = self.template_fields(&t.body_text, c)?;
         c.attachments.extend(att);
-        if t.template_type != EmailType::Regular {
+        if html {
+            // The body goes through the window's rich text box, which keeps "\n" line ends.
+            c.msg.body_text = c.msg.body_text.replace("\r\n", "\n").replace('\r', "\n");
             c.is_raw_html = t.template_type == EmailType::RawHtml;
             c.is_html = true;
+            // ChangeViewToHtml: the translation shown; when it fails 24.3 shows its error over the markup.
+            match self.compose_html(c) {
+                Ok(h) => c.html_text = h,
+                Err(e) => {
+                    c.html_text = c.msg.body_text.clone();
+                    return fail(format!("Error loading HTML.\r\n{e}"));
+                }
+            }
         }
         Ok(())
     }
@@ -1529,4 +1598,208 @@ fn random_alnum(n: usize) -> String {
             C[(r % (C.len() as u64 - 1)) as usize] as char
         })
         .collect()
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// HTML email: the view (EmailPreviewControl.DisplayEmail/RefreshView), the Edit HTML window (FormEmailEdit) and the
+// reply to a message with images (SetForwardOrReplyBody's image branch).
+
+/// The Edit HTML window (FormEmailEdit): the markup, Raw HTML, and the preview of the moment.
+#[derive(Clone, Debug, Default)]
+pub struct EditHtml {
+    pub markup: String,
+    pub is_raw: bool,
+    /// The preview's HTML, or None while the markup cannot be translated (_isInvalidPreview).
+    pub preview: Option<String>,
+}
+
+/// What the message windows show for a message (DisplayEmail).
+#[derive(Clone, Debug, Default)]
+pub struct EmailDisplay {
+    /// The text (the HTML part's source for a received HTML message).
+    pub body: String,
+    /// The HTML shown, when the message is shown as HTML.
+    pub html: Option<String>,
+    /// Images or other parts came with it (the Show Images button).
+    pub has_images: bool,
+    /// 24.3's "Error loading HTML." with the reason, when the HTML could not be made.
+    pub error: Option<String>,
+}
+
+impl Session {
+    /// ImageStore.GetEmailImagePath: "EmailImages" in the A to Z folder (made when missing); an error for images in
+    /// the database.
+    pub fn email_image_path(&mut self) -> std::result::Result<String, String> {
+        match self.image_storage().map_err(|e| e.0)? {
+            crate::images::Storage::InDatabase => Err("Must be using AtoZ folders.".into()),
+            crate::images::Storage::LocalAtoZ(p) => {
+                let dir = crate::images::combine(&[p.as_deref().unwrap_or(""), "EmailImages"]);
+                if p.is_some() && !std::path::Path::new(&dir).is_dir() {
+                    let _ = std::fs::create_dir_all(&dir);
+                }
+                Ok(dir)
+            }
+        }
+    }
+
+    /// MarkupEdit.TranslateToXhtml(markup, isEmail: true): inside the email master template unless `aggregate` is false.
+    pub fn markup_to_html(&mut self, markup: &str, aggregate: bool) -> std::result::Result<String, String> {
+        let master = if aggregate { Some(self.db.pref("EmailMasterTemplate").map_err(|e| e.to_string())?.unwrap_or_default()) } else { None };
+        let mut path: Option<std::result::Result<String, String>> = None;
+        let mut get = || -> std::result::Result<String, String> {
+            if path.is_none() {
+                path = Some(self.email_image_path());
+            }
+            path.clone().unwrap()
+        };
+        crate::markup::translate_to_xhtml_email(markup, master.as_deref(), &mut get)
+    }
+
+    /// The HTML view of the message being written: raw HTML as it is, markup translated into the master template.
+    pub fn compose_html(&mut self, c: &Compose) -> std::result::Result<String, String> {
+        if c.is_raw_html {
+            return Ok(c.msg.body_text.clone());
+        }
+        self.markup_to_html(&c.msg.body_text, true)
+    }
+
+    /// Edit HTML (OpenEditHtmlWindow): the body as markup, Raw HTML as the message has it.
+    pub fn edit_html_open(&mut self, c: &Compose) -> EditHtml {
+        let mut e = EditHtml { markup: c.msg.body_text.replace("\r\n", "\n").replace('\r', "\n"), is_raw: c.is_raw_html, preview: None };
+        self.edit_html_refresh(&mut e);
+        e
+    }
+
+    /// RefreshHTML: the preview as it stands.
+    pub fn edit_html_refresh(&mut self, e: &mut EditHtml) {
+        e.preview = if e.is_raw { Some(e.markup.clone()) } else { self.markup_to_html(&e.markup, true).ok() };
+    }
+
+    /// Save in the Edit HTML window: the markup checked unless raw, then the message's body, HTML and view set.
+    pub fn edit_html_save(&mut self, e: &mut EditHtml, c: &mut Compose) -> Result<()> {
+        self.edit_html_refresh(e);
+        if !e.is_raw {
+            let folder = self.email_image_path();
+            let mut path = || folder.clone();
+            let mut exists = |p: &str| std::path::Path::new(p).is_file();
+            let rows = self.db.rows_text("SHOW TABLES LIKE 'wikilist\\_%'")?;
+            let lists: Vec<String> = rows.iter().map(|r| r[0].as_str().to_lowercase()).collect();
+            let mut list_exists = |n: &str| lists.iter().any(|t| *t == format!("wikilist_{}", n.to_lowercase()));
+            crate::markup::validate_markup_email(&e.markup, true, &mut path, &mut exists, &mut list_exists).map_err(crate::Error)?;
+            if e.preview.is_none() {
+                return fail("This page is in an invalid state and cannot be saved.");
+            }
+        }
+        let short = self.db.pref("RedirectShortURLsFromHQ")?.unwrap_or_default();
+        if let Some(u) = short.split(',').find(|u| e.markup.contains(u)) {
+            if !u.is_empty() {
+                return fail(format!("Message cannot contain the URL {u} as this is only allowed for eServices."));
+            }
+        }
+        c.msg.body_text = e.markup.clone();
+        c.html_text = e.preview.clone().unwrap_or_default();
+        c.is_raw_html = e.is_raw;
+        c.is_html = true;
+        Ok(())
+    }
+
+    /// FormEmailMessageEdit.HasValidInlineAttachments: each [[img:...]] must be a file in the email images folder.
+    fn inline_images_valid(&mut self, body: &str) -> Result<()> {
+        let mut rest = body;
+        while let Some(i) = rest.find("[[img:") {
+            if !rest.contains("]]") {
+                return fail("One or more image tags do not close within this template.");
+            }
+            rest = &rest[i + 6..];
+            let Some(end) = rest.find("]]") else { return fail("Length cannot be less than zero.") };
+            let name = &rest[..end];
+            let folder = self.email_image_path().map_err(crate::Error)?;
+            let full = crate::images::combine(&[&folder, &pout(name)]);
+            if !std::path::Path::new(&full).exists() {
+                return fail(format!("{name} could not be found."));
+            }
+        }
+        Ok(())
+    }
+
+    /// SetForwardOrReplyBody for a received message with images: the header and text with [cid:name] made image
+    /// tags, translated into raw HTML (blank when it cannot be), the received attachments kept. Returns the
+    /// attachments; a message without images is left as it is.
+    pub fn reply_images(&mut self, msg: &mut EmailMessage, received: &EmailMessage) -> Result<Vec<EmailAttach>> {
+        let leaves = readable_leaves(&received.raw_email_in);
+        let images = image_leaves(&leaves);
+        if images.is_empty() {
+            return Ok(vec![]);
+        }
+        let header = format!("\r\n\r\n\r\nOn {} {} sent:\r\n", crate::format::date_time(received.msg_date_time), inline_decoded(&received.from_address)).replace('<', "&<").replace('>', "&>");
+        let text = match leaves.iter().find(|p| p.content_type.contains("text/plain")) {
+            Some(t) => mime_text(t),
+            None => received.body_text.clone(),
+        };
+        let mut body = header + &text;
+        for p in images {
+            let Some(name) = mime_image_file_name(p) else { return fail("Object reference not set to an instance of an object.") };
+            if !has_image_extension(&name) {
+                continue;
+            }
+            body = body.replace(&format!("[cid:{name}]"), &format!("[[img:{name}]]"));
+        }
+        let html = self.markup_to_html(&body, true).unwrap_or_default();
+        msg.body_text = html.clone();
+        msg.raw_email_in = html;
+        msg.html_type = EmailType::RawHtml;
+        let mut att = self.db.select::<EmailAttach>("WHERE EmailMessageNum = ?", (received.email_message_num,))?;
+        for a in &mut att {
+            a.email_attach_num = 0;
+        }
+        Ok(att)
+    }
+
+    /// DisplayEmailUnsafe: a received message's MIME read (its HTML part shown as raw HTML, else its text part),
+    /// Html markup translated, raw HTML as it is.
+    pub fn email_display(&mut self, m: &EmailMessage) -> EmailDisplay {
+        let mut html_type = m.html_type;
+        let received = is_received(m.sent_or_received.0);
+        // FixReceivedEmailWithInvalidHtmlType.
+        if html_type == EmailType::Html && received {
+            html_type = if matches!(m.sent_or_received.0, SECURE_UNREAD | SECURE_READ) { EmailType::RawHtml } else { EmailType::Regular };
+        }
+        let mut d = EmailDisplay { body: m.body_text.clone(), ..Default::default() };
+        let leaves = readable_leaves(&m.raw_email_in);
+        if received && html_type == EmailType::Regular {
+            if let Some(h) = leaves.iter().find(|p| p.content_type.contains("text/html")) {
+                html_type = EmailType::RawHtml;
+                d.body = mime_text(h);
+            } else if let Some(t) = leaves.iter().find(|p| p.content_type.contains("text/plain")) {
+                d.body = mime_text(t);
+            }
+        }
+        d.has_images = !image_leaves(&leaves).is_empty();
+        match html_type {
+            EmailType::Regular => {}
+            EmailType::Html => match self.markup_to_html(&d.body, true) {
+                Ok(h) => d.html = Some(h),
+                Err(e) => d.error = Some(format!("Error loading HTML.\r\n{e}")),
+            },
+            _ => d.html = Some(d.body.clone()),
+        }
+        d
+    }
+}
+
+/// POut.String.
+fn pout(s: &str) -> String {
+    let mut o = String::new();
+    for c in s.chars() {
+        match c {
+            '\'' => o += "\\'",
+            '"' => o += "\\\"",
+            '\\' => o += "\\\\",
+            '\r' => o += "\\r",
+            '\n' => o += "\\n",
+            '\t' => o += "\\t",
+            _ => o.push(c),
+        }
+    }
+    o
 }

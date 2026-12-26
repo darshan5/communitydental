@@ -88,6 +88,7 @@ pub(super) struct Main {
     pub bill_setup: super::billing_setup::BillSetupState,
     pub claims_send: Option<Box<super::claims_send::SendState>>,
     pub email: Option<Box<super::email::EmailState>>,
+    pub letter_merges: Option<Box<super::letter_merge::LetterMergesState>>,
     pub eras: Option<Box<super::eras::ErasState>>,
     pub rx: Option<Box<super::rx::RxState>>,
     pub rx_manage: Option<Box<super::rx_manage::RxManageState>>,
@@ -290,6 +291,7 @@ impl Main {
             bill_setup: Default::default(),
             claims_send: None,
             email: None,
+            letter_merges: None,
             eras: None,
             rx: None,
             rx_manage: None,
@@ -454,6 +456,7 @@ impl Main {
         result = result.and(self.show_bill_setup(ui.ctx()));
         result = result.and(self.show_claims_send(ui.ctx()));
         result = result.and(self.show_email(ui.ctx()));
+        result = result.and(self.show_letter_merges(ui.ctx()));
         result = result.and(self.show_eras(ui.ctx()));
         result = result.and(self.show_rx(ui.ctx()));
         result = result.and(self.show_rx_manage(ui.ctx()));
@@ -647,7 +650,12 @@ impl Main {
                     // The Letter button's menu: the patient's referrals, each making a referral letter.
                     ui.add_enabled_ui(!busy, |ui| {
                         ui.menu_button("v", |ui| {
-                            ui.add_enabled(false, Button::new("Merge")).on_disabled_hover_text("Letter merges are not built yet in this program.");
+                            if ui.button("Merge").clicked() {
+                                if let Err(e) = self.open_letter_merges(p) {
+                                    self.info = Some(e);
+                                }
+                                ui.close();
+                            }
                             ui.separator();
                             ui.label("Referrals:");
                             for r in self.sheets_fill_letter_referrals(p) {
