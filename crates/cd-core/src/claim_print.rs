@@ -224,22 +224,15 @@ impl Prepared {
         }
         .into()
     }
-    /// Tooth.Display in the office's numbering.
+    /// Tooth.Display in the office's numbering (Palmer as UR1..., not the chart's simple labels).
     fn tooth(&self, t: &str) -> String {
         let nom: i64 = self.pref("UseInternationalToothNumbers").parse().unwrap_or(0);
-        crate::tooth_chart::display_graphic(t, nom)
+        crate::tooth_chart::display(t, nom)
     }
-    /// Tooth.DisplayRange.
+    /// Tooth.DisplayRange: ranges sorted and dashed in every numbering.
     fn tooth_range(&self, r: &str) -> String {
         let nom: i64 = self.pref("UseInternationalToothNumbers").parse().unwrap_or(0);
-        if nom == 0 {
-            return crate::treat_plan::display_range(r);
-        }
-        let t = r.replace(' ', "");
-        if t.is_empty() {
-            return String::new();
-        }
-        t.split(',').map(|x| self.tooth(x)).collect::<Vec<_>>().join(",")
+        crate::treat_plan::display_range_nom(r, nom)
     }
 
     // --- the pay-to and billing address and phone choices --------------------------------------------------------

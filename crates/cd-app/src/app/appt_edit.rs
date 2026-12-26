@@ -120,6 +120,14 @@ impl ApptEditForm {
                 return Ok(None);
             }
         }
+        // The point of no return: ValidateApptToPinboard for a break sent to the pinboard (its message; the break
+        // goes on without the pinboard).
+        if self.changes.status == ApptStatus::Broken && self.changes.break_to == cd_core::appt_break::BreakTo::Pinboard {
+            if let Some(m) = session.validate_appt_to_pinboard(&self.edit.appt).map_err(|e| e.to_string())? {
+                self.info = Some(m);
+                self.changes.break_to = cd_core::appt_break::BreakTo::None;
+            }
+        }
         let out = session.save_appt_full(&self.edit, &self.changes).map_err(|e| e.to_string())?;
         if let Some(ask) = out.ask {
             self.question = Some(Question::Save(ask));
@@ -459,12 +467,28 @@ impl ApptEditForm {
         Ok(form)
     }
 
+    /// ControlApptProvSlider.Pattern's setter: longer than the slider can show (GetLengthMax: its 677 high, rows 12
+    /// high, less a row and 5) is cut to fit, with 24.3's message.
+    fn clamp_pattern(&mut self) {
+        let step = (self.edit.increment / 5).clamp(1, 3) as usize;
+        let max = ((677 - 12 - 5) / 12) as usize * step;
+        if self.changes.pattern.chars().count() > max {
+            self.changes.pattern = self.changes.pattern.chars().take(max).collect();
+            self.info = Some("Appointment time shortened because it was too long to handle.".into());
+        }
+    }
+
     /// A new appointment at an operatory and time, not saved until Save.
     pub fn open_new(session: &mut Session, pat_num: i64, op_num: i64, at: chrono::NaiveDateTime) -> cd_core::Result<ApptEditForm> {
         session.db.ensure_connected()?;
         let edit = session.appt_edit_new(pat_num, op_num, at)?;
         let changes = edit.changes();
-        Ok(ApptEditForm::with(edit, changes))
+        let prompt = session.appt_type_prompt(&edit.appt)?;
+        let mut form = ApptEditForm::with(edit, changes);
+        if let Some(rows) = prompt {
+            form.subs.push(more::Sub::TypePick { rows, sel: None });
+        }
+        Ok(form)
     }
 
     /// An unscheduled appointment, to be put at an operatory and time when saved. As in 24.3, its confirmation starts over.
@@ -481,6 +505,7 @@ impl ApptEditForm {
 
     /// Shows the window. Returns how it was closed, if it was.
     pub fn show(&mut self, ctx: &egui::Context, session: &mut Session) -> (Option<Closed>, Result<(), String>) {
+        self.clamp_pattern();
         let mut closed = None;
         let mut result = Ok(());
         let screen = ctx.content_rect();

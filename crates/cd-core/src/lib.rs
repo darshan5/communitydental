@@ -2,6 +2,7 @@
 pub mod appt_edit;
 pub mod appt_lists;
 pub mod appt_lists2;
+pub mod appt_more3;
 pub mod ins_verify;
 pub mod appt_fields;
 pub mod automation;
@@ -15,6 +16,7 @@ pub mod proc_buttons;
 pub mod prog_notes;
 pub mod group_note;
 pub mod claims;
+pub mod claims_more2;
 pub mod clinics;
 pub mod clinics_setup;
 pub mod clinics_more;

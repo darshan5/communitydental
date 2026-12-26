@@ -504,8 +504,17 @@ fn draw_day(ui: &mut egui::Ui, day: &Day, selected: i64, scroll_to: Option<f32>,
                             ui.close();
                         }
                     }
-                    ui.add_enabled(false, egui::Button::new("Blockout Cut-Copy-Paste")).on_disabled_hover_text("Not built yet in this program.");
-                    for (label, act) in [("Clear All Blockouts for Day, Op only", A::ClearOp), ("Clear All Blockouts for Day", A::ClearDay)] {
+                    let clinics_on = m.clinics;
+                    if ui.button("Blockout Cut-Copy-Paste").clicked() {
+                        picked = Some(Picked::Block(op, at, A::CutCopyPaste));
+                        ui.close();
+                    }
+                    let clears: Vec<(&str, A)> = if clinics_on {
+                        vec![("Clear All Blockouts for Day, Op only", A::ClearOp), ("Clear All Blockouts for Day, Clinic only", A::ClearClinic)]
+                    } else {
+                        vec![("Clear All Blockouts for Day", A::ClearDay), ("Clear All Blockouts for Day, Op only", A::ClearOp)]
+                    };
+                    for (label, act) in clears {
                         if ui.add_enabled(m.clear, egui::Button::new(label)).clicked() {
                             picked = Some(Picked::Block(op, at, act));
                             ui.close();

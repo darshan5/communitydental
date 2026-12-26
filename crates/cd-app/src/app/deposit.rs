@@ -22,6 +22,9 @@ pub(super) struct DepositsState {
     /// chosen; None hides it.
     pub clinic_list: Option<Vec<(i64, String)>>,
     pub clinic_sel: Vec<i64>,
+    /// Opened by the check window's Edit (butDepositEdit_Click): only the deposit window shows, and once it closes
+    /// the check window reads the deposit again and drops this state.
+    pub from_check: bool,
 }
 
 impl Main {
@@ -53,6 +56,9 @@ impl Main {
         let s = &mut self.session;
         if d.edit.is_some() {
             return show_edit(s, d, ctx);
+        }
+        if d.from_check {
+            return Ok(());
         }
         let (mut close, mut add) = (false, false);
         let mut clinics_changed = false;

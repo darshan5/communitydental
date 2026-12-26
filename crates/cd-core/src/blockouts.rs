@@ -7,6 +7,9 @@ use crate::{fail, Result, Session};
 use cd_model::*;
 use chrono::{Duration, NaiveDate, NaiveDateTime};
 
+mod ccp;
+pub use ccp::{is_weekend, BlockoutClip};
+
 /// A blockout and its operatories (Schedule.Ops).
 #[derive(Clone, Debug, Default)]
 pub struct Blockout {
@@ -46,6 +49,8 @@ pub struct BlockoutMenu {
     pub delete: bool,
     /// Clear for the day / the operatory and Cut-Copy-Paste need the Blockouts permission.
     pub clear: bool,
+    /// Clinics on: Clear for the day becomes Clear for the clinic (24.3's menu).
+    pub clinics: bool,
 }
 
 /// What Save did.
@@ -116,7 +121,7 @@ impl Session {
         let perm = self.has_permission(EnumPermType::Blockouts)?;
         let t = at.time() - chrono::NaiveTime::MIN;
         let hits: Vec<Blockout> = self.blockouts_for_day(at.date())?.into_iter().filter(|b| b.sched.start_time <= t && t < b.sched.stop_time && b.ops.contains(&op)).collect();
-        let mut m = BlockoutMenu { clear: perm, ..Default::default() };
+        let mut m = BlockoutMenu { clear: perm, clinics: crate::clinics::enabled(&mut self.db)?, ..Default::default() };
         match hits.last() {
             Some(last) => {
                 let flags = self.db.select_one::<Def>(last.sched.blockout_type)?.map(|d| d.item_value).unwrap_or_default();
@@ -264,6 +269,11 @@ impl Session {
 
     /// Schedules.BlockoutLogHelper: a Blockouts log entry for a blockout, or for a cleared day (and operatory).
     fn blockout_log(&mut self, action: BlockoutAction, b: Option<&Blockout>, date: NaiveDate, op: i64) -> Result<()> {
+        self.blockout_log_clinic(action, b, date, op, -1)
+    }
+
+    /// BlockoutLogHelper with its clinicNum (-1 for none).
+    fn blockout_log_clinic(&mut self, action: BlockoutAction, b: Option<&Blockout>, date: NaiveDate, op: i64, clinic_num: i64) -> Result<()> {
         let mut text = String::new();
         match b {
             None => text += "Blockouts ",
@@ -286,6 +296,10 @@ impl Session {
                 text += &format!("{} ", crate::format::short_date_raw(date));
                 if op != 0 {
                     text += &format!("for operatory {}", self.op_name(op)?);
+                }
+                if clinic_num != -1 {
+                    text += if op != 0 { "and clinic " } else { "for clinic " };
+                    text += &if clinic_num == 0 { "Headquarters".to_string() } else { crate::clinics::desc(&mut self.db, clinic_num)? };
                 }
             }
             Some(b) => {

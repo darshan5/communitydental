@@ -52,6 +52,10 @@ pub(super) struct ClaimWindow {
     pub close_after_check: bool,
     /// The custom tracking status history grid and its status window.
     pub ext: super::etrans_view::ClaimExtra,
+    /// The insurance payments grid (gridPay), read again when None.
+    pub checks: Option<Vec<cd_core::claims_more2::ClaimCheckRow>>,
+    /// The EOB window of the check being finalized (Scan EOB / View EOB in the batch window).
+    pub eob: Option<super::claims_more2::EobWin>,
 }
 
 /// What FormPayPlanSelect was asked for.
@@ -166,7 +170,7 @@ impl Main {
         let view = self.session.claim_open(made[0], true).map_err(|e| e.0)?;
         self.session.claim_shown_automation(&view).map_err(|e| e.0)?;
         let fields = self.session.claim_fields(&view);
-        self.claim = Some(Box::new(ClaimWindow { provider_transfer: false, view, fields, question: None, answered: vec![], confirm: None, error: None, chosen, pay: None, pay_question: None, allowed_question: None, allowed_answer: None, mark_all_question: false, payment_entered: false, secondary_prompt: false, check: None, check_question: None, batch_cancel_question: false, stamp: Default::default(), total_input: None, pay_total: false, pay_supp: false, picked: vec![], preview: None, plan_pick: None, total_line: None, close_after_check: false, ext: Default::default() }));
+        self.claim = Some(Box::new(ClaimWindow { provider_transfer: false, view, fields, question: None, answered: vec![], confirm: None, error: None, chosen, pay: None, pay_question: None, allowed_question: None, allowed_answer: None, mark_all_question: false, payment_entered: false, secondary_prompt: false, check: None, check_question: None, batch_cancel_question: false, stamp: Default::default(), total_input: None, pay_total: false, pay_supp: false, picked: vec![], preview: None, plan_pick: None, total_line: None, close_after_check: false, ext: Default::default(), checks: None, eob: None }));
         Ok(())
     }
 
@@ -180,7 +184,7 @@ impl Main {
         let view = self.session.claim_open(claim_num, is_new).map_err(|e| e.0)?;
         self.session.claim_shown_automation(&view).map_err(|e| e.0)?;
         let fields = self.session.claim_fields(&view);
-        self.claim = Some(Box::new(ClaimWindow { provider_transfer: false, view, fields, question: None, answered: vec![], confirm: None, error: None, chosen: vec![], pay: None, pay_question: None, allowed_question: None, allowed_answer: None, mark_all_question: false, payment_entered: false, secondary_prompt: false, check: None, check_question: None, batch_cancel_question: false, stamp: Default::default(), total_input: None, pay_total: false, pay_supp: false, picked: vec![], preview: None, plan_pick: None, total_line: None, close_after_check: false, ext: Default::default() }));
+        self.claim = Some(Box::new(ClaimWindow { provider_transfer: false, view, fields, question: None, answered: vec![], confirm: None, error: None, chosen: vec![], pay: None, pay_question: None, allowed_question: None, allowed_answer: None, mark_all_question: false, payment_entered: false, secondary_prompt: false, check: None, check_question: None, batch_cancel_question: false, stamp: Default::default(), total_input: None, pay_total: false, pay_supp: false, picked: vec![], preview: None, plan_pick: None, total_line: None, close_after_check: false, ext: Default::default(), checks: None, eob: None }));
         Ok(())
     }
 
@@ -192,6 +196,7 @@ impl Main {
         let s = &mut self.session;
         let mut closed = false;
         let mut saved_new = false;
+        let mut ok_close = false;
         // The secondary claims prompt after saving a received claim (PromptForPrimaryOrSecondaryClaim).
         if w.secondary_prompt {
             let mut choice: Option<bool> = None;
@@ -642,6 +647,7 @@ impl Main {
                     match s.claim_save_as(&mut w.view, &w.fields, &w.answered, w.payment_entered) {
                         Ok(ClaimSave::Done) => {
                             closed = true;
+                            ok_close = true;
                             saved_new = w.view.is_new;
                         }
                         Ok(ClaimSave::Ask(q2)) => w.question = Some(q2),
@@ -678,6 +684,7 @@ impl Main {
         } else {
             let (mut save, mut delete, mut cancel, mut by_proc, mut finalize, mut by_total, mut supp, mut split, mut batch) = (false, false, false, false, false, false, false, false, false);
             let (mut print, mut preview) = (false, false);
+            let mut open_check: Option<i64> = None;
             let mut status_refused = false;
             let mut track_set: Option<i64> = None;
             let v = &w.view;
@@ -874,6 +881,12 @@ impl Main {
                         batch = ui.add(Button::new("Batch")).on_hover_text("Finalize every received claim's unattached payments on one check").clicked();
                     }
                 });
+                if w.checks.is_none() {
+                    w.checks = Some(s.claim_checks(v.claim.claim_num).unwrap_or_default());
+                }
+                if let Some(n) = super::claims_more2::claim_checks_grid(ui, w.checks.as_deref().unwrap_or(&[])) {
+                    open_check = Some(n);
+                }
                 track_set = super::etrans_view::claim_tracking_section(ui, s, v.claim.claim_num, v.is_new, &mut w.ext, &mut w.error);
                 ui.weak("Sending, attachments and the other tabs are not built yet. Electronic claim data checks are not run.");
                 if let Some(e) = &w.error {
@@ -890,6 +903,16 @@ impl Main {
                     });
                 });
             });
+            if let Some(n) = open_check {
+                // gridPay_CellDoubleClick: the batch window from the claim (not new); the grids refill after it.
+                w.checks = None;
+                if let Ok(Some(cp)) = s.db.select_one::<cd_model::ClaimPayment>(n) {
+                    let mut b = super::manage::BatchState::default();
+                    b.open_batch_from_claim(s, cp);
+                    self.batch_ins = Some(Box::new(b));
+                }
+                return Ok(());
+            }
             if let Some(t) = track_set {
                 // 24.3's tracking window sets the shared claim object's custom tracking.
                 w.view.claim.custom_tracking = t;
@@ -989,6 +1012,7 @@ impl Main {
                 match r {
                     Ok(true) => {
                         closed = true;
+                        ok_close = true;
                         saved_new = w.view.is_new;
                     }
                     Ok(false) => {}
@@ -1022,6 +1046,7 @@ impl Main {
                 match s.claim_save_as(&mut w.view, &w.fields, &w.answered, w.payment_entered) {
                     Ok(ClaimSave::Done) => {
                         closed = true;
+                        ok_close = true;
                         saved_new = w.view.is_new;
                     }
                     Ok(ClaimSave::Ask(q)) => w.question = Some(q),
@@ -1046,6 +1071,14 @@ impl Main {
         }
         if closed {
             let w = self.claim.take().unwrap();
+            // Opened by the batch window's double-click on an outstanding claim: OK attaches it to the check.
+            if let Some(bw) = self.batch_ins.as_mut().and_then(|b| b.batch.as_mut()) {
+                if bw.pending_edit == Some(w.view.claim.claim_num) {
+                    bw.pending_edit = None;
+                    bw.edit_ok = ok_close;
+                    bw.edit_done = true;
+                }
+            }
             let after = (w.provider_transfer, w.view.claim.claim_type.clone(), w.view.claim.pat_num);
             // A medical claim (made from Insurance > Medical or as the lead claim with no dental plan) makes no others.
             if saved_new && w.view.claim.claim_type != "PreAuth" && w.view.old.med_type.0 == 0 {
@@ -1169,8 +1202,27 @@ impl ClaimWindow {
 impl Main {
     /// The insurance check (FormClaimPayEdit) and then the batch window (FormClaimPayBatch) while finalizing.
     fn show_check(&mut self, ctx: &egui::Context) -> Outcome<()> {
+        let deposit_done = self.check_deposit_edit_done();
+        let deposit_editing = self.check_deposit_editing();
+        let clinics = super::claims_more2::check_clinics(&mut self.session);
         let Some(w) = &mut self.claim else { return Ok(()) };
         let s = &mut self.session;
+        if deposit_done {
+            if let Some((c, f, _)) = &mut w.check {
+                if let Err(e) = s.check_deposit_reload(c, f) {
+                    w.error = Some(e.0);
+                }
+            }
+        }
+        if deposit_editing {
+            return Ok(());
+        }
+        if let Some(e) = &mut w.eob {
+            if super::claims_more2::show_eob(ctx, s, e) {
+                w.eob = None;
+            }
+            return Ok(());
+        }
         if let Some(q) = w.check_question.clone() {
             let mut answer = None;
             egui::Modal::new(egui::Id::unique("check_q")).show(ctx, |ui| {
@@ -1235,7 +1287,8 @@ impl Main {
             return Ok(());
         }
         let Some((c, f, batch)) = &mut w.check else { return Ok(()) };
-        let (mut save, mut cancel) = (false, false);
+        let (mut save, mut cancel, mut edit_deposit, mut eob) = (false, false, false, false);
+        let scanned = s.eob_exists(c.payment.claim_payment_num).unwrap_or(false);
         if !*batch {
             egui::Modal::new(egui::Id::unique("check_edit")).show(ctx, |ui| {
                 ui.set_min_width(460.0);
@@ -1258,7 +1311,10 @@ impl Main {
                     super::spell::note(ui, &mut f.note, |t| t.desired_width(220.0).desired_rows(3));
                     ui.end_row();
                 });
-                check_deposit_box(ui, c, f);
+                super::claims_more2::check_group_clinic(ui, "claim_check", c, f, &clinics);
+                if check_deposit_box(ui, c, f) {
+                    edit_deposit = true;
+                }
                 if let Some(e) = &w.error {
                     ui.colored_label(Color32::DARK_RED, e);
                 }
@@ -1269,6 +1325,11 @@ impl Main {
                     });
                 });
             });
+            if edit_deposit {
+                let n = c.payment.deposit_num;
+                self.check_deposit_edit_open(n);
+                return Ok(());
+            }
             if cancel {
                 if let Some((c, _, _)) = w.check.take() {
                     if let Err(e) = s.check_cancel(&c, false) {
@@ -1306,7 +1367,10 @@ impl Main {
                 }
                 ui.end_row();
             });
-            ui.weak("Attaching other claims, EOB scans and ERAs are not built yet.");
+            ui.horizontal(|ui| {
+                ui.label(format!("EOB Scanned: {}", if scanned { "Yes" } else { "No" }));
+                eob = ui.button(if scanned { "View EOB" } else { "Scan EOB" }).clicked();
+            });
             if let Some(e) = &w.error {
                 ui.colored_label(Color32::DARK_RED, e);
             }
@@ -1317,6 +1381,13 @@ impl Main {
                 });
             });
         });
+        if eob {
+            match super::claims_more2::EobWin::open(s, c.payment.claim_payment_num) {
+                Ok(e) => w.eob = Some(e),
+                Err(e) => w.error = Some(e),
+            }
+            return Ok(());
+        }
         if cancel {
             w.batch_cancel_question = true;
         }
@@ -1362,10 +1433,12 @@ impl Main {
 
 /// FormClaimPayEdit's Auto Deposit Details: shown when auto deposits are on or a deposit is attached; an attached
 /// deposit's boxes are read-only (24.3 edits it in the deposit window).
-pub(super) fn check_deposit_box(ui: &mut egui::Ui, c: &cd_core::claims::CheckView, f: &mut cd_core::claims::CheckFields) {
+/// Returns true when its Edit button (shown for an attached deposit) is clicked.
+pub(super) fn check_deposit_box(ui: &mut egui::Ui, c: &cd_core::claims::CheckView, f: &mut cd_core::claims::CheckFields) -> bool {
     if !c.deposit_visible() {
-        return;
+        return false;
     }
+    let mut edit = false;
     let title = if c.deposit_old.as_ref().is_some_and(|d| d.deposit_account_num == 0) { "Deposit Details" } else { "Auto Deposit Details" };
     let editable = c.deposit_old.is_none();
     ui.group(|ui| {
@@ -1387,5 +1460,9 @@ pub(super) fn check_deposit_box(ui: &mut egui::Ui, c: &cd_core::claims::CheckVie
                 ui.end_row();
             });
         });
+        if c.deposit_old.is_some() {
+            edit = ui.button("Edit").on_hover_text("Edit the deposit in the deposit window").clicked();
+        }
     });
+    edit
 }

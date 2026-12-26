@@ -1,6 +1,6 @@
 //! The appointment book's Blockout menu (right-click on an empty slot) and FormScheduleBlockEdit, on
-//! cd_core::blockouts. Edit Blockout Types opens Definitions on Blockout Types; Blockout Cut-Copy-Paste and clearing for
-//! a clinic are not built.
+//! cd_core::blockouts. Edit Blockout Types opens Definitions on Blockout Types; Blockout Cut-Copy-Paste is
+//! FormBlockoutCutCopyPaste with its static clipboard.
 use super::shell::Main;
 use super::Outcome;
 use cd_core::blockouts::{Blockout, BlockoutEdit, BlockoutSave};
@@ -17,15 +17,36 @@ pub(super) enum BlockAct {
     Delete,
     ClearOp,
     ClearDay,
+    /// Clear All Blockouts for Day, Clinic only (clinics on).
+    ClearClinic,
+    /// Blockout Cut-Copy-Paste.
+    CutCopyPaste,
     Types,
+}
+
+/// FormBlockoutCutCopyPaste's static clipboard (kept between openings, emptied when the view changes).
+static CCP_CLIP: std::sync::Mutex<cd_core::blockouts::BlockoutClip> = std::sync::Mutex::new(cd_core::blockouts::BlockoutClip { start: None, end: None, view_num: 0 });
+
+/// FormBlockoutCutCopyPaste's window state.
+pub(super) struct CcpWin {
+    pub date: chrono::NaiveDate,
+    pub view_num: i64,
+    pub weekend: bool,
+    pub replace: bool,
+    pub repeat: String,
+    /// Clear Day's question.
+    pub ask_clear: Option<String>,
+    pub message: Option<String>,
 }
 
 /// The blockout window or question showing over the book.
 pub(super) enum BlockoutUi {
     /// The edit window, its replace question and its message.
     Edit { e: BlockoutEdit, ask: Option<String>, ask_delete: bool, error: Option<String> },
-    /// A clear question (OK clears): the operatory (0 for the whole day) and the date.
+    /// A clear question (OK clears): the operatory (0 for the whole day, -1 for the clicked operatory's clinic) and the date.
     Clear { op: i64, date: chrono::NaiveDate },
+    /// Blockout Cut-Copy-Paste.
+    Ccp(CcpWin),
     /// Paste's replace question: where it goes.
     PasteAsk { op: i64, at: chrono::NaiveDateTime, text: String },
     Notice(String),
@@ -88,6 +109,23 @@ impl Main {
                     notice(self, "Not authorized.".into());
                 }
             }
+            BlockAct::ClearClinic => {
+                if self.session.has_permission(cd_model::EnumPermType::Blockouts).unwrap_or(false) {
+                    self.schedule.blockout = Some(BlockoutUi::Clear { op: -op.max(1), date: at.date() });
+                } else {
+                    notice(self, "Not authorized.".into());
+                }
+            }
+            BlockAct::CutCopyPaste => {
+                if self.session.has_permission(cd_model::EnumPermType::Blockouts).unwrap_or(false) {
+                    let view_num = self.schedule.view.unwrap_or(0);
+                    CCP_CLIP.lock().unwrap_or_else(|e| e.into_inner()).open_for_view(view_num);
+                    let date = at.date();
+                    self.schedule.blockout = Some(BlockoutUi::Ccp(CcpWin { date, view_num, weekend: cd_core::blockouts::is_weekend(date), replace: true, repeat: "1".into(), ask_clear: None, message: None }));
+                } else {
+                    notice(self, "Not authorized.".into());
+                }
+            }
             BlockAct::Types => self.open_defs_at(cd_model::DefCat::BlockoutTypes),
         }
         self.after_change()
@@ -119,13 +157,26 @@ impl Main {
                 });
             }
             BlockoutUi::Clear { op, date } => {
-                let text = if *op == 0 { "Clear all blockouts for day? (This may include blockouts not shown in the current appointment view)" } else { "Clear all blockouts for day in this operatory?" };
+                let text = if *op == 0 {
+                    "Clear all blockouts for day? (This may include blockouts not shown in the current appointment view)"
+                } else if *op < 0 {
+                    "Clear all blockouts for day for this clinic?"
+                } else {
+                    "Clear all blockouts for day in this operatory?"
+                };
                 let (op, date) = (*op, *date);
                 egui::Modal::new(egui::Id::unique("blockout_clear")).show(ctx, |ui| {
                     ui.label(text);
                     ui.horizontal(|ui| {
                         if ui.button("OK").clicked() {
-                            let r = if op == 0 { self.session.blockout_clear_day(date) } else { self.session.blockout_clear_op(op, date) };
+                            let r = if op == 0 {
+                                self.session.blockout_clear_day(date)
+                            } else if op < 0 {
+                                let clinic = self.session.db.select_one::<cd_model::Operatory>(-op).ok().flatten().map(|o| o.clinic_num).unwrap_or(0);
+                                self.session.blockout_clear_clinic(clinic, date)
+                            } else {
+                                self.session.blockout_clear_op(op, date)
+                            };
                             if let Err(e) = r {
                                 new_notice = Some(e.0);
                             }
@@ -137,6 +188,105 @@ impl Main {
                         }
                     });
                 });
+            }
+            BlockoutUi::Ccp(w) => {
+                let mut clip = CCP_CLIP.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let mut clip_changed = false;
+                egui::Modal::new(egui::Id::unique("blockout_ccp")).show(ctx, |ui| {
+                    ui.set_width(300.0);
+                    ui.label(RichText::new("Blockout Cut-Copy-Paste").strong().size(15.0));
+                    if let Some(q) = w.ask_clear.clone() {
+                        ui.label(q);
+                        ui.horizontal(|ui| {
+                            if ui.button("OK").clicked() {
+                                if let Err(e) = self.session.blockout_clear_day_window(w.date) {
+                                    new_notice = Some(e.0);
+                                }
+                                changed = true;
+                                close = true;
+                            }
+                            if ui.button("Cancel").clicked() {
+                                w.ask_clear = None;
+                            }
+                        });
+                        return;
+                    }
+                    if let Some(m) = w.message.clone() {
+                        ui.label(m);
+                        if ui.button("OK").clicked() {
+                            w.message = None;
+                        }
+                        return;
+                    }
+                    if ui.button("Clear Day").clicked() {
+                        match self.session.blockout_clear_day_question() {
+                            Ok(q) => w.ask_clear = Some(q),
+                            Err(e) => w.message = Some(e.0),
+                        }
+                    }
+                    ui.group(|ui| {
+                        ui.set_width(270.0);
+                        ui.label(RichText::new("Copy").strong());
+                        ui.label("Copying only applies to the visible operatories for the current appointment view. It also does not copy to a different operatory.");
+                        ui.label("Clipboard Contents");
+                        let mut text = clip.text();
+                        ui.add_enabled(false, TextEdit::singleline(&mut text).desired_width(180.0));
+                        if ui.add(Button::new("Copy Day").min_size(vec2(75.0, 24.0))).clicked() {
+                            clip.copy_day(w.date);
+                            clip_changed = true;
+                            close = true;
+                        }
+                        if ui.add(Button::new("Copy Week").min_size(vec2(75.0, 24.0))).clicked() {
+                            clip.copy_week(w.date, w.weekend);
+                            clip_changed = true;
+                            close = true;
+                        }
+                    });
+                    ui.checkbox(&mut w.weekend, "Include Weekends");
+                    ui.group(|ui| {
+                        ui.set_width(270.0);
+                        ui.label(RichText::new("Paste").strong());
+                        ui.checkbox(&mut w.replace, "Replace Existing");
+                        let mut run: Option<Option<String>> = None;
+                        if ui.add(Button::new("Paste").min_size(vec2(75.0, 24.0))).clicked() {
+                            run = Some(None);
+                        }
+                        ui.horizontal(|ui| {
+                            if ui.add(Button::new("Repeat").min_size(vec2(75.0, 24.0))).clicked() {
+                                run = Some(Some(w.repeat.clone()));
+                            }
+                            ui.label("#");
+                            ui.add(TextEdit::singleline(&mut w.repeat).desired_width(40.0));
+                        });
+                        if let Some(rep) = run {
+                            match self.session.blockout_ccp_paste(&clip, w.date, w.weekend, w.replace, rep.as_deref()) {
+                                Ok(None) => {
+                                    changed = true;
+                                    close = true;
+                                }
+                                Ok(Some(msg)) => {
+                                    changed = true;
+                                    w.message = Some(msg);
+                                }
+                                Err(e) => w.message = Some(e.0),
+                            }
+                        }
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.add(Button::new("Close").min_size(vec2(75.0, 24.0))).clicked() {
+                            close = true;
+                        }
+                    });
+                });
+                if clip_changed {
+                    *CCP_CLIP.lock().unwrap_or_else(|e| e.into_inner()) = clip;
+                }
+                if changed && !close {
+                    // The overlap message: the window stays; refresh the book underneath.
+                    self.schedule.block_menu = None;
+                    let _ = self.after_change();
+                    return Ok(());
+                }
             }
             BlockoutUi::PasteAsk { op, at, text } => {
                 let (op, at) = (*op, *at);

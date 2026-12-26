@@ -453,7 +453,7 @@ impl Session {
         let unsched = short(self, DefCat::RecallUnschedStatus)?;
         let confirmed = short(self, DefCat::ApptConfirmed)?;
         let quick_add = short(self, DefCat::ApptProcsQuickAdd)?;
-        let providers = self.db.select::<Provider>("WHERE IsHidden = 0 ORDER BY ItemOrder", ())?;
+        let providers = self.appt_edit_providers(&appt)?;
         let employees = self.db.select::<Employee>("WHERE IsHidden = 0 ORDER BY FName, LName", ())?;
         let appt_types = self.db.select::<AppointmentType>("WHERE IsHidden = 0 OR AppointmentTypeNum = ? ORDER BY ItemOrder", (appt.appointment_type_num,))?;
         // Insurance: as booked for finished visits, the patient's current plans for the others.
@@ -1393,13 +1393,9 @@ impl Session {
     /// The status checks of Save (UpdateListAndDB), in 24.3's order. Returns a question to ask first, or the patient's
     /// current plans when un-completing or un-breaking moves the appointment to them.
     fn check_status_change(&mut self, old: &Appointment, c: &ApptChanges) -> Result<(Option<SaveAsk>, Option<(i64, i64)>)> {
-        let not_built = |what: &str| fail(format!("{what} is not built yet in this program. Use the original program for that, or keep the status."));
         if c.status == ApptStatus::Broken && !matches!(old.apt_status, ApptStatus::PtNote | ApptStatus::PtNoteCompleted) {
             if self.break_choices(old)?.is_some() && c.broken_code == 0 {
                 return fail("Please select a broken procedure type.");
-            }
-            if c.break_to == crate::appt_break::BreakTo::Pinboard {
-                return not_built("Sending a broken appointment to the pinboard from this window");
             }
             self.check_break(old, c.break_to, (c.broken_code != 0).then_some(c.broken_code))?;
         }

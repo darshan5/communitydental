@@ -24,6 +24,8 @@ pub(super) enum Sub {
     LabSelect { unattached: bool, rows: Vec<(LabCase, Vec<String>)>, sel: Option<usize> },
     /// FormLabCaseEdit, with "Delete Lab Case?" asked.
     LabEdit { e: Box<LabCaseEdit>, ask_delete: bool },
+    /// FormApptTypes in selection mode (None allowed), asked when a new appointment opens.
+    TypePick { rows: Vec<cd_model::AppointmentType>, sel: Option<usize> },
 }
 
 impl ApptEditForm {
@@ -172,6 +174,8 @@ impl ApptEditForm {
             LabAdd,
             LabEditOpen(i64),
             LabEditDone(bool),
+            /// The type prompt's answer: Some(type) to apply, None to keep the appointment's own.
+            TypePicked(Option<i64>),
         }
         let mut act = Act::None;
         let mut err: Option<String> = None;
@@ -222,6 +226,35 @@ impl ApptEditForm {
                         }
                         if ui.button("Cancel").clicked() {
                             act = Act::Close;
+                        }
+                    });
+                });
+            }
+            Sub::TypePick { rows, sel } => {
+                egui::Modal::new(egui::Id::unique("ae_type_pick")).show(ctx, |ui| {
+                    ui.set_width(340.0);
+                    ui.label(RichText::new("Select Appointment Type").strong());
+                    let mut g = Grid::new("Appointment Types", &[("Name", 200.0), ("Color", 50.0), ("Hidden", 60.0)]);
+                    for t in rows.iter() {
+                        g.add(cells(vec![t.appointment_type_name.clone(), String::new(), if t.is_hidden { "X".into() } else { String::new() }]));
+                    }
+                    // The None row, always last.
+                    g.add(cells(vec!["None".to_string(), String::new(), String::new()]));
+                    ui.allocate_ui(vec2(320.0, 360.0), |ui| {
+                        let r = widgets::grid(ui, "ae_type_grid", &g, *sel);
+                        if let Some(i) = r.clicked {
+                            *sel = Some(i);
+                        }
+                        if let Some(i) = r.double_clicked {
+                            act = Act::TypePicked(rows.get(i).map(|t| t.appointment_type_num));
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        if ui.button("OK").clicked() {
+                            act = Act::TypePicked(sel.and_then(|i| rows.get(i)).map(|t| t.appointment_type_num));
+                        }
+                        if ui.button("Cancel").clicked() {
+                            act = Act::TypePicked(None);
                         }
                     });
                 });
@@ -363,6 +396,13 @@ impl ApptEditForm {
                     let closed = self.subs.pop();
                     if matches!(closed, Some(Sub::LabSelect { .. })) {
                         self.lab_closed(s)?;
+                    }
+                }
+                Act::TypePicked(t) => {
+                    self.subs.pop();
+                    // IsNew with a type chosen: the box takes it and AptTypeHelper runs.
+                    if let Some(num) = t {
+                        self.appt_type_chosen(s, num)?;
                     }
                 }
                 Act::Prov(hyg, n) => {

@@ -1351,6 +1351,8 @@ fn claim_receive_by_procedure() {
 
 #[test]
 fn claim_receive_by_total() {
+    // claim_pay_more_test turns ClaimPayByTotalSplitsAuto off while it runs; take turns.
+    let _prefs_turn = crate::app::setup_prefs::prefs_test::TURN.lock().unwrap_or_else(|e| e.into_inner());
     let mut h = started("cd-test-claimtotal");
     let tx = cd_core::chart_entry::EnterTx { auto_answers: None, auto_asked: Default::default(), auto_used: Default::default(), auto_no: Default::default(), resume_quick: 0, resume_added: vec![], quick_seen: Default::default(), paused: Default::default(), status: cd_model::ProcStat::TP, date: String::new(), priority: 0, dx: 0, prognosis: 0, teeth: vec![], surf: String::new() };
     let n = main(&mut h).session.enter_typed_code(9001, "T1698", &tx).unwrap().added[0];

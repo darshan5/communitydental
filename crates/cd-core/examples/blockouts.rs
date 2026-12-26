@@ -77,6 +77,17 @@ fn main() {
         }
         "clearday" => s.blockout_clear_day(chrono::NaiveDate::parse_from_str(&a[1], "%Y-%m-%d").unwrap()).unwrap(),
         "clearop" => s.blockout_clear_op(a[1].parse().unwrap(), chrono::NaiveDate::parse_from_str(&a[2], "%Y-%m-%d").unwrap()).unwrap(),
+        "clearclinic" => s.blockout_clear_clinic(a[1].parse().unwrap(), chrono::NaiveDate::parse_from_str(&a[2], "%Y-%m-%d").unwrap()).unwrap(),
+        "ccp" => {
+            let d = |t: &str| chrono::NaiveDate::parse_from_str(t, "%Y-%m-%d").unwrap();
+            let clip = cd_core::blockouts::BlockoutClip { start: Some(d(&a[2])), end: Some(d(&a[3])), view_num: a[1].parse().unwrap() };
+            let rep = if a[7] == "-" { None } else { Some(a[7].as_str()) };
+            match s.blockout_ccp_paste(&clip, d(&a[4]), a[5] == "Y", a[6] == "Y", rep) {
+                Ok(None) => {}
+                Ok(Some(m)) => println!("MSG|{m}"),
+                Err(e) => println!("MSG|{}", e.0),
+            }
+        }
         m => panic!("unknown mode {m}"),
     }
     let _ = short_tod;

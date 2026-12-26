@@ -174,7 +174,9 @@ impl Main {
                 if ui.button("Send secondary claim(s) now").clicked() {
                     choice = Some(2);
                 }
-                ui.add_enabled(false, Button::new("Print secondary claim(s) now")).on_disabled_hover_text("Printing claims is not built yet in this program.");
+                if ui.button("Print secondary claim(s) now").clicked() {
+                    choice = Some(3);
+                }
                 if !force && ui.button("Do nothing").clicked() {
                     choice = Some(0);
                 }
@@ -185,6 +187,30 @@ impl Main {
                     match s.claims_send_set_waiting(&list) {
                         Err(e) => st.tell(vec![e.0]),
                         Ok(()) if c == 2 => run_send(s, st, Sending::Direct(list.iter().map(|x| x.claim_num).collect()), SendAnswers::default()),
+                        Ok(()) if c == 3 => {
+                            // The print choice: each claim printed ("Claim from <date>"), marked printed and received at
+                            // no payment when needed; stops at the first that doesn't print.
+                            for q in &list {
+                                let r = (|| -> Result<bool, String> {
+                                    let Some(c) = s.db.select_one::<cd_model::Claim>(q.claim_num).map_err(|e| e.to_string())? else { return Ok(true) };
+                                    let p = s.claim_print_prepare(c.claim_num, None).map_err(|e| e.0)?;
+                                    let title = format!("Claim from {}", cd_core::format::short_date(c.date_service));
+                                    if !super::claim_print::print_claim(s, &p, &title, 0)? {
+                                        return Ok(false);
+                                    }
+                                    s.claim_printed_from_queue(c.claim_num, &c.claim_status, c.pat_num).map_err(|e| e.0)?;
+                                    Ok(true)
+                                })();
+                                match r {
+                                    Ok(true) => {}
+                                    Ok(false) => break,
+                                    Err(e) => {
+                                        st.tell(vec![e]);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
                         Ok(()) => {}
                     }
                 }
@@ -251,7 +277,7 @@ impl Main {
         let mut open = true;
         let (mut refresh, mut close, mut hist_refresh, mut undo, mut goto_queue, mut goto_hist) = (false, false, false, false, false, false);
         let (mut validate_btn, mut send_to): (bool, Option<i64>) = (false, None);
-        let (mut preview_btn, mut blank_btn, mut print_btn) = (false, false, false);
+        let (mut preview_btn, mut blank_btn, mut print_btn, mut labels_btn) = (false, false, false, false);
         let (mut procs_not_billed, mut outstanding, mut print_list, mut next_unsent, mut delete_claim) = (false, false, false, false, false);
         let mut hist_double: Option<usize> = None;
         let can_delete = s.has_permission(cd_model::EnumPermType::ClaimDelete).unwrap_or(false);
@@ -268,7 +294,7 @@ impl Main {
                 preview_btn = ui.button("Preview").on_hover_text("Preview the Selected Claim").clicked();
                 blank_btn = ui.button("Blank").on_hover_text("Print a Blank Claim Form").clicked();
                 print_btn = ui.button("Print").on_hover_text("Print Selected Claims").clicked();
-                off(ui, "Labels", "Label printing is not built yet.");
+                labels_btn = ui.button("Labels").on_hover_text("Print Single Labels").clicked();
                 ui.separator();
                 if ui.button("Send E-Claims").on_hover_text("Send claims Electronically").clicked() {
                     send_to = Some(0);
@@ -460,6 +486,19 @@ impl Main {
             let r = s.claim_print_blank().map_err(|e| e.0).and_then(|p| super::claim_print::print_claim(s, &p, "Blank claim printed", 0));
             if let Err(e) = r {
                 st.notice = Some(e);
+            }
+        }
+        if labels_btn {
+            // toolBarButLabels_Click: the selected rows' carriers, in grid order, as one batch of carrier labels.
+            let nums: Vec<i64> = st.v.rows().iter().map(|q| q.0).filter(|n| st.selected.contains(n)).collect();
+            let r = (|| -> Result<(), String> {
+                let sheets = s.carrier_label_sheets(&nums).map_err(|e| e.0)?;
+                let title = format!("Batch of {} printed", sheets.first().map(|f| f.sheet.description.clone()).unwrap_or_default());
+                super::sheets_fill::print_sheets(s, &sheets, 2, &title, 0)?;
+                Ok(())
+            })();
+            if let Err(e) = r {
+                st.tell(vec![e]);
             }
         }
         if print_btn {

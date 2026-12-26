@@ -24,6 +24,9 @@ mod tp_sign;
 #[cfg(test)]
 mod signatures_test;
 mod claim;
+mod claims_more2;
+#[cfg(test)]
+mod claims_more2_test;
 mod pay_plan;
 mod pay_plan_more;
 mod dyn_plan;
@@ -412,6 +415,8 @@ mod claim_pay_more_test;
 mod appt_more_test;
 #[cfg(test)]
 mod appt_edit_more_test;
+#[cfg(test)]
+mod appt_more3_test;
 #[cfg(test)]
 mod appt_complete_more_test;
 #[cfg(test)]

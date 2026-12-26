@@ -2469,6 +2469,9 @@ pub struct CheckView {
     /// question in between): a new click clears both, as 24.3's next click starts over.
     pub required_logged: bool,
     pub deposit_made: Option<i64>,
+    /// The deposit was deleted through the deposit window opened by Edit (_isAutoDepositDeleted): the box hides and
+    /// no new auto deposit is made.
+    pub deposit_deleted: bool,
 }
 
 /// The "Required fields are missing..." question of the check window (FormClaimPayEdit).
@@ -2477,7 +2480,7 @@ pub const CHECK_REQUIRED_QUESTION: &str = "Required fields are missing or incorr
 impl CheckView {
     /// groupBoxDeposit.Visible: the auto deposit setting is on, or a deposit is attached.
     pub fn deposit_visible(&self) -> bool {
-        self.auto_deposit || self.deposit_old.is_some()
+        !self.deposit_deleted && (self.auto_deposit || self.deposit_old.is_some())
     }
     /// Starts a Save click: the answers and the deposit of an earlier click don't carry over.
     pub fn new_save_click(&mut self) {
@@ -2514,6 +2517,8 @@ pub struct CheckFields {
     pub deposit_amount: String,
     pub deposit_batch: String,
     pub deposit_account: i64,
+    /// comboClinic (clinics on): the check's clinic.
+    pub clinic_num: i64,
 }
 
 impl Session {
@@ -2590,7 +2595,7 @@ impl Session {
         let auto_deposit = self.db.pref("ShowAutoDeposit")?.as_deref() == Some("1");
         let deposit_old = if cp.deposit_num == 0 { None } else { self.db.select_one::<Deposit>(cp.deposit_num)? };
         let deposit_accounts = self.db.select::<Def>("WHERE Category = ? AND IsHidden = 0 ORDER BY ItemOrder", (DefCat::AutoDeposit.0,))?;
-        Ok(CheckView { old: cp.clone(), payment: cp, pay_types, pay_groups, attached, mode: CheckMode::Finalize, only_claim: 0, required, auto_deposit, deposit_old, deposit_accounts, required_ok: false, required_logged: false, deposit_made: None })
+        Ok(CheckView { old: cp.clone(), payment: cp, pay_types, pay_groups, attached, mode: CheckMode::Finalize, only_claim: 0, required, auto_deposit, deposit_old, deposit_accounts, required_ok: false, required_logged: false, deposit_made: None, deposit_deleted: false })
     }
 
     pub fn check_fields(&mut self, c: &CheckView) -> CheckFields {
@@ -2620,6 +2625,7 @@ impl Session {
             },
             deposit_batch: c.deposit_old.as_ref().map(|d| d.batch.clone()).unwrap_or_default(),
             deposit_account: c.deposit_old.as_ref().map_or(0, |d| d.deposit_account_num),
+            clinic_num: p.clinic_num,
         }
     }
 
@@ -2711,7 +2717,7 @@ impl Session {
         let type_value = self.db.select_one::<Def>(f.pay_type)?.map(|d| d.item_value).unwrap_or_default();
         if let Some(n) = c.deposit_made {
             deposit_num = n;
-        } else if c.auto_deposit && c.deposit_old.is_none() && type_value.to_lowercase() != "n" {
+        } else if c.auto_deposit && !c.deposit_deleted && c.deposit_old.is_none() && type_value.to_lowercase() != "n" {
             let dd = crate::format::parse_short_date(&f.deposit_date).unwrap_or(cd_model::table::MIN_DATE);
             if chrono::Datelike::year(&dd) < 1880 {
                 return fail("Please enter a valid Auto Deposit Date.");
@@ -2734,6 +2740,26 @@ impl Session {
                 return Ok(Some("Amount entered does not match Total Payments attached.\r\nIf you choose to continue, this insurance payment will be flagged as a partial payment, which will affect reports.\r\nClick OK to continue, or click Cancel to edit Amount.".into()));
             }
             p.is_partial = true;
+        }
+        // The attached auto deposit's amount follows the box when it was changed (ClaimPayments.HasAutoDeposit: the
+        // setting on and this the deposit's only check).
+        if let Some(d) = c.deposit_old.clone() {
+            let amount: f64 = f.deposit_amount.trim().parse().unwrap_or(0.0);
+            if !c.deposit_deleted && (amount - d.amount).abs() > 0.0000001 && c.auto_deposit && p.deposit_num != 0 {
+                let only = self.db.rows("SELECT COUNT(*) FROM claimpayment WHERE DepositNum = ?", (p.deposit_num,))?.first().map_or(0, |r| r[0].as_i64()) == 1;
+                if only {
+                    // GetDepositCur: the boxes over the deposit's other values.
+                    let mut cur = d.clone();
+                    cur.amount = amount;
+                    cur.date_deposit = crate::format::parse_short_date(&f.deposit_date).unwrap_or(cd_model::table::MIN_DATE);
+                    cur.batch = f.deposit_batch.clone();
+                    cur.deposit_account_num = f.deposit_account;
+                    self.db.update(&cur, &d)?;
+                }
+            }
+        }
+        if crate::clinics::enabled(&mut self.db)? {
+            p.clinic_num = f.clinic_num;
         }
         p.pay_type = f.pay_type;
         if f.pay_group != 0 {

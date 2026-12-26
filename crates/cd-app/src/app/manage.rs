@@ -37,6 +37,19 @@ pub(super) struct BatchWin {
     pub sel_out: Vec<usize>,
     pub confirm: Option<&'static str>,
     pub secondary: Option<String>,
+    /// Opened from a claim's insurance payments grid (IsFromClaim, not new): no Go to Account, no claim windows from
+    /// the grids, and View ERA shows.
+    pub from_claim: bool,
+    /// The outstanding claim whose window opened from a double-click; once it closes, OK attaches it.
+    pub pending_edit: Option<i64>,
+    pub pending_claim: Option<i64>,
+    pub edit_ok: bool,
+    pub edit_done: bool,
+    /// The EOB window and the carrier picker over this window.
+    pub eob: Option<super::claims_more2::EobWin>,
+    pub carrier_pick: Option<super::claims_more2::CarrierPick>,
+    /// EobAttaches.Exists: the EOB Scanned box and the View EOB / Scan EOB button.
+    pub eob_scanned: bool,
 }
 
 /// The rest of 24.3's Daily group (Import Ins Plans shows only with public health on, Collections only while the
@@ -255,6 +268,11 @@ impl Main {
     }
 
     pub(super) fn show_batch_ins(&mut self, ctx: &egui::Context) -> Outcome<()> {
+        if self.batch_ins.is_none() {
+            return Ok(());
+        }
+        let deposit_done = self.check_deposit_edit_done();
+        let deposit_editing = self.check_deposit_editing();
         let Some(b) = &mut self.batch_ins else { return Ok(()) };
         let s = &mut self.session;
         // The check window first, over everything.
@@ -294,7 +312,15 @@ impl Main {
         }
         let clinics = b.clinics.clone();
         if let Some((c, f)) = &mut b.check {
-            let (mut save, mut cancel) = (false, false);
+            if deposit_done {
+                if let Err(e) = s.check_deposit_reload(c, f) {
+                    b.error = Some(e.0);
+                }
+            }
+            if deposit_editing {
+                return Ok(());
+            }
+            let (mut save, mut cancel, mut edit_deposit) = (false, false, false);
             egui::Modal::new(egui::Id::unique("bi_check")).show(ctx, |ui| {
                 ui.set_min_width(460.0);
                 ui.label(RichText::new("Edit Insurance Payment").strong().size(15.0));
@@ -326,17 +352,19 @@ impl Main {
                     // comboClinic (clinics on): saved to the check's ClinicNum.
                     if let Some(list) = &clinics {
                         ui.label("Clinic");
-                        let name = list.iter().find(|x| x.0 == c.payment.clinic_num).map(|x| x.1.clone()).unwrap_or_else(|| "None".into());
+                        let name = list.iter().find(|x| x.0 == f.clinic_num && x.0 != 0).map(|x| x.1.clone()).unwrap_or_else(|| "None".into());
                         ComboBox::from_id_salt("bi_check_clinic").width(220.0).selected_text(name).show_ui(ui, |ui| {
-                            ui.selectable_value(&mut c.payment.clinic_num, 0, "None");
+                            ui.selectable_value(&mut f.clinic_num, 0, "None");
                             for (n, a) in list.iter().filter(|x| x.0 != 0) {
-                                ui.selectable_value(&mut c.payment.clinic_num, *n, a);
+                                ui.selectable_value(&mut f.clinic_num, *n, a);
                             }
                         });
                         ui.end_row();
                     }
                 });
-                super::claim::check_deposit_box(ui, c, f);
+                if super::claim::check_deposit_box(ui, c, f) {
+                    edit_deposit = true;
+                }
                 if let Some(e) = &b.error {
                     ui.colored_label(Color32::DARK_RED, e);
                 }
@@ -347,6 +375,11 @@ impl Main {
                     });
                 });
             });
+            if edit_deposit {
+                let n = c.payment.deposit_num;
+                self.check_deposit_edit_open(n);
+                return Ok(());
+            }
             if cancel {
                 b.check = None;
                 b.error = None;
@@ -458,6 +491,41 @@ impl Main {
         let Some(b) = &mut self.batch_ins else { return Ok(()) };
         let s = &mut self.session;
         let Some(w) = &mut b.batch else { return Ok(()) };
+        if let Some(e) = &mut w.eob {
+            if super::claims_more2::show_eob(ctx, s, e) {
+                // butView_Click: the box, the button and the grids again.
+                w.eob = None;
+                w.reload(s, true);
+            }
+            return Ok(());
+        }
+        if let Some(p) = &mut w.carrier_pick {
+            if let Some(pick) = super::claims_more2::show_carrier_pick(ctx, p) {
+                w.carrier_pick = None;
+                if let Some(name) = pick {
+                    w.carrier = name;
+                    w.reload(s, true);
+                }
+            }
+            return Ok(());
+        }
+        if w.edit_done {
+            // gridOut_CellDoubleClick after the claim window: OK attaches the claim's received lines.
+            w.edit_done = false;
+            if std::mem::take(&mut w.edit_ok) {
+                if let Some(n) = w.pending_claim.take() {
+                    if let Err(e) = s.batch_attach_after_edit(&w.check, n, w.attached.len()) {
+                        b.error = Some(e.0);
+                    }
+                }
+                w.reload(s, false);
+            }
+            w.pending_claim = None;
+        }
+        if !w.from_claim && self.claim.is_some() {
+            // The claim window opened from this window shows over it.
+            return Ok(());
+        }
         if let Some(m) = w.secondary.clone() {
             let mut ok = false;
             egui::Modal::new(egui::Id::unique("bi_secondary")).show(ctx, |ui| {
@@ -525,6 +593,10 @@ impl Main {
         }
         let (save, mut close, mut delete, mut attach, mut detach, mut up, mut down, mut edit, mut refresh) = (false, false, false, false, false, false, false, false, false);
         let mut open_claim: Option<i64> = None;
+        let (mut eob, mut pick_carrier, mut goto_top, mut goto_out, mut view_era) = (false, false, false, false, false);
+        let mut open_out: Option<i64> = None;
+        let from_claim = w.from_claim;
+        let scanned = w.eob_scanned;
         let partial = w.check.is_partial;
         egui::Modal::new(egui::Id::unique("bi_batch")).show(ctx, |ui| {
             ui.set_min_width(900.0);
@@ -533,6 +605,13 @@ impl Main {
             ui.horizontal(|ui| {
                 ui.label(format!("{}   Check # {}   Date {}   Amount {:.2}", c.carrier_name, c.check_num, cd_core::format::short_date(c.check_date), c.check_amt));
                 edit = ui.small_button("Edit").clicked();
+                ui.separator();
+                ui.label(format!("EOB Scanned: {}", if scanned { "Yes" } else { "No" }));
+                eob = ui.button(if scanned { "View EOB" } else { "Scan EOB" }).clicked();
+                if from_claim {
+                    // butViewEra: shown from a claim's window (not a new check).
+                    view_era = ui.button("View ERA").clicked();
+                }
             });
             let cols = [("#", 25.0), ("Service Date", 80.0), ("Clinic", 70.0), ("Claim Status", 80.0), ("Carrier", 186.0), ("Patient", 160.0), ("Fee", 70.0), ("Payment", 70.0)];
             let mut g = cd_core::grid::Grid::new("Attached to this Payment", &cols);
@@ -547,7 +626,10 @@ impl Main {
                 toggle(&mut w.sel_attached, i, ui.input(|x| x.modifiers.command));
             }
             if let Some(i) = r.double_clicked {
-                open_claim = w.attached.get(i).map(|c| c.claim_num);
+                // From a claim, the claim window is already open beneath (24.3 opens a second one).
+                if !from_claim {
+                    open_claim = w.attached.get(i).map(|c| c.claim_num);
+                }
             }
             let total: f64 = w.attached.iter().map(|c| c.ins_pay_amt).sum();
             ui.horizontal(|ui| {
@@ -556,13 +638,19 @@ impl Main {
                 if partial {
                     detach = ui.button("Detach").clicked();
                 }
+                if !from_claim {
+                    // menuItemGotoAccount (the grid's right-click menu).
+                    goto_top = ui.button("Go to Account").clicked();
+                }
                 ui.label(format!("Total: {total:.2}"));
             });
             if partial {
                 ui.separator();
                 ui.horizontal(|ui| {
                     ui.label("Carrier");
-                    refresh |= ui.add(TextEdit::singleline(&mut w.carrier).desired_width(160.0)).lost_focus();
+                    let (changed, pick) = super::claims_more2::carrier_box(ui, &mut w.carrier);
+                    refresh |= changed;
+                    pick_carrier = pick;
                     ui.label("Patient");
                     ui.add(TextEdit::singleline(&mut w.name).desired_width(120.0));
                     ui.label("Claim ID");
@@ -586,7 +674,17 @@ impl Main {
                 if let Some(i) = r.clicked {
                     toggle(&mut w.sel_out, shown[i], ui.input(|x| x.modifiers.command));
                 }
-                attach = ui.button("Attach").clicked();
+                if let Some(i) = r.double_clicked {
+                    if !from_claim {
+                        open_out = w.outstanding.get(shown[i]).map(|c| c.claim_num);
+                    }
+                }
+                ui.horizontal(|ui| {
+                    attach = ui.button("Attach").clicked();
+                    if !from_claim {
+                        goto_out = ui.button("Go to Account").clicked();
+                    }
+                });
             }
             if let Some(e) = &b.error {
                 ui.colored_label(Color32::DARK_RED, e);
@@ -601,6 +699,59 @@ impl Main {
         });
         if refresh {
             w.reload(s, true);
+        }
+        if eob {
+            match super::claims_more2::EobWin::open(s, w.check.claim_payment_num) {
+                Ok(e) => w.eob = Some(e),
+                Err(e) => b.error = Some(e),
+            }
+            return Ok(());
+        }
+        if pick_carrier {
+            match super::claims_more2::CarrierPick::open(s) {
+                Ok(p) => w.carrier_pick = Some(p),
+                Err(e) => b.error = Some(e),
+            }
+            return Ok(());
+        }
+        if view_era {
+            // EtransL.ViewEra for the attached claims.
+            let claims: Vec<i64> = w.attached.iter().map(|c| c.claim_num).collect();
+            match s.db.rows(
+                &format!(
+                    "SELECT DISTINCT EtransNum FROM etrans835attach WHERE ClaimNum IN ({}) ORDER BY EtransNum",
+                    if claims.is_empty() { "0".to_string() } else { claims.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(",") }
+                ),
+                (),
+            ) {
+                Ok(rows) if rows.is_empty() => b.error = Some("No ERAs are attached to the claims on this payment.".into()),
+                Ok(rows) => {
+                    let n = rows[0][0].as_i64();
+                    return self.era_view_from(n);
+                }
+                Err(e) => b.error = Some(e.to_string()),
+            }
+        }
+        if goto_top || goto_out {
+            // menuItemGotoAccount / menuItemGotoOut: one row selected and the Account module allowed.
+            let list = if goto_top { &w.sel_attached } else { &w.sel_out };
+            let rows = if goto_top { &w.attached } else { &w.outstanding };
+            if list.len() == 1 && s.require(cd_model::EnumPermType::AccountModule).is_ok() {
+                if let Some(c) = rows.get(list[0]) {
+                    let pat = c.pat_num;
+                    self.batch_ins = None;
+                    self.select_patient_num(pat)?;
+                    self.switch_module(super::shell::Module::Account)?;
+                    return Ok(());
+                }
+            }
+        }
+        if let Some(n) = open_out {
+            if s.require(cd_model::EnumPermType::ClaimView).is_ok() {
+                w.pending_edit = Some(n);
+                w.pending_claim = Some(n);
+                return self.edit_claim(n);
+            }
         }
         if attach {
             b.error = None;
@@ -692,8 +843,16 @@ impl BatchState {
         self.refresh_list(s);
     }
 
+    /// gridPay_CellDoubleClick in the claim window: the batch window for that check, IsFromClaim but not new.
+    pub(super) fn open_batch_from_claim(&mut self, s: &mut cd_core::Session, check: cd_model::ClaimPayment) {
+        self.open_batch(s, check);
+        if let Some(w) = &mut self.batch {
+            w.from_claim = true;
+        }
+    }
+
     fn open_batch(&mut self, s: &mut cd_core::Session, check: cd_model::ClaimPayment) {
-        let mut w = BatchWin { check, attached: vec![], outstanding: vec![], carrier: String::new(), name: String::new(), claim_id: String::new(), sel_attached: vec![], sel_out: vec![], confirm: None, secondary: None };
+        let mut w = BatchWin { check, attached: vec![], outstanding: vec![], carrier: String::new(), name: String::new(), claim_id: String::new(), sel_attached: vec![], sel_out: vec![], confirm: None, secondary: None, from_claim: false, pending_edit: None, pending_claim: None, edit_ok: false, edit_done: false, eob: None, carrier_pick: None, eob_scanned: false };
         w.carrier = w.check.carrier_name.clone();
         w.reload(s, true);
         self.batch = Some(w);
@@ -713,6 +872,7 @@ impl BatchWin {
             self.check = c;
         }
         self.attached = s.batch_attached(self.check.claim_payment_num).unwrap_or_default();
+        self.eob_scanned = s.eob_exists(self.check.claim_payment_num).unwrap_or(false);
         if outstanding && self.check.is_partial {
             self.outstanding = s.batch_outstanding(&self.carrier).unwrap_or_default();
         }
@@ -724,7 +884,10 @@ impl BatchWin {
 #[cfg(test)]
 impl BatchWin {
     pub(super) fn for_test(check: cd_model::ClaimPayment) -> BatchWin {
-        BatchWin { check, attached: vec![], outstanding: vec![], carrier: String::new(), name: String::new(), claim_id: String::new(), sel_attached: vec![], sel_out: vec![], confirm: None, secondary: None }
+        BatchWin { check, attached: vec![], outstanding: vec![], carrier: String::new(), name: String::new(), claim_id: String::new(), sel_attached: vec![], sel_out: vec![], confirm: None, secondary: None, from_claim: false, pending_edit: None, pending_claim: None, edit_ok: false, edit_done: false, eob: None, carrier_pick: None, eob_scanned: false }
+    }
+    pub(super) fn reload_for_test(&mut self, s: &mut cd_core::Session) {
+        self.reload(s, true);
     }
 }
 

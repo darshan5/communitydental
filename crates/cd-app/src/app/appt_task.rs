@@ -21,6 +21,8 @@ pub(super) struct State {
     pub(super) pick: Option<Pick>,
     /// The new task and the other lists to copy it to after its window closes saved.
     pub(super) pending: Option<(i64, Vec<i64>)>,
+    /// FormTasksForAppt: the appointment, its rows, and the task opened from it (the grid refills when it closes).
+    pub(super) list: Option<(i64, Vec<cd_core::task_search::TaskSearchRow>, Option<i64>)>,
 }
 
 impl Main {
@@ -40,7 +42,9 @@ impl Main {
                 return self.tasks_push_edit(e);
             }
             if tasks.len() > 1 {
-                self.info = Some("This appointment has several tasks; the list of them (FormTasksForAppt) is not built yet in this program.".into());
+                // Many attached: FormTasksForAppt.
+                let rows = s.appt_task_rows(apt_num).map_err(|e| e.0)?;
+                self.appt_task.list = Some((apt_num, rows, None));
                 return Ok(());
             }
         }
@@ -62,6 +66,7 @@ impl Main {
                 }
             }
         }
+        self.appt_task_list_show(ctx)?;
         let Some(p) = &mut self.appt_task.pick else { return Ok(()) };
         let mut open = true;
         let (mut ok, mut cancel, mut refill) = (false, false, false);
@@ -130,8 +135,70 @@ impl Main {
     }
 }
 
+impl Main {
+    /// FormTasksForAppt: Created, Completed, Description (the row's note under it, its colour); double-click opens the
+    /// task, and the grid refills when the task window closes.
+    fn appt_task_list_show(&mut self, ctx: &egui::Context) -> Outcome<()> {
+        let Some((apt, _, editing)) = &self.appt_task.list else { return Ok(()) };
+        let apt = *apt;
+        if let Some(num) = *editing {
+            if self.task_edit_open_for(num) {
+                return Ok(());
+            }
+            let rows = self.session.appt_task_rows(apt).map_err(|e| e.0)?;
+            self.appt_task.list = Some((apt, rows, None));
+        }
+        let Some((_, rows, _)) = &self.appt_task.list else { return Ok(()) };
+        let mut open = true;
+        let mut opened: Option<i64> = None;
+        egui::Window::new("Tasks for Appointment").id(egui::Id::unique("appt_task_list")).collapsible(false).open(&mut open).default_size(vec2(520.0, 360.0)).show(ctx, |ui| {
+            egui::Grid::new("appt_task_list_grid").striped(true).num_columns(3).min_col_width(70.0).show(ui, |ui| {
+                ui.strong("Created");
+                ui.strong("Completed");
+                ui.strong("Description");
+                ui.end_row();
+                for r in rows {
+                    let c = Color32::from_rgb((r.color >> 16) as u8, (r.color >> 8) as u8, r.color as u8);
+                    let a = ui.add(egui::Label::new(RichText::new(&r.created).color(c)).sense(egui::Sense::click()));
+                    let b = ui.add(egui::Label::new(RichText::new(&r.completed).color(c)).sense(egui::Sense::click()));
+                    let mut text = r.description.clone();
+                    if !r.note.is_empty() {
+                        text += &format!("\n{}", r.note);
+                    }
+                    let d = ui.add(egui::Label::new(RichText::new(text).color(c)).sense(egui::Sense::click()));
+                    if a.double_clicked() || b.double_clicked() || d.double_clicked() {
+                        opened = Some(r.task_num);
+                    }
+                    ui.end_row();
+                }
+            });
+        });
+        if !open {
+            self.appt_task.list = None;
+            return Ok(());
+        }
+        if let Some(num) = opened {
+            match self.session.task_edit_open(num) {
+                Ok(e) => {
+                    self.tasks_push_edit(e)?;
+                    if let Some(l) = &mut self.appt_task.list {
+                        l.2 = Some(num);
+                    }
+                }
+                Err(_) => self.info = Some("The task no longer exists.".into()),
+            }
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 impl Main {
+    /// FormTasksForAppt's rows, when it is open.
+    pub(super) fn appt_task_test_list(&self) -> Option<Vec<String>> {
+        self.appt_task.list.as_ref().map(|(_, rows, _)| rows.iter().map(|r| format!("{} {}", r.description, r.note)).collect())
+    }
+
     /// Picks the list with this description in the open picker; false when it isn't offered.
     pub(super) fn appt_task_test_pick(&mut self, descript: &str) -> bool {
         let Some(p) = &mut self.appt_task.pick else { return false };

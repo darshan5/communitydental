@@ -1042,13 +1042,9 @@ impl Session {
     }
 }
 
-/// Providers.GetFormalName: first name, middle initial, last name, then the suffix.
+/// Providers.GetFormalName(provNum), the static one Mounts.ReplaceMount uses: "First Last, Suffix", no middle initial.
 fn formal_name(p: &Provider) -> String {
-    let mut s = p.f_name.clone();
-    if !p.mi.is_empty() {
-        s += &format!(" {}", p.mi);
-    }
-    s += &format!(" {}", p.l_name);
+    let mut s = format!("{} {}", p.f_name, p.l_name);
     if !p.suffix.is_empty() {
         s += &format!(", {}", p.suffix);
     }
