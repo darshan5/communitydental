@@ -5,10 +5,12 @@ use super::{Outcome, RED};
 use cd_core::schedule::{Block, Day, Span};
 use cd_model::{ApptStatus, ApptViewAlignment, ApptViewStackBehavior};
 use chrono::{Local, NaiveDate, Timelike};
-use eframe::egui::{self, pos2, vec2, RichText, Align2, Color32, ComboBox, FontId, Painter, Pos2, Rect, ScrollArea, Sense, Shape, Stroke, StrokeKind};
+use eframe::egui::{self, pos2, vec2, RichText, Align2, Color32, FontId, Painter, Pos2, Rect, ScrollArea, Sense, Shape, Stroke, StrokeKind};
 
 #[path = "appts_week.rs"]
 mod week;
+#[path = "appts_panel.rs"]
+pub(super) mod panel;
 
 pub(super) struct Schedule {
     pub date: NaiveDate,
@@ -35,11 +37,14 @@ pub(super) struct Schedule {
     pub week_data: Option<cd_core::schedule::Week>,
     /// The week the week view was last scrolled to its start time for.
     pub week_scrolled: Option<NaiveDate>,
+    /// The right-hand panel, and how many times the book was read (the panel reads again after each).
+    pub panel: panel::Panel,
+    pub reloads: u64,
 }
 
 impl Schedule {
     pub fn new() -> Schedule {
-        Schedule { date: Local::now().date_naive(), day: None, view: None, drawn: vec![], selected_apt: 0, scrolled: None, pinboard: vec![], pin_selected: None, blockout: None, blockout_clip: None, block_menu: None, print: None, week: false, week_data: None, week_scrolled: None }
+        Schedule { date: Local::now().date_naive(), day: None, view: None, drawn: vec![], selected_apt: 0, scrolled: None, pinboard: vec![], pin_selected: None, blockout: None, blockout_clip: None, block_menu: None, print: None, week: false, week_data: None, week_scrolled: None, panel: Default::default(), reloads: 0 }
     }
 }
 
@@ -108,70 +113,20 @@ const TIMEBAR: Color32 = Color32::from_rgb(236, 238, 242);
 impl Main {
     pub(super) fn show_schedule(&mut self, ui: &mut egui::Ui) -> Outcome<()> {
         self.show_appt_toolbar(ui)?;
-        let mut refresh = false;
-        let mut date = self.schedule.date;
+        let refresh = false;
+        let date = self.schedule.date;
         let mut view = self.schedule.view;
-        let mut week = self.schedule.week;
+        let week = self.schedule.week;
         let week_range = self.schedule.week_data.as_ref().map(|w| (w.start, w.end));
-        ui.horizontal_wrapped(|ui| {
-            // toggleDayWeek.
-            if ui.selectable_label(!week, "Day").on_hover_text("Show one day").clicked() {
-                week = false;
+        // The day or week showing, over the book (the panel at the right has the date buttons).
+        match week_range.filter(|_| week) {
+            Some((start, end)) if start <= date && date <= end => {
+                ui.heading(format!("{} - {}", start.format("%A, %B %-d, %Y"), end.format("%A, %B %-d, %Y")));
             }
-            if ui.selectable_label(week, "Week").on_hover_text("Show the week").clicked() {
-                week = true;
+            _ => {
+                ui.heading(date.format("%A, %B %-d, %Y").to_string());
             }
-            ui.separator();
-            if ui.button("Previous day").clicked() {
-                date = date.pred_opt().unwrap_or(date);
-            }
-            if ui.button("Today").clicked() {
-                date = Local::now().date_naive();
-            }
-            if ui.button("Next day").clicked() {
-                date = date.succ_opt().unwrap_or(date);
-            }
-            // butBackWeek / butFwdWeek: seven days either way.
-            if ui.button("Previous week").clicked() {
-                date -= chrono::TimeDelta::days(7);
-            }
-            if ui.button("Next week").clicked() {
-                date += chrono::TimeDelta::days(7);
-            }
-            // butBackMonth / butFwdMonth: AddMonths, the day kept or the month's last.
-            if ui.button("Previous month").clicked() {
-                date = date.checked_sub_months(chrono::Months::new(1)).unwrap_or(date);
-            }
-            if ui.button("Next month").clicked() {
-                date = date.checked_add_months(chrono::Months::new(1)).unwrap_or(date);
-            }
-            refresh = ui.button("Refresh").clicked();
-            match week_range.filter(|_| week) {
-                Some((start, end)) if start <= date && date <= end => {
-                    ui.heading(format!("{} - {}", start.format("%A, %B %-d, %Y"), end.format("%A, %B %-d, %Y")));
-                }
-                _ => {
-                    ui.heading(date.format("%A, %B %-d, %Y").to_string());
-                }
-            }
-            ui.separator();
-            if let Some(day) = &self.schedule.day {
-                // As in the original: "none" first, then the views; the first twelve named after their function keys.
-                let label = |i: usize, name: &str| if i < 12 { format!("F{}-{name}", i + 1) } else { name.to_string() };
-                let current = day.views.iter().position(|v| v.0 == day.view).map_or("none".to_string(), |i| label(i, &day.views[i].1));
-                ui.label("View");
-                ComboBox::from_id_salt("appt_view").selected_text(current).show_ui(ui, |ui| {
-                    if ui.selectable_label(day.view == 0, "none").clicked() {
-                        view = Some(0);
-                    }
-                    for (i, (num, name)) in day.views.iter().enumerate() {
-                        if ui.selectable_label(day.view == *num, label(i, name)).clicked() {
-                            view = Some(*num);
-                        }
-                    }
-                });
-            }
-        });
+        }
         if let Some(day) = &self.schedule.day {
             for (i, key) in [egui::Key::F1, egui::Key::F2, egui::Key::F3, egui::Key::F4, egui::Key::F5, egui::Key::F6, egui::Key::F7, egui::Key::F8, egui::Key::F9, egui::Key::F10, egui::Key::F11, egui::Key::F12].into_iter().enumerate() {
                 if ui.input(|inp| inp.key_pressed(key)) {
@@ -191,7 +146,10 @@ impl Main {
         if refresh || changed_view || self.schedule.day.as_ref().is_none_or(|d| d.date != date) {
             let loaded = self.session.db.ensure_connected().map_err(cd_core::Error::from).and_then(|_| self.session.schedule(date, view));
             match loaded {
-                Ok(day) => self.schedule.day = Some(day),
+                Ok(day) => {
+                    self.schedule.day = Some(day);
+                    self.schedule.reloads += 1;
+                }
                 Err(e) => {
                     // An empty day stops it trying again every frame; Refresh tries again.
                     self.schedule.day = Some(Day { date, increment: 10, rows_per_incr: 1, ..Default::default() });
@@ -243,55 +201,28 @@ impl Main {
             }
         };
         self.schedule.scrolled = Some(day.date);
-        let mut pin_clear = false;
-        let mut pin_pick: Option<usize> = None;
-        let pins = self.schedule.pinboard.clone();
-        let pin_selected = self.schedule.pin_selected;
-        let (picked, drawn) = ui
+        // The period the panel shows (the week's days in week view) and the visible operatories and provider bars.
+        let (p_start, p_end) = week_data.map_or((day.date, day.date), |w| (w.start, w.end));
+        let ops: Vec<i64> = day.columns.iter().map(|c| c.op_num).collect();
+        let provs: Vec<i64> = day.prov_bars.iter().map(|b| b.prov_num).collect();
+        let book_w = (ui.available_width() - panel::PANEL_WIDTH - 10.0).max(300.0);
+        let row = ui
             .horizontal_top(|ui| {
-                let book_w = (ui.available_width() - 190.0).max(300.0);
                 let out = ui
                     .allocate_ui_with_layout(vec2(book_w, ui.available_height()), egui::Layout::top_down(egui::Align::Min), |ui| match week_data {
                         Some(w) => week::draw_week(ui, w, self.schedule.selected_apt, scroll_to, ortho_item.as_deref(), &block_menu),
                         None => draw_day(ui, day, self.schedule.selected_apt, scroll_to, ortho_item.as_deref(), &block_menu),
                     })
                     .inner;
-                ui.vertical(|ui| {
-                    ui.set_width(180.0);
-                    ui.label(RichText::new("Pinboard").strong());
-                    for (i, item) in pins.iter().enumerate() {
-                        let id = egui::Id::unique(("pin", item.apt_num));
-                        let selected = pin_selected == Some(i);
-                        let r = ui.dnd_drag_source(id, PinDrag { apt_num: item.apt_num, minutes: item.minutes }, |ui| {
-                            egui::Frame::new()
-                                .fill(rgb(item.color))
-                                .stroke(Stroke::new(if selected { 2.0 } else { 1.0 }, Color32::from_gray(if selected { 20 } else { 120 })))
-                                .inner_margin(4)
-                                .show(ui, |ui| {
-                                    ui.set_width(168.0);
-                                    ui.label(RichText::new(&item.patient).strong().color(Color32::BLACK));
-                                    ui.label(RichText::new(&item.procs).small().color(Color32::BLACK));
-                                    ui.label(RichText::new(format!("{} min", item.minutes)).small().color(Color32::BLACK));
-                                });
-                        });
-                        if r.response.clicked() {
-                            pin_pick = Some(i);
-                        }
-                    }
-                    if pins.is_empty() {
-                        ui.label(RichText::new("Drag an appointment here with Copy to Pinboard (right-click it).").small());
-                    }
-                    ui.add_space(4.0);
-                    pin_clear = ui.button("Clear").on_hover_text("Clear the selected appointment off the pinboard").clicked();
-                });
                 out
-            })
-            .inner;
-        if let Some(i) = pin_pick {
-            self.schedule.pin_selected = Some(i);
-        }
-        if pin_clear {
-            self.clear_pin()?;
+            });
+        let (picked, drawn) = row.inner;
+        // The panel beside the book (drawn after, in the space the book left).
+        let top = row.response.rect.top();
+        let panel_rect = egui::Rect::from_min_size(egui::pos2(row.response.rect.left() + book_w + 8.0, top), vec2(panel::PANEL_WIDTH, (ui.max_rect().bottom() - top).max(200.0)));
+        let mut panel_ui = ui.new_child(egui::UiBuilder::new().max_rect(panel_rect).layout(egui::Layout::top_down(egui::Align::Min)));
+        if let Some(a) = self.draw_appt_panel(&mut panel_ui, p_start, p_end, &ops, &provs)? {
+            self.panel_action(a)?;
         }
         self.schedule.drawn = drawn;
         match picked {

@@ -64,6 +64,7 @@ pub(super) struct Main {
     pub schedule: Schedule,
     pub chart: Option<Box<Chart>>,
     pub family: Option<FamilyModule>,
+    pub fam_tools: super::family_tools::State,
     pub treat_plan: Option<Box<super::treat_plan::TreatPlanView>>,
     pub account: Option<Box<super::account::AccountView>>,
     pub commlog: Option<CommlogForm>,
@@ -284,6 +285,7 @@ impl Main {
             pick_for: None,
             schedule: Schedule::new(),
             family: None,
+            fam_tools: Default::default(),
             treat_plan: None,
             account: None,
             commlog: None,
@@ -535,6 +537,7 @@ impl Main {
         result = result.and(self.user_query_show(ui.ctx()));
         result = result.and(self.sheets_fill_show(ui.ctx()));
         result = result.and(self.screening_show(ui.ctx()));
+        result = result.and(self.family_tools_show(ui.ctx()));
         match self.patient_add_show(ui.ctx()) {
             Ok(Some(n)) => result = result.and(self.patient_add_finish(n)),
             Ok(None) => {}
@@ -1958,6 +1961,10 @@ pub enum PickFor {
     DbmPat,
     /// The saved treatment plan's responsible party.
     TpRespParty,
+    /// The Family module's Move: the family to move to.
+    FamMove,
+    /// The Family module's super family Add: the family to add.
+    FamSuperAdd,
 }
 
 impl Main {
@@ -1973,6 +1980,8 @@ impl Main {
             PickFor::MergeFrom => self.tools_more_pat_picked(pat_num, false),
             PickFor::TpRespParty => self.tp_party_picked(pat_num),
             PickFor::DbmPat => self.pat_dbm_picked(pat_num),
+            PickFor::FamMove => self.family_move_picked(pat_num),
+            PickFor::FamSuperAdd => self.family_super_picked(pat_num),
         }
     }
 }

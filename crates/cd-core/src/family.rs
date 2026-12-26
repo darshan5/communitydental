@@ -19,6 +19,8 @@ pub struct FamilyModule {
     pub ins_grid: Grid,
     /// The discount plan the insurance grid shows (0 for none), to notice another user's change.
     pub discount_plan_num: i64,
+    /// The super family grid and its selected row, when it shows (super families on and the patient in one).
+    pub super_grid: Option<(Grid, Option<usize>)>,
 }
 
 /// Indexes into the MiscColors definitions (DefCatMiscColors).
@@ -107,6 +109,7 @@ impl Session {
             recall_grid: self.recall_grid(&ctx, &patient, &recalls)?,
             ins_grid: self.ins_grid(&ctx, &patient, &family)?,
             discount_plan_num: self.db.select::<DiscountPlanSub>("WHERE PatNum = ? LIMIT 1", (patient.pat_num,))?.pop().map_or(0, |s| s.discount_plan_num),
+            super_grid: self.family_super_grid(patient.pat_num)?,
             members,
             patient,
         })

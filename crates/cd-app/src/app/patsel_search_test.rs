@@ -134,7 +134,8 @@ fn patient_select_searches() {
     h.run_steps(4);
     clear_boxes(&mut h);
     typed(&mut h, "Patient Number", "abc");
-    h.get_by_role_and_label(Role::Button, "Search").click();
+    // The patient select window's Search: the appointment panel has a (greyed) Search button too, drawn under the window.
+    h.get_all_by_role_and_label(Role::Button, "Search").last().expect("the Search button").click();
     h.run_steps(3);
     assert_eq!(found(&mut h), Vec::<i64>::new());
     assert_eq!(label(&mut h), "0 Records Displayed Out of Many");

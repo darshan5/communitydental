@@ -24,13 +24,18 @@ impl Main {
                 }
             }
         }
-        let Some(f) = &self.family else { return Ok(()) };
         let mut pick = None;
         let mut edit: Option<(i64, bool)> = None;
         let mut pat_field: Option<(String, i64)> = None;
         // gridPat's Referral rows: the patient's referrals window.
         let mut referrals = false;
         // As in the original: family members and recall across the top, patient information down the left, insurance beside it.
+        let mut toolbar_result = Ok(());
+        egui::Panel::top("family_toolbar").show(ui, |ui| {
+            toolbar_result = self.family_toolbar(ui, patient.pat_num);
+        });
+        toolbar_result?;
+        let Some(f) = &self.family else { return Ok(()) };
         let top = (ui.available_height() * 0.24).clamp(140.0, 240.0);
         egui::Panel::top("family_top").exact_size(top).show(ui, |ui| {
             let full = ui.available_size();
@@ -63,25 +68,28 @@ impl Main {
                 }
             }
         });
-        // The toolbar's Discount Plan button, and gridIns' double click for a patient with a discount plan.
-        let mut discount_button = false;
+        // gridIns' double click for a patient with a discount plan (the toolbar's button is in the toolbar).
         let mut discount_grid = false;
+        let mut super_pick = None;
+        if let Some((g, sel)) = &f.super_grid {
+            let width: f32 = g.columns.iter().map(|c| c.width).sum::<f32>() + 16.0;
+            egui::Panel::left("family_super").exact_size(width).show(ui, |ui| {
+                let r = grid(ui, "super_family", g, *sel);
+                // gridSuperFam_CellClick: the family's guarantor picked.
+                super_pick = r.clicked.map(|i| g.rows[i].key);
+            });
+        }
         egui::CentralPanel::default().show(ui, |ui| {
-            if ui.button("Discount Plan").clicked() {
-                discount_button = true;
-            }
             let r = grid(ui, "insurance", &f.ins_grid, None);
             if r.double_clicked.is_some() && f.discount_plan_num != 0 {
                 discount_grid = true;
             }
         });
         let shown_plan = f.discount_plan_num;
-        if discount_button {
-            self.discount_plan_family_button(patient.pat_num);
-        } else if discount_grid {
+        if discount_grid {
             self.discount_plan_family_grid(patient.pat_num, shown_plan);
         }
-        match pick {
+        match pick.or(super_pick) {
             Some(num) if num != patient.pat_num => self.select_patient_num(num)?,
             _ => {}
         }

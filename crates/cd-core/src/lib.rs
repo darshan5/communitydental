@@ -1,6 +1,7 @@
 //! The rules of the practice, on top of its tables. Where the code comes from: see NOTICE.
 pub mod appt_edit;
 pub mod appt_lists;
+pub mod appt_panel;
 pub mod appt_lists2;
 pub mod appt_more3;
 pub mod ins_verify;
@@ -129,6 +130,7 @@ pub mod treat_plan;
 pub mod treat_plan_print;
 pub mod treat_plan_more;
 pub mod family;
+pub mod family_tools;
 pub mod format;
 pub mod grid;
 pub mod notes;

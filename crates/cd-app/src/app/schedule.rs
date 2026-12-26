@@ -47,6 +47,15 @@ pub(super) struct DayWin {
 }
 
 impl Main {
+    /// FormScheduleDayEdit for one day over the schedule window (the Appointments module's Emp and Prov grids).
+    pub(super) fn open_schedule_day(&mut self, date: chrono::NaiveDate) {
+        let Some(st) = self.sched_win.as_mut() else { return };
+        match self.session.schedule_day_open_for(date, st.win.filter.clinic_num) {
+            Ok(day) => st.day = Some(DayWin { day, provs: vec![], emps: vec![], tab_providers: true, search: String::new(), selected: vec![], error: None, edit: None, question: None }),
+            Err(e) => st.error = Some(e.0),
+        }
+    }
+
     pub(super) fn open_schedule(&mut self, employees_picked: Vec<i64>) -> Outcome<()> {
         self.session.db.ensure_connected().map_err(|e| e.to_string())?;
         match self.session.schedule_window(&employees_picked) {

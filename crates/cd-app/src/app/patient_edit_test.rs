@@ -125,7 +125,8 @@ fn patient_edit_from_the_family_module() {
     h.run_steps(3);
     assert_eq!(main(&mut h).patient.as_ref().unwrap().pat_num, 9871);
     assert!(main(&mut h).patient_add.edit.is_some(), "{:?}", h.state().message);
-    h.get_by_role_and_label(Role::Button, "Add").click();
+    // The edit window's Add (the Family toolbar's Add is behind it).
+    h.get_all_by_role_and_label(Role::Button, "Add").last().unwrap().click();
     h.run_steps(3);
     assert!(h.query_by_label("Family Relationship").is_some());
     {

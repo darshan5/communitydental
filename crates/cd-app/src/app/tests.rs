@@ -2843,7 +2843,8 @@ fn perio_window() {
         assert_eq!((c, r), (1, 5), "the first probing cell of tooth 1");
     }
     for n in ["3", "4", "5"] {
-        h.get_by_role_and_label(Role::Button, n).click();
+        // The perio window's keypad: the appointment panel's month calendar has day buttons with the same labels underneath.
+        h.get_all_by_role_and_label(Role::Button, n).last().expect("the keypad button").click();
         h.run_steps(1);
     }
     {

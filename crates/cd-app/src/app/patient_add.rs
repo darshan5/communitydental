@@ -44,6 +44,8 @@ pub struct State {
     /// The last patient the edit window saved (for windows that open it and read its result: the screening group's
     /// patient list).
     pub saved_pat: Option<i64>,
+    /// The Family module's Add: the window's patient whose family the new member joins after OK.
+    pub family_add_from: Option<i64>,
 }
 
 /// FrmPatientRaceEthnicity on screen.
@@ -522,6 +524,10 @@ impl Main {
         if cancel {
             let e = st.edit.take().unwrap();
             self.session.patient_edit_cancel(&e).map_err(|e| e.0)?;
+            // The Family module's Add: the module filled again for its patient.
+            if self.patient_add.family_add_from.take().is_some() {
+                self.family = None;
+            }
             return Ok(None);
         }
         if !save {
@@ -546,6 +552,10 @@ impl Main {
                         self.select_patient(p)?;
                     }
                     return Ok(None);
+                }
+                if let Some(cur) = self.patient_add.family_add_from.take() {
+                    // Joins the family once kept; then picked, as GlobalFormOpenDental.PatientSelected.
+                    self.session.family_add_finish(n, cur).map_err(|e| e.0)?;
                 }
                 self.session.patient_added(n).map_err(|e| e.0)?;
                 Ok(Some(n))

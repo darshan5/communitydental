@@ -158,7 +158,8 @@ fn dated_trunk_search_history_reply_change_user_and_popups() {
     // The Search window opens from the Tasks window.
     main(&mut h).open_tasks().unwrap();
     h.run_steps(4);
-    h.query_all_by_role_and_label(Role::Button, "Search").next().expect("Search").click();
+    // The Tasks window's Search (the appointment panel's Search is underneath).
+    h.query_all_by_role_and_label(Role::Button, "Search").last().expect("Search").click();
     h.run_steps(4);
     assert!(h.query_by_label("Include Task Notes").is_some(), "the Search window");
     drop(h);

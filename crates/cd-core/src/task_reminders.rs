@@ -25,6 +25,10 @@ impl ReminderTracker {
     pub fn reset(&mut self) {
         self.reminders = None;
     }
+    /// The reminder tasks tracked (the Appointments module's Reminders tab), with IsUnread.
+    pub fn list(&self) -> Vec<(Task, bool)> {
+        self.reminders.clone().unwrap_or_default()
+    }
     /// The due reminders waiting for windows to close.
     pub fn waiting(&self) -> Vec<i64> {
         self.over_limit.iter().map(|t| t.task_num).collect()

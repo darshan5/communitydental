@@ -15,6 +15,7 @@ mod appts;
 mod appts_other;
 mod chart;
 mod family;
+mod family_tools;
 mod payment;
 mod pay_plan_pick;
 mod proc_edit;
@@ -426,6 +427,8 @@ mod appt_edit_more_test;
 mod appt_more3_test;
 #[cfg(test)]
 mod appt_week_test;
+#[cfg(test)]
+mod appt_panel_test;
 #[cfg(test)]
 mod appt_complete_more_test;
 #[cfg(test)]
