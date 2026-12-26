@@ -24,22 +24,40 @@ pub(super) struct ReportPreview {
     texture: Option<((usize, u32), egui::TextureHandle)>,
     /// The preview area's height when last shown, for "100".
     view_h: f32,
+    /// A window 24.3 prints as a grid: its printout (shown and printed in place of the report's pages) and the
+    /// text the print is logged with; Wrap Text does not apply to it.
+    pub grid: Option<(cd_core::grid_print::GridPrint, String)>,
 }
 
 impl ReportPreview {
     /// A report ready to preview, wrapped as the ReportsWrapColumns preference says.
     pub fn new(report: Report, wrap: bool) -> ReportPreview {
         let doc = report.doc(wrap);
-        ReportPreview { report, doc, page: 0, zoom: None, wrap, error: None, notice: None, export_to: None, texture: None, view_h: 0.0 }
+        ReportPreview { report, doc, page: 0, zoom: None, wrap, error: None, notice: None, export_to: None, texture: None, view_h: 0.0, grid: None }
+    }
+
+    /// A report 24.3 prints as a grid (ReportOutput.grid): its pages are the grid printout.
+    pub fn with_grid(report: Report, wrap: bool, grid: (cd_core::grid_print::GridPrint, String)) -> ReportPreview {
+        let mut p = ReportPreview::new(report, wrap);
+        p.doc = grid.0.doc();
+        p.grid = Some(grid);
+        p
+    }
+
+    fn landscape(&self) -> bool {
+        self.grid.as_ref().map_or(self.report.landscape, |g| g.0.landscape)
     }
 
     fn paper_h(&self) -> f32 {
         // SetDefaultZoom: the paper's height, or its width when landscape (the paper size is the portrait one).
-        if self.report.landscape { 850.0 } else { 1100.0 }
+        if self.landscape() { 850.0 } else { 1100.0 }
     }
 
     /// OnWrapText_Click: wrap or not, the pages laid out again from the first.
     pub fn toggle_wrap(&mut self) {
+        if self.grid.is_some() {
+            return;
+        }
         self.wrap = !self.wrap;
         self.doc = self.report.doc(self.wrap);
         self.page = 0;
@@ -77,8 +95,11 @@ impl ReportPreview {
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     if ui.button("Print").clicked() {
-                        let title = format!("Report printed {}", self.report.name);
-                        self.error = super::printing::print_logged(s, &self.doc, &title, self.report.landscape, 0).err();
+                        let title = match &self.grid {
+                            Some((_, log)) => log.clone(),
+                            None => format!("Report printed {}", self.report.name),
+                        };
+                        self.error = super::printing::print_logged(s, &self.doc, &title, self.landscape(), 0).err();
                     }
                     ui.separator();
                     if ui.add(Button::new("<")).on_hover_text("Go Back One Page").clicked() && self.page > 0 {
@@ -102,7 +123,7 @@ impl ReportPreview {
                         self.zoom = None;
                     }
                     ui.separator();
-                    if ui.add(Button::new("Wrap Text").selected(self.wrap)).on_hover_text("Wrap Text In Columns").clicked() {
+                    if self.grid.is_none() && ui.add(Button::new("Wrap Text").selected(self.wrap)).on_hover_text("Wrap Text In Columns").clicked() {
                         self.toggle_wrap();
                     }
                     export = ui.button("Export").clicked();

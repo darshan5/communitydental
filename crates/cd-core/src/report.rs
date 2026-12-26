@@ -41,6 +41,9 @@ pub struct ReportOutput {
     /// How 24.3's window lays the report out for printing (its ReportComplex), when the report builds one; the
     /// tables above are laid out generically otherwise.
     pub layout: Option<crate::report_complex::Report>,
+    /// For a window 24.3 prints as a grid (GridOD.PrintPage under its own heading) instead of a ReportComplex: the
+    /// printout and the text its print is logged with.
+    pub grid: Option<(crate::grid_print::GridPrint, String)>,
 }
 
 impl ReportOutput {

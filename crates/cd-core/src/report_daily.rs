@@ -81,11 +81,18 @@ pub struct QStyle {
     pub head_aligns: Vec<(String, crate::report_complex::Align)>,
     /// Columns whose cells are bold (GetColumnDetail(column).Font made bold).
     pub bold: Vec<String>,
+    /// AddSummaryLabel(column, text, orientation, false, font).
+    pub sum_labels: Vec<(String, String, crate::report_complex::SummaryOrientation, Font)>,
+    /// AddGroupSummaryField with its value already worked out (label, column, data field, value, font, x, y), for
+    /// the builders that sum it themselves.
+    pub group_sums: Vec<(String, String, String, String, Font, i32, i32)>,
+    /// Columns added with their own font (AddColumn(..., font)).
+    pub col_fonts: Vec<(String, Font)>,
 }
 
 impl Default for QStyle {
     fn default() -> QStyle {
-        QStyle { title_font: Font::tahoma(9.0, false), col_font: Font::tahoma(9.0, false), summaries: vec![], aligns: vec![], head_aligns: vec![], bold: vec![], centered: true }
+        QStyle { title_font: Font::tahoma(9.0, false), col_font: Font::tahoma(9.0, false), summaries: vec![], aligns: vec![], head_aligns: vec![], bold: vec![], centered: true, sum_labels: vec![], group_sums: vec![], col_fonts: vec![] }
     }
 }
 
@@ -150,6 +157,8 @@ pub struct PrintOpts {
     /// No AddPageNum.
     pub no_page_num: bool,
     pub page_footer: Vec<String>,
+    /// ReportName left unset (blank), as some windows leave it.
+    pub no_name: bool,
 }
 
 /// .NET Framework's double.ToString("n"): 15 significant digits, halves away from zero, groups of three.
@@ -402,7 +411,7 @@ impl Layout {
             if fmt.is_empty() { money(v) } else { num_fmt(v, 2) }
         };
         let mut rep = crate::report_complex::Report::new(self.print.landscape);
-        rep.name = if self.print.name.is_empty() { self.title.clone() } else { self.print.name.clone() };
+        rep.name = if self.print.no_name { String::new() } else if self.print.name.is_empty() { self.title.clone() } else { self.print.name.clone() };
         rep.grid_lines = !self.print.no_grid;
         rep.add_title(if self.print.title_name.is_empty() { "Title" } else { &self.print.title_name }, &self.title, &Font::tahoma(17.0, true));
         for (i, st) in self.subtitles.iter().enumerate() {

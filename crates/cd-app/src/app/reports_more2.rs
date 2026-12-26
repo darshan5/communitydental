@@ -329,7 +329,13 @@ impl ReportDialog for ReferredDialog {
         }
         notice(ui, &mut self.notice);
         ui.horizontal(|ui| {
-            ui.add_enabled(false, Button::new("Print")).on_disabled_hover_text("Printing this list is not built yet in this program.");
+            if ui.button("Print").clicked() {
+                // butPrint_Click: the grid under the window's heading.
+                let doc = Session::referred_print(&self.o, &self.grid).doc();
+                if let Err(e) = super::printing::print_logged(s, &doc, "Referred procedure tracking list printed", false, 0) {
+                    self.notice = Some(e);
+                }
+            }
             if ui.button("Close").clicked() {
                 *close = true;
             }

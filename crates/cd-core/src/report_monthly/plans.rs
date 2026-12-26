@@ -365,7 +365,23 @@ impl Session {
             .col("DaysOverdue", 90.0, Kind::Str)
             .col("CarrierName/Phone", 180.0, Kind::Str);
         qo.rows = rows;
+        // butPrint_Click / pd_PrintPage: the grid printed under the window's heading ("Outstanding Insurance Payment
+        // Plans", the providers moved down the heading font's height, "For Clinics:" 20 more), the dynamic
+        // CarrierName/Phone column filling the 825 wide control; logged "Outstanding insurance report printed".
+        let clinics = format!("For Clinics: {}", o.clinics.selected_string());
+        let mut columns: Vec<(String, i32, crate::grid_print::ColAlign)> = qo.cols.iter().map(|c| (c.0.clone(), c.1 as i32, crate::grid_print::ColAlign::Left)).collect();
+        crate::grid_print::stretch_last(&mut columns, 825);
+        let h13 = crate::sheets_fill::measure::font_height("Arial", 13.0, true);
+        let grid = crate::grid_print::GridPrint {
+            headings: vec![("Outstanding Insurance Payment Plans".into(), 13.0, true), (rep.subtitles[0].clone(), 10.0, true), (clinics, 10.0, true)],
+            steps: vec![h13, h13, 20],
+            columns,
+            rows: qo.table().rows,
+            ..Default::default()
+        };
         rep.queries.push(qo);
-        Ok(rep.output())
+        let mut out = rep.output();
+        out.grid = Some((grid, "Outstanding insurance report printed".into()));
+        Ok(out)
     }
 }

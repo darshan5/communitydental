@@ -208,6 +208,81 @@ pub fn qtable(title: &str, cols: &[QCol], rows: &[Vec<Val>]) -> Option<ReportTab
     })
 }
 
+/// How a Lists window adds its report for printing: landscape, ReportName, the title's and each sub-title's name and
+/// font, the columns' font, AddQuery's isCentered and AddPageNum's font (None: no page number).
+pub(crate) struct ListPrint {
+    pub landscape: bool,
+    pub name: String,
+    pub title_font: crate::report_complex::Font,
+    pub subs: Vec<(String, crate::report_complex::Font)>,
+    pub col_font: crate::report_complex::Font,
+    pub centered: bool,
+    pub page_num: Option<crate::report_complex::Font>,
+}
+
+impl ListPrint {
+    /// Tahoma 17 bold title, Tahoma 10 bold sub-titles, Tahoma 9 columns, centered, a Tahoma 9 page number.
+    pub fn new(name: &str, subs: &[&str]) -> ListPrint {
+        use crate::report_complex::Font;
+        ListPrint {
+            landscape: false,
+            name: name.into(),
+            title_font: Font::tahoma(17.0, true),
+            subs: subs.iter().map(|n| (n.to_string(), Font::tahoma(10.0, true))).collect(),
+            col_font: Font::tahoma(9.0, false),
+            centered: true,
+            page_num: Some(Font::tahoma(9.0, false)),
+        }
+    }
+}
+
+/// The report's ReportComplex as its window builds it: each table a query (a split part's key as its title, the
+/// first part's query title as its initial title) holding the cells as shown; `each` sets what the window sets after
+/// AddColumn (alignments, string formats, group summaries), told whether the part is the last.
+pub(crate) fn list_layout(out: &ReportOutput, cols: &[QCol], lp: &ListPrint, mut each: impl FnMut(&mut crate::report_complex::Query, bool)) -> crate::report_complex::Report {
+    use crate::report_complex::{ColKind, Font, Query, Report};
+    let mut rep = Report::new(lp.landscape);
+    rep.name = lp.name.clone();
+    rep.grid_lines = true;
+    rep.add_title("Title", &out.title, &lp.title_font);
+    for (i, st) in out.subtitles.iter().enumerate() {
+        let (nm, f) = lp.subs.get(i).cloned().unwrap_or_else(|| (format!("SubTitle{i}"), Font::tahoma(10.0, true)));
+        rep.add_subtitle(&nm, st, &f, 0);
+    }
+    let n = out.tables.len();
+    for (ti, t) in out.tables.iter().enumerate() {
+        let (initial, title) = match t.title.split_once('\n') {
+            Some((a, b)) => (Some(a), b),
+            None => (None, t.title.as_str()),
+        };
+        let mut q = Query::new(initial.unwrap_or(title), lp.centered);
+        if let Some(i) = initial {
+            q.add_initial_header(i);
+            q.set_title(title);
+        }
+        for c in cols {
+            let k = match c.kind {
+                Kind::Str => ColKind::Str,
+                Kind::Date(_) => ColKind::Date,
+                Kind::Int => ColKind::Int,
+                Kind::Num(_) => ColKind::Num,
+                Kind::Bool => ColKind::Bool,
+                Kind::Age => ColKind::Age,
+            };
+            q.add_column(&c.name, c.width.round() as i32, k, &lp.col_font);
+        }
+        q.rows = t.rows.clone();
+        q.shown = true;
+        q.last_split = ti + 1 == n;
+        each(&mut q, ti + 1 == n);
+        rep.add_query(q);
+    }
+    if let Some(f) = &lp.page_num {
+        rep.add_page_num(f);
+    }
+    rep
+}
+
 /// PIn.Double.
 pub fn pin_double(s: &str) -> f64 {
     s.trim().replace(',', "").parse().unwrap_or(0.0)
@@ -303,6 +378,14 @@ impl Session {
         let n = rows.len();
         out.tables.extend(qtable(&title, &cols, &rows));
         out.footer.push(format!("Total: {n}"));
+        // Title Tahoma 15 bold, columns and page number Tahoma 8, "Total:" right-aligned in the report footer.
+        let mut lp = ListPrint::new("Insurance Plan List", &["PracticeTitle"]);
+        lp.title_font = crate::report_complex::Font::tahoma(15.0, true);
+        lp.col_font = crate::report_complex::Font::tahoma(8.0, false);
+        lp.page_num = Some(crate::report_complex::Font::tahoma(8.0, false));
+        let mut rep = list_layout(&out, &cols, &lp, |_, _| {});
+        rep.add_footer_text("Total", &format!("Total: {n}"), &crate::report_complex::Font::tahoma(8.0, false), 10, crate::report_complex::MIDDLE_RIGHT);
+        out.layout = Some(rep);
         Ok(out)
     }
 
@@ -328,6 +411,8 @@ impl Session {
         let title = format!("Date: {}", self.rl_today_text());
         let mut out = ReportOutput { title: "Prescriptions".into(), subtitles: vec![self.rl_practice_title()?, if by_patient { "By Patient" } else { "By Drug" }.into()], ..Default::default() };
         out.tables.extend(qtable(&title, &cols, &rows));
+        let lp = ListPrint::new("Prescriptions", &["PracticeTitle", if by_patient { "By Patient" } else { "By Drug" }]);
+        out.layout = Some(list_layout(&out, &cols, &lp, |_, _| {}));
         Ok(out)
     }
 
@@ -355,6 +440,13 @@ impl Session {
         let n = rows.len();
         out.tables.extend(qtable(&title, &cols, &rows));
         out.footer.push(format!("Total: {n}"));
+        let mut lp = ListPrint::new("Discount Plan List", &["Practice Title"]);
+        lp.title_font = crate::report_complex::Font::tahoma(15.0, true);
+        lp.col_font = crate::report_complex::Font::tahoma(8.0, false);
+        lp.page_num = Some(crate::report_complex::Font::tahoma(8.0, false));
+        let mut rep = list_layout(&out, &cols, &lp, |_, _| {});
+        rep.add_footer_text("Total", &format!("Total: {n}"), &crate::report_complex::Font::tahoma(8.0, false), 10, crate::report_complex::MIDDLE_RIGHT);
+        out.layout = Some(rep);
         Ok(out)
     }
 
@@ -413,6 +505,8 @@ impl Session {
             ..Default::default()
         };
         out.tables.extend(qtable("", &cols, &rows));
+        let lp = ListPrint::new("Birthdays", &["PracTitle", "Date"]);
+        out.layout = Some(list_layout(&out, &cols, &lp, |_, _| {}));
         Ok(out)
     }
 
@@ -475,6 +569,13 @@ impl Session {
             ..Default::default()
         };
         out.tables.extend(qtable("", &cols, &rows));
+        // ReportComplex(true, true): landscape; the Fee cells MiddleRight with StringFormat "C".
+        let mut lp = ListPrint::new("Procedure Codes - Fee Schedules", &["Fee Schedule", "Clinic", "Provider", "Date"]);
+        lp.landscape = true;
+        out.layout = Some(list_layout(&out, &cols, &lp, |q, _| {
+            q.set_detail_align("Fee", crate::report_complex::MIDDLE_RIGHT);
+            q.set_detail_format("Fee", "C");
+        }));
         Ok(out)
     }
 

@@ -409,7 +409,7 @@ fn main() {
         x => panic!("{x}"),
     };
     match r {
-        Ok(out) if grid => {
+        Ok(out) if grid && !(std::env::var("RPT_LAYOUT").as_deref() == Ok("true") && out.layout.is_some()) => {
             let t = &out.tables[0];
             println!("C|{}", t.columns.iter().map(|c| c.heading.clone()).collect::<Vec<_>>().join("|"));
             for r in &t.rows {

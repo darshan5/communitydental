@@ -99,7 +99,11 @@ impl Main {
                     }
                 };
                 let r = cd_core::report_print::report_from_output(out, &out.title);
-                st.preview = Some((out.title.clone(), super::report_preview::ReportPreview::new(r, wrap)));
+                let pv = match &out.grid {
+                    Some(g) => super::report_preview::ReportPreview::with_grid(r, wrap, g.clone()),
+                    None => super::report_preview::ReportPreview::new(r, wrap),
+                };
+                st.preview = Some((out.title.clone(), pv));
             }
             let open = st.preview.as_mut().unwrap().1.show(ctx, s);
             if !open {

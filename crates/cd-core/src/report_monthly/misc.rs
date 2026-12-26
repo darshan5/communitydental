@@ -73,6 +73,11 @@ AND carrier.CarrierName LIKE '%{}%' AND procedurelog.ProcDate >= {} AND procedur
         );
         let rows = self.rm_rows(&q)?;
         let mut rep = Report::new("Capitation Utilization");
+        // ReportComplex(true, true): landscape; no ReportName, no AddPageNum.
+        rep.print.landscape = true;
+        rep.print.no_page_num = true;
+        rep.print.no_name = true;
+        rep.named("", &["PracTitle", "Date"]);
         rep.sub(self.rm_pref("PracticeTitle")?);
         rep.sub(format!("{} - {}", o.date_start, o.date_end));
         let mut qo = Query::new("");
@@ -124,6 +129,7 @@ INNER JOIN adjustment ON patient.PatNum=adjustment.PatNum AND adjustment.AdjDate
         q += "ORDER BY patient.LName,patient.FName,AdjAmt DESC";
         let rows = self.rm_rows(&q)?;
         let mut rep = Report::new("Finance Charge Report");
+        rep.named("Finance Charge Report", &["PracticeTitle", "Date SubTitle", "Provider Subtitle", "Billing Subtitle"]);
         rep.sub(self.rm_pref("PracticeTitle")?);
         rep.sub(format!("{} - {}", fmt_d(a), fmt_d(b)));
         rep.sub(if provs.is_empty() {
@@ -263,6 +269,20 @@ WHERE claimproc.Status IN (1,4,5,7) AND claimproc.ProcDate BETWEEN DATE({a}) AND
             rep.footer.push(if claim_pay { "PPO Fee (Stand Fee + Write-off Estimate + Write-off Adjustment)".into() } else { "PPO Fee (Stand Fee + Write-off)".into() });
             rep.footer.push(fmt_c(qo.sum(ppo_col)));
         }
+        // As 24.3 prints it: no ReportName; the group summary (PPO Fee summed) under Stand Fee for individual
+        // claims, with "Totals:" left of the Stand Fee total and no page number; under PPO Fee when grouped.
+        rep.print.no_name = true;
+        rep.print.no_page_num = o.individual;
+        rep.named("", &["PracTitle", "Date SubTitle", "Claims", "Carrier", "Carrier"]);
+        let mut st = crate::report_daily::QStyle::default();
+        let bold = crate::report_complex::Font::tahoma(9.0, true);
+        if o.individual {
+            st.sum_labels.push(("Stand Fee".into(), "Totals:".into(), crate::report_complex::SummaryOrientation::West, bold.clone()));
+        }
+        let label = if claim_pay { "PPO Fee (Stand Fee + Write-off Estimate + Write-off Adjustment)" } else { "PPO Fee (Stand Fee + Write-off)" };
+        let column = if o.individual { "Stand Fee" } else { "PPO Fee" };
+        st.group_sums.push((label.into(), column.into(), "PPO Fee".into(), fmt_c(qo.sum(ppo_col)), bold, 0, 50));
+        qo.style = Some(st);
         rep.queries.push(qo);
         Ok(rep.output())
     }

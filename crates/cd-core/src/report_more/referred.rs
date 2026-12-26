@@ -74,4 +74,28 @@ impl Session {
         let columns = [("Patient", 125), ("Referred To", 125), ("Description", 125), ("Note", 125), ("Date Referred", 86), ("Date Done", 86), ("Status", 84)].iter().map(|(h, w)| (h.to_string(), *w)).collect();
         Ok(ReferredGrid { columns, rows, attaches })
     }
+
+    /// butPrint_Click / pd_PrintPage (logged "Referred procedure tracking list printed"): "Referred Procedure
+    /// Tracking", which procedures are included and the date range, each 20 below the one before, then the grid
+    /// (its last column stretched to the 762 wide control) and "Total Referrals:" right-aligned after it.
+    pub fn referred_print(o: &ReferredOpts, g: &ReferredGrid) -> crate::grid_print::GridPrint {
+        use crate::grid_print::{stretch_last, ColAlign, GridPrint};
+        let date = |t: &str| parse_short_date(t).map(short_date_raw).unwrap_or_else(|| t.to_string());
+        let sub = if o.incomplete { "Including Incomplete Procedures" } else { "Including Only Complete Procedures" };
+        let mut columns: Vec<(String, i32, ColAlign)> = g.columns.iter().map(|(h, w)| (h.clone(), *w, ColAlign::Left)).collect();
+        stretch_last(&mut columns, 762);
+        GridPrint {
+            headings: vec![
+                ("Referred Procedure Tracking".into(), 13.0, true),
+                (sub.into(), 10.0, true),
+                (format!("From {} to {}", date(&o.from), date(&o.to)), 10.0, true),
+            ],
+            steps: vec![crate::sheets_fill::measure::font_height("Arial", 13.0, true), 20, 20],
+            columns,
+            rows: g.rows.clone(),
+            // center + gridMain.Width / 2 - 10.
+            total_line: Some((format!("Total Referrals: {}", g.attaches.len()), 762 / 2 - 10)),
+            ..Default::default()
+        }
+    }
 }

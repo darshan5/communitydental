@@ -217,6 +217,19 @@ HAVING TranDate >= '{b}' AND TranDate < '{e}' {}ORDER BY TranDate;",
         } else {
             "Receivables Calculation: (Production + Adjustments - Write-offs) - (Payments + Insurance Payments)".into()
         });
+        // Landscape with PayPlansVersion 2; the number cells MiddleRight, Ending A/R MiddleRight in bold; the
+        // calculation centered under the table.
+        rep.print.landscape = v2;
+        rep.named("Receivables Breakdown", &["PracticeTitle", "Date SubTitle", "Provider SubTitle"]);
+        rep.footer_font = Some(crate::report_complex::Font::tahoma(9.0, false));
+        rep.footer_names = vec!["Desc".into()];
+        rep.footer_align = Some(crate::report_complex::Align(crate::report_complex::VAlign::Middle, crate::report_complex::HAlign::Center));
+        let mut st = crate::report_daily::QStyle::default();
+        for c in rep.queries[0].cols.iter().skip(1) {
+            st.aligns.push((c.0.clone(), crate::report_complex::Align(crate::report_complex::VAlign::Middle, crate::report_complex::HAlign::Far)));
+        }
+        st.bold.push("Ending A/R".into());
+        rep.queries[0].style = Some(st);
         Ok(rep.output())
     }
 }

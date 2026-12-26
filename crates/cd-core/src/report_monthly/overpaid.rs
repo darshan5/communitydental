@@ -141,18 +141,26 @@ WHERE claimproc.Status NOT IN(2,8,7,6,9) AND claimproc.ProcDate BETWEEN {a} AND 
             rep.sub(o.clinics.selected_string());
         }
         let mut qo = Query::new(fmt_d(self.today()));
-        qo.col("Patient Name", 200.0, Kind::Str)
+        // The window's column widths (_colWidth*), the grid's and the printout's.
+        qo.col("Patient Name", 125.0, Kind::Str)
             .col("Date", 80.0, Kind::Date)
-            .col("Code", 60.0, Kind::Str)
-            .col("Tth", 40.0, Kind::Str)
-            .col("Prov", 60.0, Kind::Str)
-            .col("Fee", 70.0, Kind::Num)
-            .col("Ins Paid", 70.0, Kind::Num)
-            .col("Write-off", 70.0, Kind::Num)
-            .col("Pt Paid", 70.0, Kind::Num)
+            .col("Code", 50.0, Kind::Str)
+            .col("Tth", 25.0, Kind::Str)
+            .col("Prov", 85.0, Kind::Str)
+            .col("Fee", 75.0, Kind::Num)
+            .col("Ins Paid", 75.0, Kind::Num)
+            .col("Write-off", 75.0, Kind::Num)
+            .col("Pt Paid", 75.0, Kind::Num)
             .col("Adjust", 70.0, Kind::Num)
-            .col("Overpayment", 80.0, Kind::Num);
+            .col("Overpayment", 85.0, Kind::Num);
         qo.rows = rows;
+        let mut subs = vec!["Practice Name", "Report Dates"];
+        if rep.subtitles.len() == 4 + usize::from(o.clinics.enabled) {
+            subs.push("Patient");
+        }
+        subs.push("Providers");
+        subs.push("Clinics");
+        rep.named("Overpaid Procedures", &subs);
         rep.queries.push(qo);
         Ok(rep.output())
     }

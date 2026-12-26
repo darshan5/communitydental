@@ -91,6 +91,14 @@ fn main() {
         x => panic!("{x}"),
     };
     match r {
+        Ok(out) if std::env::var("RPT_LAYOUT").as_deref() == Ok("true") => {
+            // The printed layout, as RptDailyRef prints 24.3's with RPT_LAYOUT.
+            let wrap = s.db.pref("ReportsWrapColumns").unwrap().as_deref() == Some("1");
+            match &out.layout {
+                Some(l) => println!("{}", l.layout_dump(wrap)),
+                None => println!("NOLAYOUT"),
+            }
+        }
         Ok(out) => dump(&out),
         Err(e) => println!("MSG {e}"),
     }

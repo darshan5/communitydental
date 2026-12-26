@@ -113,6 +113,21 @@ WHERE payplan.DatePayPlanStart BETWEEN {} AND {}",
             .col("Pat Paid On Plan", 70.0, Kind::Num)
             .col("Pat Overpaid", 70.0, Kind::Num);
         qo.rows = rows.into_iter().cloned().collect();
+        // ReportComplex(true, true): landscape; Over-ridden centered; three columns added in Tahoma 9 bold.
+        rep.print.landscape = true;
+        let mut subs = vec!["Practice Name", "Report Dates"];
+        if rep.subtitles.len() == 4 + usize::from(clin_on) {
+            subs.push("Patient");
+        }
+        subs.push("Providers");
+        subs.push("Clinics");
+        rep.named("Overcharged Payment Plans", &subs);
+        let mut st = crate::report_daily::QStyle::default();
+        st.aligns.push(("Over-ridden".into(), crate::report_complex::Align(crate::report_complex::VAlign::Middle, crate::report_complex::HAlign::Center)));
+        for c in ["Pat Portion On Plan", "Overcharged", "Pat Overpaid"] {
+            st.col_fonts.push((c.into(), crate::report_complex::Font::tahoma(9.0, true)));
+        }
+        qo.style = Some(st);
         rep.queries.push(qo);
         Ok(rep.output())
     }

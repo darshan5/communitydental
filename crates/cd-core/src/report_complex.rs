@@ -137,6 +137,10 @@ pub enum ColKind {
     Num,
     /// PIn.Long(...).ToString(): a whole number, left aligned, not totaled.
     Int,
+    /// "X" when true.
+    Bool,
+    /// The age from a birth date.
+    Age,
 }
 
 impl ColKind {
@@ -147,8 +151,19 @@ impl ColKind {
             ColKind::Date => ("Date", "d"),
             ColKind::Num => ("Number", "n"),
             ColKind::Int => ("Integer", ""),
+            ColKind::Bool => ("Boolean", ""),
+            ColKind::Age => ("Age", ""),
         }
     }
+}
+
+/// SummaryOrientation: where a summary label sits relative to the column's total.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SummaryOrientation {
+    North,
+    South,
+    West,
+    East,
 }
 
 /// AddGroupSummaryField: a label (MiddleRight, ending where the column's heading starts) and the summed value
@@ -173,6 +188,8 @@ pub struct Column {
     pub detail: TextObj,
     pub kind: ColKind,
     pub footer_h: Option<i32>,
+    /// GetColumnDetail(field).StringFormat set after AddColumn ("t", "C"), shown in the layout dump.
+    pub fmt: Option<String>,
 }
 
 /// A QueryObject filled from a table: rows of raw text, one cell per column.
@@ -182,6 +199,8 @@ pub struct Query {
     /// AddInitialHeader: the query's own title above the first part of a split query, two points larger.
     pub initial_title: Option<TextObj>,
     pub summaries: Vec<GroupSummary>,
+    /// AddSummaryLabel: (the column it labels, where it goes, the label) in the group footer beside the column's total.
+    pub labels: Vec<(String, SummaryOrientation, TextObj)>,
     /// IsLastSplit: the group summaries print under this part (every query that is not split, and the last part of
     /// one that is).
     pub last_split: bool,
@@ -189,6 +208,8 @@ pub struct Query {
     pub rows: Vec<Vec<String>>,
     pub centered: bool,
     pub width: i32,
+    /// The rows hold the cells as shown already (formatted, duplicates suppressed) rather than raw values.
+    pub shown: bool,
 }
 
 impl Query {
@@ -207,11 +228,13 @@ impl Query {
             title: TextObj::new("Group Title", (0, 0), ((w / 96.0 * 100.0 + 2.0) as i32, (h / 96.0 * 100.0 + 2.0) as i32), title, &ufont, MIDDLE_LEFT),
             initial_title: None,
             summaries: vec![],
+            labels: vec![],
             last_split: true,
             columns: vec![],
             rows: vec![],
             centered,
             width: 0,
+            shown: false,
         }
     }
 
@@ -248,6 +271,20 @@ impl Query {
         });
     }
 
+    /// AddSummaryLabel(column, text, orientation, hasWordWrap: false, font): a label beside the column's total, in the
+    /// total's alignment, sized by MeasureString (1/100 inch, plus 2).
+    pub fn add_summary_label(&mut self, column: &str, text: &str, orientation: SummaryOrientation, font: &Font) {
+        let (x, w, align) = self.columns.iter().find(|c| c.data_field == column).map(|c| (c.detail.x, c.detail.w, TOP_RIGHT)).unwrap_or((0, 0, TOP_RIGHT));
+        let (mw, mh) = measure_string(text, font, 0);
+        let size = ((mw / 96.0 * 100.0 + 2.0) as i32, (mh / 96.0 * 100.0 + 2.0) as i32);
+        let at = match orientation {
+            SummaryOrientation::West => x - size.0,
+            SummaryOrientation::East => x + size.0 + w,
+            _ => x,
+        };
+        self.labels.push((column.into(), orientation, TextObj::new(&format!("{column}Label"), (at, 0), size, text, font, align)));
+    }
+
     /// QueryObject.AddColumn.
     pub fn add_column(&mut self, data_field: &str, width: i32, kind: ColKind, font: &Font) {
         let header_font = Font::new(&font.name, font.size - 1.0, true);
@@ -265,6 +302,7 @@ impl Query {
             detail: TextObj::new(&format!("{data_field}Detail"), (x, 0), (width, dh), "", font, align),
             kind,
             footer_h: (kind == ColKind::Num).then_some(fh),
+            fmt: None,
         });
     }
 
@@ -278,6 +316,11 @@ impl Query {
         let h = measure_string(text, &c.header.font, 0).1;
         c.header.text = text.into();
         c.header.h = (h / 96.0 * 100.0 + 2.0) as i32;
+    }
+
+    /// GetColumnDetail(field).StringFormat = fmt.
+    pub fn set_detail_format(&mut self, data_field: &str, fmt: &str) {
+        self.col_mut(data_field).fmt = Some(fmt.into());
     }
 
     pub fn set_header_align(&mut self, data_field: &str, align: Align) {
@@ -299,8 +342,12 @@ impl Query {
     /// GetDisplayString: a cell as shown.
     pub fn display(&self, row: usize, col: usize) -> String {
         let raw = self.rows[row].get(col).map(String::as_str).unwrap_or("");
+        if self.shown {
+            return raw.to_string();
+        }
         match self.columns[col].kind {
-            ColKind::Str => raw.to_string(),
+            ColKind::Str | ColKind::Age => raw.to_string(),
+            ColKind::Bool => if matches!(raw.trim(), "1" | "True" | "true") { "X".into() } else { String::new() },
             ColKind::Date => match parse_date(raw) {
                 Some(d) if d.year() > 1880 => crate::format::short_date_raw(d),
                 _ => String::new(),
@@ -644,6 +691,9 @@ impl Report {
                     draw_obj(ops, log, &o, (x + o.x + 1) as f32, (y + 1) as f32, o.w as f32, th - 1.0, TOP_RIGHT);
                     add = th as i32;
                 }
+                for (_, _, l) in &q.labels {
+                    draw_obj(ops, log, l, (x + l.x) as f32, (y + l.y) as f32, l.w as f32, l.h as f32, l.align);
+                }
                 let mut cut = false;
                 for s in &q.summaries {
                     // Each object must fit (the value's box is empty until it is filled in).
@@ -774,14 +824,31 @@ impl Report {
             }
             for c in &q.columns {
                 let (k, f) = c.kind.names();
+                let f = c.fmt.as_deref().unwrap_or(f);
                 out.push(format!("{}|{k}|{f}", obj("Detail", &c.detail)));
             }
             for c in &q.columns {
                 if let Some(h) = c.footer_h {
                     let f = Font::new(&c.detail.font.name, c.detail.font.size, true);
+                    // A summary label is inserted before its total (North, West) or after it (East).
+                    for (col, o, l) in &q.labels {
+                        if col == &c.data_field && matches!(o, SummaryOrientation::North | SummaryOrientation::West) {
+                            out.push(format!("{}|Date|", obj("GroupFooter", l)));
+                        }
+                    }
                     // The name as it is, the summed field's text with its line breaks shown.
                     let df = c.data_field.replace("\r\n", "\\n").replace('\n', "\\n");
                     out.push(format!("O|GroupFooter|{}Footer|{},0|{}x{}|TopRight|{df}|{}|Number|n", c.data_field, c.detail.x, c.detail.w, h, font(&f)));
+                    for (col, o, l) in &q.labels {
+                        if col == &c.data_field && *o == SummaryOrientation::East {
+                            out.push(format!("{}|Date|", obj("GroupFooter", l)));
+                        }
+                    }
+                }
+            }
+            for (_, o, l) in &q.labels {
+                if *o == SummaryOrientation::South {
+                    out.push(format!("{}|Date|", obj("GroupFooter", l)));
                 }
             }
             for s in &q.summaries {

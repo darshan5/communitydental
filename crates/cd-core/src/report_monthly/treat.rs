@@ -198,6 +198,10 @@ impl Session {
                 ]);
             }
         }
+        // No ReportName and no page number, as 24.3's RunDetailed and RunTotals print it.
+        rep.print.no_name = true;
+        rep.print.no_page_num = true;
+        rep.named("", &["SubTitle", "PracTitle", "Date", "Users", "Clinics"]);
         rep.queries.push(qo);
         Ok(rep.output())
     }
@@ -326,6 +330,10 @@ impl Session {
                 Raw::F(g.iter().filter(|e| e.status == 2).map(|e| amt(e)).sum()),
             ]);
         }
+        // No ReportName and no page number, as 24.3's window prints it.
+        rep.print.no_name = true;
+        rep.print.no_page_num = true;
+        rep.named("", &["PracTitle", "Date", "Users", "Clinics"]);
         rep.queries.push(qo);
         Ok(rep.output())
     }

@@ -239,7 +239,33 @@ impl Session {
             t.rows.push(vec![short_date_raw(cell_date(&r[1]).unwrap_or_default()), cell_text(&r[2]), cell_text(&r[3]), c(&r[4]), c(&r[5]), c(&r[6]), c(&r[7]), c(&r[8])]);
         }
         let _ = n2;
-        Ok(ReportOutput { title: "Patient Portion Uncollected".into(), tables: vec![t], ..Default::default() })
+        // PrintReport: the rows as a ReportComplex (PatNum first, Tahoma 9), named "Patient Portion Uncollected".
+        let mut subtitles = vec![self.db.pref("PracticeTitle")?.unwrap_or_default(), format!("{} - {}", short_date_raw(from), short_date_raw(to))];
+        if o.clinics.enabled {
+            let picked: Vec<&Clinic> = o.clinics.sel.iter().filter_map(|i| o.clinics.clinics.get(*i)).collect();
+            subtitles.push(if picked.iter().any(|c| c.clinic_num == crate::clinics_reports::ClinicCombo::ALL) {
+                "All Clinics (includes hidden)".to_string()
+            } else {
+                picked.iter().map(|c| if c.clinic_num == 0 { "Unassigned".to_string() } else { c.abbr.clone() }).collect::<Vec<_>>().join(", ")
+            });
+        }
+        use super::{qc, Kind};
+        let names = ["PatNum", "ProcDate", "Patient", "AbbrDesc", "Fee", "PatPortion", "Adjustment", "Payment", "Uncollected"].iter().map(|x| x.to_string()).collect();
+        let cols = vec![
+            qc("PatNum", 60.0, Kind::Int),
+            qc("Date", 90.0, Kind::Date),
+            qc("Patient Name", 150.0, Kind::Str),
+            qc("Procedure", 80.0, Kind::Str),
+            qc("Fee", 75.0, Kind::Num),
+            qc("Patient", 75.0, Kind::Num),
+            qc("Adjustment", 75.0, Kind::Num),
+            qc("Patient Paid", 90.0, Kind::Num),
+            qc("Uncollected", 80.0, Kind::Num),
+        ];
+        let q = super::Query { title: "Patient Portion Uncollected".into(), names, rows, cols, group: 1, ..Default::default() };
+        let print = super::PrintOpts { name: "Patient Portion Uncollected".into(), sub_names: vec!["Practice Title".into(), "Dates of Report".into(), "Clinics".into()], ..Default::default() };
+        let layout = super::Layout { title: "Patient Portion Uncollected".into(), subtitles, queries: vec![q], print }.render().layout;
+        Ok(ReportOutput { title: "Patient Portion Uncollected".into(), tables: vec![t], layout, ..Default::default() })
     }
 
     pub fn unfinalized_open(&mut self) -> Result<UnfinalizedOpts> {

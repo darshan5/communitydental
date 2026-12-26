@@ -184,7 +184,7 @@ AND procedurelog.ProcDate BETWEEN {} AND {} INNER JOIN procedurecode ON procedur
             rep.sub(format!("Clinics: {}", combo.selected_string()));
         }
         let mut qo = Query::new(fmt_d(self.today()));
-        qo.col("Patient Name", 200.0, Kind::Str).col("Stat", 50.0, Kind::Str).col("Procedure Date", 100.0, Kind::Date).col("Procedure Description", 300.0, Kind::Str).col("Amount", 90.0, Kind::Num);
+        qo.col("Patient Name", 200.0, Kind::Str).col("Stat", 45.0, Kind::Str).col("Procedure Date", 110.0, Kind::Date).col("Procedure Description", 300.0, Kind::Str).col("Amount", 90.0, Kind::Num);
         qo.rows = out;
         rep.queries.push(qo);
         Ok(rep.output())

@@ -150,6 +150,13 @@ impl ReportDialog for TreatFinderDialog {
                     }
                 }
             }
+            if ui.button("Print").clicked() {
+                // butPrint_Click: the grid under the window's heading, landscape.
+                let doc = Session::treat_finder_print(&self.o, &self.rows).doc();
+                if let Err(e) = super::printing::print_logged(s, &doc, "Treatment finder list printed", true, 0) {
+                    self.notice = Some(e);
+                }
+            }
             if ui.button("Export").clicked() {
                 let text = Session::treat_finder_export(&self.rows);
                 let dir = std::env::var_os("USERPROFILE").map(|p| std::path::PathBuf::from(p).join("Documents")).unwrap_or_else(std::env::temp_dir);
@@ -574,6 +581,13 @@ impl ReportDialog for OutInsDialog {
                 match s.out_ins_zero_check(&self.chosen()) {
                     Ok(()) => self.confirm_zero = true,
                     Err(e) => self.notice = Some(e.0),
+                }
+            }
+            if ui.button("Print").clicked() {
+                // butPrint_Click: the grid under the window's heading, landscape.
+                let r = s.out_ins_print(&self.o, &self.grid).map_err(|e| e.0).and_then(|g| super::printing::print_logged(s, &g.doc(), "Outstanding insurance report printed", true, 0));
+                if let Err(e) = r {
+                    self.notice = Some(e);
                 }
             }
             if ui.button("Export").clicked() {

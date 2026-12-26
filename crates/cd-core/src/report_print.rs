@@ -158,6 +158,7 @@ mod tests {
             }],
             footer: vec!["Total Payments: $10.00".into()],
             layout: None,
+            grid: None,
         }
     }
 

@@ -74,6 +74,7 @@ fn report() -> ReportOutput {
         }],
         footer: vec!["Total Patient Payments:\t$1,200.00".into()],
         layout: None,
+        grid: None,
     }
 }
 

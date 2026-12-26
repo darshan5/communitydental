@@ -344,8 +344,15 @@ impl Session {
         } else {
             queries.push(Query { title: String::new(), names, rows: out_rows, cols, group: 1, split: None, summaries: vec![], negative_summary: false, style: None });
         }
+        // The columns in Tahoma 8; the summary in Tahoma 9 bold under the (first) write-off column, 75 right and 30
+        // down.
+        let align_col = if claim_pay { "Write-off Est" } else { "Write-off" };
+        for q in queries.iter_mut() {
+            q.style = Some(crate::report_daily::QStyle::default().cols(8.0, false));
+        }
         if let Some(last) = queries.last_mut() {
             last.summaries = vec![(label, "Tot Prod".into(), vec![groups], String::new())];
+            last.style = Some(crate::report_daily::QStyle::default().cols(8.0, false).sum_at(align_col, 75, 30));
         }
         let practice = self.db.pref("PracticeTitle")?.unwrap_or_default();
         let provs_sub = if o.all_provs { "All Providers".to_string() } else { provs.iter().map(|p| p.abbr.clone()).collect::<Vec<_>>().join(", ") };
@@ -353,7 +360,8 @@ impl Session {
         if clin_on {
             subtitles.push(if has_all_clinics { "All Clinics (includes hidden)".to_string() } else { list_clinics.iter().map(|c| c.abbr.clone()).collect::<Vec<_>>().join(", ") });
         }
-        Ok(Layout { title: "Monthly Production Goal".into(), subtitles, queries, print: Default::default() }.render())
+        let print = crate::report_daily::PrintOpts { name: "MonthlyP&IGoals".into(), sub_names: ["PracName", "Date", "Providers", "Clinics"].iter().map(|x| x.to_string()).collect(), ..Default::default() };
+        Ok(Layout { title: "Monthly Production Goal".into(), subtitles, queries, print }.render())
     }
 
     /// The check before RunProdGoal: a provider scheduled at two clinics at overlapping times stops the report

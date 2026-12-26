@@ -250,11 +250,14 @@ pub struct Report {
     pub print: crate::report_daily::PrintOpts,
     /// The footer lines printed as AddFooterText in this font (MiddleLeft); not printed when None.
     pub footer_font: Option<crate::report_complex::Font>,
+    /// The footer lines' names and alignment when 24.3 gives them (Footer0, Footer1 ... MiddleLeft otherwise).
+    pub footer_names: Vec<String>,
+    pub footer_align: Option<crate::report_complex::Align>,
 }
 
 impl Report {
     pub fn new(title: &str) -> Report {
-        Report { title: title.into(), subtitles: vec![], queries: vec![], footer: vec![], print: Default::default(), footer_font: None }
+        Report { title: title.into(), subtitles: vec![], queries: vec![], footer: vec![], print: Default::default(), footer_font: None, footer_names: vec![], footer_align: None }
     }
     pub fn sub(&mut self, t: impl Into<String>) {
         self.subtitles.push(t.into());
@@ -267,14 +270,14 @@ impl Report {
 
     pub fn output(&self) -> ReportOutput {
         let tables: Vec<ReportTable> = self.queries.iter().filter(|q| !q.rows.is_empty()).map(|q| q.table()).collect();
-        ReportOutput { title: self.title.clone(), subtitles: self.subtitles.clone(), tables, footer: self.footer.clone(), layout: Some(self.layout()) }
+        ReportOutput { title: self.title.clone(), subtitles: self.subtitles.clone(), tables, footer: self.footer.clone(), layout: Some(self.layout()), grid: None }
     }
 
     /// The ReportComplex 24.3's window prints.
     pub fn layout(&self) -> crate::report_complex::Report {
         use crate::report_complex::{ColKind, Font, MIDDLE_LEFT};
         let mut rep = crate::report_complex::Report::new(self.print.landscape);
-        rep.name = if self.print.name.is_empty() { self.title.clone() } else { self.print.name.clone() };
+        rep.name = if self.print.no_name { String::new() } else if self.print.name.is_empty() { self.title.clone() } else { self.print.name.clone() };
         rep.grid_lines = !self.print.no_grid;
         rep.add_title(if self.print.title_name.is_empty() { "Title" } else { &self.print.title_name }, &self.title, &Font::tahoma(17.0, true));
         for (i, st) in self.subtitles.iter().enumerate() {
@@ -291,7 +294,8 @@ impl Report {
                     Kind::Int => ColKind::Int,
                     _ => ColKind::Str,
                 };
-                pq.add_column(&c.0, c.1.round() as i32, k, &style.col_font);
+                let f = style.col_fonts.iter().find(|x| x.0 == c.0).map_or(&style.col_font, |x| &x.1);
+                pq.add_column(&c.0, c.1.round() as i32, k, f);
             }
             for (c, a) in &style.aligns {
                 pq.set_detail_align(c, *a);
@@ -302,12 +306,19 @@ impl Report {
             for c in &style.bold {
                 pq.set_detail_font(c, &Font::new(&style.col_font.name, style.col_font.size, true));
             }
+            for (c, text, o, f) in &style.sum_labels {
+                pq.add_summary_label(c, text, *o, f);
+            }
+            for (label, c, field, value, f, x, y) in &style.group_sums {
+                pq.add_group_summary(label, c, field, value, f, *x, *y);
+            }
             pq.rows = q.table().rows;
             rep.add_query(pq);
         }
         if let Some(f) = &self.footer_font {
             for (i, line) in self.footer.iter().enumerate() {
-                rep.add_footer_text(&format!("Footer{i}"), line, f, 0, MIDDLE_LEFT);
+                let nm = self.footer_names.get(i).cloned().unwrap_or_else(|| format!("Footer{i}"));
+                rep.add_footer_text(&nm, line, f, 0, self.footer_align.unwrap_or(MIDDLE_LEFT));
             }
         }
         if !self.print.no_page_num {

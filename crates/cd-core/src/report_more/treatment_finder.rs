@@ -236,6 +236,41 @@ impl Session {
         Ok(out)
     }
 
+    /// butPrint_Click / pd_PrintPage (landscape, logged "Treatment finder list printed"): "Treatment Finder" and
+    /// whether patients without insurance are included, then the grid at its columns' widths (it has a horizontal
+    /// scroll bar), the amounts right-aligned.
+    pub fn treat_finder_print(o: &TreatFinderOpts, rows: &[TreatFinderRow]) -> crate::grid_print::GridPrint {
+        use crate::grid_print::{ColAlign, GridPrint};
+        let l = ColAlign::Left;
+        let r = ColAlign::Right;
+        let mut columns: Vec<(String, i32, ColAlign)> = [
+            ("LName", 100, l),
+            ("FName", 100, l),
+            ("Contact", 120, l),
+            ("Annual Max", 80, r),
+            ("Amt Used", 70, r),
+            ("Amt Pend", 70, r),
+            ("Amt Rem", 70, r),
+            ("Treat Plan", 70, r),
+            ("Insurance Carrier", 225, l),
+        ]
+        .iter()
+        .map(|(h, w, a)| (h.to_string(), *w, *a))
+        .collect();
+        if o.clinics.enabled {
+            columns.push(("Clinic".into(), 120, l));
+        }
+        let sub = if o.include_no_ins { "Include patients without insurance" } else { "Only patients with insurance" };
+        GridPrint {
+            headings: vec![("Treatment Finder".into(), 13.0, true), (sub.into(), 10.0, true)],
+            steps: vec![crate::sheets_fill::measure::font_height("Arial", 13.0, true), 20],
+            columns,
+            rows: rows.iter().map(|x| x.cells.clone()).collect(),
+            landscape: true,
+            ..Default::default()
+        }
+    }
+
     /// The export: the data table's columns (without the clinic) and values, tab separated.
     pub fn treat_finder_export(rows: &[TreatFinderRow]) -> String {
         let heads = [

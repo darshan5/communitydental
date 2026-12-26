@@ -3,6 +3,9 @@
 //! Arial 13 bold with its sub-headings in Arial 10 bold, then the grid centered on the page when narrower than it, its
 //! column headers on a light gray band (Microsoft Sans Serif 8.5 bold, centered), the rows in Microsoft Sans Serif 8.5
 //! with their grid lines, and the header repeated at the top of each later page.
+//!
+//! A grid without a horizontal scroll bar stretches its last column to the control's width (GridOD.ComputeColumns:
+//! Width - 2, less 17 for the vertical scroll bar, which shows by default): `stretch_last` gives that width.
 use crate::sheets_fill::measure;
 use crate::sheets_print::{draw_text, p, Align, Doc, Mode, Op, Page};
 
@@ -16,7 +19,7 @@ pub enum ColAlign {
 }
 
 /// What to print.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct GridPrint {
     /// The window's heading lines: (text, Arial size, bold). The first is the title (13 bold), the rest sub-headings.
     pub headings: Vec<(String, f32, bool)>,
@@ -30,6 +33,26 @@ pub struct GridPrint {
     pub margins: Option<(i32, i32, i32, i32)>,
     /// When set, the headings are centered on this x (in pixels) instead of the page's middle (FormSupplyOrders: 425).
     pub center_x: Option<i32>,
+    /// How far each heading line moves down, when the window gives its own amounts (yPos+=20) instead of each
+    /// line's height; empty for the heights.
+    pub steps: Vec<i32>,
+    /// A line drawn after the last row on the last page in Arial 10 bold, its right end this far right of the
+    /// headings' center ("Total: $..." and "Total Referrals: ...").
+    pub total_line: Option<(String, i32)>,
+}
+
+/// GridOD.ComputeColumns for a grid without a horizontal scroll bar: the last column takes what the other columns
+/// leave of the control's width (less 2 for the border and 17 for the vertical scroll bar).
+pub fn stretch_last(columns: &mut [(String, i32, ColAlign)], grid_width: i32) {
+    let n = columns.len();
+    if n == 0 {
+        return;
+    }
+    let others: i32 = columns[..n - 1].iter().map(|c| c.1).sum();
+    let w = grid_width - 2 - 17 - others;
+    if w > 0 {
+        columns[n - 1].1 = w;
+    }
 }
 
 const FONT: &str = "Microsoft Sans Serif";
@@ -52,12 +75,12 @@ impl GridPrint {
         let mut pages: Vec<Page> = vec![];
         let mut ops: Vec<Op> = vec![];
         let mut y = top;
-        for (text, size, bold) in &self.headings {
+        for (i, (text, size, bold)) in self.headings.iter().enumerate() {
             let w = measure::gdi_advances(text, "Arial", *size, *bold).iter().sum::<f32>() * 100.0 / 72.0;
             let h = measure::font_height("Arial", *size, *bold);
             let x = center as f32 - w / 2.0;
             draw_text(&mut ops, Mode::Print, text, "Arial", *size, *bold, [0, 0, 0], (p(x), p(y as f32), p(w + 20.0), p(h as f32 + 4.0)), Align::Left);
-            y += h;
+            y += self.steps.get(i).copied().unwrap_or(h);
         }
         if !self.headings.is_empty() {
             y += self.gap;
@@ -113,6 +136,12 @@ impl GridPrint {
             let lower = if ri + 1 == n { SEPARATOR } else { GRIDLINE };
             ops.push(Op::Line { x1: p(x0 as f32), y1: p((y + row_h) as f32), x2: p((x0 + total) as f32), y2: p((y + row_h) as f32), width: 0.5, color: lower });
             y += row_h;
+        }
+        if let Some((text, right)) = &self.total_line {
+            let w = measure::gdi_advances(text, "Arial", 10.0, true).iter().sum::<f32>() * 100.0 / 72.0;
+            let h = measure::font_height("Arial", 10.0, true);
+            let x = (center + right) as f32 - w;
+            draw_text(&mut ops, Mode::Print, text, "Arial", 10.0, true, [0, 0, 0], (p(x), p(y as f32), p(w + 20.0), p(h as f32 + 4.0)), Align::Left);
         }
         pages.push(Page { width: p(pw as f32), height: p(ph as f32), ops });
         Doc { pages }

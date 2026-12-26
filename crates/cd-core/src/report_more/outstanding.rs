@@ -337,6 +337,46 @@ impl Session {
         Ok(g)
     }
 
+    /// butPrint_Click / pd_PrintPage (landscape, logged "Outstanding insurance report printed"): "Outstanding
+    /// Insurance Claims", the preauthorization choice, "Run On:" today and the providers, each 20 below the one before,
+    /// then the grid at its columns' widths (it has a horizontal scroll bar) and "Total: $" right-aligned after it.
+    pub fn out_ins_print(&mut self, o: &OutInsOpts, g: &OutInsGrid) -> Result<crate::grid_print::GridPrint> {
+        use crate::grid_print::{ColAlign, GridPrint};
+        let preauth = match o.preauth {
+            0 => "Including Preauthorizations",
+            1 => "Not Including Preauthorizations",
+            _ => "Only Preauthorizations",
+        };
+        let provs = if o.prov_all {
+            "For All Providers".to_string()
+        } else {
+            let mut names = vec![];
+            for &i in &o.prov_sel {
+                if let Some(p) = o.provs.get(i) {
+                    names.push(self.formal_name(p.0)?);
+                }
+            }
+            format!("For Providers: {}", names.join(", "))
+        };
+        let total: f64 = g.claims.iter().map(|c| c.claim_fee).sum();
+        let title_h = crate::sheets_fill::measure::font_height("Arial", 13.0, true);
+        Ok(GridPrint {
+            headings: vec![
+                ("Outstanding Insurance Claims".into(), 13.0, true),
+                (preauth.into(), 10.0, true),
+                (format!("Run On: {}", short_date_raw(self.today())), 10.0, true),
+                (provs, 10.0, true),
+            ],
+            steps: vec![title_h, 20, 20, 20],
+            columns: g.columns.iter().map(|(h, w, right)| (h.clone(), *w, if *right { ColAlign::Right } else { ColAlign::Left })).collect(),
+            rows: g.rows.clone(),
+            landscape: true,
+            // Right-aligned to the margin bounds' right edge (center + bounds.Width / 2).
+            total_line: Some((format!("Total: ${total:.2}"), (1100 - 50) / 2)),
+            ..Default::default()
+        })
+    }
+
     /// AssignUserHelper with ClaimTrackings.Assign: each selected claim's ClaimUser tracking row set to the user (0
     /// removes it), inserting rows that don't exist.
     pub fn out_ins_assign(&mut self, claims: &[i64], user_num: i64) -> Result<()> {
