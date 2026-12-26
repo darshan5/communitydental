@@ -415,6 +415,8 @@ mod controls_test;
 #[cfg(test)]
 mod print_more_test;
 #[cfg(test)]
+mod pp_terms_test;
+#[cfg(test)]
 mod era_print_email_test;
 #[cfg(test)]
 mod medical_claims_test;

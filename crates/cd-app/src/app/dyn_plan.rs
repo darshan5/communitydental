@@ -30,6 +30,8 @@ pub(super) struct DynPlanWindow {
     pub sheet_wait: bool,
     /// The terms-changed question was asked for Sign & Print (Yes saves, then the sheet opens).
     pub sign_after: bool,
+    /// The classic Payment Plan Terms printout's preview, open over the window.
+    pub terms: Option<super::pay_plan::TermsPreview>,
 }
 
 const FREQUENCIES: [&str; 5] = ["Weekly", "Every Other Week", "Specific Day of Month", "Monthly", "Quarterly"];
@@ -66,7 +68,7 @@ impl Main {
     fn open_dyn_plan(&mut self, mut view: DynView, fields: DynFields, tab: usize) -> Outcome<()> {
         let totals = self.session.dyn_fill(&mut view, &fields).unwrap_or_default();
         let prod_rows = self.session.dyn_prod_rows(&view).map_err(|e| e.0)?;
-        self.dyn_plan = Some(Box::new(DynPlanWindow { view, fields, totals, prod_rows, error: None, tab, picker: None, prod_selected: vec![], override_edit: None, confirm: None, pick_requested: false, sig: None, sig_visible: false, use_sig: false, sheet_wait: false, sign_after: false }));
+        self.dyn_plan = Some(Box::new(DynPlanWindow { view, fields, totals, prod_rows, error: None, tab, picker: None, prod_selected: vec![], override_edit: None, confirm: None, pick_requested: false, sig: None, sig_visible: false, use_sig: false, sheet_wait: false, sign_after: false, terms: None }));
         let use_sig = self.session.pay_plan_sheet_has_sig().map_err(|e| e.0)?;
         if let Some(w) = &mut self.dyn_plan {
             w.use_sig = use_sig;
@@ -88,6 +90,15 @@ impl Main {
             self.find = Some(super::shell::Find { is_new: true, ..Default::default() });
             self.pick_for = Some(super::shell::PickFor::DynGuarantor);
             return Ok(());
+        }
+        // The Payment Plan Terms preview (FormReportComplex.ShowDialog): the window waits while it is open.
+        if let Some(w) = &mut self.dyn_plan {
+            if let Some(pv) = &mut w.terms {
+                if !pv.show(ctx, &mut self.session) {
+                    w.terms = None;
+                }
+                return Ok(());
+            }
         }
         // Sign & Print's sheet: waiting while it's open; afterwards the signature is checked whatever the sheet's
         // result (a blank one clears the box), as butSignPrint_Click does.
@@ -481,7 +492,16 @@ impl Main {
                     w.error = Some(e);
                 }
             } else {
-                w.error = Some("The Payment Plan Terms report is not built yet in this program. Turn on payment plan sheets (Account preferences) to print the plan.".into());
+                // ValidateTerms and TryGetTermsFromUI, then the classic report (ReportComplex) in its preview window.
+                let rows = w.totals.rows.clone();
+                let r = s
+                    .dyn_terms_from_ui(&w.view, &w.fields, true, true)
+                    .and_then(|t| s.pay_plan_terms_dyn(&w.view, &w.fields, &t, &rows))
+                    .and_then(|r| Ok(r.doc(s.report_wrap_columns()?)));
+                match r {
+                    Ok(doc) => w.terms = Some(super::pay_plan::TermsPreview::new(doc)),
+                    Err(e) => w.error = Some(e.0),
+                }
             }
         }
         if sign_print {

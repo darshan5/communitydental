@@ -705,6 +705,45 @@ impl Session {
         Ok(list)
     }
 
+    /// The Payment Plan Terms printout's planned charges (FormPayPlanDynamic.butPrint_Click): for a plan awaiting
+    /// completion, PayPlanEdit.GetDownPaymentCharges (which inserts the down payment charges when the plan has a down
+    /// payment and no charges yet), then GetListExpectedChargesAwaitingCompletion: the charges the procedures not
+    /// complete yet would have if treated as complete, dated MaxValue (each production entry paired with the link at
+    /// its index, as 24.3 does). None for other plans.
+    pub fn dyn_terms_awaiting(&mut self, v: &DynView, terms: &DynTerms) -> Result<Vec<PayPlanCharge>> {
+        if terms.tp_option != DynamicPayPlanTPOptions::AwaitComplete {
+            return Ok(vec![]);
+        }
+        let plan = v.plan.clone();
+        let mut down = vec![];
+        if terms.down_payment.abs() > EPS && self.db.select::<PayPlanCharge>("WHERE PayPlanNum = ?", (plan.pay_plan_num,))?.is_empty() {
+            for mut c in self.dyn_down_payment_charges(terms, &v.links, &plan)? {
+                self.db.insert(&mut c)?;
+                down.push(c);
+            }
+        }
+        let mut t = terms.clone();
+        t.tp_option = DynamicPayPlanTPOptions::TreatAsComplete;
+        let mut with_tp = self.dyn_expected(&v.charges_db, &mut t, &v.links, &v.splits, &plan, false, false, Some(&down))?;
+        let prod = self.production_for_links(&v.links)?;
+        let mut out = vec![];
+        for (i, e) in prod.iter().enumerate() {
+            if e.link_type != PayPlanLinkType::Procedure {
+                continue;
+            }
+            let Some(l) = v.links.get(i) else { continue };
+            let Some(p) = self.db.select_one::<Procedure>(l.f_key)? else { continue };
+            if p.proc_status == ProcStat::C {
+                continue;
+            }
+            for c in with_tp.iter_mut().filter(|c| c.link_type == PayPlanLinkType::Procedure && c.f_key == p.proc_num) {
+                c.charge_date = crate::pay_plans::more::max_date();
+            }
+            out.extend(with_tp.iter().filter(|c| c.link_type == PayPlanLinkType::Procedure && c.f_key == p.proc_num).cloned());
+        }
+        Ok(out)
+    }
+
     /// GetPayPlanChargesForDynamicPaymentPlanSchedule: the charges in the database and those still expected.
     fn dyn_schedule(&mut self, plan: &PayPlan, is_new: bool, terms: &DynTerms, charges_db: &[PayPlanCharge], links: &[PayPlanLink], splits: &[PaySplit]) -> Result<Vec<PayPlanCharge>> {
         let mut out: Vec<PayPlanCharge> = charges_db.to_vec();

@@ -43,6 +43,63 @@ pub(super) struct PayPlanWindow {
     pub use_sig: bool,
     /// Sign & Print's sheet is open in the fill window.
     pub sheet_wait: bool,
+    /// The classic Payment Plan Terms printout's preview (FormReportComplex), open over the window.
+    pub terms: Option<TermsPreview>,
+}
+
+/// FormReportComplex for the Payment Plan Terms printout: the pages shown one at a time, Print and Close.
+pub(super) struct TermsPreview {
+    pub doc: cd_core::sheets_print::Doc,
+    pub page: usize,
+    pub error: Option<String>,
+    texture: Option<(usize, egui::TextureHandle)>,
+}
+
+impl TermsPreview {
+    pub fn new(doc: cd_core::sheets_print::Doc) -> TermsPreview {
+        TermsPreview { doc, page: 0, error: None, texture: None }
+    }
+
+    /// The preview window; false once it is closed. Print sends the pages to the printer with the Printing log
+    /// entry ("Report printed ", the report having no name).
+    pub fn show(&mut self, ctx: &egui::Context, s: &mut cd_core::Session) -> bool {
+        let mut open = true;
+        let mut close = false;
+        let pages = self.doc.pages.len().max(1);
+        if self.texture.as_ref().map(|t| t.0) != Some(self.page) {
+            if let Some(pg) = self.doc.pages.get(self.page) {
+                let img = cd_core::raster::render(pg, 1.0, pg.width.ceil() as u32, pg.height.ceil() as u32);
+                let ci = egui::ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.as_raw());
+                self.texture = Some((self.page, ctx.load_texture("pp_terms_page", ci, egui::TextureOptions::LINEAR)));
+            }
+        }
+        egui::Window::new("Report").id(egui::Id::unique("pp_terms_preview")).collapsible(false).resizable(false).open(&mut open).show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                if ui.button("Print").clicked() {
+                    self.error = super::printing::print_logged(s, &self.doc, "Report printed ", false, 0).err();
+                }
+                if ui.add_enabled(self.page > 0, Button::new("<")).clicked() {
+                    self.page -= 1;
+                }
+                ui.label(format!("{} / {}", self.page + 1, pages));
+                if ui.add_enabled(self.page + 1 < pages, Button::new(">")).clicked() {
+                    self.page += 1;
+                }
+                if ui.button("Close").clicked() {
+                    close = true;
+                }
+            });
+            if let Some(e) = &self.error {
+                ui.colored_label(Color32::from_rgb(200, 40, 40), e);
+            }
+            if let Some((_, t)) = &self.texture {
+                egui::ScrollArea::vertical().max_height(760.0).show(ui, |ui| {
+                    ui.add(egui::Image::new(t).fit_to_exact_size(vec2(612.0, 792.0)));
+                });
+            }
+        });
+        open && !close
+    }
 }
 
 pub(super) struct ChargeEdit {
@@ -80,7 +137,7 @@ impl Main {
     fn open_pay_plan(&mut self, view: PayPlanView, mut fields: PayPlanFields) -> Outcome<()> {
         let totals = self.session.pay_plan_fill(&view, &mut fields).map_err(|e| e.0)?;
         let guar_name = self.session.pay_plan_guar_name(&view).unwrap_or_default();
-        self.pay_plan = Some(Box::new(PayPlanWindow { view, fields, totals, error: None, question: None, confirm: None, picker: None, charge: None, selected: None, close_pat: None, pick_requested: false, guar_name, credits: None, recalc: None, adj: None, ask_amount: false, awaiting_payment: false, sig: None, sig_visible: false, opened_new: false, use_sig: false, sheet_wait: false }));
+        self.pay_plan = Some(Box::new(PayPlanWindow { view, fields, totals, error: None, question: None, confirm: None, picker: None, charge: None, selected: None, close_pat: None, pick_requested: false, guar_name, credits: None, recalc: None, adj: None, ask_amount: false, awaiting_payment: false, sig: None, sig_visible: false, opened_new: false, use_sig: false, sheet_wait: false, terms: None }));
         let use_sig = self.session.pay_plan_sheet_has_sig().map_err(|e| e.0)?;
         if let Some(w) = &mut self.pay_plan {
             w.opened_new = w.view.is_new;
@@ -112,6 +169,15 @@ impl Main {
             self.find = Some(super::shell::Find { is_new: true, ..Default::default() });
             self.pick_for = Some(super::shell::PickFor::PayPlanGuarantor);
             return Ok(());
+        }
+        // The Payment Plan Terms preview (FormReportComplex.ShowDialog): the window waits while it is open.
+        if let Some(w) = &mut self.pay_plan {
+            if let Some(pv) = &mut w.terms {
+                if !pv.show(ctx, &mut self.session) {
+                    w.terms = None;
+                }
+                return Ok(());
+            }
         }
         // Waiting while a payment opened from the plan is open; its splits are read again when it closes.
         if self.pay_plan.as_ref().is_some_and(|w| w.awaiting_payment) {
@@ -640,7 +706,13 @@ impl Main {
                             w.error = Some(e);
                         }
                     } else {
-                        w.error = Some("The Payment Plan Terms report is not built yet in this program. Turn on payment plan sheets (Account preferences) to print the plan.".into());
+                        // The classic report (ReportComplex) in its preview window.
+                        let rows = w.totals.rows.clone();
+                        let r = s.pay_plan_terms_pat(&w.view, &w.fields, &rows).and_then(|r| Ok(r.doc(s.report_wrap_columns()?)));
+                        match r {
+                            Ok(doc) => w.terms = Some(TermsPreview::new(doc)),
+                            Err(e) => w.error = Some(e.0),
+                        }
                     }
                 }
             }

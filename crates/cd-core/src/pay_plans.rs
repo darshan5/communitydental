@@ -12,6 +12,7 @@ use crate::{security_log, Result, Session};
 #[path = "pay_plans/more.rs"]
 pub mod more;
 pub mod sheet;
+pub mod terms;
 
 fn fail<T>(msg: impl Into<String>) -> Result<T> {
     Err(crate::Error(msg.into()))

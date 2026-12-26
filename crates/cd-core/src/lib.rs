@@ -54,6 +54,7 @@ pub mod report_monthly;
 pub mod report_lists;
 pub mod report_more;
 pub mod report_accounting;
+pub mod report_complex;
 pub mod grid_print;
 pub mod print_more;
 pub mod report_raw;
