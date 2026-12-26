@@ -28,6 +28,40 @@ fn c2(x: f64) -> String {
     }
 }
 
+/// A Balance Sheet or Profit and Loss query as its window adds it: centered, Description 300 and Amount 150 in
+/// Tahoma 9 (the amount in `fmt`), a bold "Total ..." label west of the amount's total; `line`: the Balance Sheet's
+/// line above the liabilities' headings (2 wide, 90% of the page, 30 up), added before the columns.
+fn total_query(t: &ReportTable, fmt: Option<&str>, total_label: &str, line: Option<&str>) -> crate::report_complex::Query {
+    use crate::report_complex::{ColKind, Font, Query, SummaryOrientation};
+    let font = Font::tahoma(9.0, false);
+    let mut q = Query::new(&t.title, true);
+    if let Some(name) = line {
+        q.add_header_line(name, 2.0, 90, 0, -30);
+    }
+    q.add_column("Description", 300, ColKind::Str, &font);
+    q.add_column("Amount", 150, ColKind::Num, &font);
+    if let Some(f) = fmt {
+        q.set_column_format("Amount", f);
+    }
+    q.add_summary_label("Amount", total_label, SummaryOrientation::West, &Font::tahoma(9.0, true));
+    q.rows = t.rows.clone();
+    q.shown = true;
+    q
+}
+
+/// The report's title and sub-titles as the accounting windows add them (Tahoma 17 bold, Tahoma 10 bold), with a
+/// Tahoma 9 page number added by the caller.
+fn acct_report(name: &str, out: &ReportOutput, title_font: crate::report_complex::Font, sub_font: crate::report_complex::Font) -> crate::report_complex::Report {
+    let mut rep = crate::report_complex::Report::new(false);
+    rep.name = name.into();
+    rep.grid_lines = true;
+    rep.add_title("Title", &out.title, &title_font);
+    for (nm, st) in ["PracName", "Date"].iter().zip(&out.subtitles) {
+        rep.add_subtitle(nm, st, &sub_font, 0);
+    }
+    rep
+}
+
 fn d(x: NaiveDate) -> String {
     x.format("%Y-%m-%d").to_string()
 }
@@ -112,8 +146,24 @@ impl Session {
         let total: f64 = liabilities.iter().chain(equity.iter()).map(|r| r.1).sum();
         // ReportComplex leaves out queries with no rows, and the group summary when its queries have none.
         let footer = if liabilities.is_empty() && equity.is_empty() { vec![] } else { vec![format!("Total (Equity+Liabilities):\t{}", c0(total))] };
-        let tables = [("Assets", &assets), ("Liabilities", &liabilities), ("Equity", &equity)].into_iter().filter(|(_, r)| !r.is_empty()).map(|(t, r)| table(t, r)).collect();
-        Ok(ReportOutput { title: "Balance Sheet".into(), subtitles: vec![practice, short_date_raw(as_of)], tables, footer, layout: None, grid: None })
+        let tables: Vec<ReportTable> = [("Assets", &assets), ("Liabilities", &liabilities), ("Equity", &equity)].into_iter().filter(|(_, r)| !r.is_empty()).map(|(t, r)| table(t, r)).collect();
+        let mut out = ReportOutput { title: "Balance Sheet".into(), subtitles: vec![practice, short_date_raw(as_of)], tables, footer, layout: None, grid: None };
+        // Printed: Liabilities with a 2 wide line across 90% of the page 30 above its headings, Equity with the
+        // Tahoma 10 bold "Total (Equity+Liabilities):" summary 25 lower, in "c0".
+        use crate::report_complex::Font;
+        let mut rep = acct_report("Balance Sheet", &out, Font::tahoma(17.0, true), Font::tahoma(10.0, true));
+        for t in &out.tables {
+            let label = format!("Total {}", t.title);
+            let mut q = total_query(t, Some("n0"), &label, (t.title == "Liabilities").then_some("LiabilitiesLine"));
+            if t.title == "Equity" {
+                q.add_group_summary("Total (Equity+Liabilities):", "Amount", "SumTotal", &c0(total), &Font::tahoma(10.0, true), 0, 25);
+                q.summaries.last_mut().unwrap().fmt = "c0".into();
+            }
+            rep.add_query(q);
+        }
+        rep.add_page_num(&Font::tahoma(9.0, false));
+        out.layout = Some(rep);
+        Ok(out)
     }
 
     /// FormRpAccountingProfitLoss's report for a date range.
@@ -142,8 +192,21 @@ impl Session {
         // Net income: income less expense (the expense query's summary is negative).
         let net: f64 = income.iter().map(|r| r.1).sum::<f64>() - expense.iter().map(|r| r.1).sum::<f64>();
         let footer = if income.is_empty() && expense.is_empty() { vec![] } else { vec![format!("Net Income:\t{}", c2(net))] };
-        let tables = [("Income", &income), ("Expense", &expense)].into_iter().filter(|(_, r)| !r.is_empty()).map(|(t, r)| table(t, r)).collect();
-        Ok(ReportOutput { title: "Profit & Loss Statement".into(), subtitles: vec![practice, format!("{} - {}", short_date_raw(from), short_date_raw(to))], tables, footer, layout: None, grid: None })
+        let tables: Vec<ReportTable> = [("Income", &income), ("Expense", &expense)].into_iter().filter(|(_, r)| !r.is_empty()).map(|(t, r)| table(t, r)).collect();
+        let mut out = ReportOutput { title: "Profit & Loss Statement".into(), subtitles: vec![practice, format!("{} - {}", short_date_raw(from), short_date_raw(to))], tables, footer, layout: None, grid: None };
+        // Printed: the expense query with the Tahoma 10 bold "Net Income:" summary 25 lower.
+        use crate::report_complex::Font;
+        let mut rep = acct_report("Profit & Loss Statement", &out, Font::tahoma(17.0, true), Font::tahoma(10.0, true));
+        for t in &out.tables {
+            let mut q = total_query(t, None, &format!("Total {}", t.title), None);
+            if t.title == "Expense" {
+                q.add_group_summary("Net Income:", "Amount", "SumTotal", &c2(net), &Font::tahoma(10.0, true), 0, 25);
+            }
+            rep.add_query(q);
+        }
+        rep.add_page_num(&Font::tahoma(9.0, false));
+        out.layout = Some(rep);
+        Ok(out)
     }
 
     /// Accounts.GetRE_PreviousYears: income less expenses before January 1 of the date's year.
@@ -224,7 +287,33 @@ impl Session {
             }
         }
         let cols = vec![col("Date", 75.0), col("Memo", 175.0), col("Splits", 175.0), col("Check", 45.0), col("Debit", 70.0), col("Credit", 70.0), col("Balance", 70.0)];
-        let tables = groups.into_iter().map(|(title, rows)| ReportTable { title, columns: cols.clone(), rows, totals: None }).collect();
-        Ok(ReportOutput { title: "Detail of General Ledger".into(), subtitles: vec![practice, format!("{} - {}", short_date_raw(start), short_date_raw(end))], tables, footer: vec![], layout: None, grid: None })
+        let tables: Vec<ReportTable> = groups.into_iter().map(|(title, rows)| ReportTable { title, columns: cols.clone(), rows, totals: None }).collect();
+        let mut out = ReportOutput { title: "Detail of General Ledger".into(), subtitles: vec![practice, format!("{} - {}", short_date_raw(start), short_date_raw(end))], tables, footer: vec![], layout: None, grid: None };
+        // Printed: Tahoma 9 title, Tahoma 8 sub-titles, the header 20 shorter; the "Accounts" query split by account,
+        // its group title's font changed to Tahoma 8 after it was measured in Tahoma 9; columns Tahoma 7.
+        use crate::report_complex::{ColKind, Font, Query};
+        let mut rep = acct_report("General Ledger", &out, Font::tahoma(9.0, false), Font::tahoma(8.0, false));
+        rep.header_h -= 20;
+        let font = Font::tahoma(7.0, false);
+        let n = out.tables.len();
+        for (i, t) in out.tables.iter().enumerate() {
+            let mut q = Query::new("Accounts", true);
+            q.title.font = Font { underline: true, ..Font::tahoma(8.0, false) };
+            for (c, w) in [("Date", 75), ("Memo", 175), ("Splits", 175), ("Check", 45), ("Debit", 70), ("Credit", 70), ("Balance", 70)] {
+                q.add_column(c, w, if c == "Date" { ColKind::Date } else { ColKind::Str }, &font);
+            }
+            q.set_detail_format("Date", "d");
+            if i == 0 {
+                q.add_initial_header("Accounts");
+            }
+            q.set_title(&t.title);
+            q.rows = t.rows.clone();
+            q.shown = true;
+            q.last_split = i + 1 == n;
+            rep.add_query(q);
+        }
+        rep.add_page_num(&font);
+        out.layout = Some(rep);
+        Ok(out)
     }
 }

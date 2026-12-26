@@ -61,9 +61,27 @@ const HEADER_H: i32 = 15;
 const GRIDLINE: [u8; 3] = [180, 180, 180];
 const SEPARATOR: [u8; 3] = [0, 0, 0];
 
+/// (int)Graphics.MeasureString(text, font).Height on the printer (1/100 inch, no hinting): `lines` lines at the font's
+/// line spacing plus GDI+'s eighth of an em. A grid row is this tall (GridOD.ComputeRows measures with the printer's
+/// Graphics), and the windows move down by it under a heading.
+pub fn print_height(font_name: &str, size: f32, bold: bool, lines: i32) -> i32 {
+    let em = size * 100.0 / 72.0;
+    (measure::line_height(font_name, size, bold) * 100.0 / 96.0 * lines as f32 + em / 8.0).floor() as i32
+}
+
 impl GridPrint {
     /// The pages, in 100 dpi pixels (the printer's coordinates in .NET) drawn into points.
     pub fn doc(&self) -> Doc {
+        self.render().0
+    }
+
+    /// How many rows are printed by the end of each page but the last (the page breaks).
+    pub fn page_breaks(&self) -> Vec<usize> {
+        self.render().1
+    }
+
+    fn render(&self) -> (Doc, Vec<usize>) {
+        let mut breaks = vec![];
         let (pw, ph) = if self.landscape { (1100, 850) } else { (850, 1100) };
         let (ml, mt, mr, mb) = self.margins.unwrap_or((25, 40, 25, 40));
         let (left, top, right, bottom) = (ml, mt, pw - mr, ph - mb);
@@ -71,13 +89,12 @@ impl GridPrint {
         let center = self.center_x.unwrap_or(left + width / 2);
         let total: i32 = self.columns.iter().map(|c| c.1).sum();
         let x0 = if total < width { left + width / 2 - total / 2 } else { left };
-        let row_h = measure::font_height(FONT, SIZE, false) + 2;
         let mut pages: Vec<Page> = vec![];
         let mut ops: Vec<Op> = vec![];
         let mut y = top;
         for (i, (text, size, bold)) in self.headings.iter().enumerate() {
             let w = measure::gdi_advances(text, "Arial", *size, *bold).iter().sum::<f32>() * 100.0 / 72.0;
-            let h = measure::font_height("Arial", *size, *bold);
+            let h = print_height("Arial", *size, *bold, 1);
             let x = center as f32 - w / 2.0;
             draw_text(&mut ops, Mode::Print, text, "Arial", *size, *bold, [0, 0, 0], (p(x), p(y as f32), p(w + 20.0), p(h as f32 + 4.0)), Align::Left);
             y += self.steps.get(i).copied().unwrap_or(h);
@@ -103,8 +120,9 @@ impl GridPrint {
         for (ri, r) in self.rows.iter().enumerate() {
             // A row as tall as its cell with the most lines (GridOD.ComputeRows measures each cell's text).
             let lines = r.iter().map(|c| c.trim_end_matches(['\r', '\n']).split('\n').count().max(1)).max().unwrap_or(1) as i32;
-            let row_h = (row_h - 2) * lines + 2;
+            let row_h = print_height(FONT, SIZE, false, lines);
             if y + row_h > bottom && y > top + HEADER_H {
+                breaks.push(ri);
                 pages.push(Page { width: p(pw as f32), height: p(ph as f32), ops: std::mem::take(&mut ops) });
                 y = top;
                 header(&mut ops, y);
@@ -144,7 +162,7 @@ impl GridPrint {
             draw_text(&mut ops, Mode::Print, text, "Arial", 10.0, true, [0, 0, 0], (p(x), p(y as f32), p(w + 20.0), p(h as f32 + 4.0)), Align::Left);
         }
         pages.push(Page { width: p(pw as f32), height: p(ph as f32), ops });
-        Doc { pages }
+        (Doc { pages }, breaks)
     }
 }
 

@@ -371,7 +371,7 @@ impl Session {
         let clinics = format!("For Clinics: {}", o.clinics.selected_string());
         let mut columns: Vec<(String, i32, crate::grid_print::ColAlign)> = qo.cols.iter().map(|c| (c.0.clone(), c.1 as i32, crate::grid_print::ColAlign::Left)).collect();
         crate::grid_print::stretch_last(&mut columns, 825);
-        let h13 = crate::sheets_fill::measure::font_height("Arial", 13.0, true);
+        let h13 = crate::grid_print::print_height("Arial", 13.0, true, 1);
         let grid = crate::grid_print::GridPrint {
             headings: vec![("Outstanding Insurance Payment Plans".into(), 13.0, true), (rep.subtitles[0].clone(), 10.0, true), (clinics, 10.0, true)],
             steps: vec![h13, h13, 20],

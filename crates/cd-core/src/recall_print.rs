@@ -567,7 +567,7 @@ impl Session {
         let range = |t: &str| crate::format::parse_short_date(t).map(crate::format::short_date_raw).unwrap_or_else(|| t.to_string());
         crate::grid_print::GridPrint {
             headings: vec![("Recall List".into(), 13.0, true), (format!("{} to {}", range(&v.filter.date_from), range(&v.filter.date_to)), 10.0, true)],
-            gap: 20 - crate::sheets_fill::measure::font_height("Arial", 10.0, true),
+            gap: 20 - crate::grid_print::print_height("Arial", 10.0, true, 1),
             columns: v.fields.iter().map(|(_, h, w)| (h.clone(), *w, crate::grid_print::ColAlign::Left)).collect(),
             rows: v.rows.iter().map(|r| r.cells.clone()).collect(),
             landscape: true,

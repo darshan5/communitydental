@@ -24,9 +24,18 @@ fn main() {
                 std::fs::write(out, s.sheet_pdf(&f)).unwrap();
             }
         }
-        "balance" => dump(&s.report_balance_sheet(cd_core::format::parse_short_date(&args[1]).unwrap()).unwrap()),
-        "pl" => dump(&s.report_profit_loss(cd_core::format::parse_short_date(&args[1]).unwrap(), cd_core::format::parse_short_date(&args[2]).unwrap()).unwrap()),
-        "gl" => dump(&s.report_general_ledger(cd_core::format::parse_short_date(&args[1]).unwrap(), cd_core::format::parse_short_date(&args[2]).unwrap()).unwrap()),
+        "balance" => {
+            let o = s.report_balance_sheet(cd_core::format::parse_short_date(&args[1]).unwrap()).unwrap();
+            show(&mut s, o)
+        }
+        "pl" => {
+            let o = s.report_profit_loss(cd_core::format::parse_short_date(&args[1]).unwrap(), cd_core::format::parse_short_date(&args[2]).unwrap()).unwrap();
+            show(&mut s, o)
+        }
+        "gl" => {
+            let o = s.report_general_ledger(cd_core::format::parse_short_date(&args[1]).unwrap(), cd_core::format::parse_short_date(&args[2]).unwrap()).unwrap();
+            show(&mut s, o)
+        }
         "tcgrid" | "tcadp" => {
             let p = s.db.select_one::<PayPeriod>(args[1].parse().unwrap()).unwrap().unwrap();
             let rows = s.time_manage_rows(&p).unwrap();
@@ -45,6 +54,16 @@ fn main() {
             }
         }
         m => panic!("unknown mode {m}"),
+    }
+}
+
+/// The report, or with RPT_LAYOUT=true its printed layout as RptDailyRef prints 24.3's.
+fn show(s: &mut Session, o: cd_core::report::ReportOutput) {
+    if std::env::var("RPT_LAYOUT").as_deref() == Ok("true") {
+        let wrap = s.db.pref("ReportsWrapColumns").unwrap().as_deref() == Some("1");
+        println!("{}", o.layout.as_ref().map(|l| l.layout_dump(wrap)).unwrap_or_else(|| "NOLAYOUT".into()));
+    } else {
+        dump(&o);
     }
 }
 

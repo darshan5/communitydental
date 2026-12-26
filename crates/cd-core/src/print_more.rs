@@ -10,7 +10,7 @@ fn cols(c: &[(&str, i32)]) -> Vec<(String, i32, ColAlign)> {
 
 fn sub_gap(gap: i32) -> i32 {
     // The windows add a fixed amount under the sub-heading instead of its height.
-    gap - crate::sheets_fill::measure::font_height("Arial", 10.0, true)
+    gap - crate::grid_print::print_height("Arial", 10.0, true, 1)
 }
 
 /// FormSupplyInventory.pd_PrintPage: "Supplies Needed", 20 pixels, then the grid ("Supplies needed list printed").
@@ -128,7 +128,7 @@ pub fn reconcile_doc(
 pub fn schedule_doc(columns: &[(&str, i32)], rows: Vec<Vec<String>>) -> Doc {
     GridPrint {
         headings: vec![("Schedule".into(), 13.0, true)],
-        gap: 25 - crate::sheets_fill::measure::font_height("Arial", 13.0, true),
+        gap: 25 - crate::grid_print::print_height("Arial", 13.0, true, 1),
         columns: cols(columns),
         rows,
         ..Default::default()

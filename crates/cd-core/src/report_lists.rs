@@ -638,6 +638,9 @@ impl Session {
             ..Default::default()
         };
         out.tables.extend(qtable(&title, &cols, &rows));
+        let mut lp = ListPrint::new("New Patients", &["Practice Title", "Providers", "Dates of Report"]);
+        lp.landscape = address;
+        out.layout = Some(list_layout(&out, &cols, &lp, |_, _| {}));
         Ok(out)
     }
 
@@ -762,6 +765,14 @@ impl Session {
         if n > 0 {
             out.footer.push(format!("Patient Count: {n}"));
         }
+        let mut names = vec!["Date", "Providers"];
+        if clinics.enabled {
+            names.push("Clinics");
+        }
+        names.extend(["Billing", "Patient Status"]);
+        let lp = ListPrint::new("Active Patients", &names);
+        let bold8 = crate::report_complex::Font::tahoma(8.0, true);
+        out.layout = Some(list_layout(&out, &cols, &lp, |q, _| q.add_group_summary("Patient Count:", "Carrier", "Name", &n.to_string(), &bold8, 0, 0)));
         Ok(out)
     }
 }
@@ -894,6 +905,16 @@ impl Session {
         } else {
             out.tables.extend(qtable("", &cols, &rows));
         }
+        let mut lp = ListPrint::new("Appointments", &["PracName", "Date", "Providers"]);
+        lp.landscape = true;
+        out.layout = Some(list_layout(&out, &cols, &lp, |q, _| {
+            use crate::report_complex::{MIDDLE_CENTER, MIDDLE_RIGHT};
+            q.set_detail_format("Time", "t");
+            q.set_detail_align("Time", MIDDLE_RIGHT);
+            q.set_header_align("Time", MIDDLE_RIGHT);
+            q.set_header_align("Length", MIDDLE_CENTER);
+            q.set_detail_align("Length", MIDDLE_CENTER);
+        }));
         Ok(out)
     }
 
@@ -1015,14 +1036,37 @@ impl Session {
         } else {
             qtable(&title, &cols, &rows).into_iter().collect()
         };
+        let mut sums = vec![];
         if !tables.is_empty() {
             out.tables.extend(tables);
             // The group summaries: the column's values summed (currency) or counted.
             for (label, col, sum) in summaries {
                 let v = if sum { crate::format::currency(rows.iter().map(|r| pin_double(&raw(&r[col]))).sum()) } else { rows.len().to_string() };
                 out.footer.push(format!("{label} {v}"));
+                sums.push((label, v));
             }
         }
+        // Tahoma 17 bold title, Tahoma 11 bold sub-titles, Tahoma 10 columns and page number, the summaries Tahoma 10
+        // bold 10 lower, under the last column (IsHyg is centered).
+        use crate::report_complex::Font;
+        let mut lp = ListPrint::new("Broken Appointments", &["Report Description", "Providers", "Clinics"]);
+        lp.subs = lp.subs.into_iter().map(|(n, _)| (n, Font::tahoma(11.0, true))).collect();
+        lp.col_font = Font::tahoma(10.0, false);
+        lp.page_num = Some(Font::tahoma(10.0, false));
+        let (last, field) = match by {
+            BrokenBy::Procs(_) => ("Fee", "ProcFee"),
+            BrokenBy::Adjustments => ("Amount", "AdjAmt"),
+            BrokenBy::AptStatus => ("IsHyg", "AptDateTime"),
+        };
+        let bold = Font::tahoma(10.0, true);
+        out.layout = Some(list_layout(&out, &cols, &lp, |q, _| {
+            if last == "IsHyg" {
+                q.set_detail_align("IsHyg", crate::report_complex::MIDDLE_CENTER);
+            }
+            for (label, v) in &sums {
+                q.add_group_summary(label, last, field, v, &bold, 0, 10);
+            }
+        }));
         Ok(out)
     }
 
@@ -1097,6 +1141,9 @@ impl Session {
         };
         let title = format!("Date: {}", self.rl_today_text());
         out.tables.extend(qtable(&title, &cols, &rows));
+        let mut lp = ListPrint::new("Referral Analysis", &["PracticeTitle", "Date SubTitle", "Provider SubTitle"]);
+        lp.landscape = landscape;
+        out.layout = Some(list_layout(&out, &cols, &lp, |q, _| q.set_detail_align("Production", crate::report_complex::MIDDLE_RIGHT)));
         Ok(out)
     }
 
@@ -1157,6 +1204,8 @@ impl Session {
         }
         let mut out = ReportOutput { title: "Hidden Payment Splits".into(), subtitles, ..Default::default() };
         out.tables.extend(qtable("Hidden PaySplits", &cols, &rows));
+        let lp = ListPrint::new("Hidden Payment Splits", &["PracTitle", "Providers", "UnearnedTypes", "Clinics"]);
+        out.layout = Some(list_layout(&out, &cols, &lp, |_, _| {}));
         Ok(out)
     }
 }

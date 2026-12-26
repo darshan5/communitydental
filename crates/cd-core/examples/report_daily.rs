@@ -42,6 +42,19 @@ fn combo_set(c: &mut cd_core::clinics_reports::ClinicCombo, v: &str) {
     }
 }
 
+/// RPT_GRIDPRINT set: print the grid's page breaks as RptDailyRef prints 24.3's.
+fn gridprint() -> bool {
+    std::env::var("RPT_GRIDPRINT").is_ok_and(|v| !v.is_empty())
+}
+
+fn print_breaks(g: &cd_core::grid_print::GridPrint) {
+    let b = g.page_breaks();
+    for n in &b {
+        println!("PG|{n}");
+    }
+    println!("PAGES|{}|{}", b.len() + 1, g.rows.len());
+}
+
 fn main() {
     let settings = Settings { server: "127.0.0.1".into(), database: "cdtest".into(), user: "root".into(), password: String::new() };
     let user = std::env::var("RPT_USER").unwrap_or("Admin".into());
@@ -193,6 +206,10 @@ fn main() {
                 }
             }
             let g = s.referred_fill(&o).unwrap();
+            if gridprint() {
+                print_breaks(&cd_core::Session::referred_print(&o, &g));
+                return;
+            }
             println!("C|{}", g.columns.iter().map(|c| c.0.clone()).collect::<Vec<_>>().join("|"));
             for r in &g.rows {
                 println!("R|{}", r.iter().map(|c| c.replace("\r\n", "~").replace('\n', "~")).collect::<Vec<_>>().join("|"));
@@ -374,6 +391,11 @@ fn main() {
                     _ => panic!("{k}"),
                 }
             }
+            if gridprint() {
+                let rows = s.treat_finder_run(&o).unwrap();
+                print_breaks(&cd_core::Session::treat_finder_print(&o, &rows));
+                return;
+            }
             println!("C|LName|FName|Contact|Annual Max|Amt Used|Amt Pend|Amt Rem|Treat Plan|Insurance Carrier{}", if o.clinics.enabled { "|Clinic" } else { "" });
             for r in s.treat_finder_run(&o).unwrap() {
                 println!("R|{}", r.cells.iter().map(|c| c.replace("\r\n", "~")).collect::<Vec<_>>().join("|"));
@@ -399,6 +421,10 @@ fn main() {
                     }
                 }
                 g = s.out_ins_fill(&mut o, false).unwrap();
+            }
+            if gridprint() {
+                print_breaks(&s.out_ins_print(&o, &g).unwrap());
+                return;
             }
             println!("C|{}", g.columns.iter().map(|c| c.0.clone()).collect::<Vec<_>>().join("|"));
             for r in &g.rows {

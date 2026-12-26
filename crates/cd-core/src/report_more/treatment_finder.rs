@@ -263,7 +263,7 @@ impl Session {
         let sub = if o.include_no_ins { "Include patients without insurance" } else { "Only patients with insurance" };
         GridPrint {
             headings: vec![("Treatment Finder".into(), 13.0, true), (sub.into(), 10.0, true)],
-            steps: vec![crate::sheets_fill::measure::font_height("Arial", 13.0, true), 20],
+            steps: vec![crate::grid_print::print_height("Arial", 13.0, true, 1), 20],
             columns,
             rows: rows.iter().map(|x| x.cells.clone()).collect(),
             landscape: true,

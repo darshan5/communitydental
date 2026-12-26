@@ -359,7 +359,7 @@ impl Session {
             format!("For Providers: {}", names.join(", "))
         };
         let total: f64 = g.claims.iter().map(|c| c.claim_fee).sum();
-        let title_h = crate::sheets_fill::measure::font_height("Arial", 13.0, true);
+        let title_h = crate::grid_print::print_height("Arial", 13.0, true, 1);
         Ok(GridPrint {
             headings: vec![
                 ("Outstanding Insurance Claims".into(), 13.0, true),

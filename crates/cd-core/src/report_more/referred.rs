@@ -90,7 +90,7 @@ impl Session {
                 (sub.into(), 10.0, true),
                 (format!("From {} to {}", date(&o.from), date(&o.to)), 10.0, true),
             ],
-            steps: vec![crate::sheets_fill::measure::font_height("Arial", 13.0, true), 20, 20],
+            steps: vec![crate::grid_print::print_height("Arial", 13.0, true, 1), 20, 20],
             columns,
             rows: g.rows.clone(),
             // center + gridMain.Width / 2 - 10.

@@ -177,6 +177,21 @@ pub struct GroupSummary {
     pub offset_y: i32,
     /// The DataField summed (may be a column of the data table not shown).
     pub data_field: String,
+    /// AddGroupSummaryField's formatString ("c0"), shown in the layout dump.
+    pub fmt: String,
+}
+
+/// AddLine(name, GroupHeader, Horizontal, position, Black, thickness, percent, offsetX, offsetY): a horizontal line
+/// as wide as `percent` of the page, centered on the page, drawn with the column headings (North: at their top).
+#[derive(Clone, Debug, PartialEq)]
+pub struct HLine {
+    pub name: String,
+    /// How many headings were added before it (its place among the GroupHeader objects).
+    pub at: usize,
+    pub thickness: f32,
+    pub percent: i32,
+    pub offset_x: i32,
+    pub offset_y: i32,
 }
 
 /// A column: its heading (GroupHeader), its cells' box (Detail, the height is unused) and its kind. A number column
@@ -190,6 +205,8 @@ pub struct Column {
     pub footer_h: Option<i32>,
     /// GetColumnDetail(field).StringFormat set after AddColumn ("t", "C"), shown in the layout dump.
     pub fmt: Option<String>,
+    /// AddColumn's formatString for the total ("n0"); None: "n".
+    pub footer_fmt: Option<String>,
 }
 
 /// A QueryObject filled from a table: rows of raw text, one cell per column.
@@ -210,6 +227,8 @@ pub struct Query {
     pub width: i32,
     /// The rows hold the cells as shown already (formatted, duplicates suppressed) rather than raw values.
     pub shown: bool,
+    /// AddLine: lines drawn with the column headings.
+    pub lines: Vec<HLine>,
 }
 
 impl Query {
@@ -235,6 +254,7 @@ impl Query {
             centered,
             width: 0,
             shown: false,
+            lines: vec![],
         }
     }
 
@@ -268,6 +288,7 @@ impl Query {
             offset_x,
             offset_y,
             data_field: data_field.into(),
+            fmt: String::new(),
         });
     }
 
@@ -303,6 +324,7 @@ impl Query {
             kind,
             footer_h: (kind == ColKind::Num).then_some(fh),
             fmt: None,
+            footer_fmt: None,
         });
     }
 
@@ -319,6 +341,18 @@ impl Query {
     }
 
     /// GetColumnDetail(field).StringFormat = fmt.
+    /// AddColumn(..., formatString): the cells' and the total's format.
+    pub fn set_column_format(&mut self, data_field: &str, fmt: &str) {
+        let c = self.col_mut(data_field);
+        c.fmt = Some(fmt.into());
+        c.footer_fmt = Some(fmt.into());
+    }
+
+    /// AddLine in the GroupHeader, horizontal at its top (LinePosition.North).
+    pub fn add_header_line(&mut self, name: &str, thickness: f32, percent: i32, offset_x: i32, offset_y: i32) {
+        self.lines.push(HLine { name: name.into(), at: self.columns.len(), thickness, percent, offset_x, offset_y });
+    }
+
     pub fn set_detail_format(&mut self, data_field: &str, fmt: &str) {
         self.col_mut(data_field).fmt = Some(fmt.into());
     }
@@ -620,6 +654,12 @@ impl Report {
             // Column headings.
             if st.rem > 0 && st.rows_printed < n {
                 let h = 'head: {
+                    for l in &q.lines {
+                        let length = pw * l.percent / 100;
+                        let lx = l.offset_x + pw / 2 - length / 2;
+                        let ly = y + l.offset_y;
+                        ops.push(Op::Line { x1: p(lx as f32), y1: p(ly as f32), x2: p((lx + length) as f32), y2: p(ly as f32), width: p(l.thickness), color: [0, 0, 0] });
+                    }
                     let mut tallest = 0;
                     for c in &q.columns {
                         if c.header.h > st.rem {
@@ -685,7 +725,10 @@ impl Report {
                         continue;
                     }
                     let font = Font::new(&c.detail.font.name, c.detail.font.size, true);
-                    let text = n2(q.total(k));
+                    let text = match c.footer_fmt.as_deref() {
+                        Some(f) if f.starts_with('n') && f.len() > 1 => crate::report_daily::num_fmt(q.total(k), f[1..].parse().unwrap_or(2)),
+                        _ => n2(q.total(k)),
+                    };
                     let th = measure_string(&text, &font, c.detail.w).1 * 100.0 / 96.0;
                     let o = TextObj::new(&format!("{}Footer", c.data_field), (c.detail.x, 0), (c.detail.w, th as i32), &text, &font, TOP_RIGHT);
                     draw_obj(ops, log, &o, (x + o.x + 1) as f32, (y + 1) as f32, o.w as f32, th - 1.0, TOP_RIGHT);
@@ -819,7 +862,10 @@ impl Report {
             for o in q.title_objs() {
                 out.push(format!("{}|Date|", obj("GroupTitle", o)));
             }
-            for c in &q.columns {
+            for (i, c) in q.columns.iter().enumerate() {
+                for l in q.lines.iter().filter(|l| l.at == i) {
+                    out.push(format!("O|GroupHeader|{}|0,0|0x0|TopCenter|||Date|", l.name));
+                }
                 out.push(format!("{}|Date|", obj("GroupHeader", &c.header)));
             }
             for c in &q.columns {
@@ -838,7 +884,7 @@ impl Report {
                     }
                     // The name as it is, the summed field's text with its line breaks shown.
                     let df = c.data_field.replace("\r\n", "\\n").replace('\n', "\\n");
-                    out.push(format!("O|GroupFooter|{}Footer|{},0|{}x{}|TopRight|{df}|{}|Number|n", c.data_field, c.detail.x, c.detail.w, h, font(&f)));
+                    out.push(format!("O|GroupFooter|{}Footer|{},0|{}x{}|TopRight|{df}|{}|Number|{}", c.data_field, c.detail.x, c.detail.w, h, font(&f), c.footer_fmt.as_deref().unwrap_or("n")));
                     for (col, o, l) in &q.labels {
                         if col == &c.data_field && *o == SummaryOrientation::East {
                             out.push(format!("{}|Date|", obj("GroupFooter", l)));
@@ -854,7 +900,7 @@ impl Report {
             for s in &q.summaries {
                 out.push(format!("{}|Date|", obj("GroupFooter", &s.label)));
                 let t = TextObj { text: String::new(), ..s.text.clone() };
-                out.push(format!("{}|Number|", obj("GroupFooter", &t)));
+                out.push(format!("{}|Number|{}", obj("GroupFooter", &t), s.fmt));
             }
             out.push(format!("H|{}", q.row_heights(wrap).iter().map(|h| h.to_string()).collect::<Vec<_>>().join(",")));
         }

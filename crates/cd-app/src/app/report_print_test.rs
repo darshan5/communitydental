@@ -51,7 +51,7 @@ impl Drop for Guard {
         let Ok(mut d) = Db::connect(&settings()) else { return };
         let _ = d.execute(
             &format!(
-                "DELETE l, h FROM securitylog l LEFT JOIN securityloghash h ON h.SecurityLogNum = l.SecurityLogNum WHERE l.SecurityLogNum > {} AND l.PatNum = 0 AND l.LogDateTime >= '{}' AND l.LogText IN ('Report printed Daily Payments', 'User: Admin has logged on.', 'Daily Payments report run.')",
+                "DELETE l, h FROM securitylog l LEFT JOIN securityloghash h ON h.SecurityLogNum = l.SecurityLogNum WHERE l.SecurityLogNum > {} AND l.PatNum = 0 AND l.LogDateTime >= '{}' AND l.LogText IN ('Report printed Daily Payments', 'Report printed Appointments', 'Report printed Balance Sheet', 'User: Admin has logged on.', 'Daily Payments report run.')",
                 self.max_log, self.started
             ),
             (),
@@ -205,5 +205,107 @@ fn daily_payments_prints_in_its_own_layout() {
     let jobs = HOOK.lock().unwrap().clone().unwrap();
     assert_eq!(jobs.len(), 1);
     assert_eq!(jobs[0].title, "Report printed Daily Payments");
+    press(&mut h, "Close");
+}
+
+/// The preview's pages' text.
+fn page_texts(h: &mut Ui) -> Vec<String> {
+    preview(h).doc.pages.iter().flat_map(|p| p.ops.iter()).filter_map(|o| if let Op::Text(t) = o { Some(t.text.clone()) } else { None }).collect()
+}
+
+/// A Lists report in its 24.3 layout (FormRpAppointments): landscape, the practice, dates and providers under the
+/// title, the Time column right-aligned with "t" and Length centered, and Print logged and sent landscape.
+#[test]
+fn appointments_list_prints_in_its_own_layout() {
+    let _prefs = crate::app::setup_prefs::prefs_test::TURN.lock().unwrap_or_else(|e| e.into_inner());
+    let _sheets = crate::app::setup_sheets::sheets_test::TURN.lock().unwrap_or_else(|e| e.into_inner());
+    let _turn = TEST_TURN.lock().unwrap_or_else(|e| e.into_inner());
+    *HOOK.lock().unwrap() = Some(vec![]);
+    let mut d = Db::connect(&settings()).unwrap();
+    let max_log = d.rows("SELECT IFNULL(MAX(SecurityLogNum),0) FROM securitylog", ()).unwrap()[0][0].as_i64();
+    let started_at = d.rows("SELECT DATE_FORMAT(NOW(),'%Y-%m-%d %H:%i:%s')", ()).unwrap()[0][0].as_str().to_string();
+    let _g = Guard { max_log, started: started_at };
+    let out = {
+        let mut s = cd_core::auth::log_on(cd_core::open(&settings()).unwrap(), "Admin", "").map_err(|e| e.1).unwrap();
+        let user = s.user.clone();
+        let pick = cd_core::clinics_reports::ClinicPick::load_no_all(&mut s.db, &user).unwrap();
+        s.rpt_appointments("1/1/2020", "12/31/2027", None, false, false, [false; 4], &pick).unwrap()
+    };
+    let layout = out.layout.clone().expect("Appointments builds its own layout");
+    assert_eq!(layout.name, "Appointments");
+    assert!(layout.landscape, "Appointments prints landscape");
+    assert!(layout.header.iter().any(|o| o.name == "PracName") && layout.header.iter().any(|o| o.name == "Providers" && o.text == "All Providers"));
+    let dump = layout.layout_dump(false);
+    assert!(dump.contains("|TimeDetail|") && dump.contains("|MiddleRight||Tahoma 9|Date|t"), "Time right-aligned in \"t\": {dump}");
+    assert!(dump.contains("|LengthHeader|") && dump.contains("|MiddleCenter|Length|"), "Length centered: {dump}");
+    let mut h = started();
+    main(&mut h).open_reports().unwrap();
+    main(&mut h).reports.as_mut().unwrap().output = Some(out);
+    h.run_steps(4);
+    let texts = page_texts(&mut h);
+    for t in ["Appointments", "All Providers", "PatNum", "Home Ph.", "Page 1"] {
+        assert!(texts.iter().any(|x| x == t), "the preview shows {t}: {texts:?}");
+    }
+    press(&mut h, "Print");
+    let jobs = HOOK.lock().unwrap().clone().unwrap();
+    assert_eq!(jobs.len(), 1);
+    assert_eq!((jobs[0].title.as_str(), jobs[0].landscape), ("Report printed Appointments", true));
+    press(&mut h, "Close");
+}
+
+/// An accounting report in its 24.3 layout (FormRpAccountingBalanceSheet), on two journal entries of the test's own
+/// (removed afterwards): the amounts in "n0" with their "Total ..." labels, the line above the liabilities' headings,
+/// and the "Total (Equity+Liabilities):" summary in "c0".
+#[test]
+fn balance_sheet_prints_in_its_own_layout() {
+    let _prefs = crate::app::setup_prefs::prefs_test::TURN.lock().unwrap_or_else(|e| e.into_inner());
+    let _sheets = crate::app::setup_sheets::sheets_test::TURN.lock().unwrap_or_else(|e| e.into_inner());
+    let _turn = TEST_TURN.lock().unwrap_or_else(|e| e.into_inner());
+    *HOOK.lock().unwrap() = Some(vec![]);
+    let mut d = Db::connect(&settings()).unwrap();
+    let max_log = d.rows("SELECT IFNULL(MAX(SecurityLogNum),0) FROM securitylog", ()).unwrap()[0][0].as_i64();
+    let started_at = d.rows("SELECT DATE_FORMAT(NOW(),'%Y-%m-%d %H:%i:%s')", ()).unwrap()[0][0].as_str().to_string();
+    let _g = Guard { max_log, started: started_at };
+    // An asset and a liability account of cdtest's chart, with one entry each dated 1999 (before anything else).
+    let acct = |d: &mut Db, t: i64| d.rows(&format!("SELECT AccountNum FROM account WHERE AcctType = {t} AND IsRetainedEarnings = 0 ORDER BY AccountNum LIMIT 1"), ()).unwrap()[0][0].as_i64();
+    let (asset, liab) = (acct(&mut d, 0), acct(&mut d, 1));
+    let j0 = d.rows("SELECT IFNULL(MAX(JournalEntryNum),0)+1 FROM journalentry", ()).unwrap()[0][0].as_i64();
+    struct Je(i64);
+    impl Drop for Je {
+        fn drop(&mut self) {
+            if let Ok(mut d) = Db::connect(&settings()) {
+                let _ = d.execute(&format!("DELETE FROM journalentry WHERE JournalEntryNum IN ({}, {}) AND Memo = 'zz rp test'", self.0, self.0 + 1), ());
+            }
+        }
+    }
+    let _je = Je(j0);
+    d.execute(
+        &format!("INSERT INTO journalentry (JournalEntryNum, TransactionNum, AccountNum, DateDisplayed, DebitAmt, CreditAmt, Memo) VALUES ({j0}, 0, {asset}, '1999-06-01', 1234, 0, 'zz rp test'), ({}, 0, {liab}, '1999-06-01', 0, 1234, 'zz rp test')", j0 + 1),
+        (),
+    )
+    .unwrap();
+    let out = {
+        let mut s = cd_core::auth::log_on(cd_core::open(&settings()).unwrap(), "Admin", "").map_err(|e| e.1).unwrap();
+        s.report_balance_sheet(chrono::NaiveDate::from_ymd_opt(1999, 12, 31).unwrap()).unwrap()
+    };
+    let layout = out.layout.clone().expect("the Balance Sheet builds its own layout");
+    assert_eq!(layout.name, "Balance Sheet");
+    let dump = layout.layout_dump(false);
+    for t in ["O|GroupHeader|LiabilitiesLine|", "|Total Assets|Tahoma 9 B|", "|Total Liabilities|Tahoma 9 B|", "|AmountFooter|", "|Number|n0"] {
+        assert!(dump.contains(t), "the layout has {t}: {dump}");
+    }
+    let mut h = started();
+    main(&mut h).open_reports().unwrap();
+    main(&mut h).reports.as_mut().unwrap().output = Some(out);
+    h.run_steps(4);
+    let texts = page_texts(&mut h);
+    for t in ["Balance Sheet", "Assets", "Liabilities", "Total Assets", "1,234", "Page 1"] {
+        assert!(texts.iter().any(|x| x == t), "the preview shows {t}: {texts:?}");
+    }
+    assert!(preview(&mut h).doc.pages[0].ops.iter().any(|o| matches!(o, Op::Line { color: [0, 0, 0], .. })), "the line above the liabilities");
+    press(&mut h, "Print");
+    let jobs = HOOK.lock().unwrap().clone().unwrap();
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].title, "Report printed Balance Sheet");
     press(&mut h, "Close");
 }
