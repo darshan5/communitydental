@@ -78,7 +78,7 @@ impl Session {
         Ok(())
     }
 
-    fn fee_scheds_all(&mut self) -> Result<Vec<FeeSched>> {
+    pub(crate) fn fee_scheds_all(&mut self) -> Result<Vec<FeeSched>> {
         Ok(self.db.select::<FeeSched>("ORDER BY ItemOrder", ())?)
     }
 
@@ -266,6 +266,9 @@ pub struct FeeColumn {
     pub prov: i64,
     /// The column's clinic (0 Default; always 0 without clinics or for a global schedule).
     pub clinic: i64,
+    /// Fee schedule groups on: the column's Groups box, and the group chosen in place of a clinic.
+    pub groups: bool,
+    pub group: Option<FeeSchedGroup>,
 }
 
 /// Lists > Procedure Codes.
@@ -295,6 +298,11 @@ pub struct ProcCodesView {
     /// Clinics on: each column's clinic box offers Default and the user's clinics.
     pub clinics_on: bool,
     pub clinic_choices: Vec<(i64, String)>,
+    /// ShowFeeSchedGroups: each column has a Groups box; checked, the column shows a group's fees.
+    pub groups_on: bool,
+    pub group_choices: [Vec<FeeSchedGroup>; 3],
+    /// The user's clinics (Clinics.GetForUserod).
+    pub user_clinics: Vec<i64>,
 }
 
 /// A grid row: the code and its cells (Category, Description, Abbr, Code, Fee 1, Fee 2, Fee 3), with each fee's
@@ -310,6 +318,39 @@ pub struct ProcCodeRow {
 
 /// Fees.GetFeeFromList: the exact clinic and provider, then the provider override, then the clinic override, then the
 /// default; global schedules only have the default.
+impl ProcCodesView {
+    /// The column's group when its Groups box is checked and a group is chosen (clinics and groups on).
+    pub fn col_group(&self, i: usize) -> Option<&FeeSchedGroup> {
+        if self.clinics_on && self.groups_on && self.cols[i].groups && !self.group_choices[i].is_empty() {
+            self.cols[i].group.as_ref()
+        } else {
+            None
+        }
+    }
+
+    /// The clinic the column's fees are shown and edited for: the group's first clinic, else the clinic box.
+    pub fn col_clinic(&self, i: usize) -> i64 {
+        if !self.clinics_on {
+            return 0;
+        }
+        match self.col_group(i) {
+            Some(g) => crate::fee_groups::clinic_nums(g).first().copied().unwrap_or(0),
+            None => self.cols[i].clinic,
+        }
+    }
+
+    /// The clinics whose fees are read for the column.
+    fn col_clinics(&self, i: usize) -> Vec<i64> {
+        if !self.clinics_on {
+            return vec![0];
+        }
+        match self.col_group(i) {
+            Some(g) => crate::fee_groups::clinic_nums(g),
+            None => vec![self.cols[i].clinic],
+        }
+    }
+}
+
 fn fee_index(fees: &[Fee], code: i64, sched: i64, clinic: i64, prov: i64, global: bool) -> Option<usize> {
     let (clinic, prov) = if global { (0, 0) } else { (clinic, prov) };
     let find = |c: i64, p: i64| fees.iter().position(|f| f.code_num == code && f.fee_sched == sched && f.clinic_num == c && f.prov_num == p);
@@ -366,7 +407,7 @@ impl ProcCodesView {
             let mut fee_prov = [false; 3];
             let mut fee_clinic = [false; 3];
             for i in 0..3 {
-                let fee = self.sched(i).and_then(|s| fee_from_list(&self.fees, p.code_num, s.fee_sched_num, self.cols[i].clinic, self.cols[i].prov, s.is_global));
+                let fee = self.sched(i).and_then(|s| fee_from_list(&self.fees, p.code_num, s.fee_sched_num, self.col_clinic(i), self.cols[i].prov, s.is_global));
                 match fee {
                     Some(f) if f.amount != -1.0 => {
                         cells.push(fmt_n(f.amount));
@@ -386,9 +427,6 @@ impl Session {
     /// Lists > Procedure Codes (shown with the Hidden box): the visible schedules, the categories (all chosen), the
     /// first schedule in column 1, the sort and show-hidden preferences.
     pub fn proc_codes_open(&mut self) -> Result<ProcCodesView> {
-        if self.db.pref("ShowFeeSchedGroups")?.as_deref() == Some("1") {
-            return fail("Fee schedule groups are not built yet in this program.");
-        }
         let mut v = ProcCodesView {
             can_show_hidden: true,
             show_hidden: self.db.pref("ProcCodeListShowHidden")?.as_deref() == Some("1"),
@@ -401,6 +439,9 @@ impl Session {
         self.proc_codes_fill_cats(&mut v, true)?;
         v.cols[0].fee_sched = v.scheds.first().map_or(0, |s| s.fee_sched_num);
         v.clinics_on = crate::clinics::enabled(&mut self.db)?;
+        v.groups_on = crate::fee_groups::on(&mut self.db)?;
+        let user = self.user.clone();
+        v.user_clinics = crate::clinics::for_user(&mut self.db, &user, false)?.iter().map(|c| c.clinic_num).collect();
         if v.clinics_on {
             let user = self.user.clone();
             v.clinic_choices = crate::clinics_setup::picker(&mut self.db, &user, false, true, "Default")?.0;
@@ -435,12 +476,12 @@ impl Session {
             self.fees_sync(&v.fees, &v.fees_db)?;
             v.needs_synch = false;
         }
-        // Fees.GetListForSchedsAndClinics: each column's schedule for the default and its clinic.
-        let clinics = |c: &FeeColumn| if v.clinics_on { format!("0,{}", c.clinic) } else { "0".to_string() };
-        let mut sql = format!("WHERE (FeeSched={} AND ClinicNum IN({}) AND ProvNum IN(0,{}))", v.cols[0].fee_sched, clinics(&v.cols[0]), v.cols[0].prov);
+        // Fees.GetListForSchedsAndClinics: each column's schedule for the default and its clinic (or its group's clinics).
+        let clinics = |i: usize| format!("0,{}", v.col_clinics(i).iter().map(|n| n.to_string()).collect::<Vec<_>>().join(","));
+        let mut sql = format!("WHERE (FeeSched={} AND ClinicNum IN({}) AND ProvNum IN(0,{}))", v.cols[0].fee_sched, clinics(0), v.cols[0].prov);
         for i in 1..3 {
             if v.cols[i].fee_sched != 0 {
-                sql += &format!(" OR (FeeSched={} AND ClinicNum IN({}) AND ProvNum IN(0,{}))", v.cols[i].fee_sched, clinics(&v.cols[i]), v.cols[i].prov);
+                sql += &format!(" OR (FeeSched={} AND ClinicNum IN({}) AND ProvNum IN(0,{}))", v.cols[i].fee_sched, clinics(i), v.cols[i].prov);
             }
         }
         v.fees = self.db.select::<Fee>(&sql, ())?;
@@ -452,8 +493,17 @@ impl Session {
         Ok(())
     }
 
+    /// Fees.SynchList: the groups' fees, then the fees themselves.
+    pub fn fees_synch_list(&mut self, new: &[Fee], db: &[Fee]) -> Result<()> {
+        self.fees_sync(new, db)
+    }
+
     /// FeeCrud.Sync: inserts (in 24.3's sorted order), updates of changed rows, deletes (with ClearFkey).
     fn fees_sync(&mut self, new: &[Fee], db: &[Fee]) -> Result<()> {
+        // Fees.SynchList: the groups' other clinics first.
+        if crate::fee_groups::on(&mut self.db)? {
+            crate::fee_groups::sync_group_fees(&mut self.db, self.user.user_num, new, db)?;
+        }
         let mut new: Vec<Fee> = new.to_vec();
         let mut db: Vec<Fee> = db.to_vec();
         crate::dotnet_sort::sort_by(&mut new, |a, b| a.fee_num.cmp(&b.fee_num));
@@ -516,6 +566,64 @@ impl Session {
             col.clinic = 0;
         }
         v.cols[i] = col;
+        self.proc_codes_fill_groups(v)?;
+        let synch = v.needs_synch;
+        self.proc_codes_fees(v, synch)
+    }
+
+    /// FillComboBoxes' group boxes (clinics and groups on, some Groups box checked): for each checked column with a
+    /// schedule, the schedule's groups holding one of the user's clinics (by the user's clinic order, empty groups
+    /// left out), keeping the chosen group or else taking the first.
+    pub fn proc_codes_fill_groups(&mut self, v: &mut ProcCodesView) -> Result<()> {
+        let prev: Vec<i64> = (0..3).map(|i| v.cols[i].group.as_ref().map_or(0, |g| g.fee_sched_group_num)).collect();
+        v.group_choices = Default::default();
+        for i in 0..3 {
+            v.cols[i].group = None;
+        }
+        if !(v.clinics_on && v.groups_on && v.cols.iter().any(|c| c.groups)) {
+            return Ok(());
+        }
+        let scheds: Vec<i64> = v.cols.iter().map(|c| c.fee_sched).filter(|n| *n > 0).collect();
+        let groups = crate::fee_groups::for_scheds(&mut self.db, &scheds)?;
+        for i in 0..3 {
+            let sched = v.cols[i].fee_sched;
+            let mine: Vec<&FeeSchedGroup> = groups.iter().filter(|g| g.fee_sched_num == sched).collect();
+            if sched <= 0 || !v.cols[i].groups || mine.is_empty() {
+                continue;
+            }
+            for c in &v.user_clinics {
+                for g in mine.iter().filter(|g| crate::fee_groups::clinic_nums(g).contains(c)) {
+                    let nums = crate::fee_groups::clinic_nums(g);
+                    if nums.is_empty() || !nums.iter().any(|x| v.user_clinics.contains(x)) || v.group_choices[i].iter().any(|x| x.fee_sched_group_num == g.fee_sched_group_num) {
+                        continue;
+                    }
+                    v.group_choices[i].push((*g).clone());
+                    if g.fee_sched_group_num == prev[i] {
+                        v.cols[i].group = Some((*g).clone());
+                    }
+                }
+                if v.cols[i].group.is_none() {
+                    v.cols[i].group = v.group_choices[i].first().cloned();
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// A Groups box checked or cleared: checking clears the clinic box; the edits are saved and the fees read again.
+    pub fn proc_codes_set_groups(&mut self, v: &mut ProcCodesView, i: usize, checked: bool) -> Result<()> {
+        v.cols[i].groups = checked;
+        if checked {
+            v.cols[i].clinic = 0;
+        }
+        self.proc_codes_fill_groups(v)?;
+        let synch = v.needs_synch;
+        self.proc_codes_fees(v, synch)
+    }
+
+    /// A group chosen in a column's group box.
+    pub fn proc_codes_set_group(&mut self, v: &mut ProcCodesView, i: usize, group_num: i64) -> Result<()> {
+        v.cols[i].group = v.group_choices[i].iter().find(|g| g.fee_sched_group_num == group_num).cloned();
         let synch = v.needs_synch;
         self.proc_codes_fees(v, synch)
     }
@@ -525,7 +633,8 @@ impl Session {
     pub fn proc_codes_edit_fee(&mut self, v: &mut ProcCodesView, code_num: i64, col: usize, text: &str) -> Result<String> {
         let Some(sched) = (if col == 0 || v.cols[col].fee_sched != 0 { v.sched(col).cloned() } else { None }) else { return Ok(String::new()) };
         let prov = v.cols[col].prov;
-        let clinic = if v.clinics_on { v.cols[col].clinic } else { 0 };
+        let clinic = v.col_clinic(col);
+        let editing_group = v.col_group(col).is_some();
         let idx = fee_index(&v.fees, code_num, sched.fee_sched_num, clinic, prov, sched.is_global);
         let shown = |f: Option<&Fee>| match f {
             Some(f) if f.amount != -1.0 => fmt_n(f.amount),
@@ -555,6 +664,16 @@ impl Session {
         // FeeL.CanEditFee: a restricted user edits only the current clinic's fees (or a global schedule's default).
         if self.user.clinic_is_restricted && clinic != crate::clinics::current() && !(clinic == 0 && sched.is_global) {
             return fail(format!("User is clinic restricted and {} is not global.", sched.description));
+        }
+        // A clinic in a group is edited only through its group (provider fees aside).
+        if v.groups_on && prov == 0 && !editing_group {
+            if let Some(g) = crate::fee_groups::one_for_sched_and_clinic(&mut self.db, sched.fee_sched_num, clinic)? {
+                let abbr = if v.user_clinics.contains(&clinic) { crate::clinics::abbr(&mut self.db, clinic)? } else { String::new() };
+                return fail(format!(
+                    "Fee Schedule: {} for Clinic: {abbr} is part of Fee Schedule Group: {}. The fees must be edited at the group level.",
+                    sched.description, g.description
+                ));
+            }
         }
         let new_fee = |amount: f64, prov: i64| Fee { fee_sched: sched.fee_sched_num, code_num, amount, clinic_num: clinic, prov_num: prov, ..Default::default() };
         let logged: Fee;

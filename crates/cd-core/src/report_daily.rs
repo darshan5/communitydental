@@ -187,7 +187,7 @@ pub fn num_fmt(x: f64, decimals: usize) -> String {
 
 /// .NET Framework's number formatting: the value's 15 significant decimal digits, then rounded half away from zero
 /// to `decimals` places (so 166.665, stored as 166.66499999999999, shows as 166.67).
-fn round_half_away_15(x: f64, decimals: usize) -> String {
+pub(crate) fn round_half_away_15(x: f64, decimals: usize) -> String {
     if x == 0.0 || !x.is_finite() {
         return format!("{:.*}", decimals, 0.0);
     }

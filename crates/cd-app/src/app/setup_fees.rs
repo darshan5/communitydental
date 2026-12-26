@@ -278,6 +278,8 @@ impl Main {
         let mut open = true;
         let mut close = false;
         let mut cols_changed: Option<(usize, FeeColumn)> = None;
+        let mut groups_toggled: Option<(usize, bool)> = None;
+        let mut group_picked: Option<(usize, i64)> = None;
         let mut hidden_changed = false;
         let mut commit: Option<(i64, usize, String)> = None;
         let mut start: Option<(i64, usize, String)> = None;
@@ -322,16 +324,36 @@ impl Main {
                         let name = |n: i64| v.scheds.iter().find(|x| x.fee_sched_num == n).map_or("None".to_string(), |x| x.description.clone());
                         ComboBox::from_id_salt(("sf_sched", i)).width(180.0).selected_text(name(v.cols[i].fee_sched)).show_ui(ui, |ui| {
                             if i > 0 && ui.selectable_label(v.cols[i].fee_sched == 0, "None").clicked() {
-                                cols_changed = Some((i, FeeColumn { fee_sched: 0, prov: v.cols[i].prov, clinic: v.cols[i].clinic }));
+                                cols_changed = Some((i, FeeColumn { fee_sched: 0, prov: v.cols[i].prov, clinic: v.cols[i].clinic, ..v.cols[i].clone() }));
                             }
                             for sc in &v.scheds {
                                 let label = if sc.fee_sched_type.0 == 0 { sc.description.clone() } else { format!("{} ({})", sc.description, sc.fee_sched_type.name()) };
                                 if ui.selectable_label(v.cols[i].fee_sched == sc.fee_sched_num, label).clicked() {
-                                    cols_changed = Some((i, FeeColumn { fee_sched: sc.fee_sched_num, prov: v.cols[i].prov, clinic: v.cols[i].clinic }));
+                                    cols_changed = Some((i, FeeColumn { fee_sched: sc.fee_sched_num, prov: v.cols[i].prov, clinic: v.cols[i].clinic, ..v.cols[i].clone() }));
                                 }
                             }
                         });
-                        if v.clinics_on {
+                        if v.groups_on {
+                            let mut g = v.cols[i].groups;
+                            if ui.checkbox(&mut g, "Groups").changed() {
+                                groups_toggled = Some((i, g));
+                            }
+                        }
+                        if v.clinics_on && v.groups_on && v.cols[i].groups {
+                            // Fee Schedule Group in place of the clinic box.
+                            let global = v.scheds.iter().find(|x| x.fee_sched_num == v.cols[i].fee_sched).is_none_or(|x| x.is_global);
+                            let gname = v.cols[i].group.as_ref().map_or(String::new(), |g| g.description.clone());
+                            ui.add_enabled_ui(!global, |ui| {
+                                ComboBox::from_id_salt(("sf_group", i)).width(180.0).selected_text(format!("Fee Schedule Group: {gname}")).show_ui(ui, |ui| {
+                                    for g in &v.group_choices[i] {
+                                        let on = v.cols[i].group.as_ref().is_some_and(|x| x.fee_sched_group_num == g.fee_sched_group_num);
+                                        if ui.selectable_label(on, &g.description).clicked() {
+                                            group_picked = Some((i, g.fee_sched_group_num));
+                                        }
+                                    }
+                                });
+                            });
+                        } else if v.clinics_on {
                             // The column's clinic: off for a global schedule (or none).
                             let global = v.scheds.iter().find(|x| x.fee_sched_num == v.cols[i].fee_sched).is_none_or(|x| x.is_global);
                             let cname = v.clinic_choices.iter().find(|c| c.0 == v.cols[i].clinic).map_or(String::new(), |c| c.1.clone());
@@ -339,7 +361,7 @@ impl Main {
                                 ComboBox::from_id_salt(("sf_clinic", i)).width(180.0).selected_text(format!("Clinic: {cname}")).show_ui(ui, |ui| {
                                     for (n, a) in &v.clinic_choices {
                                         if ui.selectable_label(v.cols[i].clinic == *n, a).clicked() {
-                                            cols_changed = Some((i, FeeColumn { fee_sched: v.cols[i].fee_sched, prov: v.cols[i].prov, clinic: *n }));
+                                            cols_changed = Some((i, FeeColumn { fee_sched: v.cols[i].fee_sched, prov: v.cols[i].prov, clinic: *n, ..v.cols[i].clone() }));
                                         }
                                     }
                                 });
@@ -348,11 +370,11 @@ impl Main {
                         let pname = v.provs.iter().find(|p| p.prov_num == v.cols[i].prov).map_or("None".to_string(), |p| p.abbr.clone());
                         ComboBox::from_id_salt(("sf_prov", i)).width(180.0).selected_text(format!("Provider: {pname}")).show_ui(ui, |ui| {
                             if ui.selectable_label(v.cols[i].prov == 0, "None").clicked() {
-                                cols_changed = Some((i, FeeColumn { fee_sched: v.cols[i].fee_sched, prov: 0, clinic: v.cols[i].clinic }));
+                                cols_changed = Some((i, FeeColumn { fee_sched: v.cols[i].fee_sched, prov: 0, clinic: v.cols[i].clinic, ..v.cols[i].clone() }));
                             }
                             for p in &v.provs {
                                 if ui.selectable_label(v.cols[i].prov == p.prov_num, &p.abbr).clicked() {
-                                    cols_changed = Some((i, FeeColumn { fee_sched: v.cols[i].fee_sched, prov: p.prov_num, clinic: v.cols[i].clinic }));
+                                    cols_changed = Some((i, FeeColumn { fee_sched: v.cols[i].fee_sched, prov: p.prov_num, clinic: v.cols[i].clinic, ..v.cols[i].clone() }));
                                 }
                             }
                         });
@@ -423,6 +445,12 @@ impl Main {
             }
             if let Some((i, c)) = cols_changed {
                 s.proc_codes_set_column(v, i, c)?;
+            }
+            if let Some((i, on)) = groups_toggled {
+                s.proc_codes_set_groups(v, i, on)?;
+            }
+            if let Some((i, g)) = group_picked {
+                s.proc_codes_set_group(v, i, g)?;
             }
             if dbl_code {
                 return Err(cd_core::Error("The procedure code window is not built yet in this program.".into()));

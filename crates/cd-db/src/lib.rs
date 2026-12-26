@@ -283,6 +283,31 @@ impl Db {
         Ok(item.get(T::PK).as_i64())
     }
 
+    /// Crud Insert(item, useExistingPK: true): the row keeps the key it carries.
+    pub fn insert_keep_key<T: Table>(&mut self, item: &mut T) -> Result<i64> {
+        self.check_writable::<T>()?;
+        let key = item.get(T::PK).as_i64();
+        let mut names = vec![T::COLS[T::PK].name];
+        let mut marks = vec!["?"];
+        let mut values = vec![Value::Int(key)];
+        for (i, col) in T::COLS.iter().enumerate() {
+            if i == T::PK || col.on_insert == OnInsert::Skip {
+                continue;
+            }
+            let Some(name) = self.db_column(T::NAME, col.name) else { continue };
+            names.push(name);
+            if col.on_insert == OnInsert::Now {
+                marks.push("NOW()");
+            } else {
+                marks.push("?");
+                values.push(to_sql(money(T::NAME, col.name, item.get(i)), col.note));
+            }
+        }
+        let sql = format!("INSERT INTO {} ({}) VALUES ({})", T::NAME, names.join(","), marks.join(","));
+        self.conn.exec_drop(sql, Params::from(values))?;
+        Ok(key)
+    }
+
     /// Writes only the columns that differ from `old`, so that another workstation's change to a different
     /// column is not overwritten. Returns false when nothing changed.
     pub fn update<T: Table>(&mut self, new: &T, old: &T) -> Result<bool> {

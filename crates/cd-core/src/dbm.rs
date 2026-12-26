@@ -3,6 +3,9 @@
 //! fixes, the databasemaintenance rows (hidden, old, last run) and the day's log in the A to Z DBMLogs folder.
 //! The checks not ported yet answer with a "not built" line and change nothing.
 mod checks;
+mod check_tables;
+mod checks2;
+mod checks3;
 pub mod list;
 
 use crate::grid::{cells, Grid};
@@ -35,7 +38,7 @@ pub const NOT_BUILT: &str = "This check is not built yet in this program.\r\n";
 
 /// Whether the method's Check / Fix / Break Down is ported.
 pub fn is_built(name: &str) -> bool {
-    checks::BUILT.contains(&name)
+    checks::BUILT.contains(&name) || checks2::BUILT.contains(&name)
 }
 
 /// The method by name.

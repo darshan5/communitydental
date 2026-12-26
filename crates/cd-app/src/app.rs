@@ -59,6 +59,7 @@ mod setup_ins;
 mod setup_provs;
 mod setup_appts;
 mod setup_fees;
+mod fee_groups;
 mod setup_security;
 mod setup_clinical;
 mod setup_prefs;

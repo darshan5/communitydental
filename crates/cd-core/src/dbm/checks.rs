@@ -161,27 +161,27 @@ const SIMPLE: &[Simple] = &[
     },
 ];
 
-fn count(s: &mut Session, sql: &str) -> Result<i64> {
+pub(super) fn count(s: &mut Session, sql: &str) -> Result<i64> {
     Ok(s.db.rows_text(sql)?.first().map_or(0, |r| r[0].as_i64()))
 }
 
 /// Db.GetListLong (text protocol, so ties come back in 24.3's order).
-fn longs(s: &mut Session, sql: &str) -> Result<Vec<i64>> {
+pub(super) fn longs(s: &mut Session, sql: &str) -> Result<Vec<i64>> {
     Ok(s.db.rows_text(sql)?.iter().map(|r| r[0].as_i64()).collect())
 }
 
-fn exec(s: &mut Session, sql: &str) -> Result<i64> {
+pub(super) fn exec(s: &mut Session, sql: &str) -> Result<i64> {
     Ok(s.db.execute(sql, ())? as i64)
 }
 
-fn signal(s: &mut Session, t: InvalidType) -> Result<()> {
+pub(super) fn signal(s: &mut Session, t: InvalidType) -> Result<()> {
     let mut sig = Signalod { i_type: t, f_key_type: "Undefined".into(), ..Default::default() };
     s.db.insert(&mut sig)?;
     Ok(())
 }
 
 /// DbmLog rows for each key with one text.
-fn dbm_logs(s: &mut Session, method: &str, keys: &[i64], t: DbmLogFKeyType, a: DbmLogActionType, text: impl Fn(usize) -> String) -> Result<()> {
+pub(super) fn dbm_logs(s: &mut Session, method: &str, keys: &[i64], t: DbmLogFKeyType, a: DbmLogActionType, text: impl Fn(usize) -> String) -> Result<()> {
     for (i, k) in keys.iter().enumerate() {
         let mut l = DbmLog { user_num: s.user.user_num, f_key: *k, f_key_type: t, action_type: a, method_name: method.into(), log_text: text(i), ..Default::default() };
         s.db.insert(&mut l)?;
@@ -189,12 +189,12 @@ fn dbm_logs(s: &mut Session, method: &str, keys: &[i64], t: DbmLogFKeyType, a: D
     Ok(())
 }
 
-fn pref_long(s: &mut Session, name: &str) -> Result<i64> {
+pub(super) fn pref_long(s: &mut Session, name: &str) -> Result<i64> {
     Ok(s.db.pref(name)?.and_then(|v| v.trim().parse().ok()).unwrap_or(0))
 }
 
 /// Prefs.Update*: the value written when it changed.
-fn pref_set(s: &mut Session, name: &str, value: &str) -> Result<()> {
+pub(super) fn pref_set(s: &mut Session, name: &str, value: &str) -> Result<()> {
     if s.db.pref(name)?.unwrap_or_default() != value {
         s.db.execute("UPDATE preference SET ValueString = ? WHERE PrefName = ?", (value.to_string(), name.to_string()))?;
     }
@@ -665,11 +665,11 @@ pub fn run(s: &mut Session, name: &str, verbose: bool, mode: DbmMode) -> Result<
                 DbmMode::Breakdown => {}
             }
         }
-        _ => return Ok(super::NOT_BUILT.into()),
+        _ => return super::checks2::run(s, name, verbose, mode),
     }
     Ok(log)
 }
 
-fn join(v: &[i64]) -> String {
+pub(super) fn join(v: &[i64]) -> String {
     v.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(",")
 }

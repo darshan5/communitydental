@@ -228,7 +228,7 @@ impl Main {
                 1 => Box::new(super::accounting_reports::ProfitLossDialog { from: d(1, 1), to: d(12, 31) }),
                 _ => Box::new(super::accounting_reports::GeneralLedgerDialog { from: d(1, 1), to: d(12, 31) }),
             };
-            self.reports = Some(Box::new(super::reports::ReportsState { list: Default::default(), dialog: Some(dialog), output: None, preview: None, notice: None, standalone: true }));
+            self.reports = Some(Box::new(super::reports::ReportsState { list: Default::default(), dialog: Some(dialog), output: None, preview: None, notice: None, standalone: true, favorites: None }));
             if let Some(st) = &mut self.accounting {
                 st.in_report = true;
             }

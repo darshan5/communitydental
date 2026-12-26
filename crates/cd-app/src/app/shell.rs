@@ -100,6 +100,7 @@ pub(super) struct Main {
     pub setup_provs: super::setup_provs::State,
     pub setup_appts: super::setup_appts::State,
     pub setup_fees: super::setup_fees::State,
+    pub fee_groups: super::fee_groups::State,
     pub setup_security: super::setup_security::State,
     pub setup_clinical: super::setup_clinical::State,
     pub setup_prefs: super::setup_prefs::State,
@@ -316,6 +317,7 @@ impl Main {
             setup_provs: Default::default(),
             setup_appts: Default::default(),
             setup_fees: Default::default(),
+            fee_groups: Default::default(),
             setup_security: Default::default(),
             setup_clinical: Default::default(),
             setup_prefs: Default::default(),
@@ -491,6 +493,7 @@ impl Main {
         result = result.and(self.setup_provs_show(ui.ctx()));
         result = result.and(self.setup_appts_show(ui.ctx()));
         result = result.and(self.setup_fees_show(ui.ctx()));
+        result = result.and(self.fee_groups_show(ui.ctx()));
         result = result.and(self.setup_security_show(ui.ctx()));
         result = result.and(self.setup_clinical_show(ui.ctx()));
         result = result.and(self.setup_prefs_show(ui.ctx()));
@@ -591,6 +594,12 @@ impl Main {
                         open_reports = true;
                         ui.close();
                     }
+                    if ui.add_enabled(!busy, Button::new("Standard Favorites")).clicked() {
+                        if let Err(e) = self.open_report_favorites() {
+                            self.info = Some(e);
+                        }
+                        ui.close();
+                    }
                     if ui.add_enabled(!busy, Button::new("User Query")).clicked() {
                         if let Err(e) = self.user_query_open() {
                             self.info = Some(e);
@@ -603,6 +612,13 @@ impl Main {
                         }
                         ui.close();
                     }
+                    ui.separator();
+                    if ui.add_enabled(!busy, Button::new("Unfinalized Payments")).clicked() {
+                        if let Err(e) = self.open_unfinalized_pay() {
+                            self.info = Some(e);
+                        }
+                        ui.close();
+                    }
                 });
                 ui.menu_button("Setup", |ui| {
                     if !busy {
@@ -611,6 +627,7 @@ impl Main {
                         self.setup_provs_menu(ui, false);
                         self.setup_appts_menu(ui, false);
                         self.setup_fees_menu(ui, false);
+                        self.fee_groups_menu(ui);
                         self.setup_security_menu(ui, false);
                         self.setup_clinical_menu(ui, false);
                         self.setup_prefs_menu(ui, false);

@@ -42,12 +42,14 @@ pub(super) struct ReportsState {
     /// Opened for one report from elsewhere (Accounting's Reports menu): closing it closes everything, without the
     /// Standard Reports list.
     pub(super) standalone: bool,
+    /// Reports > Standard Favorites' list (FormReportsFiltered), shown before its report's options window.
+    pub(super) favorites: Option<Vec<cd_model::DisplayReport>>,
 }
 
 impl Main {
     pub(super) fn open_reports(&mut self) -> Outcome<()> {
         let list = self.session.reports_more_open().map_err(|e| e.0)?;
-        self.reports = Some(Box::new(ReportsState { list, dialog: None, output: None, preview: None, notice: None, standalone: false }));
+        self.reports = Some(Box::new(ReportsState { list, dialog: None, output: None, preview: None, notice: None, standalone: false, favorites: None }));
         Ok(())
     }
 
@@ -58,11 +60,38 @@ impl Main {
         let d = super::reports_monthly::open_with(name, s, false).or_else(|| super::reports_more::open_with(name, s, false)).or_else(|| super::reports_more2::open_with(name, s, false));
         match d {
             Some(Ok(d)) => {
-                self.reports = Some(Box::new(ReportsState { list: Default::default(), dialog: Some(d), output: None, preview: None, notice: None, standalone: true }));
+                self.reports = Some(Box::new(ReportsState { list: Default::default(), dialog: Some(d), output: None, preview: None, notice: None, standalone: true, favorites: None }));
                 Ok(())
             }
             Some(Err(e)) => Err(e),
             None => Err("This report is not built yet in this program.".into()),
+        }
+    }
+
+    /// Reports > Standard Favorites.
+    pub(super) fn open_report_favorites(&mut self) -> Result<(), String> {
+        let list = self.session.reports_favorites().map_err(|e| e.0)?;
+        self.reports = Some(Box::new(ReportsState { list: Default::default(), dialog: None, output: None, preview: None, notice: None, standalone: true, favorites: Some(list) }));
+        Ok(())
+    }
+
+    /// Reports > Unfinalized Payments: the report's window on its own (no report-run entry, as 24.3's menu item).
+    pub(super) fn open_unfinalized_pay(&mut self) -> Result<(), String> {
+        self.session.reports_unfinalized_pay_check().map_err(|e| e.0)?;
+        let d = self.session.unfinalized_open().map_err(|e| e.0)?;
+        let d = super::reports_daily::unfinalized_dialog(d);
+        self.reports = Some(Box::new(ReportsState { list: Default::default(), dialog: Some(d), output: None, preview: None, notice: None, standalone: true, favorites: None }));
+        Ok(())
+    }
+
+    /// The options window of a report chosen from the Standard list or the favorites (with its report-run entry).
+    fn report_dialog_for(s: &mut cd_core::Session, shown: chrono::NaiveDate, r: &cd_model::DisplayReport) -> Result<Box<dyn ReportDialog>, String> {
+        let name = r.internal_name.as_str();
+        let d = if name == "ODRoutingSlips" { Some(super::reports_routing::open(s, shown)) } else { None };
+        let d = d.or_else(|| super::reports_daily::open(name, s)).or_else(|| super::reports_monthly::open(name, s)).or_else(|| super::reports_lists::open(name, s)).or_else(|| super::reports_more::open(name, s)).or_else(|| super::reports_more2::open(name, s)).or_else(|| super::reports_raw::open(name, s));
+        match d {
+            Some(r) => r,
+            None => Err(format!("The {} report is not built yet in this program.", r.description)),
         }
     }
 
@@ -78,6 +107,30 @@ impl Main {
                     st.notice = None;
                 }
             });
+            return Ok(());
+        }
+        // Standard Favorites: a click runs the report (permission already checked when the list was made).
+        if let Some(list) = &st.favorites {
+            let mut open = true;
+            let mut chosen: Option<cd_model::DisplayReport> = None;
+            egui::Window::new("Standard Favorites").id(egui::Id::unique("reports_favs")).default_size([320.0, 420.0]).open(&mut open).show(ctx, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    for r in list {
+                        if ui.selectable_label(false, &r.description).clicked() {
+                            chosen = Some(r.clone());
+                        }
+                    }
+                });
+            });
+            if let Some(r) = chosen {
+                st.favorites = None;
+                match Self::report_dialog_for(s, shown, &r) {
+                    Ok(d) => st.dialog = Some(d),
+                    Err(e) => st.notice = Some(e),
+                }
+            } else if !open {
+                self.reports = None;
+            }
             return Ok(());
         }
         if st.standalone && st.dialog.is_none() && st.output.is_none() {
@@ -178,16 +231,10 @@ impl Main {
         if let Some(r) = chosen {
             match s.report_check(&r) {
                 Err(e) => st.notice = Some(e.0),
-                Ok(()) => {
-                    let name = r.internal_name.as_str();
-                    let d = if name == "ODRoutingSlips" { Some(super::reports_routing::open(s, shown)) } else { None };
-                    let d = d.or_else(|| super::reports_daily::open(name, s)).or_else(|| super::reports_monthly::open(name, s)).or_else(|| super::reports_lists::open(name, s)).or_else(|| super::reports_more::open(name, s)).or_else(|| super::reports_more2::open(name, s)).or_else(|| super::reports_raw::open(name, s));
-                    match d {
-                        Some(Ok(d)) => st.dialog = Some(d),
-                        Some(Err(e)) => st.notice = Some(e),
-                        None => st.notice = Some(format!("The {} report is not built yet in this program.", r.description)),
-                    }
-                }
+                Ok(()) => match Self::report_dialog_for(s, shown, &r) {
+                    Ok(d) => st.dialog = Some(d),
+                    Err(e) => st.notice = Some(e),
+                },
             }
         }
         if !open || close {

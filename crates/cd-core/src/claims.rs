@@ -2105,7 +2105,7 @@ impl Session {
                 Some(old) => {
                     let mut f = old.clone();
                     f.amount = l.cp.allowed_override;
-                    self.db.update(&f, &old)?;
+                    crate::fee_groups::update(&mut self.db, user.user_num, &f, &old, true)?;
                     (f, old.sec_date_t_edit)
                 }
                 None => {
@@ -2118,7 +2118,7 @@ impl Session {
                         sec_user_num_entry: user.user_num,
                         ..Default::default()
                     };
-                    self.db.insert(&mut f)?;
+                    crate::fee_groups::insert(&mut self.db, user.user_num, &mut f, true)?;
                     (f, cd_model::table::MIN_DATETIME)
                 }
             };

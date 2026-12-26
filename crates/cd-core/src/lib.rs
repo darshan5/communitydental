@@ -73,6 +73,7 @@ pub mod setup_ins;
 pub mod setup_provs;
 pub mod setup_appts;
 pub mod setup_fees;
+pub mod fee_groups;
 pub mod setup_security;
 pub mod setup_clinical;
 pub mod setup_prefs;

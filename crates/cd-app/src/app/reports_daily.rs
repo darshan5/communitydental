@@ -410,6 +410,11 @@ impl ReportDialog for PatPortionDialog {
 }
 
 struct UnfinalizedDialog(UnfinalizedOpts);
+
+/// The Unfinalized Insurance Payments window for the Reports menu's own item.
+pub(super) fn unfinalized_dialog(o: UnfinalizedOpts) -> Box<dyn ReportDialog> {
+    Box::new(UnfinalizedDialog(o))
+}
 impl ReportDialog for UnfinalizedDialog {
     fn title(&self) -> String {
         "Unfinalized Insurance Payments".into()

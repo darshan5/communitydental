@@ -114,6 +114,32 @@ impl Session {
         Ok(v)
     }
 
+    /// Reports > Standard Favorites (FormReportsFiltered): the visible reports marked to show in the submenu, by
+    /// description, those the user may run.
+    pub fn reports_favorites(&mut self) -> Result<Vec<DisplayReport>> {
+        let mut list = self.db.select::<DisplayReport>("WHERE IsHidden = 0 AND IsVisibleInSubMenu = 1 ORDER BY ItemOrder", ())?;
+        crate::dotnet_sort::sort_by(&mut list, |a, b| a.description.to_lowercase().cmp(&b.description.to_lowercase()).then_with(|| b.description.cmp(&a.description)));
+        let mut out = vec![];
+        for r in list {
+            if self.has_report_permission(r.display_report_num)? {
+                out.push(r);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Reports > Unfinalized Payments: refused when the report is hidden or the user may not run it.
+    pub fn reports_unfinalized_pay_check(&mut self) -> Result<()> {
+        let r = self.db.select::<DisplayReport>("WHERE InternalName = 'ODUnfinalizedInsPay'", ())?.into_iter().next().unwrap_or_default();
+        if r.is_hidden {
+            return fail("The administrator has hidden this report.");
+        }
+        if !self.has_report_permission(r.display_report_num)? {
+            return fail("You do not have permission to run this report.");
+        }
+        Ok(())
+    }
+
     /// OpenReportHelper's permission check before a report's options window opens.
     pub fn report_check(&mut self, r: &DisplayReport) -> Result<()> {
         if !self.has_report_permission(r.display_report_num)? {
