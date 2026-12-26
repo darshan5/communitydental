@@ -11,6 +11,7 @@ use crate::{security_log, Result, Session};
 /// Tx Credits, Recalculate and the negative adjustment of an old patient payment plan.
 #[path = "pay_plans/more.rs"]
 pub mod more;
+pub mod sheet;
 
 fn fail<T>(msg: impl Into<String>) -> Result<T> {
     Err(crate::Error(msg.into()))
@@ -45,6 +46,9 @@ pub struct PayPlanView {
     pub note_base: String,
     pub categories: Vec<Def>,
     pub providers: Vec<Provider>,
+    /// The window's (disabled) signature box, and _isSigOldValid.
+    pub sig_box: sheet::PpSigBox,
+    pub sig_old_valid: bool,
 }
 
 /// One insurance payment bundle: a claim's received lines on one date and check.
@@ -370,7 +374,29 @@ impl Session {
         }
         let bundles = self.pay_plan_bundles(plan.pay_plan_num)?;
         let splits = if plan.plan_num == 0 { self.pay_plan_splits(plan.pay_plan_num)? } else { vec![] };
-        let v = PayPlanView { old: plan.clone(), plan, is_new, is_ins, patient, charges, bundles, splits, ins_plan_text, amt_paid, logs: vec![], adjustments: vec![], note_base: f.note.clone(), categories, providers };
+        let mut v = PayPlanView {
+            old: plan.clone(),
+            plan,
+            is_new,
+            is_ins,
+            patient,
+            charges,
+            bundles,
+            splits,
+            ins_plan_text,
+            amt_paid,
+            logs: vec![],
+            adjustments: vec![],
+            note_base: f.note.clone(),
+            categories,
+            providers,
+            sig_box: Default::default(),
+            sig_old_valid: false,
+        };
+        // Load: FillSignatureBox, then _isSigOldValid.
+        let shown = self.pay_plan_sig_shown(&v.plan)?;
+        v.sig_box.fill(shown);
+        v.sig_old_valid = !v.plan.signature.is_empty() && !v.sig_box.invalid && !v.sig_box.blank();
         Ok((v, f))
     }
 
@@ -848,12 +874,19 @@ impl Session {
                 return Ok(Some(PayPlanQuestion::TxMismatch));
             }
         }
-        self.pay_plan_save_data(v, f)?;
+        self.pay_plan_save_data(v, f, false)?;
         Ok(None)
     }
 
+    /// Print and Sign & Print: HasErrors(allowNoCharges) then SaveData (Print's skips the log entries).
+    pub fn pay_plan_save_for_sheet(&mut self, v: &mut PayPlanView, f: &mut PayPlanFields, printing: bool) -> Result<()> {
+        let rows = self.pay_plan_fill(v, f)?.rows.len();
+        self.pay_plan_errors(f, rows, true, false)?;
+        self.pay_plan_save_data(v, f, printing)
+    }
+
     /// SaveData.
-    fn pay_plan_save_data(&mut self, v: &mut PayPlanView, f: &mut PayPlanFields) -> Result<()> {
+    fn pay_plan_save_data(&mut self, v: &mut PayPlanView, f: &mut PayPlanFields, printing: bool) -> Result<()> {
         if f.apr.trim().is_empty() {
             f.apr = "0".into();
         }
@@ -884,7 +917,9 @@ impl Session {
         v.adjustments.clear();
         let Some(db) = self.db.select_one::<PayPlan>(v.plan.pay_plan_num)? else { return fail("This payment plan has been deleted by another user.") };
         self.db.update(&v.plan, &db)?;
-        self.pay_plan_logs(v)?;
+        if !printing {
+            self.pay_plan_logs(v)?;
+        }
         for c in v.charges.iter_mut() {
             c.clinic_num = f.clinic_num;
             c.prov_num = f.prov_num;
@@ -917,7 +952,15 @@ impl Session {
         Ok(())
     }
 
-    /// PayPlanL.MakeSecLogEntries (no signatures in this program).
+    /// FillSignatureBox: the window's box refilled with the plan's signature under its key as it stands now (after
+    /// Create Schedule, Recalculate and Add).
+    pub fn pay_plan_sig_refill(&mut self, v: &mut PayPlanView) -> Result<()> {
+        let shown = self.pay_plan_sig_shown(&v.plan)?;
+        v.sig_box.fill(shown);
+        Ok(())
+    }
+
+    /// PayPlanL.MakeSecLogEntries (the signature lines from the window's box).
     fn pay_plan_logs(&mut self, v: &PayPlanView) -> Result<()> {
         let (p, o) = (&v.plan, &v.old);
         let kind = if p.plan_num == 0 { if p.is_dynamic { "" } else { "Patient " } } else { "Insurance " };
@@ -928,6 +971,9 @@ impl Session {
         }
         if !p.is_closed && o.is_closed {
             log(self, format!("{kind}Payment Plan reopened."))?;
+        }
+        if let Some(t) = sheet::sig_log_text(kind, &v.sig_box, v.sig_old_valid) {
+            log(self, t)?;
         }
         if o.guarantor != p.guarantor {
             let name = |s: &mut Session, n: i64| -> Result<String> { Ok(s.db.select_one::<Patient>(n)?.map(|x| crate::format::name_lf(&x.l_name, &x.f_name, &x.preferred, &x.middle_i)).unwrap_or_default()) };
@@ -1008,7 +1054,7 @@ impl Session {
         f.completed_amt = f2(paid);
         v.plan.is_closed = true;
         self.pay_plan_fill(v, f)?;
-        self.pay_plan_save_data(v, f)?;
+        self.pay_plan_save_data(v, f, false)?;
         self.remove_recurring_charges(v.plan.pay_plan_num)?;
         Ok(())
     }
@@ -1071,7 +1117,7 @@ impl Session {
         // ClosePayPlan.
         v.plan.is_closed = true;
         self.pay_plan_fill(v, f)?;
-        self.pay_plan_save_data(v, f)?;
+        self.pay_plan_save_data(v, f, false)?;
         self.remove_recurring_charges(v.plan.pay_plan_num)?;
         Ok(())
     }

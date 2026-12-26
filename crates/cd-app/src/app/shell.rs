@@ -788,6 +788,20 @@ impl Main {
                         Err(e) => self.info = Some(e.0),
                     }
                 }
+                // ProcEditRequireAutoCodes: Edit Procedure for a typed code's procedure given a No, before the next one.
+                if self.proc_edit.is_none() {
+                    if let Some((n, tx)) = self.chart.as_mut().and_then(|c| c.edit_no_request.take()) {
+                        match super::proc_edit::ProcEditWindow::open_auto_no(&mut self.session, n, super::proc_edit::AutoNoNext::Quick(tx)) {
+                            Ok(w) => self.proc_edit = Some(Box::new(w)),
+                            Err(e) => {
+                                self.info = Some(e.0);
+                                if let Some(c) = &mut self.chart {
+                                    c.typed_resume = None;
+                                }
+                            }
+                        }
+                    }
+                }
                 // The auto code question of the procedure about to open in Edit Procedure, once answered.
                 if self.proc_edit.is_none() {
                     if let Some(ans) = self.chart.as_mut().and_then(|c| c.auto_pending_answer.take()) {
@@ -798,7 +812,9 @@ impl Main {
                             if let (Ok(n), Some(run)) = (&charted, self.chart.as_mut().and_then(|c| c.button_run.as_mut())) {
                                 run.charted_procs.push(*n);
                             }
-                            match charted.and_then(|n| super::proc_edit::ProcEditWindow::open_new(&mut self.session, n, tx.answered(vec![]))) {
+                            // A No with ProcEditRequireAutoCodes: Edit Procedure with the panel's status first.
+                            let no = !tx.auto_no.borrow().is_empty();
+                            match charted.and_then(|n| if no { super::proc_edit::ProcEditWindow::open_auto_no(&mut self.session, n, super::proc_edit::AutoNoNext::Pending(tx.answered(vec![]))) } else { super::proc_edit::ProcEditWindow::open_new(&mut self.session, n, tx.answered(vec![])) }) {
                                 Ok(w) => self.proc_edit = Some(Box::new(w)),
                                 Err(e) => self.info = Some(e.0),
                             }
@@ -826,6 +842,16 @@ impl Main {
                                         Ok(w) => self.proc_edit = Some(Box::new(w)),
                                         Err(e) => run.messages.push(e.0),
                                     },
+                                    Err(e) => run.messages.push(e.0),
+                                }
+                                if let Some(c) = &mut self.chart {
+                                    c.button_run = Some(run);
+                                }
+                            }
+                            Ok(cd_core::proc_buttons::RunStep::EditNo(n)) => {
+                                let tx = run.tx.answered(vec![]);
+                                match super::proc_edit::ProcEditWindow::open_auto_no(&mut self.session, n, super::proc_edit::AutoNoNext::Quick(tx)) {
+                                    Ok(w) => self.proc_edit = Some(Box::new(w)),
                                     Err(e) => run.messages.push(e.0),
                                 }
                                 if let Some(c) = &mut self.chart {

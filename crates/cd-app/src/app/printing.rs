@@ -20,6 +20,7 @@ pub static HOOK: Mutex<Option<Vec<Recorded>>> = Mutex::new(None);
 
 /// Tests that set the hook take turns on this, so one test clearing the hook can't let another's job reach a real
 /// printer.
+/// Test lock order everywhere: setup_prefs::prefs_test::TURN, then setup_sheets::sheets_test::TURN, then this one.
 pub static TEST_TURN: Mutex<()> = Mutex::new(());
 
 /// Files the test hook would have opened.

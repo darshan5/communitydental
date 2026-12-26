@@ -1215,7 +1215,8 @@ impl Session {
                 // SecurityLogs.AppendProcCompleteEditSecurityLog.
                 if p.code_num != old.code_num {
                     let old_code = self.db.select_one::<ProcedureCode>(old.code_num)?.map(|c| c.proc_code).unwrap_or_default();
-                    text += &format!("\nCode {old_code} with fee of {:.2} changed to code {} with fee of {:.2}", old.proc_fee, code.proc_code, p.proc_fee);
+                    let new_code = self.db.select_one::<ProcedureCode>(p.code_num)?.map(|c| c.proc_code).unwrap_or_default();
+                    text += &format!("\nCode {old_code} with fee of {:.2} changed to code {new_code} with fee of {:.2}", old.proc_fee, p.proc_fee);
                 }
                 if p.proc_date != old.proc_date || time_differs {
                     text += &format!("\nProcDate changed from {} to {}", short_date(old.proc_date), short_date(p.proc_date));

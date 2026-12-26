@@ -200,6 +200,48 @@ const PALMER_SIMPLE: [&str; 52] = [
     "D", "E", "E", "D", "C", "B", "A", "A", "B", "C", "D", "E",
 ];
 
+const PALMER: [&str; 52] = [
+    "UR8", "UR7", "UR6", "UR5", "UR4", "UR3", "UR2", "UR1", "UL1", "UL2", "UL3", "UL4", "UL5", "UL6", "UL7", "UL8", "LR8", "LR7", "LR6", "LR5", "LR4", "LR3", "LR2", "LR1", "LL1", "LL2", "LL3",
+    "LL4", "LL5", "LL6", "LL7", "LL8", "URE", "URD", "URC", "URB", "URA", "ULA", "ULB", "ULC", "ULD", "ULE", "LRE", "LRD", "LRC", "LRB", "LRA", "LLA", "LLB", "LLC", "LLD", "LLE",
+];
+
+/// Tooth.Display: a tooth number in the office's numbering (0 Universal, 1 FDI, 2 Haderup, 3 Palmer). Unknown teeth
+/// show "-", except FDI's supernumerary 51, which is "99".
+pub fn display(id: &str, nomenclature: i64) -> String {
+    if id.is_empty() {
+        return String::new();
+    }
+    if nomenclature == 0 {
+        return id.to_string();
+    }
+    let Some(i) = UNIVERSAL.iter().position(|x| *x == id) else {
+        return if nomenclature == 1 && id == "51" { "99".into() } else { "-".into() };
+    };
+    match nomenclature {
+        1 => FDI[i].into(),
+        2 => HADERUP[i].into(),
+        3 => PALMER[i].into(),
+        _ => "-".into(),
+    }
+}
+
+/// Tooth.GetSextant: a sextant's label in the office's numbering (FDI uses 03-08; others as stored).
+pub fn sextant(surf: &str, nomenclature: i64) -> String {
+    if nomenclature != 1 {
+        return surf.to_string();
+    }
+    match surf {
+        "1" => "03",
+        "2" => "04",
+        "3" => "05",
+        "4" => "06",
+        "5" => "07",
+        "6" => "08",
+        _ => "00",
+    }
+    .into()
+}
+
 /// Tooth.DisplayGraphic: a tooth's label on the chart in the office's numbering.
 pub fn display_graphic(id: &str, nomenclature: i64) -> String {
     if id.is_empty() {

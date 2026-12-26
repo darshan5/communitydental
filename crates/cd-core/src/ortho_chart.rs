@@ -4,8 +4,8 @@
 //! (orthochartlog, when OrthoChartLoggingOn) and the security log entries 24.3 makes. The setup windows
 //! (FormDisplayFieldsOrthoChart, FormDisplayFieldOrthoEdit, FormOrthoChartSetup) are in ortho_chart/setup.rs.
 //!
-//! Signatures: 24.3 hashes the signed cells with its closed ODCrypt library (OrthoCharts.GetHashStringForSignature),
-//! so signatures are neither drawn, checked nor changed here; a row's stored signature is kept as it is.
+//! Signatures (the Signature display field): signing a row, Clear Signature, Change User and the Signed / Invalid
+//! column are in ortho_chart/sig.rs (24.3's open SignatureBox in its OrthoChart mode; Topaz pads are not built).
 use crate::format::{date_time, short_date_raw};
 use crate::grid::{cells, Grid};
 use crate::{fail, security_log, Result, Session};
@@ -14,6 +14,7 @@ use cd_model::*;
 use chrono::{Local, NaiveDate, NaiveDateTime, Timelike};
 
 pub mod setup;
+pub mod sig;
 
 /// The computer name 24.3 logs (Environment.MachineName).
 fn machine() -> String {
@@ -75,6 +76,11 @@ pub struct OrthoChartWin {
     pub date_from: NaiveDate,
     pub date_to: NaiveDate,
     pub show_sig_box: bool,
+    /// _changedUser: Change User was used to sign; the next signature save gives the row the locked user.
+    pub changed_user: bool,
+    /// signatureBoxWrapper.SigChanged: set once the grid is filled with the Signature column showing (its
+    /// ClearSignature) and never reset, so Save syncs and Cancel asks from then on, as in 24.3.
+    pub sig_box_changed: bool,
     can_edit: Vec<(NaiveDateTime, bool)>,
     /// The patient fields shown at the ortho chart location (gridPat): name, value, def or field number.
     pub pat_fields: Grid,
@@ -287,6 +293,8 @@ impl Session {
             date_from: MIN_DATE,
             date_to: MIN_DATE,
             show_sig_box: false,
+            changed_user: false,
+            sig_box_changed: false,
             can_edit: vec![],
             pat_fields: Grid::default(),
             show_case_info: self.db.pref("OrthoCaseInfoInOrthoChart")?.as_deref() == Some("1"),
@@ -426,10 +434,21 @@ impl Session {
                 cs.push(text);
             }
             if r.is_new || !cs[1..].iter().all(|c| c.trim().is_empty()) {
+                // DisplaySignature(i, false) for every row: the Signature column says Signed or Invalid, and the row is
+                // pale green or pale pink (white when unsigned).
+                let (sig_text, back) = if w.show_sig_box { let d = self.ortho_sig_display(w, i)?; (d.cell, d.back) } else { (String::new(), None) };
+                if let Some(k) = fields.iter().position(|f| f.internal_name == "Signature") {
+                    cs[k + 1] = sig_text;
+                }
                 let gr = v.grid.add(cells(cs));
                 gr.key = r.row.ortho_chart_row_num;
+                gr.back_color = back;
                 v.row_of.push(i);
             }
+        }
+        // FillGrid ends with signatureBoxWrapper.ClearSignature(false) when the Signature column shows.
+        if w.show_sig_box {
+            w.sig_box_changed = true;
         }
         // FillGrid also asks CanEditRow for every row, which fills its cache.
         let dates: Vec<NaiveDateTime> = w.rows.iter().filter(|r| r.row.date_time_service.date() >= from && r.row.date_time_service.date() <= to).map(|r| r.row.date_time_service).collect();
@@ -564,7 +583,7 @@ impl Session {
     /// butSave_Click: unlocks, then saves (or only drops today's empty rows when nothing changed).
     pub fn ortho_save(&mut self, w: &mut OrthoChartWin) -> Result<()> {
         self.ortho_lock_set(w.pat.pat_num, 0)?;
-        if !w.has_changed {
+        if !w.has_changed && !w.sig_box_changed {
             return self.ortho_delete_empty(w);
         }
         self.ortho_save_db(w)

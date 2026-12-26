@@ -34,6 +34,16 @@ pub(super) struct ProcEditWindow {
     /// The note's signature box, and the append window's own box.
     pub sig: super::sig_box::SigBox,
     pub append_sig: super::sig_box::SigBox,
+    /// ProcEditRequireAutoCodes: opened for a procedure charted with a No (Cancel deletes it).
+    pub auto_no: Option<AutoNoNext>,
+}
+
+/// What follows the Edit Procedure window of a No (ControlChart.ShowFormAutoCodeLessIntrusive).
+pub(super) enum AutoNoNext {
+    /// AddQuick: OK goes on with the set-complete helper; a typed code or button then charts the next one.
+    Quick(cd_core::chart_entry::EnterTx),
+    /// AddProcedure: OK opens the new procedure's own Edit Procedure window.
+    Pending(cd_core::chart_entry::EnterTx),
 }
 
 pub(super) enum ProcEditDone {
@@ -50,7 +60,7 @@ impl ProcEditWindow {
         let fields = s.proc_edit_fields(&view);
         let locking_allowed = s.db.pref("ProcLockingIsAllowed")?.as_deref() == Some("1");
         let sig = super::sig_box::SigBox::shown(&view.sig_shown);
-        Ok(ProcEditWindow { view, fields, question: None, answered: vec![], from_set_complete: false, confirm_delete: false, message: None, error: None, new_from: None, reload_adjustments: false, picker: None, overpaid: None, append: None, locking_allowed, est_pick: None, est: None, sig, append_sig: Default::default() })
+        Ok(ProcEditWindow { view, fields, question: None, answered: vec![], from_set_complete: false, confirm_delete: false, message: None, error: None, new_from: None, reload_adjustments: false, picker: None, overpaid: None, append: None, locking_allowed, est_pick: None, est: None, sig, append_sig: Default::default(), auto_no: None })
     }
 
     /// A procedure just charted from the Enter Treatment panel, opened as a new one.
@@ -59,7 +69,20 @@ impl ProcEditWindow {
         let fields = s.proc_edit_fields(&view);
         let locking_allowed = s.db.pref("ProcLockingIsAllowed")?.as_deref() == Some("1");
         let sig = super::sig_box::SigBox::shown(&view.sig_shown);
-        Ok(ProcEditWindow { view, fields, question: None, answered: vec![], from_set_complete: false, confirm_delete: false, message: None, error: None, new_from: Some(tx), reload_adjustments: false, picker: None, overpaid: None, append: None, locking_allowed, est_pick: None, est: None, sig, append_sig: Default::default() })
+        Ok(ProcEditWindow { view, fields, question: None, answered: vec![], from_set_complete: false, confirm_delete: false, message: None, error: None, new_from: Some(tx), reload_adjustments: false, picker: None, overpaid: None, append: None, locking_allowed, est_pick: None, est: None, sig, append_sig: Default::default(), auto_no: None })
+    }
+
+    /// Edit Procedure for a procedure charted with a No to its auto code question, with the panel's status.
+    pub fn open_auto_no(s: &mut Session, proc_num: i64, next: AutoNoNext) -> cd_core::Result<ProcEditWindow> {
+        let status = match &next {
+            AutoNoNext::Quick(tx) | AutoNoNext::Pending(tx) => tx.status,
+        };
+        s.db.ensure_connected()?;
+        let view = s.proc_edit_open_as(proc_num, false, Some(status))?;
+        let fields = s.proc_edit_fields(&view);
+        let locking_allowed = s.db.pref("ProcLockingIsAllowed")?.as_deref() == Some("1");
+        let sig = super::sig_box::SigBox::shown(&view.sig_shown);
+        Ok(ProcEditWindow { view, fields, question: None, answered: vec![], from_set_complete: false, confirm_delete: false, message: None, error: None, new_from: None, reload_adjustments: false, picker: None, overpaid: None, append: None, locking_allowed, est_pick: None, est: None, sig, append_sig: Default::default(), auto_no: Some(next) })
     }
 
     /// FormInsPlanSelectFam and FormClaimProc for Add Estimate, over the window; true while one shows.
@@ -910,7 +933,10 @@ impl Main {
                 w.reload_adjustments = true;
             }
             ProcEditDone::Closed { changed } => {
-                let w = self.proc_edit.take().unwrap();
+                let mut w = self.proc_edit.take().unwrap();
+                if let Some(next) = w.auto_no.take() {
+                    return self.auto_no_closed(w.view.proc.proc_num, next, changed);
+                }
                 if let Some(tx) = &w.new_from {
                     // AddProcedure: the plan and completion steps after Save, or the procedure deleted on Cancel.
                     let r = if changed { self.session.chart_pending_saved(w.view.proc.proc_num, tx) } else { self.session.proc_edit_cancel(&w.view) };
@@ -929,6 +955,50 @@ impl Main {
                 }
             }
         }
+        Ok(())
+    }
+}
+
+impl Main {
+    /// The Edit Procedure window of a No has closed: Cancel deletes the procedure (Procedures.Delete with hidden
+    /// graphics); OK goes on with what charting was doing.
+    pub(super) fn auto_no_closed(&mut self, proc_num: i64, next: AutoNoNext, saved: bool) -> Outcome<()> {
+        self.session.db.ensure_connected().map_err(|e| e.to_string())?;
+        let mut resume_typed = false;
+        match next {
+            AutoNoNext::Quick(tx) => {
+                let r = if saved { self.session.chart_auto_no_saved(proc_num, &tx) } else { self.session.chart_auto_no_cancel(proc_num) };
+                if let Err(e) = r {
+                    self.info = Some(e.0);
+                }
+                resume_typed = true;
+            }
+            AutoNoNext::Pending(tx) => {
+                let r = if saved {
+                    ProcEditWindow::open_new(&mut self.session, proc_num, tx.answered(vec![])).map(|w| self.proc_edit = Some(Box::new(w)))
+                } else {
+                    self.session.chart_auto_no_cancel(proc_num)
+                };
+                if let Err(e) = r {
+                    self.info = Some(e.0);
+                }
+            }
+        }
+        if let Some(c) = &mut self.chart {
+            if resume_typed {
+                // EnterTypedCode's loop goes on with the next procedure.
+                if let Some((code, tx)) = c.typed_resume.take() {
+                    let pat = c.patient.pat_num;
+                    match self.session.enter_typed_code(pat, &code, &tx) {
+                        Ok(r) => c.typed_done(&mut self.session, r, tx, &code)?,
+                        Err(e) => self.info = Some(e.0),
+                    }
+                }
+            }
+            c.refresh(&mut self.session).map_err(|e| e.to_string())?;
+        }
+        self.treat_plan = None;
+        self.account = None;
         Ok(())
     }
 }

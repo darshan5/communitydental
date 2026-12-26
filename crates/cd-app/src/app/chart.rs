@@ -43,6 +43,10 @@ pub(super) struct Chart {
     pub status_run: Option<(cd_model::ProcStat, Vec<i64>, Vec<i64>, Option<i64>)>,
     /// Group Note asked for from the right-click menu, with the selected procedures.
     pub group_request: Option<Vec<i64>>,
+    /// ProcEditRequireAutoCodes: a procedure charted with a No, for Edit Procedure, and the typed code to go on with
+    /// once that window closes.
+    pub edit_no_request: Option<(i64, cd_core::chart_entry::EnterTx)>,
+    pub typed_resume: Option<(String, cd_core::chart_entry::EnterTx)>,
     /// The graphical tooth chart: its state, the picture drawn for it, and a key that changes when it must be redrawn.
     pub tooth_state: Option<cd_core::tooth_chart::ToothChartState>,
     pub tooth_cache: Option<(u64, super::tooth_draw::ChartPicture)>,
@@ -169,6 +173,8 @@ impl Chart {
             confirm_delete: false,
             status_run: None,
             group_request: None,
+            edit_no_request: None,
+            typed_resume: None,
             tooth_state: None,
             tooth_cache: None,
             tooth_rev: 0,
@@ -800,7 +806,7 @@ impl Chart {
         self.entry_dx_row(ui, session);
         if let Some((button, quick)) = clicked {
             let e = &mut self.entry;
-            let tx = EnterTx { auto_answers: None, auto_asked: Default::default(), auto_used: Default::default(), status: e.status, date: e.tx_date(), priority: e.priority, dx: e.dx, prognosis: e.prognosis, teeth: e.teeth.clone(), surf: e.surf.clone() };
+            let tx = EnterTx { auto_answers: None, auto_asked: Default::default(), auto_used: Default::default(), auto_no: Default::default(), resume_quick: 0, resume_added: vec![], quick_seen: Default::default(), paused: Default::default(), status: e.status, date: e.tx_date(), priority: e.priority, dx: e.dx, prognosis: e.prognosis, teeth: e.teeth.clone(), surf: e.surf.clone() };
             session.db.ensure_connected().map_err(|x| x.to_string())?;
             match session.proc_button_questions(self.patient.pat_num, button, quick, &tx) {
                 Ok(q) if !q.is_empty() => {
@@ -813,7 +819,7 @@ impl Chart {
         }
         let e = &mut self.entry;
         if enter {
-            let tx = EnterTx { auto_answers: None, auto_asked: Default::default(), auto_used: Default::default(), status: e.status, date: e.tx_date(), priority: e.priority, dx: e.dx, prognosis: e.prognosis, teeth: e.teeth.clone(), surf: e.surf.clone() };
+            let tx = EnterTx { auto_answers: None, auto_asked: Default::default(), auto_used: Default::default(), auto_no: Default::default(), resume_quick: 0, resume_added: vec![], quick_seen: Default::default(), paused: Default::default(), status: e.status, date: e.tx_date(), priority: e.priority, dx: e.dx, prognosis: e.prognosis, teeth: e.teeth.clone(), surf: e.surf.clone() };
             session.db.ensure_connected().map_err(|x| x.to_string())?;
             let code = e.code.clone();
             match session.enter_typed_code(self.patient.pat_num, &code, &tx) {
@@ -821,7 +827,7 @@ impl Chart {
                     e.error = None;
                     self.auto_ask = Some(AutoAsk { what: AutoFor::Typed(code), tx, questions: r.questions, answers: vec![] });
                 }
-                Ok(r) => self.typed_done(session, r, tx)?,
+                Ok(r) => self.typed_done(session, r, tx, &code)?,
                 Err(x) => e.error = Some(x.0),
             }
         }
@@ -829,7 +835,16 @@ impl Chart {
         Ok(())
     }
 
-    fn typed_done(&mut self, session: &mut Session, r: cd_core::chart_entry::EnterResult, tx: EnterTx) -> Outcome<()> {
+    pub(super) fn typed_done(&mut self, session: &mut Session, r: cd_core::chart_entry::EnterResult, tx: EnterTx, code: &str) -> Outcome<()> {
+        if let Some(resume) = r.resume {
+            // ShowFormAutoCodeLessIntrusive: charting waits for Edit Procedure on the procedure just given a No.
+            if let Some(n) = r.edit_no.last() {
+                self.edit_no_request = Some((*n, tx.clone()));
+            }
+            self.typed_resume = Some((code.to_string(), resume));
+            self.refresh(session).map_err(|x| x.to_string())?;
+            return Ok(());
+        }
         self.pending = r.pending.into_iter().collect();
         self.pending_tx = Some(tx.answered(vec![]));
         // ClearButtons, and the chart refills without the selection.
@@ -940,7 +955,7 @@ impl Chart {
         session.db.ensure_connected().map_err(|x| x.to_string())?;
         match a.what {
             AutoFor::Typed(code) => match session.enter_typed_code(self.patient.pat_num, &code, &tx) {
-                Ok(r) => self.typed_done(session, r, tx)?,
+                Ok(r) => self.typed_done(session, r, tx, &code)?,
                 Err(x) => self.entry.error = Some(x.0),
             },
             AutoFor::Button(button, quick) => self.start_button(session, button, quick, tx),

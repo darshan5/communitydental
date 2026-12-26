@@ -23,7 +23,7 @@ fn main() {
         };
         let pat: i64 = f[0].parse().unwrap();
         let teeth = if f[3] == "-" { vec![] } else { f[3].split(',').map(String::from).collect() };
-        let tx = EnterTx { auto_answers: None, auto_asked: Default::default(), auto_used: Default::default(), status, date: String::new(), priority: 0, dx: 0, prognosis: 0, teeth, surf: if f[4] == "-" { String::new() } else { f[4].into() } };
+        let tx = EnterTx { auto_answers: None, auto_asked: Default::default(), auto_used: Default::default(), auto_no: Default::default(), resume_quick: 0, resume_added: vec![], quick_seen: Default::default(), paused: Default::default(), status, date: String::new(), priority: 0, dx: 0, prognosis: 0, teeth, surf: if f[4] == "-" { String::new() } else { f[4].into() } };
         let (button, quick) = if let Some(q) = f[1].strip_prefix('q') { (None, Some(q.parse().unwrap())) } else { (Some(f[1].parse().unwrap()), None) };
         // The auto code answers, one Y or N per question in order (N when they run out), as the reference reads them.
         let auto: Vec<bool> = std::env::var("AUTO").unwrap_or_default().chars().map(|c| c == 'Y').collect();
@@ -51,6 +51,15 @@ fn main() {
         loop {
             match s.button_run_next(&mut run) {
                 Ok(RunStep::Done) => break,
+                // Edit Procedure opened after a No: OK keeps it as charted (EDITNO=cancel deletes it).
+                Ok(RunStep::EditNo(n)) => {
+                    if edit_no(&mut s, n, status, &auto, &mut used) {
+                        s.chart_auto_no_saved(n, &run.tx).unwrap();
+                    } else {
+                        s.chart_auto_no_cancel(n).unwrap();
+                        println!("editno deleted {n}");
+                    }
+                }
                 Ok(RunStep::Window(p)) => {
                     let ptx = match s.chart_pending_question(pat, &p, status).unwrap() {
                         Some(q) => {
@@ -72,6 +81,11 @@ fn main() {
                             continue;
                         }
                     };
+                    if !ptx.auto_no.borrow().is_empty() && !edit_no(&mut s, n, status, &auto, &mut used) {
+                        s.chart_auto_no_cancel(n).unwrap();
+                        println!("editno deleted {n}");
+                        continue;
+                    }
                     let mut v = s.proc_edit_open_as(n, true, Some(status)).unwrap();
                     let window = f.get(5).copied().unwrap_or("cancel");
                     if window == "cancel" {
@@ -120,6 +134,41 @@ fn main() {
         }
         for m in &run.messages {
             println!("message: {m}");
+        }
+    }
+}
+
+/// ShowFormAutoCodeLessIntrusive's Edit Procedure window for a No (ProcEditRequireAutoCodes). EDITNO=ok saves it with
+/// nothing typed (its own auto code question answered from AUTO); anything else, or a window that stays open, cancels.
+/// True when saved.
+fn edit_no(s: &mut cd_core::Session, n: i64, status: ProcStat, auto: &[bool], used: &mut usize) -> bool {
+    println!("editno {n}");
+    if std::env::var("EDITNO").as_deref() != Ok("ok") {
+        return false;
+    }
+    let mut v = s.proc_edit_open_as(n, false, Some(status)).unwrap();
+    let mut fl = s.proc_edit_fields(&v);
+    let mut answered = vec![];
+    let saved = loop {
+        match s.proc_edit_save(&mut v, &mut fl, &answered, false) {
+            Ok(ProcSave::Ask(cd_core::proc_edit::ProcQuestion::AutoCode)) => {
+                let a = auto.get(*used).copied().unwrap_or(false);
+                *used += 1;
+                println!("autocode {} {}", v.auto_text.split(' ').next().unwrap_or(""), if a { "Y" } else { "N" });
+                answered.push(if a { cd_core::proc_edit::ProcQuestion::AutoCode } else { cd_core::proc_edit::ProcQuestion::AutoCodeNo });
+            }
+            other => break other,
+        }
+    };
+    match saved {
+        Ok(ProcSave::Done) => true,
+        Ok(ProcSave::Ask(q)) => {
+            println!("window asked {q:?}");
+            false
+        }
+        Err(e) => {
+            println!("window stays: {}", e.0);
+            false
         }
     }
 }

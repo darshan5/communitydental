@@ -119,6 +119,9 @@ pub struct DynView {
     pub created_schedule: bool,
     /// Permanent Lock checked in the window.
     pub lock_checked: bool,
+    /// The window's (disabled) signature box, and _isSigOldValid.
+    pub sig_box: crate::pay_plans::sheet::PpSigBox,
+    pub sig_old_valid: bool,
 }
 
 impl DynView {
@@ -268,8 +271,13 @@ impl Session {
             categories,
             created_schedule: true,
             lock_checked: false,
+            sig_box: Default::default(),
+            sig_old_valid: false,
         };
         self.dyn_load(&mut v)?;
+        let shown = self.pay_plan_sig_shown(&v.plan)?;
+        v.sig_box.fill(shown);
+        v.sig_old_valid = !v.plan.signature.is_empty() && !v.sig_box.invalid && !v.sig_box.blank();
         v.lock_checked = v.plan.is_locked;
         let p = &v.plan;
         // SetTermsFromDb.
@@ -418,7 +426,7 @@ impl Session {
     }
 
     /// PayPlanEdit.GetPayPlanTerms.
-    fn dyn_terms_of(&mut self, p: &PayPlan, links: &[PayPlanLink]) -> Result<DynTerms> {
+    pub(crate) fn dyn_terms_of(&mut self, p: &PayPlan, links: &[PayPlanLink]) -> Result<DynTerms> {
         let prod = self.production_for_links(links)?;
         Ok(DynTerms {
             apr: p.apr,
@@ -584,7 +592,7 @@ impl Session {
 
     /// PayPlanEdit.GetListExpectedCharges.
     #[allow(clippy::too_many_arguments)]
-    fn dyn_expected(
+    pub(crate) fn dyn_expected(
         &mut self,
         charges_db: &[PayPlanCharge],
         terms: &mut DynTerms,
@@ -1402,6 +1410,9 @@ impl Session {
         } else {
             if !pn.is_closed && o.is_closed {
                 log(self, "Payment Plan reopened.")?;
+            }
+            if let Some(t) = crate::pay_plans::sheet::sig_log_text("", &v.sig_box, v.sig_old_valid) {
+                log(self, &t)?;
             }
             if o.guarantor != pn.guarantor {
                 let name = |s: &mut Session, n: i64| -> Result<String> { Ok(s.db.select_one::<Patient>(n)?.map(|p| crate::format::patient_lf(&p)).unwrap_or_default()) };

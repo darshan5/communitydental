@@ -455,7 +455,7 @@ impl Session {
     }
 
     /// The user's own view (UserodApptView), else this computer's (ComputerPref), else none.
-    fn default_view(&mut self) -> Result<i64> {
+    pub(crate) fn default_view(&mut self) -> Result<i64> {
         let user = self.user.user_num;
         // GetApptViewForUser: the user's view for this clinic, else this computer's view when the computer's clinic is
         // the current one.

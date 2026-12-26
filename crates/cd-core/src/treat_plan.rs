@@ -149,13 +149,20 @@ impl TpModule {
 
 /// Tooth.DisplayRange for the universal numbering: two teeth with a comma, three or more in a row with a dash.
 pub fn display_range(teeth: &str) -> String {
+    display_range_nom(teeth, 0)
+}
+
+/// Tooth.DisplayRange in the office's numbering (UseInternationalToothNumbers): ranges use dashes and each tooth goes
+/// through Tooth.Display.
+pub fn display_range_nom(teeth: &str, nomenclature: i64) -> String {
+    let d = |t: &str| crate::tooth_chart::display(t, nomenclature);
     let t = teeth.replace(' ', "");
     if t.is_empty() {
         return String::new();
     }
     let mut list: Vec<String> = t.split(',').map(String::from).collect();
     if list.len() <= 2 {
-        return list.join(",");
+        return list.iter().map(|t| d(t)).collect::<Vec<_>>().join(",");
     }
     let ordinal = |s: &str| -> i64 {
         // Tooth.ToOrdinal: permanent 1-32, primary A-T after them.
@@ -180,7 +187,7 @@ pub fn display_range(teeth: &str) -> String {
             if !out.is_empty() && !out.ends_with('-') {
                 out.push(',');
             }
-            out += &list[i];
+            out += &d(&list[i]);
         } else if in_row == 3 {
             out.push('-');
         }
@@ -188,7 +195,7 @@ pub fn display_range(teeth: &str) -> String {
     if !out.is_empty() && !out.ends_with('-') {
         out.push(',');
     }
-    out += &list[list.len() - 1];
+    out += &d(&list[list.len() - 1]);
     out
 }
 

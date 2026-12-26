@@ -55,7 +55,7 @@ impl Session {
     }
 
     /// SheetDefs.GetInternalOrCustom: the first custom sheet of the internal sheet's type, else the internal one.
-    fn sp_internal_or_custom(&mut self, name: &str, t: SheetTypeEnum) -> Result<setup_sheets::Sheet> {
+    pub(crate) fn sp_internal_or_custom(&mut self, name: &str, t: SheetTypeEnum) -> Result<setup_sheets::Sheet> {
         if let Some(d) = self.sp_custom_defs(t)?.first() {
             if let Some(s) = self.sheet_load(d.sheet_def_num)? {
                 return Ok(s);

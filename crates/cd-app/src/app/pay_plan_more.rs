@@ -75,6 +75,7 @@ impl PayPlanWindow {
                     self.error = Some(e.0);
                 }
                 self.refill_pub(s);
+                self.refill_sig(s);
             } else if cancel {
                 self.recalc = None;
             }

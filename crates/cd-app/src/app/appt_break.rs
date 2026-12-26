@@ -14,6 +14,8 @@ pub(super) struct BreakFlow {
     pub to: BreakTo,
     pub previous: chrono::NaiveDateTime,
     pub proc: Option<ProcBrokenForm>,
+    /// The broken procedure FormProcBroken kept (0 when none was charted or Cancel removed it).
+    pub broken_proc: i64,
     /// The commlog step has been offered (it opens over the module once).
     pub commlog_done: bool,
     /// The broken-appointment adjustment step has been offered, and its window closed.
@@ -55,7 +57,7 @@ impl Main {
             Some(p) => Some(ProcBrokenForm::new(self.session.proc_broken_view(p).map_err(|e| e.to_string())?)),
             None => None,
         };
-        self.break_flow = Some(BreakFlow { apt_num, pat_num, to, previous, proc, commlog_done: false, adjust_offered: false, adjust_done: false, from_book: None, then_delete: false });
+        self.break_flow = Some(BreakFlow { apt_num, pat_num, to, previous, proc, broken_proc: 0, commlog_done: false, adjust_offered: false, adjust_done: false, from_book: None, then_delete: false });
         Ok(())
     }
 
@@ -110,7 +112,10 @@ impl Main {
                 self.session.db.ensure_connected().map_err(|e| e.to_string())?;
                 let r = self.session.save_proc_broken(&form.view, &form.proc_date, &form.amount, &form.chart_note, &form.account_note, form.prov_num, true);
                 match r {
-                    Ok(()) => flow.proc = None,
+                    Ok(()) => {
+                        flow.broken_proc = form.view.proc.proc_num;
+                        flow.proc = None;
+                    }
                     Err(e) => form.error = Some(e.0),
                 }
             } else if cancel {
@@ -148,6 +153,14 @@ impl Main {
             return Ok(());
         }
         let flow = self.break_flow.take().expect("checked above");
+        // BreakApptHelper's transfer from non-refundable prepayments, after the commlog and before the automation.
+        if flow.broken_proc != 0 {
+            let appt = match &flow.from_book {
+                Some(a) => a.clone(),
+                None => self.session.db.select_one::<cd_model::Appointment>(flow.apt_num).map_err(|e| e.to_string())?.unwrap_or_default(),
+            };
+            self.session.book_break_prepay_transfer(&appt, flow.broken_proc).map_err(|e| e.to_string())?;
+        }
         match &flow.from_book {
             Some(appt) => {
                 if let Some(msg) = self.session.book_break_finish(appt, flow.to).map_err(|e| e.to_string())? {
@@ -175,9 +188,12 @@ impl Main {
             others.refresh(&mut self.session).map_err(|e| e.to_string())?;
         }
         // A move waiting on its required break goes on now.
+        let before_break = flow.previous;
         if let Some(f) = &mut self.move_flow {
             if f.breaking {
                 f.breaking = false;
+                // 24.3 moves its copy read before the break: the move's entries keep that DateTStamp.
+                f.answers.set_stamp_before_break(before_break);
                 self.after_change()?;
                 return self.step_move();
             }

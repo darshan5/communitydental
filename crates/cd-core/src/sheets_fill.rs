@@ -92,6 +92,8 @@ pub struct Filled {
     pub slip_prov: i64,
     /// The sheet's grids (its procedure grids) by field name, as drawn.
     pub grids: Vec<(String, crate::sheets_print::grid::Grid)>,
+    /// A payment plan's sheet (Sign & Print): the plan and what its signature signs; not saved as a sheet.
+    pub pay_plan: Option<crate::pay_plans::sheet::PpSheet>,
 }
 
 /// EnumStaticTextField's names (a [name] that isn't one of these is left as typed).
@@ -539,6 +541,9 @@ impl Session {
         let exists = self.image_exists_fn()?;
         let sheet = f.sheet.clone();
         f.grids = self.sheet_fill_grids(&f.fields, &f.params)?;
+        if let Some(pp) = f.pay_plan.clone() {
+            self.pay_plan_sheet_grids(f, &pp)?;
+        }
         calculate_heights(&sheet, &mut f.fields, &*exists, &f.grids);
         self.prepare(f)
     }

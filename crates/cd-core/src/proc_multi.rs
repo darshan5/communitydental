@@ -198,6 +198,13 @@ impl Session {
     /// Payments.CreateTransferForTpProcs: a treatment planned procedure's prepayments move onto it as it is completed,
     /// by an income transfer (a payment with a negative unearned split and a positive split on the procedure).
     pub(crate) fn create_transfer_for_tp_procs(&mut self, p: &Procedure, splits: &[PaySplit]) -> Result<()> {
+        self.create_transfer_for_tp_procs_to(p, splits, p, 0.0)
+    }
+
+    /// CreateTransferForTpProcs(procOriginal, splits, procAttaching, transferAmountOverride): the prepayments leave
+    /// `orig` and land on `attaching`; a non-zero `amount` replaces each split's amount.
+    pub(crate) fn create_transfer_for_tp_procs_to(&mut self, orig: &Procedure, splits: &[PaySplit], attaching: &Procedure, amount: f64) -> Result<()> {
+        let p = orig;
         if splits.is_empty() || splits.iter().map(|s| s.split_amt).sum::<f64>() == 0.0 {
             return Ok(());
         }
@@ -212,7 +219,7 @@ impl Session {
             date_entry: today,
             clinic_num: p.clinic_num,
             pay_note: "Automatic transfer from treatment planned procedure prepayment.".into(),
-            pat_num: p.pat_num,
+            pat_num: attaching.pat_num,
             pay_type: 0,
             process_status: ProcessStat::OfficeProcessed,
             sec_user_num_entry: user.user_num,
@@ -226,7 +233,7 @@ impl Session {
                 proc_num: 0,
                 pat_num: p.pat_num,
                 pay_num: pay.pay_num,
-                split_amt: -pre.split_amt,
+                split_amt: -(if amount == 0.0 { pre.split_amt } else { amount }),
                 unearned_type: pre.unearned_type,
                 proc_date: p.proc_date,
                 prov_num: pre.prov_num,
@@ -238,14 +245,14 @@ impl Session {
             moved.proc_num = 0;
             self.db.update(&moved, &pre)?;
             let mut pos = PaySplit {
-                clinic_num: p.clinic_num,
+                clinic_num: attaching.clinic_num,
                 date_pay: today,
-                proc_num: p.proc_num,
-                pat_num: p.pat_num,
+                proc_num: attaching.proc_num,
+                pat_num: attaching.pat_num,
                 pay_num: pay.pay_num,
-                split_amt: pre.split_amt,
-                proc_date: p.proc_date,
-                prov_num: p.prov_num,
+                split_amt: if amount == 0.0 { pre.split_amt } else { amount },
+                proc_date: attaching.proc_date,
+                prov_num: attaching.prov_num,
                 unearned_type: 0,
                 sec_user_num_entry: user.user_num,
                 ..Default::default()

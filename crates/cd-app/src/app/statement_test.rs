@@ -21,9 +21,10 @@ struct Guard(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>, i64, #[allo
 
 impl Guard {
     fn new() -> Guard {
-        let turn = printing::TEST_TURN.lock().unwrap_or_else(|e| e.into_inner());
+        // Locks in one order everywhere (Preferences, sheets, printing), or two tests can wait on each other forever.
         // The Preferences tests change IntermingleFamilyDefault and other preferences statements read.
         let prefs = crate::app::setup_prefs::prefs_test::TURN.lock().unwrap_or_else(|e| e.into_inner());
+        let turn = printing::TEST_TURN.lock().unwrap_or_else(|e| e.into_inner());
         let mut d = db();
         let max_signal = d.rows("SELECT IFNULL(MAX(SignalNum),0) FROM signalod", ()).unwrap()[0][0].as_i64();
         Guard::clean(&mut d);

@@ -10,7 +10,7 @@ use egui_kittest::{kittest::Queryable, Harness};
 
 type Ui = Harness<'static, App>;
 const PAT: i64 = 9955;
-const PROC: i64 = 997955;
+const PROC: i64 = 997855;
 
 fn db() -> cd_db::Db {
     cd_db::Db::connect(&Settings { server: "127.0.0.1".into(), database: "cdtest".into(), user: "root".into(), password: String::new() }).unwrap()
@@ -34,7 +34,7 @@ impl Guard {
             "CREATE TEMPORARY TABLE kpp SELECT * FROM patplan WHERE PatPlanNum=20",
             "UPDATE kpp SET PatPlanNum=8955,PatNum=9955,InsSubNum=8955,Ordinal=1",
             "INSERT INTO patplan SELECT * FROM kpp",
-            "INSERT INTO procedurelog (ProcNum,PatNum,CodeNum,ProcFee,ProcStatus,ProvNum,ProcDate,DateTP,UnitQty,ClinicNum,DateEntryC) VALUES (997955,9955,30,150,1,1,'2026-12-20','2026-12-20',1,0,'2026-12-20')",
+            "INSERT INTO procedurelog (ProcNum,PatNum,CodeNum,ProcFee,ProcStatus,ProvNum,ProcDate,DateTP,UnitQty,ClinicNum,DateEntryC) VALUES (997855,9955,30,150,1,1,'2026-12-20','2026-12-20',1,0,'2026-12-20')",
         ] {
             d.execute(sql, ()).unwrap();
         }

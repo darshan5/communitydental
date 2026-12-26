@@ -68,7 +68,7 @@ impl MoveQuestion {
 
 /// The answers given so far (true for Yes or OK).
 #[derive(Clone, Debug, Default)]
-pub struct MoveAnswers(Vec<(u8, bool)>);
+pub struct MoveAnswers(Vec<(u8, bool)>, Option<NaiveDateTime>);
 
 impl MoveAnswers {
     pub fn answer(&mut self, q: &MoveQuestion, yes: bool) {
@@ -76,6 +76,11 @@ impl MoveAnswers {
     }
     fn get(&self, q: &MoveQuestion) -> Option<bool> {
         self.0.iter().find(|(k, _)| *k == q.key()).map(|(_, v)| *v)
+    }
+    /// After the required break (BreakFirst): the appointment's DateTStamp from before the break. 24.3 moves its
+    /// in-memory copy read before the break, so the move's log entries keep that time as DateTPrevious.
+    pub fn set_stamp_before_break(&mut self, stamp: NaiveDateTime) {
+        self.1 = Some(stamp);
     }
 }
 
@@ -372,7 +377,10 @@ impl Session {
 
     /// Dropping an appointment at `op_num` and `at` (already rounded to the increment). Call again with each answer.
     pub fn appt_move(&mut self, apt_num: i64, op_num: i64, at: NaiveDateTime, answers: &MoveAnswers) -> Result<MoveStep> {
-        let Some(old) = self.db.select_one::<Appointment>(apt_num)? else { return fail("Selected appointment no longer exists.") };
+        let Some(mut old) = self.db.select_one::<Appointment>(apt_num)? else { return fail("Selected appointment no longer exists.") };
+        if let Some(stamp) = answers.1 {
+            old.date_t_stamp = stamp;
+        }
         let mut a = old.clone();
         let is_note = matches!(a.apt_status, ApptStatus::PtNote | ApptStatus::PtNoteCompleted);
         if at == a.apt_date_time && op_num == a.op {

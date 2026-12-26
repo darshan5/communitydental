@@ -261,9 +261,6 @@ impl Session {
             family.push(p0.clone());
         }
         let pat_num = if intermingled { family[0].pat_num } else { pat_num };
-        if self.db.pref("UseInternationalToothNumbers")?.and_then(|v| v.parse::<i64>().ok()).unwrap_or(0) != 0 {
-            return fail("The Account module with international tooth numbers is not built yet in this program.");
-        }
         let opts = Opts { statement: false, proc_breakdown: show_detail, adj_pat_paid: show_detail, adj_notes: true, pay_notes: true, exclude_statement: 0, show_hidden_splits: false, ..Default::default() };
         let notes_pat = if intermingled { family[0].pat_num } else { p0.pat_num };
         let (family, mut rows, labs) = self.account_rows(&p0, family, opts, true, notes_pat, &Limited::default())?;
@@ -438,6 +435,8 @@ impl Session {
 
     /// Procedure rows; Canadian lab rows are returned to be placed after their procedures.
     fn proc_rows(&mut self, ctx: &Ctx, fam: &str, show_detail: bool, wo: &str, rows: &mut Vec<AccountRow>) -> Result<Vec<AccountRow>> {
+        // Tooth.Display / DisplayRange / GetSextant: tooth numbers in the office's numbering (UseInternationalToothNumbers).
+        let nom: i64 = self.db.pref("UseInternationalToothNumbers")?.and_then(|v| v.trim().parse().ok()).unwrap_or(0);
         let sql = format!(
             "SELECT (SELECT SUM(AdjAmt) FROM adjustment WHERE procedurelog.ProcNum=adjustment.ProcNum AND adjustment.ProcNum!=0) adj_,\
              procedurelog.BaseUnits,procedurelog.BillingNote,procedurelog.ClinicNum,procedurecode.CodeNum,procedurecode.AbbrDesc,Descript,\
@@ -496,7 +495,7 @@ impl Session {
             let mut line = match treat_area {
                 TreatmentArea::Surf => surf.clone(),
                 TreatmentArea::Quad | TreatmentArea::Arch => format!("{surf}-"),
-                TreatmentArea::Sextant => format!("S{surf}-"),
+                TreatmentArea::Sextant => format!("S{}-", crate::tooth_chart::sextant(&surf, nom)),
                 _ => String::new(),
             };
             let layman = s(&r[9]);
@@ -507,7 +506,7 @@ impl Session {
             }
             let range = s(&r[22]);
             if !range.is_empty() {
-                descript += &format!(" #{}", crate::treat_plan::display_range(&range));
+                descript += &format!(" #{}", crate::treat_plan::display_range_nom(&range, nom));
             }
             let no_bill_raw = s(&r[11]);
             let is_no_bill = !no_bill_raw.is_empty() && no_bill_raw != "0";
@@ -585,7 +584,7 @@ impl Session {
                 signed: signed.into(),
                 tooth_num: tooth.clone(),
                 tooth_range: range,
-                tth: tooth,
+                tth: crate::tooth_chart::display(&tooth, nom),
                 ..Default::default()
             };
             if lab == 0 {

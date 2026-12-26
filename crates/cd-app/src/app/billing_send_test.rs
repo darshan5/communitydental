@@ -21,8 +21,9 @@ struct Guard(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>, #[allow(dea
 
 impl Guard {
     fn new() -> Guard {
-        let turn = printing::TEST_TURN.lock().unwrap_or_else(|e| e.into_inner());
+        // Locks in one order everywhere (Preferences, sheets, printing), or two tests can wait on each other forever.
         let prefs = crate::app::setup_prefs::prefs_test::TURN.lock().unwrap_or_else(|e| e.into_inner());
+        let turn = printing::TEST_TURN.lock().unwrap_or_else(|e| e.into_inner());
         let mut d = db();
         Guard::clean(&mut d);
         for (num, first) in [(GUAR, "Bsguar"), (KID, "Bskid")] {

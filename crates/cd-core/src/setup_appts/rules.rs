@@ -77,6 +77,29 @@ impl Session {
         security_log::write(&mut self.db, &user, EnumPermType::Setup, 0, "Appointment Rules", 0)
     }
 
+    /// ApptViewItems.GetOpsForView / GetProvsForView: the view's operatories and providers; for the none view (0), the
+    /// visible operatories of the current clinic (all at headquarters or without clinics) and their dentists and
+    /// hygienists.
+    pub(crate) fn view_ops_provs(&mut self, view_num: i64) -> Result<(Vec<i64>, Vec<i64>)> {
+        if view_num == 0 {
+            let clinics_on = crate::clinics::enabled(&mut self.db)?;
+            let cur = if clinics_on { crate::clinics::current() } else { 0 };
+            let ops: Vec<Operatory> = self
+                .db
+                .select::<Operatory>("WHERE IsHidden = 0 ORDER BY ItemOrder", ())?
+                .into_iter()
+                .filter(|o| !clinics_on || cur == 0 || o.clinic_num == cur)
+                .collect();
+            let mut provs: Vec<i64> = ops.iter().filter(|o| o.prov_dentist != 0).map(|o| o.prov_dentist).collect();
+            provs.extend(ops.iter().filter(|o| o.prov_hygienist != 0).map(|o| o.prov_hygienist));
+            let mut seen = std::collections::HashSet::new();
+            provs.retain(|p| seen.insert(*p));
+            return Ok((ops.iter().map(|o| o.operatory_num).collect(), provs));
+        }
+        let items = self.db.select::<ApptViewItem>("WHERE ApptViewNum = ?", (view_num,))?;
+        Ok((items.iter().filter(|i| i.op_num != 0).map(|i| i.op_num).collect(), items.iter().filter(|i| i.prov_num != 0).map(|i| i.prov_num).collect()))
+    }
+
     /// ControlApptPanel.IsDoubleBooked: with rules in the table, the codes this appointment would double book with the
     /// same provider's appointments that day, checked against the enabled rules. Some(message) when blocked.
     pub fn appt_double_booked(&mut self, a: &Appointment) -> Result<Option<String>> {
@@ -100,12 +123,25 @@ impl Session {
         let prov = if a.is_hygiene { a.prov_hyg } else { a.prov_num };
         let start = row(a.apt_date_time);
         let busy: Vec<i64> = from5(&a.pattern).chars().enumerate().filter(|(_, c)| *c == 'X').map(|(k, _)| start + k as i64).collect();
-        // The book's table for the day (GetPeriodApptsTable's statuses).
+        // The book's table for the day: GetPeriodApptsTable for the user's view (GetApptViewNumForUser), the day's
+        // appointments in the view's operatories or for its providers; a view with no operatories shows none.
         let day = a.apt_date_time.date();
-        let others = self.db.select::<Appointment>(
-            "WHERE AptDateTime >= ? AND AptDateTime < ? AND AptStatus IN (1,2,5,7,8)",
-            (day.format("%Y-%m-%d").to_string(), (day + chrono::Days::new(1)).format("%Y-%m-%d").to_string()),
-        )?;
+        let view_num = self.default_view()?;
+        let (ops, provs) = self.view_ops_provs(view_num)?;
+        let others = if ops.is_empty() {
+            vec![]
+        } else {
+            let list = |v: &[i64]| v.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(",");
+            let scope = if provs.is_empty() {
+                format!("Op IN ({})", list(&ops))
+            } else {
+                format!("(Op IN ({0}) OR (ProvNum IN ({1}) OR ProvHyg IN ({1})))", list(&ops), list(&provs))
+            };
+            self.db.select::<Appointment>(
+                &format!("WHERE AptDateTime >= ? AND AptDateTime < ? AND AptStatus IN (1,2,5,7,8) AND {scope}"),
+                (day.format("%Y-%m-%d").to_string(), (day + chrono::Days::new(1)).format("%Y-%m-%d").to_string()),
+            )?
+        };
         let code_of = |s: &mut Session, code_num: i64| -> Result<String> { Ok(s.db.select_one::<ProcedureCode>(code_num)?.map(|c| c.proc_code).unwrap_or_default()) };
         let mut codes: Vec<String> = vec![];
         let mut double = false;

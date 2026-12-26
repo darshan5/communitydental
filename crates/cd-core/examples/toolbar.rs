@@ -39,6 +39,7 @@ fn main() {
                 if let Some(p) = proc {
                     let v = s.proc_broken_view(p)?;
                     s.save_proc_broken(&v, &v.proc_date.clone(), &v.amount.clone(), &v.note.clone(), &v.proc.billing_note.clone(), v.proc.prov_num, true)?;
+                    s.book_break_prepay_transfer(&appt, p)?;
                 }
                 if let Some(msg) = s.book_break_finish(&appt, to)? {
                     println!("message {num}: {msg}");

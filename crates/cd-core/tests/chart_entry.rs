@@ -12,7 +12,7 @@ fn session() -> Session {
 }
 
 fn tx(status: ProcStat, teeth: &[&str], surf: &str) -> EnterTx {
-    EnterTx { auto_answers: None, auto_asked: Default::default(), auto_used: Default::default(), status, date: String::new(), priority: 0, dx: 0, prognosis: 0, teeth: teeth.iter().map(|t| t.to_string()).collect(), surf: surf.into() }
+    EnterTx { auto_answers: None, auto_asked: Default::default(), auto_used: Default::default(), auto_no: Default::default(), resume_quick: 0, resume_added: vec![], quick_seen: Default::default(), paused: Default::default(), status, date: String::new(), priority: 0, dx: 0, prognosis: 0, teeth: teeth.iter().map(|t| t.to_string()).collect(), surf: surf.into() }
 }
 
 #[test]

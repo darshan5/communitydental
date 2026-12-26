@@ -287,7 +287,7 @@ impl Main {
                 Some(p) => Some(ProcBrokenForm::new(self.session.proc_broken_view(p).map_err(|e| e.to_string())?)),
                 None => None,
             };
-            self.break_flow = Some(BreakFlow { apt_num: apt, pat_num: appt.pat_num, to: BreakTo::ApptBook, previous: appt.date_t_stamp, proc, commlog_done: false, adjust_offered: false, adjust_done: false, from_book: Some(appt), then_delete: false });
+            self.break_flow = Some(BreakFlow { apt_num: apt, pat_num: appt.pat_num, to: BreakTo::ApptBook, previous: appt.date_t_stamp, proc, broken_proc: 0, commlog_done: false, adjust_offered: false, adjust_done: false, from_book: Some(appt), then_delete: false });
             return Ok(());
         }
         let to = match then {
@@ -312,7 +312,7 @@ impl Main {
             Some(p) => Some(ProcBrokenForm::new(self.session.proc_broken_view(p).map_err(|e| e.to_string())?)),
             None => None,
         };
-        self.break_flow = Some(BreakFlow { apt_num: apt, pat_num: appt.pat_num, to, previous: appt.date_t_stamp, proc, commlog_done: false, adjust_offered: false, adjust_done: false, from_book: Some(appt), then_delete: false });
+        self.break_flow = Some(BreakFlow { apt_num: apt, pat_num: appt.pat_num, to, previous: appt.date_t_stamp, proc, broken_proc: 0, commlog_done: false, adjust_offered: false, adjust_done: false, from_book: Some(appt), then_delete: false });
         Ok(())
     }
 

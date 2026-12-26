@@ -69,7 +69,7 @@ impl Session {
     }
 
     /// What breaking with a charted procedure would touch that is not ported; checked before anything is written.
-    pub(crate) fn check_break(&mut self, appt: &Appointment, to: BreakTo, code_num: Option<i64>) -> Result<()> {
+    pub(crate) fn check_break(&mut self, _appt: &Appointment, to: BreakTo, code_num: Option<i64>) -> Result<()> {
         let charting = code_num.is_some();
         if matches!(to, BreakTo::Unsched | BreakTo::Pinboard) && self.db.pref("WebSchedAsapEnabled")?.as_deref() == Some("1") {
             return not_built("Offering the opening to the ASAP list (Web Sched ASAP)");
@@ -79,22 +79,6 @@ impl Session {
         }
         // Automatic sales tax runs after FormProcBroken closes (proc_broken_after); only Transworld is not ported.
         self.refuse_sales_tax_transworld()?;
-        if self.db.pref("PrePayAllowedForTpProcs")?.as_deref() == Some("1") {
-            let splits = self.db.query::<PaySplit>(
-                "SELECT paysplit.* FROM paysplit INNER JOIN procedurelog ON procedurelog.ProcNum = paysplit.ProcNum WHERE procedurelog.AptNum = ?",
-                (appt.apt_num,),
-            )?;
-            // With prepayments, only non-refundable ones (TpPrePayIsNonRefundable) charted as missed (D9986) on a plan that
-            // is not a PPO change anything: the fee becomes their sum and the money is transferred to the broken procedure.
-            // Otherwise the splits stay where they are and breaking goes on as usual.
-            if !splits.is_empty() && self.db.pref("TpPrePayIsNonRefundable")?.as_deref() == Some("1") && self.db.select_one::<ProcedureCode>(code_num.unwrap_or(0))?.is_some_and(|c| c.proc_code == "D9986") {
-                let data = self.ins_data(appt.pat_num)?;
-                let ppo = data.pat_plans.first().and_then(|pp| data.plan(data.sub(pp.ins_sub_num).plan_num)).is_some_and(|x| x.plan_type == "p" && !x.is_medical);
-                if !ppo {
-                    return not_built("Breaking an appointment as missed with non-refundable prepayments (the transfer to the broken procedure)");
-                }
-            }
-        }
         Ok(())
     }
 
@@ -134,8 +118,12 @@ impl Session {
         let plan_sched = if no_bill { 0 } else { primary.as_ref().map_or(0, |x| x.fee_sched) };
         let sched = [plan_sched, pat.fee_sched, prov_sched].into_iter().find(|f| *f > 0).unwrap_or(0);
         let fee = self.fee_amount0(&data, code.code_num, sched, p.clinic_num, p.prov_num)?;
+        let (_, prepay_splits) = self.appt_prepay_splits(appt.apt_num)?;
         p.proc_fee = match &primary {
             Some(plan) if plan.plan_type == "p" && !plan.is_medical => fee.max(self.fee_amount0(&data, code.code_num, prov_sched, p.clinic_num, p.prov_num)?),
+            // Non-refundable prepayments (TpPrePayIsNonRefundable) and a missed appointment: the fee is their sum; the
+            // money moves over once FormProcBroken has kept the procedure (book_break_prepay_transfer).
+            _ if !prepay_splits.is_empty() && self.db.pref("TpPrePayIsNonRefundable")?.as_deref() == Some("1") && code.proc_code == "D9986" => prepay_splits.iter().map(|x| x.split_amt).sum(),
             _ => fee,
         };
         if self.db.pref("EasyHidePublicHealth")?.as_deref() != Some("1") {
@@ -157,6 +145,108 @@ impl Session {
         let mut cps = vec![];
         self.compute_estimates(&p, &mut cps, false, &data, None, true)?;
         Ok(p.proc_num)
+    }
+
+    /// BreakApptHelper's prepayment lists (PrePayAllowedForTpProcs): the appointment's procedures (GetProcsForSingle)
+    /// and the splits on them (GetPaySplitsFromProcs), both in the order the database returns them.
+    pub(crate) fn appt_prepay_splits(&mut self, apt_num: i64) -> Result<(Vec<Procedure>, Vec<PaySplit>)> {
+        if self.db.pref("PrePayAllowedForTpProcs")?.as_deref() != Some("1") {
+            return Ok((vec![], vec![]));
+        }
+        let procs = self.db.query_text::<Procedure>(&format!("SELECT * from procedurelog WHERE AptNum = '{apt_num}'"))?;
+        if procs.is_empty() {
+            return Ok((procs, vec![]));
+        }
+        let nums: Vec<String> = procs.iter().map(|p| p.proc_num.to_string()).collect();
+        let splits = self.db.query_text::<PaySplit>(&format!("SELECT * FROM paysplit WHERE ProcNum IN({})", nums.join(",")))?;
+        Ok((procs, splits))
+    }
+
+    /// BreakApptHelper's "Transfer money from TP Procedures": with non-refundable prepayments and a missed appointment
+    /// charted (the procedure still there after FormProcBroken and the commlog), up to the broken procedure's fee moves
+    /// from the prepayments onto it (Payments.CreateTransferForTpProcs), and whatever the appointment's prepayments hold
+    /// beyond each moved amount goes to unallocated unearned by its own transfer payment. Call before book_break_finish.
+    pub fn book_break_prepay_transfer(&mut self, appt: &Appointment, broken_proc_num: i64) -> Result<()> {
+        let (procs, mut splits) = self.appt_prepay_splits(appt.apt_num)?;
+        if splits.is_empty() || self.db.pref("TpPrePayIsNonRefundable")?.as_deref() != Some("1") {
+            return Ok(());
+        }
+        let Some(broken) = self.db.select_one::<Procedure>(broken_proc_num)? else { return Ok(()) };
+        let code = self.db.select_one::<ProcedureCode>(broken.code_num)?.unwrap_or_default();
+        if code.proc_code != "D9986" {
+            return Ok(());
+        }
+        let data = self.ins_data(appt.pat_num)?;
+        let ppo = data.pat_plans.first().and_then(|pp| data.plan(data.sub(pp.ins_sub_num).plan_num)).is_some_and(|x| x.plan_type == "p" && !x.is_medical);
+        if ppo {
+            return Ok(());
+        }
+        let mut amt = broken.proc_fee;
+        let paid_on_apt: f64 = splits.iter().map(|x| x.split_amt).sum();
+        let prepay_type: i64 = self.db.pref("PrepaymentUnearnedType")?.and_then(|v| v.parse().ok()).unwrap_or(0);
+        let today = self.today();
+        let user = self.user.clone();
+        for orig in &procs {
+            if amt == 0.0 {
+                break;
+            }
+            let idx: Vec<usize> = (0..splits.len()).filter(|&i| splits[i].proc_num == orig.proc_num).collect();
+            for i in idx {
+                if amt == 0.0 {
+                    break;
+                }
+                let split_amt = amt.min(splits[i].split_amt);
+                let one = vec![splits[i].clone()];
+                self.create_transfer_for_tp_procs_to(orig, &one, &broken, split_amt)?;
+                // CreateTransferForTpProcs takes the procedure off the prepayment (in 24.3's list too).
+                if splits[i].pay_plan_charge_num == 0 {
+                    splits[i].proc_num = 0;
+                }
+                if paid_on_apt > split_amt {
+                    let remaining = paid_on_apt - split_amt;
+                    let parent = splits[i].clone();
+                    let mut payment = Payment {
+                        pay_amt: 0.0,
+                        pay_date: today,
+                        date_entry: today,
+                        clinic_num: parent.clinic_num,
+                        pay_note: "Automatic transfer from treatment planned procedure prepayment.".into(),
+                        pat_num: parent.pat_num,
+                        pay_type: 0,
+                        process_status: ProcessStat::OfficeProcessed,
+                        sec_user_num_entry: user.user_num,
+                        ..Default::default()
+                    };
+                    self.db.insert(&mut payment)?;
+                    // IncomeTransferData.CreateTransfer(parent, payNum, isTransferToUnearned: true, remaining).
+                    let interest = parent.pay_plan_debit_type == PayPlanDebitTypes::Interest;
+                    let make = |amt: f64, unearned: i64| PaySplit {
+                        adj_num: if interest { 0 } else { parent.adj_num },
+                        proc_num: if interest { 0 } else { parent.proc_num },
+                        clinic_num: parent.clinic_num,
+                        date_pay: today,
+                        pat_num: parent.pat_num,
+                        pay_plan_charge_num: parent.pay_plan_charge_num,
+                        pay_plan_debit_type: parent.pay_plan_debit_type,
+                        pay_plan_num: parent.pay_plan_num,
+                        prov_num: parent.prov_num,
+                        split_amt: amt,
+                        unearned_type: unearned,
+                        pay_num: payment.pay_num,
+                        sec_user_num_entry: user.user_num,
+                        ..Default::default()
+                    };
+                    for mut sp in [make(-remaining, parent.unearned_type), make(remaining, prepay_type)] {
+                        self.db.insert(&mut sp)?;
+                    }
+                    crate::security_log::write(&mut self.db, &user, EnumPermType::PaymentCreate, payment.pat_num, "Automatic transfer of funds for treatment plan procedure pre-payments.", 0)?;
+                    let mut sig = Signalod { i_type: InvalidType::BillingList, f_key_type: "Undefined".into(), ..Default::default() };
+                    self.db.insert(&mut sig)?;
+                }
+                amt -= split_amt;
+            }
+        }
+        Ok(())
     }
 
     /// FormProcBroken as it opens.

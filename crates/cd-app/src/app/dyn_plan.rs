@@ -23,6 +23,13 @@ pub(super) struct DynPlanWindow {
     pub pick_requested: bool,
     /// The plan's signature, shown read only (signing is Sign & Print's payment plan sheet).
     pub sig: Option<super::sig_box::SigBox>,
+    pub sig_visible: bool,
+    /// Sign & Print shows in place of Print (PayPlansUseSheets with a signature box on the sheet).
+    pub use_sig: bool,
+    /// Sign & Print's sheet is open in the fill window.
+    pub sheet_wait: bool,
+    /// The terms-changed question was asked for Sign & Print (Yes saves, then the sheet opens).
+    pub sign_after: bool,
 }
 
 const FREQUENCIES: [&str; 5] = ["Weekly", "Every Other Week", "Specific Day of Month", "Monthly", "Quarterly"];
@@ -59,9 +66,12 @@ impl Main {
     fn open_dyn_plan(&mut self, mut view: DynView, fields: DynFields, tab: usize) -> Outcome<()> {
         let totals = self.session.dyn_fill(&mut view, &fields).unwrap_or_default();
         let prod_rows = self.session.dyn_prod_rows(&view).map_err(|e| e.0)?;
-        self.dyn_plan = Some(Box::new(DynPlanWindow { view, fields, totals, prod_rows, error: None, tab, picker: None, prod_selected: vec![], override_edit: None, confirm: None, pick_requested: false , sig: None }));
+        self.dyn_plan = Some(Box::new(DynPlanWindow { view, fields, totals, prod_rows, error: None, tab, picker: None, prod_selected: vec![], override_edit: None, confirm: None, pick_requested: false, sig: None, sig_visible: false, use_sig: false, sheet_wait: false, sign_after: false }));
+        let use_sig = self.session.pay_plan_sheet_has_sig().map_err(|e| e.0)?;
         if let Some(w) = &mut self.dyn_plan {
-            w.sig = self.session.pay_plan_sig_shown(&w.view.plan).map_err(|e| e.0)?.map(|x| super::sig_box::SigBox::shown(&x));
+            w.use_sig = use_sig;
+            w.sig_visible = !w.view.plan.signature.is_empty();
+            w.sync_sig();
         }
         Ok(())
     }
@@ -79,9 +89,35 @@ impl Main {
             self.pick_for = Some(super::shell::PickFor::DynGuarantor);
             return Ok(());
         }
+        // Sign & Print's sheet: waiting while it's open; afterwards the signature is checked whatever the sheet's
+        // result (a blank one clears the box), as butSignPrint_Click does.
+        if self.dyn_plan.as_ref().is_some_and(|w| w.sheet_wait) {
+            if self.sheets_fill_is_open() {
+                return Ok(());
+            }
+            let saved = self.sheets_fill.pp_saved.take();
+            if let Some(w) = &mut self.dyn_plan {
+                w.sheet_wait = false;
+                if let Some(p) = saved {
+                    w.view.plan.signature = p.signature;
+                    w.view.plan.sig_is_topaz = p.sig_is_topaz;
+                }
+                if w.view.plan.signature.is_empty() {
+                    w.view.sig_box.clear();
+                    w.sig_visible = false;
+                } else {
+                    w.sig_visible = true;
+                    if let Err(e) = self.session.pay_plan_box_refill(&w.view.plan, &mut w.view.sig_box) {
+                        w.error = Some(e.0);
+                    }
+                }
+                w.sync_sig();
+            }
+        }
         let Some(w) = &mut self.dyn_plan else { return Ok(()) };
         let s = &mut self.session;
         let mut closed = false;
+        let mut sheet_to_open = None;
         if let Some(text) = w.confirm {
             let mut answer = None;
             egui::Modal::new(egui::Id::unique("dyn_confirm")).show(ctx, |ui| {
@@ -99,7 +135,10 @@ impl Main {
             });
             match answer {
                 None => return Ok(()),
-                Some(false) => w.confirm = None,
+                Some(false) => {
+                    w.confirm = None;
+                    w.sign_after = false;
+                }
                 Some(true) => {
                     w.confirm = None;
                     w.error = None;
@@ -122,6 +161,17 @@ impl Main {
                         }
                         w.prod_selected.clear();
                         w.refill(s);
+                    } else if w.sign_after {
+                        w.sign_after = false;
+                        match s.dyn_save(&mut w.view, &mut w.fields, true).and_then(|_| s.pay_plan_sheet_dyn(&w.view, false)) {
+                            Ok(f) => {
+                                w.refill(s);
+                                w.refill_sig(s);
+                                w.sheet_wait = true;
+                                sheet_to_open = Some(f);
+                            }
+                            Err(e) => w.error = Some(e.0),
+                        }
                     } else {
                         match s.dyn_save(&mut w.view, &mut w.fields, true) {
                             Ok(_) => closed = true,
@@ -133,6 +183,10 @@ impl Main {
             if closed {
                 self.dyn_plan = None;
                 self.account = None;
+            }
+            if let Some(f) = sheet_to_open {
+                self.sheets_fill.pp_saved = None;
+                self.sheets_fill_show_new(f);
             }
             return Ok(());
         }
@@ -195,6 +249,7 @@ impl Main {
             return Ok(());
         }
         let (mut create, mut save, mut cancel, mut delete, mut add, mut remove) = (false, false, false, false, false, false);
+        let (mut print, mut sign_print) = (false, false);
         let mut close_plan = false;
         let mut change_guar = false;
         let guar_name = s.db.select_one::<cd_model::Patient>(w.view.plan.guarantor).ok().flatten().map(|p| cd_core::format::patient_lf(&p)).unwrap_or_default();
@@ -366,6 +421,11 @@ impl Main {
                     delete = ui.add_enabled(!v.plan.is_closed, Button::new("Delete")).clicked();
                     close_plan = ui.add_enabled(!v.plan.is_closed, Button::new("Close Plan")).clicked();
                 }
+                if w.use_sig {
+                    sign_print = ui.button(if w.sig_visible { "View & Print" } else { "Sign & Print" }).clicked();
+                } else {
+                    print = ui.button("Print").clicked();
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     cancel = ui.add(Button::new("Cancel").min_size(vec2(75.0, 24.0))).clicked();
                     let label = if v.plan.is_closed { "Reopen" } else { "Save" };
@@ -410,6 +470,39 @@ impl Main {
             if let Ok(r) = s.dyn_prod_rows(&w.view) {
                 w.prod_rows = r;
             }
+            w.refill_sig(s);
+        }
+        if print {
+            // butPrint_Click: the sheet printed (PayPlansUseSheets) or the classic report, after the terms are checked.
+            w.error = None;
+            if s.db.pref("PayPlansUseSheets").ok().flatten().as_deref() == Some("1") {
+                let r = s.dyn_terms_from_ui(&w.view, &w.fields, true, true).map_err(|e| e.0).and_then(|_| s.pay_plan_sheet_dyn(&w.view, false).map_err(|e| e.0)).and_then(|f| super::sheets_fill::print_sheet_pub(s, &cd_core::pay_plans::sheet::pay_plan_print_copy(&f)));
+                if let Err(e) = r {
+                    w.error = Some(e);
+                }
+            } else {
+                w.error = Some("The Payment Plan Terms report is not built yet in this program. Turn on payment plan sheets (Account preferences) to print the plan.".into());
+            }
+        }
+        if sign_print {
+            // butSignPrint_Click: SaveData (the terms-changed question first), then the plan's sheet.
+            w.error = None;
+            match s.dyn_save(&mut w.view, &mut w.fields, false) {
+                Ok(true) => match s.pay_plan_sheet_dyn(&w.view, false) {
+                    Ok(f) => {
+                        w.refill(s);
+                        w.refill_sig(s);
+                        w.sheet_wait = true;
+                        sheet_to_open = Some(f);
+                    }
+                    Err(e) => w.error = Some(e.0),
+                },
+                Ok(false) => {
+                    w.sign_after = true;
+                    w.confirm = Some(CONFIRM_CHANGED);
+                }
+                Err(e) => w.error = Some(e.0),
+            }
         }
         if add {
             match s.dyn_prod_choices(&w.view) {
@@ -453,11 +546,28 @@ impl Main {
             self.dyn_plan = None;
             self.account = None;
         }
+        if let Some(f) = sheet_to_open {
+            self.sheets_fill.pp_saved = None;
+            self.sheets_fill_show_new(f);
+        }
         Ok(())
     }
 }
 
 impl DynPlanWindow {
+    /// signatureBoxWrapper.FillSignature with the plan's key as it stands.
+    fn refill_sig(&mut self, s: &mut cd_core::Session) {
+        if let Err(e) = s.pay_plan_box_refill(&self.view.plan, &mut self.view.sig_box) {
+            self.error = Some(e.0);
+        }
+        self.sync_sig();
+    }
+
+    fn sync_sig(&mut self) {
+        let b = &self.view.sig_box;
+        self.sig = self.sig_visible.then(|| super::sig_box::SigBox::shown(&cd_core::signatures::SigShown { points: b.points.clone(), invalid: b.invalid }));
+    }
+
     fn refill(&mut self, s: &mut cd_core::Session) {
         match s.dyn_fill(&mut self.view, &self.fields) {
             Ok(t) => self.totals = t,

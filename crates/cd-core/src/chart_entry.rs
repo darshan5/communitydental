@@ -30,12 +30,31 @@ pub struct EnterTx {
     /// The questions found by the first pass, and how many the second pass has used.
     pub auto_asked: std::cell::RefCell<Vec<AutoQuestion>>,
     pub auto_used: std::cell::Cell<usize>,
+    /// The procedures charted with a No to their auto code question (ProcEditRequireAutoCodes opens Edit Procedure on
+    /// each, and Cancel deletes it).
+    pub auto_no: std::cell::RefCell<Vec<i64>>,
+    /// A typed code resumed after the Edit Procedure window of a No: the procedures (AddQuick calls) already charted
+    /// before it, skipped this time, and those charted.
+    pub resume_quick: usize,
+    pub resume_added: Vec<i64>,
+    /// AddQuick calls seen by this pass, and whether it stopped at a No for the window.
+    pub quick_seen: std::cell::Cell<usize>,
+    pub paused: std::cell::Cell<bool>,
 }
 
 impl EnterTx {
     /// The same entry for the second pass, with the answers.
     pub fn answered(&self, answers: Vec<bool>) -> EnterTx {
-        EnterTx { auto_answers: Some(answers), auto_asked: Default::default(), auto_used: Default::default(), ..self.clone() }
+        EnterTx { auto_answers: Some(answers), auto_asked: Default::default(), auto_used: Default::default(), auto_no: Default::default(), resume_quick: 0, resume_added: vec![], quick_seen: Default::default(), paused: Default::default(), ..self.clone() }
+    }
+
+    /// The typed code's pass again after the window of the No it stopped at: the same answers, on from where it was.
+    pub fn resumed(&self, added: &[i64]) -> EnterTx {
+        let mut t = self.answered(self.auto_answers.clone().unwrap_or_default());
+        t.auto_used.set(self.auto_used.get());
+        t.resume_quick = self.quick_seen.get();
+        t.resume_added = added.to_vec();
+        t
     }
 }
 
@@ -54,6 +73,12 @@ pub struct EnterResult {
     pub pending: Vec<Procedure>,
     /// The auto code questions to ask before charting again with their answers (nothing was written).
     pub questions: Vec<AutoQuestion>,
+    /// ProcEditRequireAutoCodes: the procedures charted with a No to their auto code question, each to open in Edit
+    /// Procedure in turn (OK keeps it, Cancel deletes it with chart_auto_no_cancel).
+    pub edit_no: Vec<i64>,
+    /// A typed code stopped at that window: charting goes on with `enter_typed_code(.., &resume)` once it closes
+    /// (after `chart_auto_no_saved` or `chart_auto_no_cancel`).
+    pub resume: Option<EnterTx>,
 }
 
 /// Tooth.ToInt: permanent teeth by number, primary teeth by the permanent tooth they sit over.
@@ -149,11 +174,7 @@ impl Session {
 
     /// The questions of a first pass; 24.3 opens Edit Procedure on No when ProcEditRequireAutoCodes is on.
     pub(crate) fn auto_questions_checked(&mut self, tx: &EnterTx) -> Result<Vec<AutoQuestion>> {
-        let questions = tx.auto_asked.borrow().clone();
-        if !questions.is_empty() && self.db.pref("ProcEditRequireAutoCodes")?.as_deref() == Some("1") {
-            return not_built("Auto codes required for procedures (Setup, Preferences, ProcEditRequireAutoCodes)");
-        }
-        Ok(questions)
+        Ok(tx.auto_asked.borrow().clone())
     }
 
     fn enter_typed_code_pass(&mut self, pat_num: i64, code_text: &str, tx: &EnterTx) -> Result<EnterResult> {
@@ -283,6 +304,12 @@ impl Session {
                 _ => added.extend(self.add_quick(pat_num, p, tx, date_tp)?),
             }
         }
+        let added: Vec<i64> = tx.resume_added.iter().copied().chain(added).collect();
+        if tx.paused.get() {
+            // ShowFormAutoCodeLessIntrusive: Edit Procedure for the No, before the next procedure is charted.
+            let edit_no = tx.auto_no.borrow().clone();
+            return Ok(EnterResult { added: added.clone(), pending: vec![], questions: vec![], edit_no, resume: Some(tx.resumed(&added)) });
+        }
         // EnterTypedCode's end: the ProcedureComplete automation with every procedure charted (those still to open in
         // Edit Procedure included).
         if tx.status == ProcStat::C && !dry {
@@ -294,7 +321,7 @@ impl Session {
             let codes = self.automation_codes_of(&nums)?;
             self.automation_trigger(EnumAutomationTrigger::ProcedureComplete, Some(&codes), pat_num, 0, &crate::automation::TriggerObj::None)?;
         }
-        Ok(EnterResult { added, pending, questions: vec![] })
+        Ok(EnterResult { added, pending, questions: vec![], edit_no: vec![], resume: None })
     }
 
     /// AddProcedure up to the window: the procedure charted (hidden as deleted while the window is open, unless it
@@ -328,6 +355,9 @@ impl Session {
         let recommended = self.recommended_code_num(&p, &code, mandibular, false)?;
         if recommended != p.code_num && self.auto_answer(tx) {
             self.apply_auto_code(&mut p, recommended, &code, None)?;
+        } else if recommended != p.code_num && self.db.pref("ProcEditRequireAutoCodes")?.as_deref() == Some("1") {
+            // ShowFormAutoCodeLessIntrusive: an Edit Procedure window with the panel's status before the new one.
+            tx.auto_no.borrow_mut().push(p.proc_num);
         }
         Ok(p.proc_num)
     }
@@ -411,7 +441,20 @@ impl Session {
 
     /// AddQuick: AddProcHelper, then the set-complete helper and the entry for a completed procedure.
     fn add_quick(&mut self, pat_num: i64, p: Procedure, tx: &EnterTx, date_tp: NaiveDate) -> Result<Vec<i64>> {
-        self.add_quick_as(pat_num, p, tx, date_tp, false)
+        if tx.paused.get() {
+            return Ok(vec![]);
+        }
+        let k = tx.quick_seen.get();
+        tx.quick_seen.set(k + 1);
+        if k < tx.resume_quick {
+            return Ok(vec![]);
+        }
+        let nos = tx.auto_no.borrow().len();
+        let r = self.add_quick_as(pat_num, p, tx, date_tp, false)?;
+        if tx.auto_no.borrow().len() > nos && self.db.pref("ProcEditRequireAutoCodes")?.as_deref() == Some("1") {
+            tx.paused.set(true);
+        }
+        Ok(r)
     }
 
     /// AddQuick for a procedure charted as an additional one.
@@ -440,9 +483,28 @@ impl Session {
         self.chart_ortho_complete(&p)?;
         // AddProcHelper's end: FrmAutoCodeLessIntrusive when a different code is recommended (asked once it is in).
         let recommended = self.recommended_code_num_as(&p, &code, mandibular, false, additional)?;
-        if recommended != p.code_num && self.auto_answer(tx) {
-            self.apply_auto_code(&mut p, recommended, &code, None)?;
+        if recommended != p.code_num {
+            if self.auto_answer(tx) {
+                self.apply_auto_code(&mut p, recommended, &code, None)?;
+            } else if self.db.pref("ProcEditRequireAutoCodes")?.as_deref() == Some("1") {
+                // ShowFormAutoCodeLessIntrusive: Edit Procedure opens now; the rest waits for its OK (chart_auto_no_saved).
+                tx.auto_no.borrow_mut().push(p.proc_num);
+                return Ok(vec![p.proc_num]);
+            }
         }
+        self.add_quick_finish(pat_num, p, code, tx)
+    }
+
+    /// Edit Procedure's OK on a procedure charted with a No (AddQuick goes on): the set-complete helper, recalls and
+    /// the entry for a completed procedure, on the procedure as the window saved it.
+    pub fn chart_auto_no_saved(&mut self, proc_num: i64, tx: &EnterTx) -> Result<()> {
+        let Some(p) = self.db.select_one::<Procedure>(proc_num)? else { return Ok(()) };
+        let code = self.db.select_one::<ProcedureCode>(p.code_num)?.unwrap_or_default();
+        let pat_num = p.pat_num;
+        self.add_quick_finish(pat_num, p, code, tx).map(|_| ())
+    }
+
+    fn add_quick_finish(&mut self, pat_num: i64, p: Procedure, code: ProcedureCode, tx: &EnterTx) -> Result<Vec<i64>> {
         let code = self.db.select_one::<ProcedureCode>(p.code_num)?.unwrap_or(code);
         // ChartModules.AddProcSetCompleteHelper.
         if p.proc_status == ProcStat::C {
@@ -590,6 +652,11 @@ impl Session {
             security_log::write(&mut self.db, &user, EnumPermType::AdjustmentCreate, p.pat_num, &format!("Adjustment made for sales tax: {}", crate::report_daily::dotnet_double(amt)), 0)?;
         }
         Ok(())
+    }
+
+    /// Cancel in that Edit Procedure window: Procedures.Delete(procNum, true), with its claimprocs.
+    pub fn chart_auto_no_cancel(&mut self, proc_num: i64) -> Result<()> {
+        self.proc_delete_as(proc_num, true)
     }
 
     /// Notes a first-pass question: "{code} ({descript}) is the recommended procedure code ...".

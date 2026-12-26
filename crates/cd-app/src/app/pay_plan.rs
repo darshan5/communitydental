@@ -35,6 +35,14 @@ pub(super) struct PayPlanWindow {
     pub awaiting_payment: bool,
     /// The plan's signature, shown read only (signing is Sign & Print's payment plan sheet).
     pub sig: Option<super::sig_box::SigBox>,
+    /// The signature box shows (the plan has been signed, or was signed when it opened).
+    pub sig_visible: bool,
+    /// The window was opened for a new plan (its IsNew, kept for the sheet's PDF rule).
+    pub opened_new: bool,
+    /// Sign & Print shows in place of Print (PayPlansUseSheets with a signature box on the sheet).
+    pub use_sig: bool,
+    /// Sign & Print's sheet is open in the fill window.
+    pub sheet_wait: bool,
 }
 
 pub(super) struct ChargeEdit {
@@ -72,9 +80,13 @@ impl Main {
     fn open_pay_plan(&mut self, view: PayPlanView, mut fields: PayPlanFields) -> Outcome<()> {
         let totals = self.session.pay_plan_fill(&view, &mut fields).map_err(|e| e.0)?;
         let guar_name = self.session.pay_plan_guar_name(&view).unwrap_or_default();
-        self.pay_plan = Some(Box::new(PayPlanWindow { view, fields, totals, error: None, question: None, confirm: None, picker: None, charge: None, selected: None, close_pat: None, pick_requested: false, guar_name, credits: None, recalc: None, adj: None, ask_amount: false, awaiting_payment: false , sig: None }));
+        self.pay_plan = Some(Box::new(PayPlanWindow { view, fields, totals, error: None, question: None, confirm: None, picker: None, charge: None, selected: None, close_pat: None, pick_requested: false, guar_name, credits: None, recalc: None, adj: None, ask_amount: false, awaiting_payment: false, sig: None, sig_visible: false, opened_new: false, use_sig: false, sheet_wait: false }));
+        let use_sig = self.session.pay_plan_sheet_has_sig().map_err(|e| e.0)?;
         if let Some(w) = &mut self.pay_plan {
-            w.sig = self.session.pay_plan_sig_shown(&w.view.plan).map_err(|e| e.0)?.map(|x| super::sig_box::SigBox::shown(&x));
+            w.opened_new = w.view.is_new;
+            w.use_sig = use_sig;
+            w.sig_visible = !w.view.plan.signature.is_empty();
+            w.sync_sig();
         }
         Ok(())
     }
@@ -112,6 +124,31 @@ impl Main {
                     w.error = Some(e.0);
                 }
                 w.refill(&mut self.session);
+            }
+        }
+        // Sign & Print's sheet: waiting while it's open, then its result (butSignPrint_Click after the dialog).
+        if self.pay_plan.as_ref().is_some_and(|w| w.sheet_wait) {
+            if self.sheets_fill_is_open() {
+                return Ok(());
+            }
+            let saved = self.sheets_fill.pp_saved.take();
+            let ok = self.sheets_fill.closed_ok;
+            if let Some(w) = &mut self.pay_plan {
+                w.sheet_wait = false;
+                if let (true, Some(p)) = (ok, saved) {
+                    w.view.plan.signature = p.signature;
+                    w.view.plan.sig_is_topaz = p.sig_is_topaz;
+                    if w.view.plan.signature.is_empty() {
+                        w.view.sig_box.clear();
+                        w.sig_visible = false;
+                    } else {
+                        w.sig_visible = true;
+                        if let Err(e) = self.session.pay_plan_box_refill(&w.view.plan, &mut w.view.sig_box) {
+                            w.error = Some(e.0);
+                        }
+                    }
+                    w.sync_sig();
+                }
             }
         }
         let Some(w) = &mut self.pay_plan else { return Ok(()) };
@@ -330,6 +367,9 @@ impl Main {
                     Ok(()) => {
                         w.error = None;
                         w.refill(s);
+                        if c.index.is_none() {
+                            w.refill_sig(s);
+                        }
                     }
                     Err(e) => {
                         w.error = Some(e.0);
@@ -340,6 +380,7 @@ impl Main {
             return Ok(());
         }
         let (mut create, mut save, mut cancel, mut delete, mut close, mut add, mut clear, mut change) = (false, false, false, false, false, false, false, false);
+        let (mut print, mut sign_print) = (false, false);
         let mut change_guar = false;
         let (mut recalc, mut adj, mut tx_credits) = (false, false, false);
         let guar_name = w.guar_name.clone();
@@ -527,6 +568,11 @@ impl Main {
                     delete = ui.add_enabled(!v.plan.is_closed, Button::new("Delete")).clicked();
                     close = ui.add_enabled(!v.plan.is_closed, Button::new("Close Plan")).clicked();
                 }
+                if w.use_sig {
+                    sign_print = ui.button(if w.sig_visible { "View & Print" } else { "Sign & Print" }).clicked();
+                } else {
+                    print = ui.button("Print").clicked();
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     cancel = ui.add(Button::new("Cancel").min_size(vec2(75.0, 24.0))).clicked();
                     let label = if v.plan.is_closed { "Reopen" } else { "Save" };
@@ -579,6 +625,38 @@ impl Main {
                 Err(e) => w.error = Some(e.0),
             }
             w.refill(s);
+            w.refill_sig(s);
+        }
+        if print {
+            // butPrint_Click: SaveData(isPrinting), then the sheet printed (PayPlansUseSheets) or the classic report.
+            w.error = None;
+            match s.pay_plan_save_for_sheet(&mut w.view, &mut w.fields, true) {
+                Err(e) => w.error = Some(e.0),
+                Ok(()) => {
+                    w.refill(s);
+                    if s.db.pref("PayPlansUseSheets").ok().flatten().as_deref() == Some("1") {
+                        let r = s.pay_plan_sheet_pat(&w.view, w.opened_new).map_err(|e| e.0).and_then(|f| super::sheets_fill::print_sheet_pub(s, &cd_core::pay_plans::sheet::pay_plan_print_copy(&f)));
+                        if let Err(e) = r {
+                            w.error = Some(e);
+                        }
+                    } else {
+                        w.error = Some("The Payment Plan Terms report is not built yet in this program. Turn on payment plan sheets (Account preferences) to print the plan.".into());
+                    }
+                }
+            }
+        }
+        let mut sheet_to_open = None;
+        if sign_print {
+            // butSignPrint_Click: HasErrors and SaveData, then the plan's sheet in the fill window.
+            w.error = None;
+            match s.pay_plan_save_for_sheet(&mut w.view, &mut w.fields, false).and_then(|_| s.pay_plan_sheet_pat(&w.view, w.opened_new)) {
+                Ok(f) => {
+                    w.refill(s);
+                    w.sheet_wait = true;
+                    sheet_to_open = Some(f);
+                }
+                Err(e) => w.error = Some(e.0),
+            }
         }
         if add {
             match s.pay_plan_new_charge(&w.view, &w.fields) {
@@ -634,6 +712,11 @@ impl Main {
             self.account = None;
             return Ok(());
         }
+        if let Some(f) = sheet_to_open {
+            self.sheets_fill.pp_saved = None;
+            self.sheets_fill_show_new(f);
+            return Ok(());
+        }
         if let Some(n) = open_claim {
             return self.edit_claim(n);
         }
@@ -661,6 +744,20 @@ impl Main {
 impl PayPlanWindow {
     pub(super) fn refill_pub(&mut self, s: &mut cd_core::Session) {
         self.refill(s);
+    }
+
+    /// FillSignatureBox.
+    pub(super) fn refill_sig(&mut self, s: &mut cd_core::Session) {
+        if let Err(e) = s.pay_plan_sig_refill(&mut self.view) {
+            self.error = Some(e.0);
+        }
+        self.sync_sig();
+    }
+
+    /// The box as drawn: the window's signature box state while it shows.
+    pub(super) fn sync_sig(&mut self) {
+        let b = &self.view.sig_box;
+        self.sig = self.sig_visible.then(|| super::sig_box::SigBox::shown(&cd_core::signatures::SigShown { points: b.points.clone(), invalid: b.invalid }));
     }
 
     fn refill(&mut self, s: &mut cd_core::Session) {

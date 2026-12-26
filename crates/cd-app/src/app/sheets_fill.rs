@@ -64,6 +64,8 @@ pub struct State {
     pub closed_ok: bool,
     /// The kiosk window, the Kiosk Manager and Pre-Fill.
     pub kiosk: kiosk::KioskUi,
+    /// A payment plan's sheet saved its signature (Save, Print or PDF): the plan as saved, for the plan window.
+    pub pp_saved: Option<cd_model::PayPlan>,
 }
 
 pub struct FormsWin {
@@ -842,6 +844,36 @@ fn output(st: &mut State, s: &mut Session, pdf: bool) {
     refresh_forms(st, s);
 }
 
+/// PDF and Print for a payment plan's sheet: the State box checked, SaveSignaturePayPlan, then the sheet as printed
+/// (the plan's signature drawn from the plan); the window closes with OK.
+fn pp_output(st: &mut State, s: &mut Session, pdf: bool) {
+    let Some(w) = st.fill.as_mut() else { return };
+    if let Some(m) = sheets_fill::state_check(&w.f) {
+        st.notice = Some(m);
+        return;
+    }
+    let plan = match s.pay_plan_sheet_save_sig(&mut w.f) {
+        Ok(p) => p,
+        Err(e) => {
+            st.notice = Some(e.0);
+            return;
+        }
+    };
+    st.pp_saved = Some(plan);
+    let f = cd_core::pay_plans::sheet::pay_plan_print_copy(&w.f);
+    let done = if pdf { make_pdf(s, &f) } else { print_sheet(s, &f) };
+    match done {
+        Ok(true) => {}
+        Ok(false) => return,
+        Err(m) => {
+            st.notice = Some(m);
+            return;
+        }
+    }
+    st.fill = None;
+    st.closed_ok = true;
+}
+
 /// SheetPrinting.CreatePdf to a temporary file, opened with the computer's PDF program, then the log entry.
 fn make_pdf(s: &mut Session, f: &Filled) -> Result<bool, String> {
     let bytes = s.sheet_pdf(f);
@@ -853,6 +885,11 @@ fn make_pdf(s: &mut Session, f: &Filled) -> Result<bool, String> {
     super::printing::open_file(&path.to_string_lossy())?;
     s.sheet_pdf_log(&f.sheet).map_err(|e| e.0)?;
     Ok(true)
+}
+
+/// print_sheet for other windows (a payment plan's sheet printed straight from its window).
+pub(super) fn print_sheet_pub(s: &mut Session, f: &Filled) -> Result<bool, String> {
+    print_sheet(s, f)
 }
 
 /// SheetPrinting.Print: the printer for the sheet's situation, the Printing log entry once it's chosen.
@@ -947,6 +984,8 @@ fn show_fill(ctx: &egui::Context, st: &mut State, s: &mut Session) {
     let mut open = true;
     let mut act: Option<&str> = None;
     let editable = !w.f.read_only && !w.f.locked;
+    // A payment plan's sheet hides the kiosk box, the note, OK, Delete and To Kiosk; Save saves its signature.
+    let pay_plan = w.f.pay_plan.is_some();
     let title = if w.f.is_new { "Fill Sheet (new)" } else { "Fill Sheet" };
     let screen = ctx.content_rect();
     win(title, "sf_fill").open(&mut open).default_pos(pos2(20.0, 20.0)).max_height(screen.height() - 40.0).show(ctx, |ui| {
@@ -956,13 +995,17 @@ fn show_fill(ctx: &egui::Context, st: &mut State, s: &mut Session) {
             ui.add_enabled(!w.f.read_only, egui::TextEdit::singleline(&mut w.f.date_text).desired_width(130.0));
             ui.label("Description");
             ui.add_enabled(!w.f.read_only, egui::TextEdit::singleline(&mut w.f.description).desired_width(180.0));
-            ui.label("Show in Kiosk");
-            ui.add_enabled(!w.f.read_only, egui::TextEdit::singleline(&mut w.f.kiosk_text).desired_width(40.0));
+            if !pay_plan {
+                ui.label("Show in Kiosk");
+                ui.add_enabled(!w.f.read_only, egui::TextEdit::singleline(&mut w.f.kiosk_text).desired_width(40.0));
+            }
         });
-        ui.horizontal(|ui| {
-            ui.label("Note");
-            ui.add_enabled(!w.f.read_only, egui::TextEdit::singleline(&mut w.f.note).desired_width(520.0));
-        });
+        if !pay_plan {
+            ui.horizontal(|ui| {
+                ui.label("Note");
+                ui.add_enabled(!w.f.read_only, egui::TextEdit::singleline(&mut w.f.note).desired_width(520.0));
+            });
+        }
         }
         // A fixed size for the sheet area, so the window keeps its size from frame to frame.
         let (pw, ph) = if w.f.sheet.is_landscape { (w.f.sheet.height, w.f.sheet.width) } else { (w.f.sheet.width, w.f.sheet.height) };
@@ -1001,7 +1044,7 @@ fn show_fill(ctx: &egui::Context, st: &mut State, s: &mut Session) {
                 w.f.locked = false;
             }
             if !terminal {
-            if ui.add_enabled(w.f.can_delete && !w.f.read_only, egui::Button::new("Delete")).clicked() {
+            if !pay_plan && ui.add_enabled(w.f.can_delete && !w.f.read_only, egui::Button::new("Delete")).clicked() {
                 act = Some("delete");
             }
             // To Kiosk (butToKiosk): not for statements or payment plans.
@@ -1023,9 +1066,15 @@ fn show_fill(ctx: &egui::Context, st: &mut State, s: &mut Session) {
                     act = Some("save");
                 }
             }
-            let ok = if w.f.sheet.sheet_type == SheetTypeEnum::ExamSheet { "Save & Close" } else { "OK" };
-            if ui.add_enabled(!w.f.read_only, egui::Button::new(ok)).clicked() {
-                act = Some("ok");
+            if pay_plan {
+                if !w.f.locked && ui.button("Save").clicked() {
+                    act = Some("pp_save");
+                }
+            } else {
+                let ok = if w.f.sheet.sheet_type == SheetTypeEnum::ExamSheet { "Save & Close" } else { "OK" };
+                if ui.add_enabled(!w.f.read_only, egui::Button::new(ok)).clicked() {
+                    act = Some("ok");
+                }
             }
             if ui.button("Cancel").clicked() {
                 act = Some("cancel");
@@ -1056,6 +1105,16 @@ fn show_fill(ctx: &egui::Context, st: &mut State, s: &mut Session) {
             }
         }
         Some("save") => save(st, s, false, false),
+        Some("pp_save") => match s.pay_plan_sheet_save(&mut w.f) {
+            Ok(p) => {
+                st.pp_saved = Some(p);
+                st.fill = None;
+                st.closed_ok = true;
+            }
+            Err(e) => st.notice = Some(e.0),
+        },
+        Some("pdf") if pay_plan => pp_output(st, s, true),
+        Some("print") if pay_plan => pp_output(st, s, false),
         Some("pdf") => output(st, s, true),
         Some("print") => output(st, s, false),
         Some("delete") => {

@@ -48,8 +48,10 @@ fn main() {
                         // FormProcBroken saved as it opens.
                         let v = s.proc_broken_view(p).unwrap();
                         s.save_proc_broken(&v, &v.proc_date.clone(), &v.amount.clone(), &v.note.clone(), &v.proc.billing_note.clone(), v.proc.prov_num, true).unwrap();
+                        s.book_break_prepay_transfer(&appt, p).unwrap();
                     }
                     s.book_break_finish(&appt, cd_core::appt_break::BreakTo::ApptBook).unwrap();
+                    answers.set_stamp_before_break(appt.date_t_stamp);
                     println!("broke {num}");
                 }
                 Ok(MoveStep::OpenNew(n)) => {

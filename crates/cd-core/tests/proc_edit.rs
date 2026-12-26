@@ -17,7 +17,7 @@ fn session() -> Session {
 fn save_and_delete_like_the_original() {
     let mut s = session();
     let plans: Vec<i64> = s.db.select::<TreatPlan>("WHERE PatNum = 9001", ()).unwrap().iter().map(|t| t.treat_plan_num).collect();
-    let tx = EnterTx { auto_answers: None, auto_asked: Default::default(), auto_used: Default::default(), status: ProcStat::TP, date: String::new(), priority: 0, dx: 0, prognosis: 0, teeth: vec!["3".into()], surf: String::new() };
+    let tx = EnterTx { auto_answers: None, auto_asked: Default::default(), auto_used: Default::default(), auto_no: Default::default(), resume_quick: 0, resume_added: vec![], quick_seen: Default::default(), paused: Default::default(), status: ProcStat::TP, date: String::new(), priority: 0, dx: 0, prognosis: 0, teeth: vec!["3".into()], surf: String::new() };
     let crown = s.enter_typed_code(9001, "T6531", &tx).unwrap().added[0];
     let quad = s.enter_typed_code(9001, "T9999", &tx).unwrap().added[0];
     // A crown: the prosthesis question, then the fee, provider (estimates follow) and a note.

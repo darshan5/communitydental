@@ -3,6 +3,7 @@
 //! (FormOrthoChartSetup). Opened from the Chart module's toolbar button (named after the first tab) and from Setup >
 //! Display Fields > the ortho chart category.
 use super::shell::Main;
+use super::sig_box::{self, SigBox};
 use super::widgets;
 use super::Outcome;
 use cd_core::grid::Grid;
@@ -21,6 +22,17 @@ pub struct Win {
     /// The selected grid row (gridMain.SelectedCell.Y).
     pub sel: Option<usize>,
     pub polled: Instant,
+    /// The signature box (shown with the Signature column) and the points it was filled with.
+    pub sig: SigBox,
+    pub sig_shown_points: String,
+    /// The box takes drawing: this user may sign, the row's signer is this user, and this window has the lock.
+    pub sig_enabled: bool,
+    /// textUser.
+    pub user_text: String,
+    /// _prevRow: the grid row whose signature is saved when another row is picked.
+    pub prev: Option<usize>,
+    /// The Change User log-on (user name, password) while it shows.
+    pub change_user: Option<(String, String)>,
 }
 
 /// FrmOrthoChartAddDate.
@@ -118,11 +130,81 @@ fn toggle(sel: &mut Vec<usize>, i: usize, ctrl: bool) {
 }
 
 fn refresh(s: &mut Session, wn: &mut Win) -> Result<(), String> {
+    refresh_keep(s, wn)?;
+    // FillGrid's end: the box is cleared and disabled until a row is clicked, and no row is the previous one.
+    if wn.w.show_sig_box {
+        wn.sig = SigBox::default();
+        wn.sig.clear();
+        wn.sig_shown_points.clear();
+        wn.sig_enabled = false;
+        wn.prev = None;
+        wn.user_text = wn.w.user.user_name.clone();
+    }
+    Ok(())
+}
+
+/// Rebuilds the grid without touching the signature box (24.3 updates a row's cells in place there).
+fn refresh_keep(s: &mut Session, wn: &mut Win) -> Result<(), String> {
     wn.v = s.ortho_view(&mut wn.w).map_err(|e| e.0)?;
     wn.edits.clear();
     if wn.sel.is_some_and(|r| r >= wn.v.grid.rows.len()) {
         wn.sel = None;
     }
+    Ok(())
+}
+
+/// SaveSignatureToDict for a grid row, with what the box holds now.
+fn save_sig(s: &mut Session, wn: &mut Win, gr: usize) -> Result<(), String> {
+    if !wn.w.show_sig_box || gr >= wn.v.row_of.len() {
+        return Ok(());
+    }
+    let i = wn.v.row_of[gr];
+    let points = if wn.sig.changed { wn.sig.points() } else { wn.sig_shown_points.clone() };
+    let changed = wn.w.sig_box_changed && !wn.sig.invalid;
+    let v = wn.v.clone();
+    s.ortho_sig_save(&mut wn.w, &v, i, &points, changed).map_err(|e| e.0)
+}
+
+/// DisplaySignature for a grid row: its Signature cell and color, and (when `to_box`) the box and textUser.
+fn show_sig(s: &mut Session, wn: &mut Win, gr: usize, to_box: bool) -> Result<(), String> {
+    if !wn.w.show_sig_box || gr >= wn.v.row_of.len() {
+        return Ok(());
+    }
+    let d = s.ortho_sig_display(&wn.w, wn.v.row_of[gr]).map_err(|e| e.0)?;
+    if let Some(k) = wn.v.cols.iter().position(|c| c.internal == "Signature") {
+        if let Some(cell) = wn.v.grid.rows[gr].cells.get_mut(k + 1) {
+            cell.text = d.cell.clone();
+        }
+    }
+    wn.v.grid.rows[gr].back_color = d.back;
+    wn.user_text = d.user_text.clone();
+    if to_box {
+        wn.sig = SigBox::shown(&d.shown);
+        wn.sig_shown_points = d.shown.points.clone();
+    }
+    Ok(())
+}
+
+/// gridMain_CellClick / CellEnter (SaveAndSetSignatures): the previous row's signature is saved and shown again, then
+/// this row's signature fills the box; the box takes drawing only for a user who may sign, when the row's signer is
+/// this window's user and this window has the lock.
+pub(super) fn pick_row(s: &mut Session, wn: &mut Win, gr: usize) -> Result<(), String> {
+    wn.sel = Some(gr);
+    if !wn.w.show_sig_box {
+        return Ok(());
+    }
+    if wn.prev == Some(gr) {
+        return Ok(());
+    }
+    if let Some(p) = wn.prev {
+        save_sig(s, wn, p)?;
+        show_sig(s, wn, p, false)?;
+    }
+    show_sig(s, wn, gr, true)?;
+    let user = wn.w.user.clone();
+    let can_sign = s.ortho_can_sign(&user).map_err(|e| e.0)?;
+    wn.sig_enabled = can_sign && wn.user_text == user.user_name && wn.w.locked_by_me;
+    wn.prev = Some(gr);
     Ok(())
 }
 
@@ -153,7 +235,10 @@ impl Main {
             Ok(mut w) => match self.session.ortho_view(&mut w) {
                 Ok(v) => {
                     let sel = v.grid.rows.len().checked_sub(1);
-                    self.ortho_chart.win = Some(Win { w, v, edits: HashMap::new(), sel, polled: Instant::now() });
+                    let user_text = w.user.user_name.clone();
+                    let mut sig = SigBox::default();
+                    sig.clear();
+                    self.ortho_chart.win = Some(Win { w, v, edits: HashMap::new(), sel, polled: Instant::now(), sig, sig_shown_points: String::new(), sig_enabled: false, user_text, prev: None, change_user: None });
                 }
                 Err(e) => self.ortho_chart.notice = Some(e.0),
             },
@@ -319,6 +404,8 @@ fn show_chart(ctx: &egui::Context, st: &mut State, s: &mut Session, closed: &mut
     let mut open = true;
     let (mut add, mut del, mut audit, mut save, mut cancel, mut take, mut range, mut setup) = (false, false, false, false, false, false, false, false);
     let mut tab_click: Option<usize> = None;
+    let mut pick: Option<usize> = None;
+    let (mut change_user, mut sig_cleared) = (false, false);
     let mut commit: Option<(usize, usize, String, bool)> = None;
     let mut msg: Option<String> = None;
     let title = wn.w.tabs[0].tab_name.clone();
@@ -347,9 +434,6 @@ fn show_chart(ctx: &egui::Context, st: &mut State, s: &mut Session, closed: &mut
                 }
             }
         });
-        if wn.w.show_sig_box {
-            ui.colored_label(egui::Color32::DARK_RED, "Signatures are not built yet in this program; signed rows keep their signature.");
-        }
         let avail = ui.available_size();
         ui.horizontal_top(|ui| {
             ui.vertical(|ui| {
@@ -364,17 +448,17 @@ fn show_chart(ctx: &egui::Context, st: &mut State, s: &mut Session, closed: &mut
                         for (r, row) in wn.v.grid.rows.iter().enumerate() {
                             let date = ui.add_sized([135.0, 20.0], egui::Button::selectable(wn.sel == Some(r), &row.cells[0].text));
                             if date.clicked() {
-                                wn.sel = Some(r);
+                                pick = Some(r);
                             }
                             for (ci, col) in wn.v.cols.iter().enumerate() {
                                 let c = ci + 1;
                                 let width = (col.width as f32).max(30.0);
                                 let cur = row.cells.get(c).map(|x| x.text.clone()).unwrap_or_default();
-                                if let Some(pick) = &col.pick {
+                                if let Some(pick_list) = &col.pick {
                                     let mut chosen: Option<String> = None;
                                     ui.add_enabled_ui(unlocked, |ui| {
                                         egui::ComboBox::from_id_salt(("oc_pick", r, c)).selected_text(cur.clone()).width(width).show_ui(ui, |ui| {
-                                            for p in pick {
+                                            for p in pick_list {
                                                 if ui.selectable_label(*p == cur, p).clicked() {
                                                     chosen = Some(p.clone());
                                                 }
@@ -382,20 +466,27 @@ fn show_chart(ctx: &egui::Context, st: &mut State, s: &mut Session, closed: &mut
                                         });
                                     });
                                     if let Some(p) = chosen {
-                                        wn.sel = Some(r);
+                                        pick = Some(r);
                                         commit = Some((r, c, p, true));
                                     }
                                 } else if col.editable && unlocked {
                                     let buf = wn.edits.entry((r, c)).or_insert_with(|| cur.clone());
                                     let resp = ui.add(TextEdit::multiline(buf).desired_width(width).desired_rows(1));
                                     if resp.gained_focus() || resp.clicked() {
-                                        wn.sel = Some(r);
+                                        pick = Some(r);
                                     }
                                     if resp.lost_focus() && *buf != cur {
                                         commit = Some((r, c, buf.clone(), false));
                                     }
                                 } else {
-                                    ui.add_sized([width, 20.0], egui::Label::new(cur.replace("\r\n", "\n")).wrap());
+                                    let bg = row.back_color.map(|c| egui::Color32::from_rgb((c >> 16) as u8, (c >> 8) as u8, c as u8));
+                                    let mut t = RichText::new(cur.replace("\r\n", "\n"));
+                                    if let Some(b) = bg {
+                                        t = t.background_color(b);
+                                    }
+                                    if ui.add_sized([width, 20.0], egui::Label::new(t).wrap().sense(egui::Sense::click())).clicked() {
+                                        pick = Some(r);
+                                    }
                                 }
                             }
                             ui.end_row();
@@ -413,8 +504,26 @@ fn show_chart(ctx: &egui::Context, st: &mut State, s: &mut Session, closed: &mut
                     if btn(ui, "Print", true) {
                         msg = Some("Printing the ortho chart is not built yet in this program.".into());
                     }
-                    if wn.w.show_sig_box && btn(ui, "Change User", false) {}
                 });
+                if wn.w.show_sig_box {
+                    // The signature box, the user who signed (textUser) and Change User.
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label("User");
+                        ui.add_enabled(false, TextEdit::singleline(&mut wn.user_text.clone()).desired_width(160.0));
+                        if btn(ui, "Change User", unlocked && wn.sel.is_some()) {
+                            change_user = true;
+                        }
+                    });
+                    let user = wn.w.user.clone();
+                    if !s.ortho_can_sign(&user).unwrap_or(true) {
+                        ui.colored_label(egui::Color32::DARK_RED, "Notes can only be signed by providers.");
+                    }
+                    let before = (wn.sig.strokes.len(), wn.sig.invalid);
+                    if sig_box::show(ui, &mut wn.sig, wn.sig_enabled && unlocked && wn.sel.is_some(), vec2(362.0, 79.0)) && wn.sig.strokes.is_empty() && (before.0 > 0 || before.1) {
+                        sig_cleared = true;
+                    }
+                }
             });
             ui.vertical(|ui| {
                 let r = grid_box(ui, "oc_pat", &wn.w.pat_fields, vec2(360.0, (avail.y - 110.0).clamp(160.0, 360.0)), |_| false);
@@ -434,13 +543,82 @@ fn show_chart(ctx: &egui::Context, st: &mut State, s: &mut Session, closed: &mut
             });
         });
     });
-    if let Some((r, c, text, pick)) = commit {
+    if let Some(r) = pick {
+        pick_row(s, wn, r)?;
+    }
+    if sig_cleared {
+        // signatureBoxWrapper_ClearSignatureClicked: the row's signature goes.
+        if let Some(gr) = wn.sel {
+            let i = wn.v.row_of[gr];
+            s.ortho_sig_clear(&mut wn.w, i).map_err(|e| e.0)?;
+            show_sig(s, wn, gr, false)?;
+            wn.prev = Some(gr);
+        }
+    }
+    if let Some((r, c, text, is_pick)) = commit {
         let v = wn.v.clone();
-        let res = if pick { s.ortho_pick_cell(&mut wn.w, &v, r, c, &text) } else { s.ortho_set_cell(&mut wn.w, &v, r, c, &text) };
+        let i = v.row_of[r];
+        let field = v.cols[c - 1].field.clone();
+        let old = Session::ortho_value(&wn.w, i, &field);
+        let res = if is_pick { s.ortho_pick_cell(&mut wn.w, &v, r, c, &text) } else { s.ortho_set_cell(&mut wn.w, &v, r, c, &text) };
+        let refused = res.as_ref().map(|m| m.is_some()).unwrap_or(false);
         if let Some(m) = res.map_err(|e| e.0)? {
             msg = Some(m);
         }
-        refresh(s, wn)?;
+        let sel = wn.sel;
+        let prev = wn.prev;
+        refresh_keep(s, wn)?;
+        wn.sel = sel;
+        wn.prev = prev;
+        // gridMain_CellLeave: a changed cell clears the box (which counts as a change), then the row's signature is saved
+        // and shown again, so a signed row loses its signature when one of its cells changes.
+        if !refused && wn.w.show_sig_box {
+            if old != text {
+                wn.sig.clear();
+            }
+            save_sig(s, wn, r)?;
+            show_sig(s, wn, r, false)?;
+        }
+    }
+    if change_user {
+        wn.change_user = Some((String::new(), String::new()));
+    }
+    let mut cu_done: Option<(String, String)> = None;
+    if let Some((name, pw)) = wn.change_user.as_mut() {
+        let mut open_cu = true;
+        let mut ok = false;
+        egui::Window::new("Log On").id(egui::Id::unique("oc_change_user")).collapsible(false).resizable(false).open(&mut open_cu).show(ctx, |ui| {
+            egui::Grid::new("oc_cu").num_columns(2).show(ui, |ui| {
+                ui.label("User");
+                ui.add(TextEdit::singleline(name).desired_width(160.0));
+                ui.end_row();
+                ui.label("Password");
+                ui.add(TextEdit::singleline(pw).password(true).desired_width(160.0));
+                ui.end_row();
+            });
+            ok = btn(ui, "OK", true);
+        });
+        if ok {
+            cu_done = Some((name.clone(), pw.clone()));
+        } else if !open_cu {
+            wn.change_user = None;
+        }
+    }
+    if let Some((name, pw)) = cu_done {
+        let v = wn.v.clone();
+        match s.ortho_change_user(&mut wn.w, &v, wn.sel, &name, &pw) {
+            Ok(()) => {
+                wn.change_user = None;
+                let user = wn.w.user.clone();
+                wn.sig_enabled = s.ortho_can_sign(&user).map_err(|e| e.0)?;
+                if let Some(gr) = wn.sel {
+                    show_sig(s, wn, gr, true)?;
+                    wn.prev = Some(gr);
+                }
+                wn.user_text = user.user_name.clone();
+            }
+            Err(e) => msg = Some(e.0),
+        }
     }
     if let Some(i) = tab_click {
         wn.w.tab = i;
@@ -479,11 +657,17 @@ fn show_chart(ctx: &egui::Context, st: &mut State, s: &mut Session, closed: &mut
     }
     if save {
         let mut wn = st.win.take().unwrap();
+        // SaveToDb saves the selected row's signature first.
+        if wn.w.show_sig_box && (wn.w.has_changed || wn.w.sig_box_changed) {
+            if let Some(gr) = wn.sel {
+                save_sig(s, &mut wn, gr)?;
+            }
+        }
         s.ortho_save(&mut wn.w).map_err(|e| e.0)?;
         *closed = true;
     } else if cancel || !open {
         let wn = st.win.as_mut().unwrap();
-        if !wn.w.read_only && wn.w.has_changed {
+        if !wn.w.read_only && (wn.w.has_changed || wn.w.sig_box_changed) {
             st.ask = Some(Ask::Unsaved);
         } else {
             let mut wn = st.win.take().unwrap();

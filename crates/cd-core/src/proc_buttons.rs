@@ -47,6 +47,8 @@ pub struct ButtonRun {
     /// A multi-visit button, and the procedures it charted (_listProceduresCharted), for its groups at the end.
     multi: bool,
     pub charted_procs: Vec<i64>,
+    /// How many of the run's No answers have opened Edit Procedure (ProcEditRequireAutoCodes).
+    no_seen: usize,
 }
 
 /// What the run needs next.
@@ -54,6 +56,9 @@ pub struct ButtonRun {
 pub enum RunStep {
     /// Chart this one hidden and open Edit Procedure for it (`chart_pending`), then call `button_run_next` again.
     Window(Procedure),
+    /// ProcEditRequireAutoCodes: the procedure just charted got a No to its auto code question; open it in Edit
+    /// Procedure (OK keeps it, Cancel deletes it with `chart_auto_no_cancel`), then call `button_run_next` again.
+    EditNo(i64),
     Done,
 }
 
@@ -154,7 +159,7 @@ impl Session {
                 tx.teeth.clear();
             }
         }
-        Ok(ButtonRun { tx, codes, autos, quick_surf, is_quick, periapical_six, phase: 0, i: 0, n: 0, quad_count: 0, date_tp, pat_num, messages: vec![], charted: vec![], multi, charted_procs: vec![] })
+        Ok(ButtonRun { tx, codes, autos, quick_surf, is_quick, periapical_six, phase: 0, i: 0, n: 0, quad_count: 0, date_tp, pat_num, messages: vec![], charted: vec![], multi, charted_procs: vec![], no_seen: 0 })
     }
 
     /// The multi-visit groups at the end of a multi-visit button (ProcMultiVisits.CreateGroup): the procedures charted
@@ -226,7 +231,7 @@ impl Session {
     /// A first pass of the button that writes nothing: the auto code questions of the procedures charted without the
     /// Edit Procedure window (those with the window ask when it opens, through `chart_pending_question`).
     pub fn proc_button_questions(&mut self, pat_num: i64, button: Option<i64>, quick: Option<i64>, tx: &EnterTx) -> Result<Vec<AutoQuestion>> {
-        let dry = EnterTx { auto_answers: None, auto_asked: Default::default(), auto_used: Default::default(), ..tx.clone() };
+        let dry = EnterTx { auto_answers: None, auto_asked: Default::default(), auto_used: Default::default(), auto_no: Default::default(), resume_quick: 0, resume_added: vec![], quick_seen: Default::default(), paused: Default::default(), ..tx.clone() };
         let mut r = self.proc_button_start(pat_num, button, quick, &dry)?;
         while let RunStep::Window(_) = self.button_run_next(&mut r)? {}
         self.auto_questions_checked(&r.tx)
@@ -235,6 +240,16 @@ impl Session {
     /// The loop, up to the next procedure that needs the window, or the end.
     pub fn button_run_next(&mut self, r: &mut ButtonRun) -> Result<RunStep> {
         loop {
+            // ShowFormAutoCodeLessIntrusive: a No with ProcEditRequireAutoCodes opens Edit Procedure before the next one.
+            let nos = r.tx.auto_no.borrow().len();
+            if nos > r.no_seen {
+                let num = r.tx.auto_no.borrow()[r.no_seen];
+                r.no_seen += 1;
+                if self.db.pref("ProcEditRequireAutoCodes")?.as_deref() == Some("1") {
+                    return Ok(RunStep::EditNo(num));
+                }
+                continue;
+            }
             let list_len = if r.phase == 0 { r.codes.len() } else { r.autos.len() };
             if r.i >= list_len {
                 if r.phase == 0 {

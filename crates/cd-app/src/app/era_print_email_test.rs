@@ -94,6 +94,8 @@ impl Drop for Guard {
 
 #[test]
 fn era_print_and_email_compose() {
+    // The email setup test changes the same email address rows: take turns (lock order: Preferences, then printing).
+    let _prefs = crate::app::setup_prefs::prefs_test::TURN.lock().unwrap_or_else(|e| e.into_inner());
     let _turn = TEST_TURN.lock().unwrap_or_else(|e| e.into_inner());
     *HOOK.lock().unwrap() = Some(vec![]);
     OPENED.lock().unwrap().clear();
