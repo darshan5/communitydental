@@ -33,6 +33,8 @@ pub(super) struct Chart {
     /// A procedure double-clicked, for the Edit Procedure window.
     pub open_proc: Option<i64>,
     pub open_rx: Option<i64>,
+    /// A commlog double-clicked in the progress notes (FrmCommItem on it).
+    pub open_comm: Option<i64>,
     /// A row whose window isn't built was double-clicked: the message to show.
     pub not_built_note: Option<String>,
     /// Rows selected with Ctrl or Shift (indexes into `rows`), and a Delete asked for from the right-click menu.
@@ -168,6 +170,7 @@ impl Chart {
             entry: Entry::default(),
             open_proc: None,
             open_rx: None,
+            open_comm: None,
             not_built_note: None,
             picked: Default::default(),
             confirm_delete: false,
@@ -517,6 +520,8 @@ impl Chart {
                         self.open_proc = Some(r.proc_num);
                     } else if resp.double_clicked() && r.rx_num != 0 {
                         self.open_rx = Some(r.rx_num);
+                    } else if resp.double_clicked() && r.commlog_num != 0 {
+                        self.open_comm = Some(r.commlog_num);
                     } else if resp.double_clicked() && (r.task_num != 0 || r.email_message_num != 0 || r.sheet_num != 0 || r.eform_num != 0 || r.form_pat_num != 0) {
                         self.not_built_note = Some("The window for this entry is not built yet in this program.".into());
                     }

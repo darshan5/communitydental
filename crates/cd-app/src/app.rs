@@ -116,6 +116,8 @@ mod user_query;
 mod user_query_test;
 mod reports_lists;
 mod recall;
+mod commlog_edit;
+mod recall_react;
 mod recall_list;
 mod spell;
 mod note_box;
@@ -259,6 +261,8 @@ impl eframe::App for App {
 
 impl App {
     fn show(&mut self, ui: &mut egui::Ui) {
+        #[cfg(test)]
+        window_growth_test::watch(ui.ctx());
         let busy = matches!(&self.screen, Screen::Main(m) if m.busy());
         if busy && ui.input(|i| i.viewport().close_requested()) {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -365,6 +369,8 @@ fn entered(ui: &egui::Ui, r: &egui::Response) -> bool {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod window_growth_test;
 #[cfg(test)]
 mod display_grids_test;
 #[cfg(test)]

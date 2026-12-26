@@ -58,7 +58,7 @@ pub fn take_request() -> Option<(Id, NoteReq)> {
     REQUEST.lock().unwrap().take()
 }
 
-fn request(id: Id, r: NoteReq) {
+pub(super) fn request(id: Id, r: NoteReq) {
     *REQUEST.lock().unwrap() = Some((id, r));
 }
 

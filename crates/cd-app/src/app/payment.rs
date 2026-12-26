@@ -891,7 +891,7 @@ impl PaymentWindow {
                     let prov = s.db.select_one::<cd_model::Provider>(a.prov_num).ok().flatten().map(|p| p.abbr).unwrap_or_default();
                     g.add(cd_core::grid::cells([cd_core::format::short_date(a.adj_date), prov, cd_core::account::f2(*orig), cd_core::account::f2(*avail)]));
                 }
-                let r = widgets::grid_with(ui, "split_adj_grid", &g, |i| *sel == Some(i));
+                let r = widgets::grid_with_room(ui, "split_adj_grid", &g, 90.0, 420.0, |i| *sel == Some(i));
                 if let Some(i) = r.clicked {
                     *sel = Some(i);
                 }

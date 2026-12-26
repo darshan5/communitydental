@@ -11,12 +11,12 @@ use cd_core::Session;
 use cd_model::Recall;
 use eframe::egui::{self, vec2, Button, ComboBox, RichText, TextEdit};
 
-const MODES: [&str; 9] = ["None", "Email", "Mail", "Phone", "In Person", "Text", "Email and Text", "Phone and Text", "Fax"];
 
 #[derive(Clone, Copy, PartialEq)]
 enum Tab {
     Recalls,
     Recent,
+    React,
 }
 
 /// The undo tool.
@@ -42,6 +42,11 @@ pub(super) struct RecallListState {
     pub(super) mail: Option<Mail>,
     /// Run Report (FormRpRecall): the two field lists' selections, then its result in the older query window.
     pub(super) report: Option<RpRecall>,
+    /// The Reactivations tab, once chosen.
+    pub(super) react: Option<Box<super::recall_react::ReactTab>>,
+    /// The Communication Item window for `commlog`, and whether the draft came from the Reactivations tab.
+    pub(super) comm_win: Option<Box<super::commlog_edit::CommWin>>,
+    pub(super) comm_react: bool,
 }
 
 /// FormRpRecall: the recalls it reports on, the two field lists' selections, and the result window once OK runs.
@@ -67,7 +72,7 @@ impl Main {
         }
         self.session.db.ensure_connected().map_err(|e| e.to_string())?;
         let v = self.session.recall_list_open().map_err(|e| e.0)?;
-        self.recall_list = Some(Box::new(RecallListState { v, tab: Tab::Recalls, selected: vec![], commlog: None, edit: None, undo: None, notice: None, mail: None, report: None }));
+        self.recall_list = Some(Box::new(RecallListState { v, tab: Tab::Recalls, selected: vec![], commlog: None, edit: None, undo: None, notice: None, mail: None, report: None, react: None, comm_win: None, comm_react: false }));
         Ok(())
     }
 
@@ -173,50 +178,57 @@ impl Main {
             }
             return Ok(());
         }
-        // The commlog window (FrmCommItem for the commlog the list made).
+        // The commlog window (FrmCommItem for the commlog the list made), then CommCreate's copies for the other patients
+        // chosen; the grid is read again whether saved or not.
         if let Some(d) = &mut st.commlog {
-            let mut answer = None;
-            egui::Modal::new(egui::Id::unique("rl_commlog")).show(ctx, |ui| {
-                ui.set_width(460.0);
-                ui.label(RichText::new("Communication Item").strong());
-                if d.pat_nums.len() > 1 {
-                    ui.weak(format!("Saved for each of the {} patients chosen.", d.pat_nums.len()));
-                }
-                ui.label(format!("Date / Time: {}", cd_core::format::date_time(d.commlog.comm_date_time)));
-                ui.horizontal(|ui| {
-                    ui.label("Mode");
-                    ComboBox::from_id_salt("rl_mode").selected_text(MODES.get(d.commlog.mode.0 as usize).copied().unwrap_or("")).show_ui(ui, |ui| {
-                        for (i, m) in MODES.iter().enumerate() {
-                            ui.selectable_value(&mut d.commlog.mode.0, i as i64, *m);
-                        }
-                    });
-                    ui.label("Sent / Received");
-                    ComboBox::from_id_salt("rl_sent").selected_text(["Neither", "Sent", "Received"].get(d.commlog.sent_or_received.0 as usize).copied().unwrap_or("")).show_ui(ui, |ui| {
-                        for (i, m) in ["Neither", "Sent", "Received"].iter().enumerate() {
-                            ui.selectable_value(&mut d.commlog.sent_or_received.0, i as i64, *m);
-                        }
-                    });
-                });
-                ui.label("Note");
-                super::spell::note(ui, &mut d.commlog.note, |t| t.desired_width(440.0).desired_rows(5));
-                ui.horizontal(|ui| {
-                    if ui.button("Save").clicked() {
-                        answer = Some(true);
+            if st.comm_win.is_none() {
+                match super::commlog_edit::CommWin::open(s, d.commlog.clone(), true) {
+                    Ok(w) => st.comm_win = Some(Box::new(w)),
+                    Err(e) => {
+                        st.commlog = None;
+                        st.notice = Some(e);
+                        return Ok(());
                     }
-                    if ui.button("Cancel").clicked() {
-                        answer = Some(false);
-                    }
-                });
-            });
-            if let Some(save) = answer {
-                let mut d = st.commlog.take().unwrap();
-                let r = if save { s.recall_list_commlog_save(&mut st.v, &mut d) } else { s.recall_list_fill(&mut st.v) };
-                if let Err(e) = r {
-                    st.notice = Some(e.0);
                 }
+            }
+            let w = st.comm_win.as_mut().unwrap();
+            let Some(closed) = super::commlog_edit::show(ctx, s, w) else { return Ok(()) };
+            let mut d = st.commlog.take().unwrap();
+            st.comm_win = None;
+            let mut r = Ok(());
+            if let super::commlog_edit::CommClosed::Saved(c) = closed {
+                d.commlog = c;
+                r = s.react_commlog_copies(&d);
+            }
+            if st.comm_react {
+                st.comm_react = false;
+                if let Some(t) = &mut st.react {
+                    if let Some(m) = t.fill(s) {
+                        st.notice = Some(m);
+                    }
+                }
+            } else {
+                r = r.and_then(|_| s.recall_list_fill(&mut st.v));
                 st.selected.retain(|i| *i < st.v.rows.len());
             }
+            if let Err(e) = r {
+                st.notice = Some(e.0);
+            }
             return Ok(());
+        }
+        // Edit Reactivation.
+        if let Some(t) = &mut st.react {
+            if t.edit.is_some() {
+                match super::recall_react::show_edit(ctx, s, t) {
+                    super::recall_react::ReactOut::Commlog(d) => {
+                        st.commlog = Some(d);
+                        st.comm_react = true;
+                    }
+                    super::recall_react::ReactOut::Notice(m) => st.notice = Some(m),
+                    _ => {}
+                }
+                return Ok(());
+            }
         }
         // The undo tool.
         if let Some(u) = &mut st.undo {
@@ -369,6 +381,7 @@ impl Main {
         }
         let mut open = true;
         let mut act = Act::None;
+        let mut react_out = super::recall_react::ReactOut::None;
         egui::Window::new("Recall List").id(egui::Id::unique("recall_list")).default_size([1180.0, 700.0]).open(&mut open).show(ctx, |ui| {
             ui.horizontal(|ui| {
                 if ui.selectable_label(st.tab == Tab::Recalls, RichText::new("Recalls").strong()).clicked() {
@@ -380,11 +393,18 @@ impl Main {
                     st.selected.clear();
                     act = Act::FillRecent;
                 }
-                if st.v.show_reactivations {
-                    ui.add_enabled(false, Button::new("Reactivations")).on_disabled_hover_text("The reactivation list is not built yet in this program.");
+                if st.v.show_reactivations && ui.selectable_label(st.tab == Tab::React, RichText::new("Reactivations").strong()).clicked() && st.tab != Tab::React {
+                    st.tab = Tab::React;
+                    act = Act::OpenReact;
                 }
             });
             ui.separator();
+            if st.tab == Tab::React {
+                if let Some(t) = &mut st.react {
+                    react_out = super::recall_react::show_tab(ui, s, t);
+                }
+                return;
+            }
             if st.tab == Tab::Recent {
                 ui.horizontal(|ui| {
                     ui.label("Date Sent From");
@@ -593,8 +613,32 @@ impl Main {
         };
         let mut goto: Option<(i64, Module)> = None;
         let mut pinned: Option<(Vec<i64>, chrono::NaiveDate, i64)> = None;
+        let mut sched_react: Option<i64> = None;
+        match std::mem::replace(&mut react_out, super::recall_react::ReactOut::None) {
+            super::recall_react::ReactOut::None => {}
+            super::recall_react::ReactOut::Commlog(d) => {
+                st.commlog = Some(d);
+                st.comm_react = true;
+            }
+            super::recall_react::ReactOut::GoTo(p, m) => goto = Some((p, m)),
+            super::recall_react::ReactOut::Sched(p) => sched_react = Some(p),
+            super::recall_react::ReactOut::Notice(m) => st.notice = Some(m),
+        }
         match act {
             Act::None => {}
+            Act::OpenReact => {
+                if st.react.is_none() {
+                    match super::recall_react::ReactTab::open(s) {
+                        Ok((t, msg)) => {
+                            st.react = Some(Box::new(t));
+                            st.notice = msg;
+                        }
+                        Err(e) => st.notice = Some(e),
+                    }
+                } else if let Some(m) = st.react.as_mut().unwrap().fill(s) {
+                    st.notice = Some(m);
+                }
+            }
             Act::Fill | Act::Refresh => {
                 if act == Act::Refresh {
                     st.selected.clear();
@@ -734,6 +778,14 @@ impl Main {
             self.select_patient_num(p)?;
             self.switch_module(m)?;
         }
+        if let Some(p) = sched_react {
+            // SchedPatReact: a new appointment for the patient (FormApptEdit(0, patNum)), pinned when saved, and the book
+            // on today.
+            self.select_patient_num(p)?;
+            self.schedule.date = self.session.today();
+            self.switch_module(Module::Appointments)?;
+            self.new_appointment(p, 0, chrono::Local::now().naive_local())?;
+        }
         Ok(())
     }
 }
@@ -741,6 +793,7 @@ impl Main {
 #[derive(Clone, Copy, PartialEq)]
 enum Act {
     None,
+    OpenReact,
     Fill,
     Refresh,
     FillRecent,

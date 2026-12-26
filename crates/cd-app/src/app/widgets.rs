@@ -50,6 +50,15 @@ pub fn grid(ui: &mut egui::Ui, id: &str, g: &Grid, selected: Option<usize>) -> G
 }
 
 /// As [`grid`], with any number of rows selected.
+/// `grid_with` in a window with more below the grid: the grid fills the space it is given, so it gets the height left
+/// after `below` (the rows under it), at most `max`. Without the room a self-sizing window grows every frame.
+pub fn grid_with_room(ui: &mut egui::Ui, id: &str, g: &Grid, below: f32, max: f32, is_selected: impl Fn(usize) -> bool) -> GridResponse {
+    let h = (ui.available_height() - below).clamp(120.0, max.max(120.0));
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), h), Sense::hover());
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(Layout::top_down(Align::Min)));
+    grid_with(&mut child, id, g, is_selected)
+}
+
 pub fn grid_with(ui: &mut egui::Ui, id: &str, g: &Grid, is_selected: impl Fn(usize) -> bool) -> GridResponse {
     let mut out = GridResponse::default();
     let size = ui.available_size();

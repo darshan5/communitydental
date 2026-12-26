@@ -1086,7 +1086,7 @@ fn edit_window(ctx: &egui::Context, w: &mut EvalsWin, s: &mut Session, msgs: &mu
             for p in list.iter() {
                 g.add(cells([p.prov_num.to_string(), p.abbr.clone(), p.l_name.clone(), p.f_name.clone()]));
             }
-            let r = widgets::grid(ui, "sc_ev_stu_g", &g, *sel);
+            let r = widgets::grid_with_room(ui, "sc_ev_stu_g", &g, 40.0, f32::INFINITY, |i| *sel == Some(i));
             if let Some(i) = r.clicked {
                 *sel = Some(i);
             }
@@ -1493,7 +1493,7 @@ fn picker_windows(ctx: &egui::Context, w: &mut EvalsWin, s: &mut Session, msgs: 
             for x in list.iter() {
                 g.add(cells([x.description.clone()]));
             }
-            let r = widgets::grid(ui, "sc_scales_g", &g, *sel);
+            let r = widgets::grid_with_room(ui, "sc_scales_g", &g, 40.0, f32::INFINITY, |i| *sel == Some(i));
             if let Some(i) = r.clicked {
                 *sel = Some(i);
             }
@@ -1527,7 +1527,7 @@ fn picker_windows(ctx: &egui::Context, w: &mut EvalsWin, s: &mut Session, msgs: 
             for x in list.iter() {
                 g.add(cells([x.course_id.clone(), x.descript.clone()]));
             }
-            let r = widgets::grid(ui, "sc_courses_g", &g, *sel);
+            let r = widgets::grid_with_room(ui, "sc_courses_g", &g, 40.0, f32::INFINITY, |i| *sel == Some(i));
             if let Some(i) = r.clicked {
                 *sel = Some(i);
             }

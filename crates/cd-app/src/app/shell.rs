@@ -67,6 +67,10 @@ pub(super) struct Main {
     pub treat_plan: Option<Box<super::treat_plan::TreatPlanView>>,
     pub account: Option<Box<super::account::AccountView>>,
     pub commlog: Option<CommlogForm>,
+    /// The Communication Item window drawn for `commlog` (its signature box and checks).
+    pub commlog_win: Option<Box<super::commlog_edit::CommWin>>,
+    /// FrmCommItem on a saved commlog (double-clicked in the progress notes).
+    pub comm_saved_win: Option<Box<super::commlog_edit::CommWin>>,
     pub appt_edit: Option<Box<super::appt_edit::ApptEditForm>>,
     pub others: Option<Box<super::appts_other::OthersForm>>,
     /// The steps after breaking an appointment with a charted procedure.
@@ -254,6 +258,8 @@ pub(super) struct UnschedPick {
 }
 
 pub(super) struct CommlogForm {
+    /// (The Communication Item window reads the types itself.)
+    #[allow(dead_code)]
     pub types: Vec<Def>,
     pub comm_type: i64,
     pub mode: CommItemMode,
@@ -281,6 +287,8 @@ impl Main {
             treat_plan: None,
             account: None,
             commlog: None,
+            commlog_win: None,
+            comm_saved_win: None,
             appt_edit: None,
             others: None,
             break_flow: None,
@@ -538,6 +546,7 @@ impl Main {
         self.show_spell(ui.ctx());
         self.show_spell_setup(ui.ctx());
         result = result.and(self.show_commlog(ui.ctx()));
+        result = result.and(self.show_comm_saved(ui.ctx()));
         result = result.and(self.show_ask(ui.ctx()));
         result = result.and(self.show_unsched_pick(ui.ctx()));
         self.show_info(ui.ctx());
@@ -869,6 +878,15 @@ impl Main {
                 if let Some(n) = self.chart.as_mut().and_then(|c| c.open_rx.take()) {
                     if let Err(e) = self.open_rx_edit(n) {
                         self.info = Some(e);
+                    }
+                }
+                if let Some(n) = self.chart.as_mut().and_then(|c| c.open_comm.take()) {
+                    match self.session.db.select_one::<cd_model::Commlog>(n) {
+                        Ok(Some(c)) => match super::commlog_edit::CommWin::open(&mut self.session, c, false) {
+                            Ok(w) => self.comm_saved_win = Some(Box::new(w)),
+                            Err(e) => self.info = Some(e),
+                        },
+                        _ => self.info = Some("This commlog has been deleted by another user.".into()),
                     }
                 }
                 if let Some(n) = self.chart.as_mut().and_then(|c| c.open_proc.take()) {
@@ -1325,55 +1343,48 @@ impl Main {
         }
     }
 
-    /// The Commlog window (FrmCommItem), for a new entry.
+    /// The Commlog window (FrmCommItem), for a new entry: the form's type, mode, direction and note are what the window
+    /// edits (copied in before it draws and back after).
     fn show_commlog(&mut self, ctx: &egui::Context) -> Outcome<()> {
-        let Some(form) = &mut self.commlog else { return Ok(()) };
+        let Some(form) = &mut self.commlog else {
+            self.commlog_win = None;
+            return Ok(());
+        };
         let Some(patient) = form.patient.as_ref().or(self.patient.as_ref()) else { return Ok(()) };
-        let patient = patient.clone();
-        let patient = &patient;
-        let mut save = false;
-        let mut close = false;
-        let modal = egui::Modal::new(Id::unique("commlog")).show(ctx, |ui| {
-            ui.set_width(560.0);
-            ui.heading("Communication Item");
-            ui.label(format!("{}    {}", patient_lf(patient), Local::now().format("%-m/%-d/%Y %-I:%M %p")));
-            ui.add_space(4.0);
-            egui::Grid::new("commlog_fields").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
-                ui.label("Type");
-                let name = form.types.iter().find(|d| d.def_num == form.comm_type).map_or("", |d| d.item_name.as_str()).to_string();
-                ComboBox::from_id_salt("commlog_type").width(220.0).selected_text(name).show_ui(ui, |ui| {
-                    for d in &form.types {
-                        ui.selectable_value(&mut form.comm_type, d.def_num, &d.item_name);
-                    }
-                });
-                ui.end_row();
-                ui.label("Mode");
-                ComboBox::from_id_salt("commlog_mode").width(220.0).selected_text(form.mode.name()).show_ui(ui, |ui| {
-                    for m in [CommItemMode::None, CommItemMode::Email, CommItemMode::Mail, CommItemMode::Phone, CommItemMode::InPerson, CommItemMode::Text, CommItemMode::EmailAndText, CommItemMode::PhoneAndText, CommItemMode::Fax] {
-                        ui.selectable_value(&mut form.mode, m, m.name());
-                    }
-                });
-                ui.end_row();
-                ui.label("Sent or Received");
-                ui.horizontal(|ui| {
-                    ui.radio_value(&mut form.sent, CommSentOrReceived::Neither, "Neither");
-                    ui.radio_value(&mut form.sent, CommSentOrReceived::Sent, "Sent");
-                    ui.radio_value(&mut form.sent, CommSentOrReceived::Received, "Received");
-                });
-                ui.end_row();
-            });
-            let label = ui.label("Note");
-            super::spell::note_qp(ui, &mut form.note, super::note_box::NoteOpts::qp(3), |t| t.desired_rows(8).desired_width(f32::INFINITY)).labelled_by(label.id);
-            ui.horizontal(|ui| {
-                save = ui.add_enabled(!form.note.trim().is_empty(), Button::new("Save")).clicked();
-                close = ui.button("Cancel").clicked();
-            });
-        });
-        if save {
-            self.session.db.ensure_connected().map_err(|e| e.to_string())?;
-            let pat_num = patient.pat_num;
-            self.session.save_commlog_as(pat_num, form.comm_type, form.mode, form.sent, form.note.trim()).map_err(|e| e.to_string())?;
-            self.commlog = None;
+        let pat_num = patient.pat_num;
+        if self.commlog_win.is_none() {
+            let c = cd_model::Commlog {
+                pat_num,
+                comm_date_time: Local::now().naive_local(),
+                comm_type: form.comm_type,
+                mode: form.mode,
+                sent_or_received: form.sent,
+                note: form.note.clone(),
+                user_num: self.session.user.user_num,
+                ..Default::default()
+            };
+            match super::commlog_edit::CommWin::open(&mut self.session, c, true) {
+                Ok(w) => self.commlog_win = Some(Box::new(w)),
+                Err(e) => {
+                    self.commlog = None;
+                    return Err(e);
+                }
+            }
+        }
+        let w = self.commlog_win.as_mut().unwrap();
+        w.edit.type_idx = w.edit.types.iter().position(|d| d.def_num == form.comm_type);
+        w.edit.mode = form.mode.0 as usize;
+        w.edit.sent = form.sent.0 as usize;
+        w.edit.note = form.note.clone();
+        let closed = super::commlog_edit::show(ctx, &mut self.session, w);
+        form.comm_type = w.edit.type_idx.and_then(|i| w.edit.types.get(i)).map_or(0, |d| d.def_num);
+        form.mode = CommItemMode(w.edit.mode as i64);
+        form.sent = CommSentOrReceived(w.edit.sent as i64);
+        form.note = w.edit.note.clone();
+        let Some(closed) = closed else { return Ok(()) };
+        self.commlog = None;
+        self.commlog_win = None;
+        if let super::commlog_edit::CommClosed::Saved(_) = closed {
             if let Some(chart) = self.chart.as_mut().filter(|c| c.patient.pat_num == pat_num) {
                 chart.refresh(&mut self.session).map_err(|e| e.to_string())?;
             }
@@ -1382,11 +1393,20 @@ impl Main {
                 let appt = form.edit.appt.clone();
                 form.edit.comm_grid = self.session.appt_comm_grid(&appt, true).map_err(|e| e.to_string())?;
             }
-            return Ok(());
         }
-        // A note is not thrown away by a click beside the window, only by Cancel.
-        if close || (modal.should_close() && form.note.trim().is_empty()) {
-            self.commlog = None;
+        Ok(())
+    }
+
+    /// FrmCommItem on a saved commlog; the Chart is read again after Save or Delete.
+    fn show_comm_saved(&mut self, ctx: &egui::Context) -> Outcome<()> {
+        let Some(w) = &mut self.comm_saved_win else { return Ok(()) };
+        let pat_num = w.edit.commlog.pat_num;
+        let Some(closed) = super::commlog_edit::show(ctx, &mut self.session, w) else { return Ok(()) };
+        self.comm_saved_win = None;
+        if !matches!(closed, super::commlog_edit::CommClosed::Cancelled) {
+            if let Some(chart) = self.chart.as_mut().filter(|c| c.patient.pat_num == pat_num) {
+                chart.refresh(&mut self.session).map_err(|e| e.to_string())?;
+            }
         }
         Ok(())
     }
@@ -1521,7 +1541,7 @@ impl Main {
         self.new_appointment(pat_num, op_num, at)
     }
 
-    fn new_appointment(&mut self, pat_num: i64, op_num: i64, at: chrono::NaiveDateTime) -> Outcome<()> {
+    pub(super) fn new_appointment(&mut self, pat_num: i64, op_num: i64, at: chrono::NaiveDateTime) -> Outcome<()> {
         self.pin_next_saved = op_num == 0;
         let form = super::appt_edit::ApptEditForm::open_new(&mut self.session, pat_num, op_num, at).map_err(|e| e.to_string())?;
         if let Some(n) = &form.edit.notice {
@@ -1684,7 +1704,7 @@ impl Main {
                 // UnschedStatus.ToString(): the definition's number, as 24.3 shows it.
                 g.add(cd_core::grid::cells([cd_core::format::short_date(a.apt_date_time.date()), a.apt_status.name().to_string(), a.unsched_status.to_string(), prov, a.proc_descript.clone(), a.note.clone()]));
             }
-            let r = super::widgets::grid_with(ui, "unsched_pick_grid", &g, |i| pick.sel == Some(i));
+            let r = super::widgets::grid_with_room(ui, "unsched_pick_grid", &g, 40.0, 420.0, |i| pick.sel == Some(i));
             if let Some(i) = r.clicked {
                 pick.sel = Some(i);
             }

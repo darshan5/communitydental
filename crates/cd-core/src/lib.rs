@@ -55,6 +55,8 @@ pub mod rx;
 pub mod rx_manage;
 pub mod recall_edit;
 pub mod recall_list;
+pub mod reactivations;
+pub mod commlog_edit;
 pub mod recall_sched;
 pub mod recall_print;
 pub mod signals;

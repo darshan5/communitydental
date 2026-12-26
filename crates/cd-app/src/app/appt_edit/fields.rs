@@ -89,7 +89,7 @@ impl ApptEditForm {
                     for i in &items {
                         g.add(cells([i.clone()]));
                     }
-                    let r = crate::app::widgets::grid(ui, "ae_field_pick_list", &g, fe.sel);
+                    let r = crate::app::widgets::grid_with_room(ui, "ae_field_pick_list", &g, 40.0, 420.0, |i| fe.sel == Some(i));
                     if let Some(i) = r.clicked {
                         fe.sel = Some(i);
                     }

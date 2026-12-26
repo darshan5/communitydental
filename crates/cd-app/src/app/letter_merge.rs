@@ -74,6 +74,8 @@ impl Main {
         let mut letter_click = None;
         egui::Window::new("Letter Merge").id(egui::Id::unique("letter_merges")).default_size([620.0, 460.0]).open(&mut open).collapsible(false).show(ctx, |ui| {
             ui.horizontal_top(|ui| {
+                // Capped: the separators span the row, and in a self-sizing window they would grow it every frame.
+                ui.set_max_height(360.0);
                 ui.vertical(|ui| {
                     ui.set_width(200.0);
                     ui.label(RichText::new("Categories").strong());

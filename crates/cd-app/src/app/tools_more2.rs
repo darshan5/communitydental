@@ -317,7 +317,7 @@ fn show_status(ctx: &egui::Context, st: &mut State, s: &mut Session) -> bool {
                 }
                 let sel = w.sel.clone();
                 let ctrl = ui.input(|i| i.modifiers.ctrl || i.modifiers.shift);
-                let r = widgets::grid_with(ui, "tm2_status_rows", &g, |i| sel.contains(&i));
+                let r = widgets::grid_with_room(ui, "tm2_status_rows", &g, 76.0, f32::INFINITY, |i| sel.contains(&i));
                 if let Some(i) = r.clicked {
                     multi_click(&mut w.sel, i, ctrl);
                 }
@@ -398,7 +398,7 @@ fn show_move(ctx: &egui::Context, st: &mut State, s: &mut Session) -> bool {
             for r in &p.rows {
                 g.add(cells(r.cells.clone()));
             }
-            let r = widgets::grid(ui, "tm2_plan_rows", &g, p.sel);
+            let r = widgets::grid_with_room(ui, "tm2_plan_rows", &g, 40.0, f32::INFINITY, |i| p.sel == Some(i));
             if let Some(i) = r.clicked {
                 p.sel = Some(i);
             }

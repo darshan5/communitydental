@@ -139,6 +139,15 @@ impl Main {
         Ok(())
     }
 
+    /// Setup > Appointments > Confirmations and ASAP opened as their menu items do, for tests.
+    #[cfg(test)]
+    pub(super) fn open_appt_list_setups_for_test(&mut self) {
+        let v = self.session.confirm_setup_open().unwrap();
+        self.appt_lists.more.confirm_setup = Some(Box::new(ConfirmSetupState { v, edit: None }));
+        let v = self.session.asap_setup_open().unwrap();
+        self.appt_lists.more.asap_setup = Some(Box::new(AsapSetupState { v, edit: None, ask_defaults: false, notice: None }));
+    }
+
     /// Setup > Appointments > Confirmations / ASAP / Insurance Verification.
     pub(super) fn setup_appt_lists_menu(&mut self, ui: &mut egui::Ui) {
         if ui.button("ASAP").clicked() {
@@ -522,7 +531,10 @@ impl Main {
             }
             let sel = st.selected.clone();
             let ctrl = ui.input(|i| i.modifiers.ctrl || i.modifiers.shift);
-            let r = widgets::grid_with(ui, "rad_rows", &g, |i| sel.contains(&i));
+            // The grid fills the space it is given: leave the button row its room, or the window grows every frame.
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), (ui.available_height() - 36.0).max(120.0)), egui::Sense::hover());
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::top_down(egui::Align::Min)));
+            let r = widgets::grid_with(&mut child, "rad_rows", &g, |i| sel.contains(&i));
             if let Some(i) = r.clicked {
                 multi_click(&mut st.selected, i, ctrl);
             }
@@ -747,7 +759,7 @@ impl Main {
             }
             let sel = st.selected.clone();
             let ctrl = ui.input(|i| i.modifiers.ctrl || i.modifiers.shift);
-            let r = widgets::grid_with(ui, "iv_rows", &g, |i| sel.contains(&i));
+            let r = widgets::grid_with_room(ui, "iv_rows", &g, 90.0, f32::INFINITY, |i| sel.contains(&i));
             if let Some(i) = r.double_clicked {
                 st.selected = vec![i];
                 act = IvAct::Plan;
@@ -986,7 +998,7 @@ impl Main {
             for r in &v.rows {
                 g.add(cells(vec![r.0.clone(), r.1.clone(), r.3.clone()]));
             }
-            let r = widgets::grid(ui, "cs_rows", &g, None);
+            let r = widgets::grid_with_room(ui, "cs_rows", &g, 76.0, f32::INFINITY, |_| false);
             if let Some(i) = r.double_clicked {
                 if let Some(row) = v.rows.get(i) {
                     st.edit = Some((row.2.clone(), row.3.clone()));
@@ -1094,7 +1106,7 @@ impl Main {
             for r in &v.rows {
                 g.add(cells(vec![r.0.clone(), r.1.clone(), r.3.clone()]));
             }
-            let r = widgets::grid(ui, "as_rows", &g, None);
+            let r = widgets::grid_with_room(ui, "as_rows", &g, 80.0, f32::INFINITY, |_| false);
             if let Some(i) = r.double_clicked {
                 act = 10 + i as i32;
             }
