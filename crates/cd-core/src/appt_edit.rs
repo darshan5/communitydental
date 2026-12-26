@@ -1498,7 +1498,7 @@ impl Session {
 
     /// The patient's primary and secondary dental plans now (PatPlans.GetOrdinal(PriSecMed.Primary/Secondary): medical
     /// plans are skipped), 0 for none.
-    fn current_plans(&mut self, pat_num: i64) -> Result<(i64, i64)> {
+    pub(crate) fn current_plans(&mut self, pat_num: i64) -> Result<(i64, i64)> {
         let patplans = self.db.select::<PatPlan>("WHERE PatNum = ? ORDER BY Ordinal", (pat_num,))?;
         let mut dental = vec![];
         for pp in &patplans {

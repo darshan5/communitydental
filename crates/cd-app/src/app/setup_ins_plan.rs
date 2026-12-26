@@ -30,6 +30,8 @@ pub(crate) struct PlanWin {
     picking: Option<Vec<(i64, String)>>,
     benefits: Option<BenefitsWin>,
     msg: Option<String>,
+    /// Opened from a patient: the patient plan and subscriber part (its plan state lives in `e` while open).
+    pub(crate) pp: Option<Box<cd_core::acct_ins::PatPlanEdit>>,
 }
 
 struct BenefitsWin {
@@ -50,7 +52,86 @@ impl PlanWin {
 pub(crate) fn open(s: &mut Session, plan_num: i64) -> Result<PlanWin, String> {
     let e = s.ins_plan_open(plan_num).map_err(|e| e.0)?;
     let payors = s.ins_plan_payors(&e.car.elect_id).unwrap_or_default();
-    Ok(PlanWin { elect_cur: e.car.elect_id.clone(), e, yes: vec![], ask: None, type_ask: None, payors, elect_ask: false, picking: None, benefits: None, msg: None })
+    Ok(PlanWin { elect_cur: e.car.elect_id.clone(), e, yes: vec![], ask: None, type_ask: None, payors, elect_ask: false, picking: None, benefits: None, msg: None, pp: None })
+}
+
+/// The window opened from a patient (Add Insurance, or a plan in the Family module's insurance grid).
+pub(crate) fn open_pat(s: &mut Session, mut pp: cd_core::acct_ins::PatPlanEdit) -> PlanWin {
+    let e = std::mem::take(&mut pp.plan);
+    let payors = s.ins_plan_payors(&e.car.elect_id).unwrap_or_default();
+    PlanWin { elect_cur: e.car.elect_id.clone(), e, yes: vec![], ask: None, type_ask: None, payors, elect_ask: false, picking: None, benefits: None, msg: None, pp: Some(Box::new(pp)) }
+}
+
+/// The patient plan back with its plan state, for Cancel's clean-up.
+pub(crate) fn take_pat(w: &mut PlanWin) -> Option<cd_core::acct_ins::PatPlanEdit> {
+    let mut pp = *w.pp.take()?;
+    pp.plan = std::mem::take(&mut w.e);
+    Some(pp)
+}
+
+const RELATS: [&str; 9] = ["Self", "Spouse", "Child", "Employee", "HandicapDep", "SignifOther", "InjuredPlaintiff", "LifePartner", "Dependent"];
+
+/// panelPat and groupSubscriber: the subscriber's boxes and the patient's plan boxes.
+fn patient_part(ui: &mut egui::Ui, pp: &mut cd_core::acct_ins::PatPlanEdit) {
+    egui::Frame::group(ui.style()).show(ui, |ui| {
+        ui.horizontal_top(|ui| {
+            egui::Grid::new("pp_sub").num_columns(2).spacing([8.0, 3.0]).show(ui, |ui| {
+                ui.label("Subscriber");
+                ui.label(&pp.subscriber_name);
+                ui.end_row();
+                ui.label("Subscriber ID");
+                ui.add(TextEdit::singleline(&mut pp.subscriber_id).desired_width(160.0));
+                ui.end_row();
+                ui.label("Effective Dt");
+                ui.add(TextEdit::singleline(&mut pp.date_effective).desired_width(90.0));
+                ui.end_row();
+                ui.label("Term Dt");
+                ui.add(TextEdit::singleline(&mut pp.date_term).desired_width(90.0));
+                ui.end_row();
+                ui.label("");
+                ui.checkbox(&mut pp.release, "Release Info");
+                ui.end_row();
+                ui.label("");
+                ui.checkbox(&mut pp.assign, "Assign Benefits");
+                ui.end_row();
+                ui.label("Note");
+                ui.add(TextEdit::multiline(&mut pp.subsc_note).desired_rows(2).desired_width(220.0));
+                ui.end_row();
+            });
+            ui.add_space(16.0);
+            egui::Grid::new("pp_pat").num_columns(2).spacing([8.0, 3.0]).show(ui, |ui| {
+                ui.label("Relationship");
+                let shown = pp.relationship.and_then(|r| RELATS.get(r as usize)).copied().unwrap_or("");
+                ComboBox::from_id_salt("pp_relat").width(140.0).selected_text(shown).show_ui(ui, |ui| {
+                    for (i, n) in RELATS.iter().enumerate() {
+                        ui.selectable_value(&mut pp.relationship, Some(i as i64), *n);
+                    }
+                });
+                ui.end_row();
+                ui.label("Order");
+                ui.add(TextEdit::singleline(&mut pp.ordinal).desired_width(40.0));
+                ui.end_row();
+                ui.label("Patient ID");
+                ui.add(TextEdit::singleline(&mut pp.pat_id).desired_width(140.0));
+                ui.end_row();
+                ui.label("");
+                ui.checkbox(&mut pp.pending, "Pending");
+                ui.end_row();
+                ui.label("Other subscribers");
+                ui.label(pp.others.to_string());
+                ui.end_row();
+                if !pp.is_new_plan && pp.others != 0 {
+                    ui.label("Changes");
+                    ui.vertical(|ui| {
+                        ui.radio_value(&mut pp.change_all, true, "Change Plan for all subscribers");
+                        ui.radio_value(&mut pp.change_all, false, "Create new Plan if needed");
+                    });
+                    ui.end_row();
+                }
+            });
+        });
+    });
+    ui.add_space(4.0);
 }
 
 fn modal(ctx: &egui::Context, id: &str, text: &str, yes: &str, no: &str) -> Option<bool> {
@@ -173,6 +254,9 @@ pub(crate) fn show(ctx: &egui::Context, s: &mut Session, w: &mut PlanWin, closed
     egui::Window::new("Edit Insurance Plan").id(egui::Id::unique("ins_plan_edit")).default_size([1000.0, 640.0]).max_size([1100.0, 680.0]).collapsible(false).open(&mut open).show(ctx, |ui| {
         ui.add_enabled_ui(!modal_up, |ui| {
             egui::ScrollArea::vertical().max_height(600.0).show(ui, |ui| {
+                if let Some(pp) = w.pp.as_mut() {
+                    patient_part(ui, pp);
+                }
                 ui.horizontal_top(|ui| {
                     ui.vertical(|ui| {
                         ui.set_width(470.0);
@@ -216,7 +300,16 @@ pub(crate) fn show(ctx: &egui::Context, s: &mut Session, w: &mut PlanWin, closed
 }
 
 fn save(s: &mut Session, w: &mut PlanWin, msg: &mut Option<String>, closed: &mut bool, saved: &mut bool) {
-    match s.ins_plan_save(&mut w.e, &w.yes) {
+    let result = match w.pp.as_mut() {
+        Some(pp) => {
+            pp.plan = std::mem::take(&mut w.e);
+            let r = s.pat_plan_save(pp, &w.yes);
+            w.e = std::mem::take(&mut pp.plan);
+            r
+        }
+        None => s.ins_plan_save(&mut w.e, &w.yes),
+    };
+    match result {
         Ok(PlanSave::Saved) => {
             *saved = true;
             *closed = true;

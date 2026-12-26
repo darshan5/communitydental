@@ -162,6 +162,13 @@ pub struct PlanEdit {
     /// The Ortho tab: OrthoAutoProcCodeNumOverride's code, or the practice default.
     pub ortho_proc: String,
     pub ortho_fee: String,
+    /// The patient whose plan this is (0 from the plans list), for the audit entries.
+    pub pat_num: i64,
+    /// Opened from a patient with other subscribers and "Create new plan if needed": a changed plan is saved as a copy
+    /// with copies of its benefits (regions 9 and 10).
+    pub insert_copy: bool,
+    /// Region 2's entry (subscriber, text before the carrier's name), written once the carrier is settled.
+    pub assign_log: Option<(i64, String)>,
 }
 
 /// Questions Save asks before going on.
@@ -382,6 +389,20 @@ fn split_message(c: &Carrier, old: &Carrier) -> String {
     s
 }
 
+/// GetSecurityLogMessage against Carriers.GetCarrier of a missing carrier (a new plan's): its text fields are null, so
+/// each one shows as changed, and its color is empty while the saved carrier's reads back as black.
+fn carrier_change_message_from_none(n: &Carrier) -> String {
+    let mut s = String::from("Carrier changes:\r\n");
+    for (col, nv) in [("name", &n.carrier_name), ("phone", &n.phone), ("address", &n.address), ("address2", &n.address2), ("city", &n.city), ("state", &n.state), ("zip", &n.zip), ("electID", &n.elect_id)] {
+        if col != "name" || !nv.is_empty() {
+            s += &format!("Carrier {} changed from '' to '{}'\r\n", col, nv);
+        }
+    }
+    let color = if n.appt_text_back_color == 0 { "Color [A=0, R=0, G=0, B=0]".to_string() } else { color_text(n.appt_text_back_color, false) };
+    s += &format!("Carrier text back color changed from 'Color [Empty]' to '{}'\r\n", color);
+    s
+}
+
 /// FormInsPlan.GetSecurityLogMessage.
 fn carrier_change_message(n: &Carrier, o: &Carrier) -> String {
     let mut s = String::from("Carrier changes:\r\n");
@@ -414,6 +435,17 @@ fn carrier_change_message(n: &Carrier, o: &Carrier) -> String {
 
 impl PlanEdit {
     /// The co-pay box's label (GetFilteredCopayFeeSched).
+    /// The benefits shown and the list they're compared with on Save.
+    pub fn set_benefits(&mut self, list: Vec<Benefit>) {
+        self.benefits_old = list.clone();
+        self.benefits = list;
+    }
+
+    /// The plan's carrier when the window opened (_carrierNumOrig).
+    pub fn original_carrier(&self) -> i64 {
+        self.carrier_num_orig
+    }
+
     pub fn copay_label(&self) -> &'static str {
         if self.plan_type == PT_FIXED {
             "Fixed Benefit Amounts"
@@ -734,6 +766,10 @@ impl Session {
         if e.hide_capitation && e.plan_type == PT_CAPITATION {
             e.plan_type = usize::MAX;
         }
+        // comboClaimForm: the default claim form when the plan's isn't listed (always for new plans).
+        if !e.lists.claim_forms.iter().any(|(n, _)| *n == e.plan.claim_form_num) && e.lists.claim_forms.iter().any(|(n, _)| *n == default_form) {
+            e.plan.claim_form_num = default_form;
+        }
         e.fill_carrier(carrier);
         Ok(e)
     }
@@ -859,11 +895,12 @@ impl Session {
                     self.ins_edit_log(field, ov, &nv, InsEditLogType::Carrier, c.carrier_num, 0, &descript)?;
                 }
             }
-            let user = self.user.clone();
-            security_log::write(&mut self.db, &user, EnumPermType::CarrierCreate, 0, &split_message(&c, old), 0)?;
         } else {
             self.ins_edit_log("CarrierNum", "NEW", &c.carrier_num.to_string(), InsEditLogType::Carrier, c.carrier_num, 0, &descript)?;
         }
+        // GetIdentical with the window's carrier: the split entry.
+        let user = self.user.clone();
+        security_log::write(&mut self.db, &user, EnumPermType::CarrierCreate, 0, &split_message(&c, old), 0)?;
         Ok(c)
     }
 
@@ -1000,8 +1037,35 @@ impl Session {
             }
         }
         let user = self.user.clone();
-        // Region 4: InsPlans.Update with its edit log.
-        if e.can_edit && !are_equal_value(&e.plan, &e.original) {
+        if let Some((subscriber, text)) = e.assign_log.take() {
+            let carrier = self.db.select_one::<Carrier>(e.plan.carrier_num)?.map(|c| c.carrier_name).unwrap_or_default();
+            security_log::write(&mut self.db, &user, EnumPermType::InsPlanChangeAssign, subscriber, &format!("{text}{carrier}"), 0)?;
+        }
+        // Regions 9 and 10 with other subscribers: InsPlans.Insert gives the changed plan a new key; the benefits are
+        // copied to it and the substitution links too.
+        if e.can_edit && e.insert_copy && !are_equal_value(&e.plan, &e.original) {
+            let old_num = e.plan.plan_num;
+            e.plan.plan_num = 0;
+            e.plan.sec_user_num_entry = self.user.user_num;
+            self.db.insert(&mut e.plan)?;
+            let descript = format!("{} - {}", e.plan.group_num, e.plan.group_name);
+            self.ins_edit_log("PlanNum", "NEW", &e.plan.plan_num.to_string(), InsEditLogType::InsPlan, e.plan.plan_num, 0, &descript)?;
+            if self.db.select::<InsVerify>("WHERE FKey = ? AND VerifyType = ?", (e.plan.plan_num, VerifyTypes::InsuranceBenefit.0))?.is_empty() {
+                self.db.insert(&mut InsVerify { verify_type: VerifyTypes::InsuranceBenefit, f_key: e.plan.plan_num, ..Default::default() })?;
+            }
+            e.benefits_old.clear();
+            let new_num = e.plan.plan_num;
+            for b in e.benefits.iter_mut().filter(|b| b.plan_num > 0) {
+                b.plan_num = new_num;
+                b.benefit_num = 0;
+            }
+            for mut l in self.db.select::<SubstitutionLink>("WHERE PlanNum = ?", (old_num,))? {
+                l.substitution_link_num = 0;
+                l.plan_num = new_num;
+                self.db.insert(&mut l)?;
+            }
+        } else if e.can_edit && !are_equal_value(&e.plan, &e.original) {
+            // Region 4 (and 6, 8, 10 updating): InsPlans.Update with its edit log.
             let db = self.db.select_one::<InsPlan>(e.plan.plan_num)?.unwrap_or_default();
             self.db.update(&e.plan, &db)?;
             let descript = format!("{} - {}", e.plan.group_num, e.plan.group_name);
@@ -1050,9 +1114,10 @@ impl Session {
             if orig_c.carrier_name != new_c.carrier_name {
                 let blank = |s: &str| if s.is_empty() { "blank".to_string() } else { s.to_string() };
                 let text = format!("Carrier name changed in Edit Insurance Plan window from {} to {}", blank(&orig_c.carrier_name), blank(&new_c.carrier_name));
-                security_log::write_full(&mut self.db, &user, EnumPermType::InsPlanChangeCarrierName, 0, &text, e.plan.plan_num, e.original.sec_date_t_edit)?;
+                security_log::write_full(&mut self.db, &user, EnumPermType::InsPlanChangeCarrierName, e.pat_num, &text, e.plan.plan_num, e.original.sec_date_t_edit)?;
             }
-            security_log::write(&mut self.db, &user, EnumPermType::CarrierEdit, 0, &carrier_change_message(&new_c, &orig_c), 0)?;
+            let text = if self.db.select_one::<Carrier>(e.original.carrier_num)?.is_none() { carrier_change_message_from_none(&new_c) } else { carrier_change_message(&new_c, &orig_c) };
+            security_log::write(&mut self.db, &user, EnumPermType::CarrierEdit, 0, &text, 0)?;
         }
         if e.original.fee_sched != 0 && e.original.fee_sched != e.plan.fee_sched {
             let text = format!(
@@ -1062,11 +1127,11 @@ impl Session {
                 e.lists.fee_desc(e.original.fee_sched),
                 e.lists.fee_desc(e.plan.fee_sched)
             );
-            security_log::write_full(&mut self.db, &user, EnumPermType::InsPlanEdit, 0, &text, e.plan.plan_num, e.original.sec_date_t_edit)?;
+            security_log::write_full(&mut self.db, &user, EnumPermType::InsPlanEdit, e.pat_num, &text, e.plan.plan_num, e.original.sec_date_t_edit)?;
         }
         if crud_differs(&e.original, &e.plan) {
             let text = format!("Insurance plan {} for the carrier {} has changed.", e.plan.plan_num, new_c.carrier_name);
-            security_log::write_full(&mut self.db, &user, EnumPermType::InsPlanEdit, 0, &text, e.plan.plan_num, e.original.sec_date_t_edit)?;
+            security_log::write_full(&mut self.db, &user, EnumPermType::InsPlanEdit, e.pat_num, &text, e.plan.plan_num, e.original.sec_date_t_edit)?;
         }
         if !e.plan.plan_type.is_empty() || !e.plan.is_blue_book_enabled {
             self.db.execute(&format!("DELETE FROM insbluebook WHERE insbluebook.PlanNum IN ({})", e.plan.plan_num), ())?;

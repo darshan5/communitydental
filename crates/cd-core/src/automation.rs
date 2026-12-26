@@ -69,7 +69,7 @@ pub fn pat_status_description(s: PatientStatus) -> &'static str {
     }
 }
 
-fn trigger_name(t: EnumAutomationTrigger) -> String {
+pub(crate) fn trigger_name(t: EnumAutomationTrigger) -> String {
     TRIGGERS.get(t.0 as usize).map_or(t.0.to_string(), |s| s.to_string())
 }
 
@@ -106,6 +106,24 @@ thread_local! {
 
 /// FormOpenDental.DicBlockedAutomations: automation, patient -> blocked until (one list for the workstation).
 static BLOCKED: Mutex<Option<HashMap<i64, HashMap<i64, chrono::NaiveDateTime>>>> = Mutex::new(None);
+
+/// DicBlockedAutomations as (automation, patient, blocked until), for FormPopupsForFam's dummy rows.
+pub fn blocked_snapshot() -> Vec<(i64, i64, chrono::NaiveDateTime)> {
+    let guard = BLOCKED.lock().unwrap_or_else(|e| e.into_inner());
+    let mut out = vec![];
+    if let Some(map) = guard.as_ref() {
+        let mut autos: Vec<&i64> = map.keys().collect();
+        autos.sort();
+        for a in autos {
+            let mut pats: Vec<(&i64, &chrono::NaiveDateTime)> = map[a].iter().collect();
+            pats.sort();
+            for (p, t) in pats {
+                out.push((*a, *p, *t));
+            }
+        }
+    }
+    out
+}
 
 fn push(item: AutoUi) {
     PENDING.with(|p| p.borrow_mut().push(item));

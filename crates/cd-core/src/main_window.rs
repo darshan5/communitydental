@@ -99,21 +99,6 @@ pub struct PopupEvent {
     pub last_viewed: NaiveDateTime,
 }
 
-fn now() -> NaiveDateTime {
-    let n = chrono::Local::now().naive_local();
-    n.with_nanosecond_zero()
-}
-
-trait NoNanos {
-    fn with_nanosecond_zero(self) -> Self;
-}
-impl NoNanos for NaiveDateTime {
-    fn with_nanosecond_zero(self) -> Self {
-        use chrono::Timelike;
-        self.with_nanosecond(0).unwrap_or(self)
-    }
-}
-
 impl PopupEvents {
     /// The popup was shown and put off for `minutes` (FillPatientButton after FormPopupDisplay).
     pub fn put_off(&mut self, popup_num: i64, minutes: i64) {
@@ -469,7 +454,7 @@ impl Session {
         }
         let mut p = e.popup.clone();
         if e.disabled_text.trim().is_empty() {
-            p.date_time_disabled = cd_model::table::MIN_DT;
+            p.date_time_disabled = cd_model::table::MIN_DATETIME;
         } else {
             match crate::format::parse_date_time(&e.disabled_text) {
                 Some(d) => p.date_time_disabled = d,
@@ -567,10 +552,8 @@ impl Session {
         let tracked = self.db.pref("TasksNewTrackedByUser")?.as_deref() == Some("1");
         let repeating = self.db.pref("TasksUseRepeating")?.as_deref() == Some("1");
         let n = crate::tasks_edit::client_now();
-        let mut seen: Vec<i64> = vec![];
         let mut count = 0;
         for r in rows {
-            let num = r[0].as_i64();
             let list = r[1].as_i64();
             if self.task_list_archived(list)? {
                 continue;
@@ -583,7 +566,6 @@ impl Session {
             if counts {
                 // 24.3 adds a TaskNum once per subscribed ancestor row; the count follows its list.
                 count += 1;
-                seen.push(num);
             }
         }
         Ok(count)
@@ -852,5 +834,249 @@ mod tests {
     fn alert_menu_text() {
         let a = Alerts::default();
         assert_eq!(a.menu_text(), ("Alerts (0)".into(), false));
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The E-mail button
+
+impl Session {
+    /// EmailAddresses.GetByClinic: the clinic's address with clinics on, else the practice default, else the first
+    /// address not for a user, else a blank one.
+    pub fn email_address_by_clinic(&mut self, clinic_num: i64) -> Result<EmailAddress> {
+        let clinic = if clinic_num != 0 { self.db.select_one::<Clinic>(clinic_num)? } else { None };
+        let def = self.db.pref("EmailDefaultAddressNum")?.unwrap_or_default().trim().parse::<i64>().unwrap_or(0);
+        let addr: Option<EmailAddress> = match clinic.filter(|_| crate::clinics::enabled(&mut self.db).unwrap_or(false)) {
+            None => self.db.select_one::<EmailAddress>(def)?,
+            Some(c) => match self.db.select_one::<EmailAddress>(c.email_address_num)? {
+                Some(a) => Some(a),
+                None => self.db.select_one::<EmailAddress>(def)?,
+            },
+        };
+        if let Some(a) = addr {
+            return Ok(a);
+        }
+        Ok(self.db.select::<EmailAddress>("WHERE UserNum = 0 ORDER BY EmailAddressNum LIMIT 1", ())?.into_iter().next().unwrap_or_default())
+    }
+
+    /// EmailAddresses.OverrideSenderAddressClinical: the clinic's alias in front of a plain sender address.
+    pub fn email_override_alias(&mut self, mut a: EmailAddress, clinic_num: i64) -> Result<EmailAddress> {
+        let Some(c) = self.db.select_one::<Clinic>(clinic_num)? else { return Ok(a) };
+        if c.email_alias_override.is_empty() {
+            return Ok(a);
+        }
+        let plain = !a.sender_address.is_empty() && !a.sender_address.contains('<') && !a.sender_address.contains('>');
+        if !plain {
+            return Ok(a);
+        }
+        a.sender_address = format!("{} <{}>", c.email_alias_override, a.sender_address);
+        Ok(a)
+    }
+
+    /// toolButEmail_Click: Err with 24.3's message, else a new manual email to the patient from the user's address
+    /// (or the clinic's), with the clinic's alias.
+    pub fn email_for_patient(&mut self, pat_num: i64) -> Result<crate::email::Compose> {
+        if pat_num == 0 {
+            return crate::fail("Please select a patient to send an email.");
+        }
+        self.require(EnumPermType::EmailSend)?;
+        let pat = self.db.select_one::<Patient>(pat_num)?.unwrap_or_default();
+        let mine = self.db.select::<EmailAddress>("WHERE UserNum = ?", (self.user.user_num,))?.into_iter().next();
+        let sender = match mine {
+            Some(a) => a,
+            None => self.email_address_by_clinic(pat.clinic_num)?,
+        };
+        let sender = self.email_override_alias(sender, pat.clinic_num)?;
+        let from = if sender.sender_address.is_empty() { sender.email_username.clone() } else { sender.sender_address.clone() };
+        let msg = EmailMessage { pat_num, to_address: pat.email.clone(), from_address: from, msg_type: "Manual".into(), ..Default::default() };
+        self.compose_open(msg, vec![], &sender, false)
+    }
+
+    /// menuEmail_Popup: "Referrals:" then each referral attached, "From/To/<Referral> name <email or 'no email'>".
+    pub fn email_referral_menu(&mut self, pat_num: i64) -> Result<Vec<(i64, String, String)>> {
+        let label = self.referral_field_label()?;
+        let mut out = vec![];
+        for (ra, r) in self.referral_attaches_for_menu(pat_num)? {
+            let kind = match ra.ref_type {
+                ReferralType::RefFrom => "From".to_string(),
+                ReferralType::RefTo => "To".to_string(),
+                _ => label.clone(),
+            };
+            let mail = if r.e_mail.is_empty() { "no email".to_string() } else { r.e_mail.clone() };
+            out.push((r.referral_num, format!("{kind} {} <{mail}>", crate::referrals::referral_name_fl(&r)), r.e_mail.clone()));
+        }
+        Ok(out)
+    }
+
+    /// The Referrals display field's description, or "Referral".
+    fn referral_field_label(&mut self) -> Result<String> {
+        let r = self.db.rows("SELECT Description FROM displayfield WHERE Category = ? AND InternalName = 'Referrals' LIMIT 1", (DisplayFieldCategory::PatientInformation.0,))?;
+        Ok(r.first().map(|x| x[0].as_str().to_string()).filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "Referral".into()))
+    }
+
+    /// RefAttaches.Refresh with the referrals that exist.
+    fn referral_attaches_for_menu(&mut self, pat_num: i64) -> Result<Vec<(RefAttach, Referral)>> {
+        let mut out = vec![];
+        for ra in self.db.select::<RefAttach>("WHERE PatNum = ? ORDER BY ItemOrder", (pat_num,))? {
+            if let Some(r) = self.db.select_one::<Referral>(ra.referral_num)? {
+                out.push((ra, r));
+            }
+        }
+        Ok(out)
+    }
+
+    /// menuEmail_Click on a referral with an address: a new manual email to it from the clinic's address, "RE: "
+    /// and the patient's name.
+    pub fn email_for_referral(&mut self, pat_num: i64, referral_num: i64) -> Result<Option<crate::email::Compose>> {
+        let Some(r) = self.db.select_one::<Referral>(referral_num)? else { return Ok(None) };
+        if r.e_mail.is_empty() {
+            return Ok(None);
+        }
+        self.require(EnumPermType::EmailSend)?;
+        let pat = self.db.select_one::<Patient>(pat_num)?.unwrap_or_default();
+        let sender = self.email_address_by_clinic(pat.clinic_num)?;
+        let sender = self.email_override_alias(sender, pat.clinic_num)?;
+        let from = if sender.sender_address.is_empty() { sender.email_username.clone() } else { sender.sender_address.clone() };
+        let subject = format!("RE: {}", crate::format::name_fl(&pat.l_name, &pat.f_name, &pat.preferred, &pat.middle_i));
+        let msg = EmailMessage { pat_num, to_address: r.e_mail.clone(), from_address: from, subject, msg_type: "Manual".into(), ..Default::default() };
+        Ok(Some(self.compose_open(msg, vec![], &sender, false)?))
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The Label button
+
+/// One item of the Label button's menu (menuLabel_Popup).
+#[derive(Clone, Debug, PartialEq)]
+pub enum LabelItem {
+    /// One of the four internal patient labels: (internal sheet name, menu text).
+    Internal(&'static str, &'static str),
+    /// A custom patient label sheet: (SheetDefNum, description).
+    Custom(i64, String),
+    Carrier(i64, String),
+    Referral(i64, String),
+    Separator,
+    /// "Referrals:" (no event).
+    ReferralsHeading,
+}
+
+impl Session {
+    /// menuLabel_Popup: the custom patient label sheets (or the four internal labels), a separator, the patient's
+    /// plans' carriers and a separator, then "Referrals:" and the patient's referrals.
+    pub fn label_menu(&mut self, pat_num: i64) -> Result<Vec<LabelItem>> {
+        let mut out = vec![];
+        let custom = self.db.select::<SheetDef>("WHERE SheetType = ? ORDER BY Description, SheetDefNum", (SheetTypeEnum::LabelPatient.0,))?;
+        if custom.is_empty() {
+            out.push(LabelItem::Internal("LabelPatientLFAddress", "LName, FName, Address"));
+            out.push(LabelItem::Internal("LabelPatientLFChartNumber", "Name, ChartNumber"));
+            out.push(LabelItem::Internal("LabelPatientLFPatNum", "Name, PatNum"));
+            out.push(LabelItem::Internal("LabelPatientRadiograph", "Radiograph"));
+        } else {
+            for d in custom {
+                out.push(LabelItem::Custom(d.sheet_def_num, d.description));
+            }
+        }
+        out.push(LabelItem::Separator);
+        if !self.main_family(pat_num)?.is_empty() {
+            let rows = self.db.rows(
+                "SELECT carrier.CarrierNum,carrier.CarrierName FROM patplan INNER JOIN inssub ON inssub.InsSubNum = patplan.InsSubNum \
+                 INNER JOIN insplan ON insplan.PlanNum = inssub.PlanNum INNER JOIN carrier ON carrier.CarrierNum = insplan.CarrierNum \
+                 WHERE patplan.PatNum = ? ORDER BY patplan.Ordinal",
+                (pat_num,),
+            )?;
+            for r in rows {
+                out.push(LabelItem::Carrier(r[0].as_i64(), r[1].as_str().to_string()));
+            }
+            out.push(LabelItem::Separator);
+        }
+        out.push(LabelItem::ReferralsHeading);
+        let label = self.referral_field_label()?;
+        for (ra, r) in self.referral_attaches_for_menu(pat_num)? {
+            let kind = match ra.ref_type {
+                ReferralType::RefFrom => "From".to_string(),
+                ReferralType::RefTo => "To".to_string(),
+                _ => label.clone(),
+            };
+            out.push(LabelItem::Referral(r.referral_num, format!("{kind} {}", crate::referrals::referral_name_fl(&r))));
+        }
+        Ok(out)
+    }
+
+    /// LabelSingle.PrintPat (the Label button itself): the default custom patient label (LabelPatientDefaultSheetDefNum)
+    /// or the internal mailing label, for the patient.
+    pub fn label_default(&mut self, pat_num: i64) -> Result<crate::sheets_fill::Filled> {
+        let num = self.db.pref("LabelPatientDefaultSheetDefNum")?.unwrap_or_default().trim().parse::<i64>().unwrap_or(0);
+        let custom = if num != 0 { self.sheet_load(num)? } else { None };
+        let sheet = match custom {
+            Some(s) => s,
+            None => self.label_internal_def("LabelPatientMail")?,
+        };
+        self.sheet_create(&crate::sheets_fill::PickDef { sheet }, pat_num)
+    }
+
+    fn label_internal_def(&mut self, name: &str) -> Result<crate::setup_sheets::Sheet> {
+        let hq = self.sheets_hq()?;
+        match crate::setup_sheets::internal_sheet(name, hq) {
+            Some(s) => Ok(s),
+            None => crate::fail(format!("The internal {name} sheet is missing.")),
+        }
+    }
+
+    /// menuLabel_Click: the label sheet for the item, filled (None for the headings and separators).
+    pub fn label_sheet(&mut self, item: &LabelItem, pat_num: i64) -> Result<Option<crate::sheets_fill::Filled>> {
+        Ok(match item {
+            LabelItem::Internal(name, _) => {
+                let sheet = self.label_internal_def(name)?;
+                Some(self.sheet_create(&crate::sheets_fill::PickDef { sheet }, pat_num)?)
+            }
+            LabelItem::Custom(num, _) => match self.sheet_load(*num)? {
+                Some(sheet) => Some(self.sheet_create(&crate::sheets_fill::PickDef { sheet }, pat_num)?),
+                None => None,
+            },
+            LabelItem::Carrier(num, _) => {
+                let custom = self.db.select::<SheetDef>("WHERE SheetType = ? ORDER BY Description, SheetDefNum", (SheetTypeEnum::LabelCarrier.0,))?;
+                let def = match custom.first() {
+                    Some(d) => self.sheet_load(d.sheet_def_num)?,
+                    None => None,
+                };
+                let def = match def {
+                    Some(d) => d,
+                    None => self.label_internal_def("LabelCarrier")?,
+                };
+                let carrier = self.db.select_one::<Carrier>(*num)?.unwrap_or_default();
+                Some(crate::claims_more2::carrier_label_filled(&def, &carrier))
+            }
+            LabelItem::Referral(num, _) => {
+                let custom = self.db.select::<SheetDef>("WHERE SheetType = ? ORDER BY Description, SheetDefNum", (SheetTypeEnum::LabelReferral.0,))?;
+                let def = match custom.first() {
+                    Some(d) => self.sheet_load(d.sheet_def_num)?,
+                    None => None,
+                };
+                let def = match def {
+                    Some(d) => d,
+                    None => self.label_internal_def("LabelReferral")?,
+                };
+                let r = self.db.select_one::<Referral>(*num)?;
+                let mut f = crate::claims_more2::carrier_label_filled(&def, &Carrier::default());
+                f.params = vec![("ReferralNum".into(), num.to_string())];
+                // SheetFiller.FillFieldsForLabelReferral.
+                for x in f.fields.iter_mut() {
+                    x.field_value = match (x.field_name.as_str(), &r) {
+                        ("nameFL", Some(r)) => crate::referrals::referral_name_fl(r),
+                        ("address", Some(r)) => {
+                            let mut v = r.address.clone();
+                            if !r.address2.is_empty() {
+                                v += &format!("\r\n{}", r.address2);
+                            }
+                            v
+                        }
+                        ("cityStateZip", Some(r)) => format!("{}, {} {}", r.city, r.st, r.zip),
+                        _ => x.field_value.clone(),
+                    };
+                }
+                Some(f)
+            }
+            LabelItem::Separator | LabelItem::ReferralsHeading => None,
+        })
     }
 }

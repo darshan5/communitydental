@@ -7,6 +7,8 @@ use eframe::egui::{self, vec2, Button, Color32, RichText};
 
 pub(super) struct Pick {
     apt_num: i64,
+    /// The main window's Tasks button: a new task on this patient (FormTaskListSelect(Patient), no "Send to multiple").
+    pat: Option<i64>,
     multi_allowed: bool,
     multi: bool,
     include_all: bool,
@@ -50,7 +52,17 @@ impl Main {
         }
         let lists = s.task_send_choices(TaskObjectType::Appointment, false).map_err(|e| e.0)?;
         let checked = vec![false; lists.len()];
-        self.appt_task.pick = Some(Pick { apt_num, multi_allowed, multi: false, include_all: false, lists, checked, sel: None, error: None });
+        self.appt_task.pick = Some(Pick { apt_num, pat: None, multi_allowed, multi: false, include_all: false, lists, checked, sel: None, error: None });
+        Ok(())
+    }
+
+    /// toolButTasks_Click: FormTaskListSelect for the patient's task lists ("Add Task - Select Task List").
+    pub(super) fn appt_task_start_patient(&mut self, pat_num: i64) -> Outcome<()> {
+        let s = &mut self.session;
+        s.db.ensure_connected().map_err(|e| e.to_string())?;
+        let lists = s.task_send_choices(TaskObjectType::Patient, false).map_err(|e| e.0)?;
+        let checked = vec![false; lists.len()];
+        self.appt_task.pick = Some(Pick { apt_num: 0, pat: Some(pat_num), multi_allowed: false, multi: false, include_all: false, lists, checked, sel: None, error: None });
         Ok(())
     }
 
@@ -72,7 +84,9 @@ impl Main {
         let (mut ok, mut cancel, mut refill) = (false, false, false);
         egui::Window::new("Add Task - Select Task List").id(egui::Id::unique("appt_task_pick")).collapsible(false).resizable(false).open(&mut open).show(ctx, |ui| {
             ui.horizontal(|ui| {
-                ui.add_enabled_ui(p.multi_allowed, |ui| ui.checkbox(&mut p.multi, "Send to multiple"));
+                if p.pat.is_none() {
+                    ui.add_enabled_ui(p.multi_allowed, |ui| ui.checkbox(&mut p.multi, "Send to multiple"));
+                }
                 if ui.checkbox(&mut p.include_all, "Include All").changed() {
                     refill = true;
                 }
@@ -105,7 +119,8 @@ impl Main {
             });
         });
         if refill {
-            p.lists = self.session.task_send_choices(TaskObjectType::Appointment, p.include_all).map_err(|e| e.0)?;
+            let ot = if p.pat.is_some() { TaskObjectType::Patient } else { TaskObjectType::Appointment };
+            p.lists = self.session.task_send_choices(ot, p.include_all).map_err(|e| e.0)?;
             p.checked = vec![false; p.lists.len()];
             p.sel = None;
         }
@@ -119,10 +134,13 @@ impl Main {
                 p.error = Some("Please select an item first.".into());
                 return Ok(());
             }
-            let apt = p.apt_num;
+            let (apt, pat) = (p.apt_num, p.pat);
             self.appt_task.pick = None;
             self.session.db.ensure_connected().map_err(|e| e.to_string())?;
-            let e = self.session.appt_task_new(apt, picked[0]).map_err(|e| e.0)?;
+            let e = match pat {
+                Some(pn) => self.session.patient_task_new(pn, picked[0]).map_err(|e| e.0)?,
+                None => self.session.appt_task_new(apt, picked[0]).map_err(|e| e.0)?,
+            };
             let num = e.task.task_num;
             self.tasks_push_edit(e)?;
             self.appt_task.pending = Some((num, picked[1..].to_vec()));

@@ -1468,7 +1468,7 @@ impl Session {
     /// PatPlans.Delete: the later plans move up an ordinal (each with its edit log), the plan's verification user
     /// unassigned, the row, its benefits and verification removed, then the patient's estimates computed again
     /// (completed procedures without a claim included) and HasIns set.
-    fn ins834_pat_plan_delete(&mut self, pat_plan_num: i64) -> Result<()> {
+    pub(crate) fn ins834_pat_plan_delete(&mut self, pat_plan_num: i64) -> Result<()> {
         let Some(first) = self.db.rows("SELECT PatNum FROM patplan WHERE PatPlanNum=?", (pat_plan_num,))?.first().map(|r| r[0].as_i64()) else { return Ok(()) };
         let pat_num = first;
         let plans: Vec<PatPlan> = self.db.query_text(&format!("SELECT * from patplan WHERE PatNum = {pat_num} ORDER BY Ordinal"))?;

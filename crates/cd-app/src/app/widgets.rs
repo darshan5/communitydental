@@ -42,6 +42,8 @@ pub fn rgb(c: u32) -> Color32 {
 pub struct GridResponse {
     pub clicked: Option<usize>,
     pub double_clicked: Option<usize>,
+    /// The column the double click was in.
+    pub double_clicked_col: Option<usize>,
 }
 
 /// Draws a grid in a white card with its title. The last column takes the width that is left.
@@ -108,10 +110,12 @@ pub fn grid_with(ui: &mut egui::Ui, id: &str, g: &Grid, is_selected: impl Fn(usi
                     let r = &g.rows[i];
                     let sel = is_selected(i);
                     row.set_selected(sel);
+                    let mut col_x: Vec<(f32, f32)> = Vec::with_capacity(g.columns.len());
                     for j in 0..g.columns.len() {
                         let cell = r.cells.get(j);
                         row.col(|ui| {
                             let rect = ui.max_rect().expand2(Vec2::new(ui.spacing().item_spacing.x / 2.0, 1.0));
+                            col_x.push((rect.left(), rect.right()));
                             if let Some(back) = r.back_color.filter(|_| !sel) {
                                 ui.painter().rect_filled(rect, 0.0, rgb(back).gamma_multiply(0.55));
                             }
@@ -137,6 +141,9 @@ pub fn grid_with(ui: &mut egui::Ui, id: &str, g: &Grid, is_selected: impl Fn(usi
                     let response = row.response();
                     if response.double_clicked() {
                         out.double_clicked = Some(i);
+                        if let Some(p) = response.interact_pointer_pos() {
+                            out.double_clicked_col = col_x.iter().position(|(l, r)| p.x >= *l && p.x < *r);
+                        }
                     } else if response.clicked() {
                         out.clicked = Some(i);
                     }

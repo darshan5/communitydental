@@ -1095,7 +1095,7 @@ impl Session {
 
     /// FormEmailMessageEdit_Load for a new message: the patient, the templates and autographs, the user, and the
     /// default autograph (the first whose address matches the sender) added to the body unless it is HTML.
-    fn compose_open(&mut self, mut msg: EmailMessage, attachments: Vec<EmailAttach>, sender: &EmailAddress, replying_to_secure: bool) -> Result<Compose> {
+    pub(crate) fn compose_open(&mut self, mut msg: EmailMessage, attachments: Vec<EmailAttach>, sender: &EmailAddress, replying_to_secure: bool) -> Result<Compose> {
         let patient = if msg.pat_num == 0 { None } else { self.db.select_one::<Patient>(msg.pat_num)? };
         let is_new = msg.email_message_num == 0;
         if msg.sent_or_received.0 == NEITHER {

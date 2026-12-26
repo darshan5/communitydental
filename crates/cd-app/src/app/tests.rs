@@ -2252,7 +2252,8 @@ fn tasks_window() {
     }
     main(&mut h).switch_module(super::shell::Module::Manage).unwrap();
     h.run_steps(4);
-    h.get_by_label("Tasks").click();
+    // The Manage module's Tasks (the main toolbar has a Tasks button too, drawn before the module).
+    h.get_all_by_role_and_label(Role::Button, "Tasks").last().expect("Manage's Tasks").click();
     h.run_steps(4);
     assert!(main(&mut h).tasks.is_some());
     // The Main tab lists it; it is opened.

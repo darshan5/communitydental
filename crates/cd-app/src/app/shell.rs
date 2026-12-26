@@ -178,6 +178,8 @@ pub(super) struct Main {
     pub signals_read: Instant,
     /// Reminder popups when due: the reminders tracked, and when the last signal interval ran.
     pub reminders: cd_core::task_reminders::ReminderTracker,
+    /// The main window's patient drop-down, popups, Alerts and the Tasks button's counts.
+    pub main_win: super::main_window::State,
     pub reminders_read: Option<Instant>,
     title: String,
     allowed: Vec<Module>,
@@ -383,6 +385,7 @@ impl Main {
             last_signal: 0,
             signals_read: Instant::now(),
             reminders: Default::default(),
+            main_win: Default::default(),
             reminders_read: None,
             title: String::new(),
             allowed,
@@ -411,6 +414,8 @@ impl Main {
         }
         let changed = self.patient.as_ref().map(|p| p.pat_num) != Some(patient.pat_num);
         let pat_num = patient.pat_num;
+        // FillPatientButton: the drop-down's history and the patient's popups.
+        self.main_patient_selected(&patient);
         self.patient = Some(patient);
         // FillPatientButton: the PatientOpen automation when the patient changed.
         if changed {
@@ -515,6 +520,7 @@ impl Main {
         result = result.and(self.setup_automation_show(ui.ctx()));
         result = result.and(self.msg_buttons_windows(ui.ctx()));
         result = result.and(self.appt_task_show(ui.ctx()));
+        result = result.and(self.main_window_show(ui.ctx()));
         result = result.and(self.setup_sheets_show(ui.ctx()));
         result = result.and(self.setup_misc_show(ui.ctx()));
         result = result.and(self.clinics_show(ui.ctx()));
@@ -690,6 +696,7 @@ impl Main {
                     self.tools_menu_bottom(ui, busy);
                     self.school_wizard_menu(ui, busy);
                 });
+                self.main_alerts_menu(ui, busy);
                 ui.menu_button("Help", |ui| {
                     if ui.button("About").clicked() {
                         self.about = true;
@@ -728,13 +735,12 @@ impl Main {
         egui::Panel::top("toolbar").show(ui, |ui| {
             ui.add_space(2.0);
             ui.horizontal(|ui| {
-                if ui.add_enabled(!busy, Button::new("Select Patient")).on_disabled_hover_text(FINISH_FIRST).clicked() {
-                    self.find = Some(Find { is_new: true, ..Default::default() });
-                }
+                self.main_select_patient_button(ui, busy);
                 let can_commlog = self.patient.is_some();
                 if ui.add_enabled(can_commlog, Button::new("Commlog")).on_hover_text("New Commlog Entry").clicked() {
                     self.open_commlog();
                 }
+                self.main_email_button(ui, busy);
                 if let Some(p) = self.patient.as_ref().map(|p| p.pat_num) {
                     if ui.add_enabled(!busy, Button::new("Letter")).clicked() {
                         self.sheets_fill_letter(p);
@@ -762,6 +768,9 @@ impl Main {
                         self.sheets_fill_open(p);
                     }
                 }
+                self.main_tasks_button(ui, busy);
+                self.main_label_button(ui, busy);
+                self.main_popups_button(ui, busy);
                 if self.module == Module::Chart {
                     if let Some(p) = self.patient.as_ref().map(|p| p.pat_num) {
                         if ui.add_enabled(!busy, Button::new("Rx")).on_hover_text("New Prescription").clicked() {
@@ -1393,6 +1402,9 @@ impl Main {
         if let super::commlog_edit::CommClosed::Saved(_) = closed {
             if let Some(chart) = self.chart.as_mut().filter(|c| c.patient.pat_num == pat_num) {
                 chart.refresh(&mut self.session).map_err(|e| e.to_string())?;
+            }
+            if let Some(acct) = self.account.as_mut().filter(|a| a.data.family.iter().any(|p| p.pat_num == pat_num)) {
+                acct.fill(&mut self.session).map_err(|e| e.to_string())?;
             }
             // An open Edit Appointment window lists the new commlog.
             if let Some(form) = &mut self.appt_edit {

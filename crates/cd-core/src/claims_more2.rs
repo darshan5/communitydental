@@ -164,34 +164,7 @@ impl Session {
                 Some(r) => self.db.select_one::<Carrier>(r[0].as_i64())?.unwrap_or_default(),
                 None => Carrier::default(),
             };
-            let mut fields: Vec<SheetField> = def.fields.iter().filter(|f| f.language.trim().is_empty()).map(crate::sheets_fill::field_from_def).collect();
-            for f in fields.iter_mut() {
-                match f.field_name.as_str() {
-                    "CarrierName" => f.field_value = carrier.carrier_name.clone(),
-                    "address" => {
-                        f.field_value = carrier.address.clone();
-                        if !carrier.address2.is_empty() {
-                            f.field_value += &format!("\r\n{}", carrier.address2);
-                        }
-                    }
-                    "cityStateZip" => f.field_value = format!("{}, {} {}", carrier.city, carrier.state, carrier.zip),
-                    _ => {}
-                }
-            }
-            let d = &def.def;
-            let now = chrono::Local::now().naive_local();
-            let sheet = Sheet {
-                date_time_sheet: now.with_nanosecond_zero(),
-                font_name: d.font_name.clone(),
-                font_size: d.font_size,
-                height: d.height,
-                sheet_type: d.sheet_type,
-                width: d.width,
-                is_landscape: d.is_landscape,
-                description: d.description.clone(),
-                ..Default::default()
-            };
-            out.push(crate::sheets_fill::Filled { sheet, fields, params: vec![("CarrierNum".into(), carrier.carrier_num.to_string())], is_new: true, ..Default::default() });
+            out.push(carrier_label_filled(&def, &carrier));
         }
         Ok(out)
     }
@@ -224,4 +197,36 @@ fn base64_encode(bytes: &[u8]) -> String {
 fn base64_decode(s: &str) -> Option<Vec<u8>> {
     use base64::Engine;
     base64::engine::general_purpose::STANDARD.decode(s.trim()).ok()
+}
+
+/// SheetFiller.FillFieldsForLabelCarrier on a new sheet of the carrier label definition.
+pub(crate) fn carrier_label_filled(def: &crate::setup_sheets::Sheet, carrier: &Carrier) -> crate::sheets_fill::Filled {
+    let mut fields: Vec<SheetField> = def.fields.iter().filter(|f| f.language.trim().is_empty()).map(crate::sheets_fill::field_from_def).collect();
+    for f in fields.iter_mut() {
+        match f.field_name.as_str() {
+            "CarrierName" => f.field_value = carrier.carrier_name.clone(),
+            "address" => {
+                f.field_value = carrier.address.clone();
+                if !carrier.address2.is_empty() {
+                    f.field_value += &format!("\r\n{}", carrier.address2);
+                }
+            }
+            "cityStateZip" => f.field_value = format!("{}, {} {}", carrier.city, carrier.state, carrier.zip),
+            _ => {}
+        }
+    }
+    let d = &def.def;
+    let now = chrono::Local::now().naive_local();
+    let sheet = Sheet {
+        date_time_sheet: now.with_nanosecond_zero(),
+        font_name: d.font_name.clone(),
+        font_size: d.font_size,
+        height: d.height,
+        sheet_type: d.sheet_type,
+        width: d.width,
+        is_landscape: d.is_landscape,
+        description: d.description.clone(),
+        ..Default::default()
+    };
+    crate::sheets_fill::Filled { sheet, fields, params: vec![("CarrierNum".into(), carrier.carrier_num.to_string())], is_new: true, ..Default::default() }
 }

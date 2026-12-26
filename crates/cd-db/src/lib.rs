@@ -193,6 +193,7 @@ impl Db {
         // Plain-text results carry every value as text: dates are read back by their column's type.
         use mysql::consts::ColumnType as Ct;
         let dates: Vec<bool> = first.columns_ref().iter().map(|c| matches!(c.column_type(), Ct::MYSQL_TYPE_DATE | Ct::MYSQL_TYPE_DATETIME | Ct::MYSQL_TYPE_TIMESTAMP | Ct::MYSQL_TYPE_NEWDATE)).collect();
+        let times: Vec<bool> = first.columns_ref().iter().map(|c| matches!(c.column_type(), Ct::MYSQL_TYPE_TIME)).collect();
         Ok(rows
             .iter()
             .map(|row| {
@@ -206,6 +207,7 @@ impl Db {
                                     .or_else(|_| NaiveDate::parse_from_str(text, "%Y-%m-%d").map(|d| d.and_hms_opt(0, 0, 0).unwrap()))
                                     .unwrap_or(MIN_DATETIME),
                             ),
+                            (Val::Str(text), false) if times[i] => Val::Time(parse_time_text(text)),
                             _ => v,
                         };
                         item.set(*t, &v);
@@ -444,6 +446,25 @@ fn money(table: &str, col: &str, value: Val) -> Val {
 }
 
 /// double.ToString("F2") in .NET Framework: the value to 15 significant digits, then rounded half away from zero.
+/// A TIME value sent as text ("[-]H:MM:SS[.ffffff]", hours past 24 allowed) as a TimeDelta.
+fn parse_time_text(text: &str) -> TimeDelta {
+    let (neg, body) = match text.strip_prefix('-') {
+        Some(b) => (true, b),
+        None => (false, text),
+    };
+    let mut parts = body.split(':');
+    let h: i64 = parts.next().and_then(|x| x.parse().ok()).unwrap_or(0);
+    let m: i64 = parts.next().and_then(|x| x.parse().ok()).unwrap_or(0);
+    let sec_text = parts.next().unwrap_or("0");
+    let secs: f64 = sec_text.parse().unwrap_or(0.0);
+    let t = TimeDelta::seconds(h * 3600 + m * 60) + TimeDelta::microseconds((secs * 1_000_000.0).round() as i64);
+    if neg {
+        -t
+    } else {
+        t
+    }
+}
+
 pub fn dotnet_round(x: f64, places: i32) -> f64 {
     if !x.is_finite() || x == 0.0 {
         return x;

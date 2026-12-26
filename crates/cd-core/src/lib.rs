@@ -2,6 +2,7 @@
 pub mod appt_edit;
 pub mod appt_lists;
 pub mod appt_panel;
+pub mod main_window;
 pub mod appt_lists2;
 pub mod appt_more3;
 pub mod ins_verify;
@@ -88,6 +89,7 @@ pub mod patient_select;
 pub mod pt_info;
 pub mod public_health;
 pub mod ins_import834;
+pub mod acct_ins;
 pub mod ortho_chart;
 pub mod ortho_case;
 pub mod medical;

@@ -207,7 +207,13 @@ fn email_html_and_letter_merge() {
     // Letter merge from the Letter button's menu.
     main(&mut h).select_patient_num(PAT).unwrap();
     h.run_steps(6);
-    h.get_all_by_role_and_label(Role::Button, "v").next().expect("the Letter menu").click();
+    // The Letter button's menu: the "v" just right of Letter (Select Patient and E-mail have menus too).
+    let letter = h.get_all_by_role_and_label(Role::Button, "Letter").next().expect("the Letter button").rect();
+    h.get_all_by_role_and_label(Role::Button, "v")
+        .filter(|n| n.rect().min.x >= letter.max.x - 1.0)
+        .min_by(|a, b| a.rect().min.x.total_cmp(&b.rect().min.x))
+        .expect("the Letter menu")
+        .click();
     h.run_steps(4);
     h.get_by_label("Merge").click();
     h.run_steps(6);

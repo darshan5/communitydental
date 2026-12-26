@@ -1104,12 +1104,17 @@ impl Session {
     /// Edit Appointment's To Task List after FormTaskListSelect: a placeholder task inserted, then attached to the
     /// appointment on the first list chosen, for the task window (new).
     pub fn appt_task_new(&mut self, apt_num: i64, first_list: i64) -> Result<TaskEdit> {
+        self.object_task_new(TaskObjectType::Appointment, apt_num, first_list)
+    }
+
+    /// A new task attached to a patient or an appointment, in the list picked (inserted with TaskListNum -1 first).
+    pub fn object_task_new(&mut self, ot: TaskObjectType, key: i64, first_list: i64) -> Result<TaskEdit> {
         let mut t = Task { task_list_num: -1, date_task: min_date(), date_time_entry: min_dt(), date_time_finished: min_dt(), ..Default::default() };
         self.task_insert(&mut t)?;
         t.date_time_original = self.db.select_one::<Task>(t.task_num)?.map_or(min_dt(), |x| x.date_time_original);
         let old = t.clone();
-        t.key_num = apt_num;
-        t.object_type = TaskObjectType::Appointment;
+        t.key_num = key;
+        t.object_type = ot;
         t.task_list_num = first_list;
         t.user_num = self.user.user_num;
         self.task_edit_load(t, old, true)

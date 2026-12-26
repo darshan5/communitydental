@@ -73,6 +73,7 @@ mod setup_display;
 mod setup_automation;
 mod msg_buttons;
 mod appt_task;
+mod main_window;
 #[cfg(test)]
 mod msg_print_test;
 #[cfg(test)]
@@ -87,6 +88,7 @@ mod clinics;
 mod bluebook;
 mod referrals;
 mod lists_more;
+mod acct_ins;
 mod appt_lists;
 mod appt_lists2;
 mod lists_more2;

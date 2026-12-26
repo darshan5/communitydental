@@ -86,6 +86,10 @@ impl ComposeState {
     pub(super) fn new_for_test(c: Compose) -> Self {
         Self::new(c)
     }
+    /// A compose window opened from outside the inbox (the main window's E-mail button).
+    pub(super) fn open(c: Compose) -> Self {
+        Self::new(c)
+    }
     fn new(c: Compose) -> Self {
         let notice = c.load_error.clone();
         Self { c, template: None, autograph: None, attach: None, ask: None, notice, template_edit: None, autograph_edit: None, edit_html: None }

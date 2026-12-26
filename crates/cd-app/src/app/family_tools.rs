@@ -32,6 +32,8 @@ pub struct State {
     /// The window's patient and how a picked patient is used (the guarantor's merged members for Move).
     pub moving: Option<(i64, Option<bool>)>,
     pub super_adding: Option<i64>,
+    /// Add Insurance's steps and the insurance plan window opened from the module.
+    pub ins: super::acct_ins::AddIns,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -98,8 +100,9 @@ impl Main {
             }
             if !hide_ins {
                 ui.add_space(12.0);
-                // ToolButIns_Click needs the insurance plan window's patient plan part (subscriber, relationship, ordinal).
-                ui.add_enabled(false, egui::Button::new("Add Insurance")).on_disabled_hover_text("Not built yet: needs the insurance plan window's patient plan part.");
+                if ui.button("Add Insurance").on_hover_text("Add insurance plan for the selected patient").clicked() {
+                    clicked = Some("Ins");
+                }
                 ui.add_space(12.0);
                 if ui.button("Discount Plan").clicked() {
                     clicked = Some("Discount");
@@ -110,6 +113,7 @@ impl Main {
         self.session.db.ensure_connected().map_err(|e| e.to_string())?;
         let s = &mut self.session;
         match c {
+            "Ins" => return self.acct_ins_add(pat_num),
             "Add" => {
                 let e = s.family_add_start(pat_num).map_err(|e| e.0)?;
                 self.patient_add.edit = Some(e);
@@ -167,6 +171,7 @@ impl Main {
 
     /// The toolbar's questions, each frame.
     pub(super) fn family_tools_show(&mut self, ctx: &egui::Context) -> Outcome<()> {
+        self.acct_ins_show(ctx)?;
         let Some(q) = self.fam_tools.q.clone() else { return Ok(()) };
         let mut answer = None;
         egui::Modal::new(Id::unique("family_tools_q")).show(ctx, |ui| {

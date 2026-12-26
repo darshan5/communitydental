@@ -95,7 +95,14 @@ fn referral_letter_with_chart_grid_and_legend() {
     // The Letter button's menu lists the referral ("To" and its name); picking it opens the referral letter picker.
     let refs = main(&mut h).sheets_fill_letter_referrals(PAT);
     assert_eq!(refs.iter().map(|r| (r.text.as_str(), r.referral_num)).collect::<Vec<_>>(), vec![("To Olive Zzortho, DMD", 9884)]);
-    press(&mut h, "v");
+    // The "v" just right of Letter (Select Patient, E-mail, Tasks and Label have menus too).
+    let letter = h.get_all_by_role_and_label(Role::Button, "Letter").next().expect("the Letter button").rect();
+    h.get_all_by_role_and_label(Role::Button, "v")
+        .filter(|n| n.rect().min.x >= letter.max.x - 1.0)
+        .min_by(|a, b| a.rect().min.x.total_cmp(&b.rect().min.x))
+        .expect("the Letter menu")
+        .click();
+    h.run_steps(4);
     press(&mut h, "To Olive Zzortho, DMD");
     let names: Vec<String> = st(&mut h).picker.as_ref().expect("the referral letter picker").list.iter().map(|p| p.sheet.def.description.clone()).collect();
     assert!(names.contains(&"Zz Kit Referral Letter".to_string()), "{names:?}");

@@ -261,6 +261,11 @@ impl Session {
         self.dp_check_frequency(procs, pat_num, apt, sub.date_effective, sub.date_term, &plan, add_hist)
     }
 
+    /// Adjustments.GetTotForPatByType with no procedure left out.
+    pub(crate) fn dp_total_by_type_pub(&mut self, pat_num: i64, adj_type: i64, start: NaiveDate, stop: NaiveDate) -> Result<f64> {
+        self.dp_total_by_type(pat_num, adj_type, start, stop, 0)
+    }
+
     /// Adjustments.GetTotForPatByType: the negative adjustments of a type attached to procedures in the date range.
     fn dp_total_by_type(&mut self, pat_num: i64, adj_type: i64, start: NaiveDate, stop: NaiveDate, exclude: i64) -> Result<f64> {
         if stop < start {

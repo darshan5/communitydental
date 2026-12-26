@@ -70,6 +70,7 @@ impl Main {
         });
         // gridIns' double click for a patient with a discount plan (the toolbar's button is in the toolbar).
         let mut discount_grid = false;
+        let mut plan_col: Option<usize> = None;
         let mut super_pick = None;
         if let Some((g, sel)) = &f.super_grid {
             let width: f32 = g.columns.iter().map(|c| c.width).sum::<f32>() + 16.0;
@@ -83,11 +84,19 @@ impl Main {
             let r = grid(ui, "insurance", &f.ins_grid, None);
             if r.double_clicked.is_some() && f.discount_plan_num != 0 {
                 discount_grid = true;
+            } else if let Some(i) = r.double_clicked {
+                // Rows tagged for the insurance history window aren't the plan's own rows.
+                if f.ins_grid.rows.get(i).is_some_and(|row| row.tag.is_empty()) {
+                    plan_col = r.double_clicked_col;
+                }
             }
         });
         let shown_plan = f.discount_plan_num;
         if discount_grid {
             self.discount_plan_family_grid(patient.pat_num, shown_plan);
+        }
+        if let Some(col) = plan_col {
+            self.acct_ins_open(patient.pat_num, col)?;
         }
         match pick.or(super_pick) {
             Some(num) if num != patient.pat_num => self.select_patient_num(num)?,

@@ -47,6 +47,14 @@ pub(super) struct AccountView {
     /// The Payment Plans grid (gridPayPlan), when 24.3 shows it, and Show Completed Pay Plans.
     pub pay_plans: Option<cd_core::account_more2::PayPlanGrid>,
     pub show_complete_plans: bool,
+    /// The Communications Log (gridComm) with Show Family Comm Entries and Show Automated Commlogs.
+    pub comm_rows: Vec<cd_core::acct_ins::CommRow>,
+    pub show_fam_comm: bool,
+    pub show_auto_comm: bool,
+    /// The Ins Rem / DPlan Rem boxes (FillSummary).
+    pub ins_box: cd_core::acct_ins::InsBox,
+    /// A commlog double clicked in the Communications Log, for the shell to open.
+    pub open_comm: Option<i64>,
 }
 
 impl AccountView {
@@ -79,7 +87,13 @@ impl AccountView {
             repeat_button: false,
             pay_plans: None,
             show_complete_plans: false,
+            comm_rows: vec![],
+            show_fam_comm: true,
+            show_auto_comm: true,
+            ins_box: Default::default(),
+            open_comm: None,
         };
+        (v.show_fam_comm, v.show_auto_comm) = s.account_comm_options()?;
         v.fill(s)?;
         // Opening the module is logged as 24.3 does when the patient changes.
         let user = s.user.clone();
@@ -107,6 +121,8 @@ impl AccountView {
         self.repeat_button = s.db.pref("EasyHideRepeatCharges")?.as_deref() != Some("1");
         self.show_complete_plans = s.show_completed_pay_plans()?;
         self.pay_plans = s.pay_plan_grid(self.pat_num, self.intermingled, self.show_complete_plans)?;
+        self.comm_rows = s.account_comm_rows(self.pat_num)?;
+        self.ins_box = s.account_ins_box(self.pat_num)?;
         self.selected.clear();
         Ok(())
     }
@@ -327,6 +343,7 @@ impl Main {
                     let t = RichText::new(money(p.unearned));
                     ui.label(if p.unearned > 0.0 { t.strong().color(Color32::from_rgb(0xB2, 0x22, 0x22)) } else { t });
                 });
+                super::acct_ins::ins_rem_label(ui, &v.ins_box);
             });
         });
         ui.add_space(4.0);
@@ -380,7 +397,29 @@ impl Main {
                     }
                     refill = true;
                 }
-                let r = widgets::grid_with(ui, "acct_main", &v.grid, |i| v.selected.contains(&i));
+                // The ledger above the Communications Log (gridComm).
+                let comm_h = 170.0;
+                let main_h = (ui.available_height() - comm_h - 8.0).max(120.0);
+                let r = ui.allocate_ui(vec2(ui.available_width(), main_h), |ui| widgets::grid_with(ui, "acct_main", &v.grid, |i| v.selected.contains(&i))).inner;
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut v.show_fam_comm, "Show Family Comm Entries");
+                    if ui.checkbox(&mut v.show_auto_comm, "Show Automated Commlogs").changed() {
+                        if let Err(e) = session.account_set_show_auto_comm(v.show_auto_comm) {
+                            v.error = Some(e.0);
+                        }
+                    }
+                });
+                let (cg, index) = cd_core::acct_ins::account_comm_grid(&v.comm_rows, v.pat_num, v.intermingled, v.show_fam_comm, v.show_auto_comm);
+                let cr = ui.allocate_ui(vec2(ui.available_width(), ui.available_height()), |ui| widgets::grid(ui, "acct_comm", &cg, None)).inner;
+                if let Some(i) = cr.double_clicked {
+                    if let Some(row) = index.get(i).and_then(|k| v.comm_rows.get(*k)) {
+                        if row.commlog_num != 0 {
+                            v.open_comm = Some(row.commlog_num);
+                        } else {
+                            v.error = Some("The window for this entry is not built yet in this program.".to_string());
+                        }
+                    }
+                }
                 if let Some(i) = r.clicked {
                     let ctrl = ui.input(|x| x.modifiers.command);
                     if ctrl {
@@ -629,6 +668,22 @@ impl Main {
                 Ok(true) => self.info = Some("Patient is currently entering info at a reception terminal.  Please try again later.".into()),
                 Ok(false) => self.note_tools_open_pat_field(&tag, key, patient.pat_num, false),
                 Err(e) => self.info = Some(e.0),
+            }
+            return Ok(());
+        }
+        if let Some(n) = v.open_comm.take() {
+            // gridComm_CellDoubleClick: the commlog's window; the module is filled again when it closes with OK.
+            match self.session.db.select_one::<cd_model::Commlog>(n) {
+                Ok(Some(c)) => match super::commlog_edit::CommWin::open(&mut self.session, c, false) {
+                    Ok(w) => self.comm_saved_win = Some(Box::new(w)),
+                    Err(e) => self.info = Some(e),
+                },
+                _ => {
+                    self.info = Some("This commlog has been deleted by another user.".into());
+                    if let Some(v) = self.account.as_mut() {
+                        let _ = v.fill(&mut self.session);
+                    }
+                }
             }
             return Ok(());
         }

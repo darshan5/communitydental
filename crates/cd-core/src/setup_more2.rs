@@ -71,6 +71,11 @@ const ALERT_TYPES: &[(i64, &str, bool)] = &[
     (40, "Pearl AI Imaging Error", false),
 ];
 
+/// AlertType.GetDescription.
+pub fn alert_type_description(t: i64) -> Option<&'static str> {
+    ALERT_TYPES.iter().find(|x| x.0 == t).map(|x| x.1)
+}
+
 /// The two grids: internal (IsHQCategory) and custom categories, in cache order.
 #[derive(Clone, Debug, Default)]
 pub struct AlertCategories {
