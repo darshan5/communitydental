@@ -11,6 +11,12 @@ use chrono::NaiveDate;
 use eframe::egui::{self, vec2, RichText};
 use std::collections::{BTreeSet, HashMap};
 
+#[path = "treat_plan_more.rs"]
+mod more;
+#[cfg(test)]
+#[path = "treat_plan_more_test.rs"]
+mod more_test;
+
 pub(super) struct TreatPlanView {
     pub pat_num: i64,
     pub module: TpModule,
@@ -39,6 +45,16 @@ pub(super) struct TreatPlanView {
     pub benefits: Option<(Vec<[String; 3]>, Vec<[String; 3]>)>,
     /// Sign TP's window, when open.
     pub sign: Option<Box<super::tp_sign::TpSignWindow>>,
+    /// The Discount window, when open.
+    pub discount: Option<Box<more::DiscountWin>>,
+    /// The saved plan edit window, when open.
+    pub saved_edit: Option<Box<more::SavedEditWin>>,
+    /// Update Fees' question is open.
+    pub ask_update: bool,
+    /// The saved plan edit window's Pick wants the patient picker.
+    pub pick_party: bool,
+    /// Plan Appt inserted this planned appointment: Edit Appointment opens on it.
+    pub plan_appt_open: Option<(i64, Vec<i64>)>,
 }
 
 pub(super) struct PreauthPick {
@@ -100,6 +116,11 @@ impl TreatPlanView {
             preauth_pick: None,
             benefits: None,
             sign: None,
+            discount: None,
+            saved_edit: None,
+            ask_update: false,
+            pick_party: false,
+            plan_appt_open: None,
         };
         v.preauths = s.preauth_list(pat_num)?;
         let discount = !s.db.select::<cd_model::DiscountPlanSub>("WHERE PatNum = ?", (pat_num,))?.is_empty();
@@ -405,12 +426,15 @@ impl Main {
         let mut open_claim: Option<(i64, bool)> = None;
         let mut new_clicked = false;
         let mut edit_plan: Option<TreatPlan> = None;
+        let mut discount_clicked = false;
+        let mut update_clicked = false;
+        let mut plan_appt_clicked = false;
         let has_plans = !v.module.plans.is_empty();
         let checks_frequency = session.db.pref("InsChecksFrequency").ok().flatten().as_deref() == Some("1");
         // Toolbar, as in 24.3; the buttons that aren't built say so.
         ui.horizontal(|ui| {
             for name in ["PreAuth", "Discount", "Update Fees", "Save TP", "Print TP", "Preview", "Email TP", "Sign TP"] {
-                let built = !matches!(name, "Discount" | "Update Fees" | "Email TP");
+                let built = name != "Email TP";
                 let r = ui.add_enabled(has_plans && built, egui::Button::new(name).small());
                 if name == "Print TP" {
                     if r.on_hover_text("Print the selected plan, and keep a copy in the patient's images").clicked() {
@@ -431,6 +455,14 @@ impl Main {
                 } else if name == "Save TP" {
                     if r.on_hover_text("Save the selected procedures, or all of them, as a dated plan").clicked() {
                         save_clicked = true;
+                    }
+                } else if name == "Discount" {
+                    if r.on_hover_text("Discount the selected procedures, or all of them, by a percent").clicked() {
+                        discount_clicked = true;
+                    }
+                } else if name == "Update Fees" {
+                    if r.on_hover_text("Update the fees and estimates on this plan to the current fees").clicked() {
+                        update_clicked = true;
                     }
                 } else {
                     r.on_disabled_hover_text(NOT_BUILT);
@@ -478,7 +510,9 @@ impl Main {
                             None => info = Some("Please enter a valid date.".into()),
                         }
                     }
-                    ui.add_enabled(false, b("Plan Appt")).on_disabled_hover_text(NOT_BUILT);
+                    if ui.add(b("Plan Appt")).on_hover_text("Make a planned appointment from the selected procedures").clicked() {
+                        plan_appt_clicked = true;
+                    }
                 });
             });
             // Show options.
@@ -631,7 +665,10 @@ impl Main {
         }
         if let Some(plan) = edit_plan {
             if plan.tp_status == TreatPlanStatus::Saved {
-                info = Some(format!("Editing a saved treatment plan is {}", NOT_BUILT.to_lowercase()));
+                match more::SavedEditWin::open(session, plan) {
+                    Ok(w) => v.saved_edit = Some(Box::new(w)),
+                    Err(e) => info = Some(e.0),
+                }
             } else if let Err(e) = v.open_edit(session, plan) {
                 info = Some(e.to_string());
             }
@@ -781,6 +818,84 @@ impl Main {
                 }
             }
         }
+        // The selected procedure rows (all of them when none is selected, for Discount).
+        let selected_procs = |v: &TreatPlanView, all_if_none: bool| -> Vec<i64> {
+            let rows: Vec<&TpRow> = if v.selected_rows.is_empty() && all_if_none { v.rows.iter().collect() } else { v.selected_rows.iter().filter_map(|i| v.rows.get(*i)).collect() };
+            rows.iter().filter(|r| r.proc_num != 0).map(|r| r.proc_num).collect()
+        };
+        if discount_clicked {
+            if v.selected_rows.is_empty() {
+                v.selected_rows = (0..v.rows.len()).collect();
+            }
+            let procs = selected_procs(v, true);
+            let status = v.plan().map(|p| p.tp_status);
+            match session.tp_discount_start(status, &procs).and_then(|procs| more::DiscountWin::open(session, procs)) {
+                Ok(w) => v.discount = Some(Box::new(w)),
+                Err(e) => info = Some(e.0),
+            }
+        }
+        if let Some(w) = v.discount.as_mut() {
+            match w.show(ui.ctx(), session, &mut info) {
+                Some(more::WinClosed::Ok) => {
+                    v.discount = None;
+                    if let Err(e) = v.reload(session) {
+                        result = Err(e.to_string());
+                    }
+                }
+                Some(more::WinClosed::Cancel) => v.discount = None,
+                None => {}
+            }
+        }
+        if update_clicked {
+            // Estimates of a future date aren't kept: back to today first.
+            let today = session.today();
+            if v.date_tp != today {
+                v.date_tp = today;
+                v.date_text = cd_core::format::short_date(today);
+            }
+            if !v.plan().is_some_and(|p| matches!(p.tp_status, TreatPlanStatus::Active | TreatPlanStatus::Inactive)) {
+                info = Some("The update fee utility only works on current treatment plans, not any saved plans.".into());
+            } else {
+                v.ask_update = true;
+            }
+        }
+        if v.ask_update {
+            match more::ask_update(ui.ctx()) {
+                Some(true) => {
+                    v.ask_update = false;
+                    match session.tp_update_fees(v.pat_num) {
+                        Ok(()) => {
+                            if let Err(e) = v.reload(session) {
+                                result = Err(e.to_string());
+                            }
+                        }
+                        Err(e) => info = Some(e.0),
+                    }
+                }
+                Some(false) => v.ask_update = false,
+                None => {}
+            }
+        }
+        if plan_appt_clicked {
+            let procs = selected_procs(v, false);
+            let status = v.plan().map(|p| p.tp_status);
+            match session.tp_plan_appt_start(v.pat_num, status, &procs) {
+                Ok(apt) => v.plan_appt_open = Some((apt, procs)),
+                Err(e) => info = Some(e.0),
+            }
+        }
+        if let Some(w) = v.saved_edit.as_mut() {
+            match w.show(ui.ctx(), session, &mut info, &mut v.pick_party) {
+                Some(more::WinClosed::Ok) => {
+                    v.saved_edit = None;
+                    if let Err(e) = v.reload(session) {
+                        result = Err(e.to_string());
+                    }
+                }
+                Some(more::WinClosed::Cancel) => v.saved_edit = None,
+                None => {}
+            }
+        }
         if refill {
             if let Err(e) = v.fill(session) {
                 result = Err(e.to_string());
@@ -789,6 +904,25 @@ impl Main {
         if let Some(i) = info {
             self.info = Some(i);
         }
+        if std::mem::take(&mut v.pick_party) {
+            self.find = Some(super::shell::Find { is_new: true, ..Default::default() });
+            self.pick_for = Some(super::shell::PickFor::TpRespParty);
+        }
+        if let Some((apt, procs)) = v.plan_appt_open.take() {
+            match super::appt_edit::ApptEditForm::open_inserted_new(&mut self.session, apt) {
+                Ok(mut form) => {
+                    // FormApptEdit's listProcNumsPreSelected: selected, not attached until OK.
+                    let mut chosen: Vec<i64> = procs.into_iter().filter(|n| form.edit.procs.iter().any(|p| p.proc_num == *n)).collect();
+                    let rest: Vec<i64> = form.changes.attached.iter().copied().filter(|n| !chosen.contains(n)).collect();
+                    chosen.extend(rest);
+                    form.changes.attached = chosen;
+                    self.pin_next_saved = false;
+                    self.tp_planned = Some((apt, self.treat_plan.as_ref().map_or(0, |t| t.pat_num)));
+                    self.appt_edit = Some(Box::new(form));
+                }
+                Err(e) => result = Err(e.to_string()),
+            }
+        }
         if let Some(n) = open_proc {
             result = result.and(self.edit_procedure(n));
         }
@@ -796,5 +930,26 @@ impl Main {
             result = result.and(self.open_claim_window(n, is_new));
         }
         result
+    }
+
+    /// The saved plan edit window's responsible party, picked.
+    pub(super) fn tp_party_picked(&mut self, pat_num: i64) -> Outcome<()> {
+        if let Some(w) = self.treat_plan.as_mut().and_then(|t| t.saved_edit.as_mut()) {
+            w.party_picked(&mut self.session, pat_num);
+        }
+        Ok(())
+    }
+
+    /// Edit Appointment closed on Plan Appt's planned appointment: CreatePlannedAppt's end when saved, and the module
+    /// shows the change either way.
+    pub(super) fn tp_planned_closed(&mut self, saved: Option<i64>) -> Outcome<()> {
+        let Some((_, pat)) = self.tp_planned.take() else { return Ok(()) };
+        if let Some(apt) = saved {
+            self.session.tp_plan_appt_after_ok(apt, pat).map_err(|e| e.to_string())?;
+        }
+        if let Some(t) = self.treat_plan.as_mut() {
+            t.reload(&mut self.session).map_err(|e| e.to_string())?;
+        }
+        Ok(())
     }
 }

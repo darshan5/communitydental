@@ -117,6 +117,7 @@ pub(super) struct Main {
     pub referrals: super::referrals::State,
     pub lists_more: super::lists_more::State,
     pub tools: super::tools::State,
+    pub acct_more: super::account_more2::State,
     pub discount_plans: super::discount_plans::State,
     pub medical: super::medical::State,
     pub ortho_chart: super::ortho_chart::State,
@@ -136,6 +137,8 @@ pub(super) struct Main {
     pub claim_create: Option<super::claim::CreatePending>,
     /// The next appointment saved in Edit Appointment goes to the pinboard (Make Appt, Create New Appt without a slot).
     pub pin_next_saved: bool,
+    /// Plan Appt's planned appointment in Edit Appointment, and its patient.
+    pub tp_planned: Option<(i64, i64)>,
     /// A planned appointment's new appointment opened from the pinboard drop (new one, the pinned planned one).
     pub planned_after: Option<(i64, i64)>,
     /// An appointment dropped in the book, waiting on its questions.
@@ -278,6 +281,7 @@ impl Main {
             income_transfer: None,
             move_flow: None,
             pin_next_saved: false,
+            tp_planned: None,
             planned_after: None,
             pay_amount: None,
             payment: None,
@@ -324,6 +328,7 @@ impl Main {
             referrals: Default::default(),
             lists_more: Default::default(),
             tools: Default::default(),
+            acct_more: Default::default(),
             discount_plans: Default::default(),
             medical: Default::default(),
             ortho_chart: Default::default(),
@@ -491,6 +496,7 @@ impl Main {
         result = result.and(self.referrals_show(ui.ctx()));
         result = result.and(self.lists_more_show(ui.ctx()));
         result = result.and(self.tools_show(ui.ctx()));
+        result = result.and(self.show_acct_more(ui.ctx()));
         result = result.and(self.discount_plans_show(ui.ctx()));
         result = result.and(self.medical_show(ui.ctx()));
         result = result.and(self.ortho_chart_show(ui.ctx()));
@@ -1350,6 +1356,18 @@ impl Main {
         if let Some(apt) = wants_task {
             self.appt_task_start(apt)?;
         }
+        if self.tp_planned.is_some() {
+            match &closed {
+                Some(super::appt_edit::Closed::Saved(num)) if self.tp_planned.is_some_and(|p| p.0 == *num) && !pin_clicked => {
+                    let num = *num;
+                    self.appt_edit = None;
+                    self.tp_planned_closed(Some(num))?;
+                    return self.after_change();
+                }
+                Some(_) => self.tp_planned_closed(None)?,
+                None => {}
+            }
+        }
         match closed {
             Some(super::appt_edit::Closed::Saved(num)) if self.pin_next_saved || pin_clicked => {
                 self.appt_edit = None;
@@ -1862,6 +1880,8 @@ pub enum PickFor {
     ScreenPat,
     /// The audit trail's Find.
     AuditPat,
+    /// The saved treatment plan's responsible party.
+    TpRespParty,
 }
 
 impl Main {
@@ -1873,6 +1893,7 @@ impl Main {
             PickFor::EraClaimPatient => self.era_claim_patient_picked(pat_num),
             PickFor::ScreenPat => self.screening_pat_picked(pat_num),
             PickFor::AuditPat => self.tools_audit_pat_picked(pat_num),
+            PickFor::TpRespParty => self.tp_party_picked(pat_num),
         }
     }
 }

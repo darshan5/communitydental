@@ -934,9 +934,12 @@ impl Session {
         // ProcDescript and ProcsColored from the procedures that will be attached.
         self.set_proc_descript(&mut appt, &attached_procs)?;
         // NextAptNum: the newest planned appointment the attached procedures come from.
+        // (A planned appointment keeps its own; the scheduled appointments sharing its procedures are redone below.)
         let planned_nums: Vec<i64> = attached_procs.iter().filter(|p| p.planned_apt_num != 0).map(|p| p.planned_apt_num).collect();
-        appt.next_apt_num = 0;
-        if !planned_nums.is_empty() {
+        if appt.apt_status != ApptStatus::Planned {
+            appt.next_apt_num = 0;
+        }
+        if appt.apt_status != ApptStatus::Planned && !planned_nums.is_empty() {
             let list: Vec<String> = planned_nums.iter().map(|n| n.to_string()).collect();
             let planned = self.db.select::<Appointment>(&format!("WHERE AptNum IN ({}) ORDER BY AptDateTime DESC, SecDateTEntry DESC LIMIT 1", list.join(",")), ())?;
             appt.next_apt_num = planned.first().map_or(0, |a| a.apt_num);
@@ -973,6 +976,35 @@ impl Session {
             self.db.execute("UPDATE appointment SET NextAptNum = ? WHERE AptNum = ?", (next_apt_num, appt.apt_num))?;
             appt.next_apt_num = next_apt_num;
         }
+        // Saving a planned appointment: each scheduled appointment of the patient whose procedures are chosen here (or
+        // no longer are) points to its newest planned appointment (Appointments.UpdateAppointment's planned branch).
+        if appt.apt_status == ApptStatus::Planned {
+            let pat_procs = self.db.select::<Procedure>("WHERE PatNum = ? AND ProcStatus <> ?", (appt.pat_num, ProcStat::D.0))?;
+            let pat_appts = self.db.select::<Appointment>("WHERE PatNum = ?", (appt.pat_num,))?;
+            for o in pat_appts.iter().filter(|o| o.apt_num != appt.apt_num && o.apt_status != ApptStatus::Planned) {
+                let sched: Vec<&Procedure> = pat_procs.iter().filter(|p| p.apt_num == o.apt_num).collect();
+                let mut nums: Vec<i64> = vec![];
+                for p in sched.iter().filter(|p| p.planned_apt_num != 0) {
+                    if !nums.contains(&p.planned_apt_num) {
+                        nums.push(p.planned_apt_num);
+                    }
+                }
+                let existing = nums.contains(&appt.apt_num);
+                let overlapped = sched.iter().any(|p| c.attached.contains(&p.proc_num));
+                if !existing && overlapped {
+                    nums.push(appt.apt_num);
+                } else if existing && !overlapped {
+                    nums.retain(|n| *n != appt.apt_num);
+                }
+                let mut newest: Vec<&Appointment> = pat_appts.iter().filter(|x| nums.contains(&x.apt_num)).collect();
+                newest.sort_by(|a, b| b.apt_date_time.cmp(&a.apt_date_time).then(b.sec_date_t_entry.cmp(&a.sec_date_t_entry)));
+                let mut n = o.clone();
+                n.next_apt_num = newest.first().map_or(0, |x| x.apt_num);
+                if n.next_apt_num != o.next_apt_num {
+                    self.automation_appt_update(&n, o)?;
+                }
+            }
+        }
         // Procedures.ProcsAptNumHelper: attach and detach. A procedure taken from another appointment gets an entry on both
         // appointments, and the other appointment's description is redone without it (UpdateOtherApptDesc; written as the
         // window closes, Appointments.Sync).
@@ -983,8 +1015,41 @@ impl Session {
             let p = window_procs[i].clone();
             let mut new = p.clone();
             let attaching = c.attached.contains(&p.proc_num);
-            if !attaching && p.apt_num == appt.apt_num {
+            let planned = appt.apt_status == ApptStatus::Planned;
+            if !attaching && planned && p.planned_apt_num == appt.apt_num {
+                new.planned_apt_num = 0;
+            } else if !attaching && !planned && p.apt_num == appt.apt_num {
                 new.apt_num = 0;
+            } else if attaching && !edit.attached_start.contains(&p.proc_num) && planned {
+                // Attaching to this planned appointment, perhaps from another planned appointment.
+                if p.planned_apt_num != 0 && p.planned_apt_num != appt.apt_num {
+                    let other = match others.iter().find(|(o, _)| o.apt_num == p.planned_apt_num) {
+                        Some((o, _)) => Some(o.clone()),
+                        None => self.db.select_one::<Appointment>(p.planned_apt_num)?,
+                    }
+                    .filter(|o| o.apt_status == ApptStatus::Planned);
+                    let other_date = other.as_ref().map_or(format!("[INVALID #{}]", p.planned_apt_num), |o| short_date(o.apt_date_time.date()));
+                    let abbr = self.db.select_one::<ProcedureCode>(p.code_num)?.map(|x| x.abbr_desc).unwrap_or_default();
+                    let to = short_date(appt.apt_date_time.date());
+                    let text = format!("Procedure {abbr} moved from planned appointment created on {other_date} to planned appointment created on {to}");
+                    security_log::write_full(&mut self.db, &mover, EnumPermType::AppointmentEdit, appt.pat_num, &text, appt.apt_num, old.date_t_stamp)?;
+                    let text = format!("Procedure {abbr} moved from planned appointment created on {other_date} to planned appointment created on {other_date}");
+                    let (o_pat, o_num, o_stamp) = other.as_ref().map_or((appt.pat_num, 0, cd_model::table::MIN_DATETIME), |o| (o.pat_num, o.apt_num, o.date_t_stamp));
+                    security_log::write_full(&mut self.db, &mover, EnumPermType::AppointmentEdit, o_pat, &text, o_num, o_stamp)?;
+                    window_procs[i].planned_apt_num = appt.apt_num;
+                    if let Some(mut o) = other {
+                        let kept: Vec<Procedure> = window_procs.iter().filter(|x| x.planned_apt_num == o.apt_num).cloned().collect();
+                        self.set_proc_descript(&mut o, &kept)?;
+                        match others.iter_mut().find(|(x, _)| x.apt_num == o.apt_num) {
+                            Some(e) => e.0 = o,
+                            None => {
+                                let start = self.db.select_one::<Appointment>(o.apt_num)?.unwrap_or_else(|| o.clone());
+                                others.push((o, start));
+                            }
+                        }
+                    }
+                }
+                new.planned_apt_num = appt.apt_num;
             } else if attaching && !edit.attached_start.contains(&p.proc_num) {
                 if p.apt_num != 0 && p.apt_num != appt.apt_num {
                     let other = match others.iter().find(|(o, _)| o.apt_num == p.apt_num) {
@@ -1022,6 +1087,7 @@ impl Session {
                 continue;
             }
             window_procs[i].apt_num = new.apt_num;
+            window_procs[i].planned_apt_num = new.planned_apt_num;
             self.db.update(&new, &p)?;
         }
         for (new, start) in &others {

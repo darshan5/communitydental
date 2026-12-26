@@ -1,8 +1,7 @@
 //! Repeating charges: the Account module's list (gridRepeat), the Edit Repeat Charge window (FormRepeatChargeEdit:
 //! new, edit, delete, Manual, Calculate, with its audit trail entries) and Tools > Repeating Charges
 //! (FormRepeatChargesUpdate, RepeatCharges.RunRepeatingCharges: the procedures posted, the claims made when asked, the
-//! aging afterwards). Allocating unearned money to a posted charge (Use Unearned with unearned money in the family) is
-//! refused before anything is written, as it is not built yet.
+//! aging afterwards), with Use Unearned allocating the family's unearned money to each posted procedure.
 use crate::format::{currency, short_date, short_date_raw};
 use crate::{fail, security_log, Result, Session};
 use cd_model::*;
@@ -433,7 +432,6 @@ impl Session {
         if let Some(a) = self.rc_apply(e, f, &mut manual, start_after_stop_ok)? {
             return Ok(Some(a));
         }
-        self.rc_refuse_unearned(&manual)?;
         // Procedures.SetDateFirstVisit(today, 1, patient).
         let pat = self.db.select_one::<Patient>(manual.pat_num)?.unwrap_or_default();
         if pat.date_first_visit.year() <= 1880 {
@@ -451,46 +449,10 @@ impl Session {
         if !manual.note.is_empty() {
             f.note = manual.note.clone();
         }
-        // AllocateUnearned: refused above when it would allocate anything.
-        let _ = p;
+        self.repeat_charge_allocate(&manual, &p, today)?;
         self.recall_synch(manual.pat_num)?;
         self.rc_signal(InvalidType::BillingList)?;
         Ok(None)
-    }
-
-    /// The unearned money a posted charge would allocate (RepeatCharges.AllocateUnearned up to its early returns):
-    /// refused, as allocating it is not built yet.
-    fn rc_refuse_unearned(&mut self, c: &RepeatCharge) -> Result<()> {
-        if !c.use_prepay {
-            return Ok(());
-        }
-        let Some(pat) = self.db.select_one::<Patient>(c.pat_num)? else { return Ok(()) };
-        let fam: Vec<String> = self.db.rows("SELECT PatNum FROM patient WHERE Guarantor = ?", (pat.guarantor,))?.iter().map(|r| r[0].as_i64().to_string()).collect();
-        if fam.is_empty() {
-            return Ok(());
-        }
-        // PaySplits.GetUnearnedForPats.
-        let hidden: Vec<String> = self
-            .db
-            .select::<Def>("WHERE Category = ?", (DefCat::PaySplitUnearnedType.0,))?
-            .into_iter()
-            .filter(|d| !d.item_value.is_empty())
-            .map(|d| d.def_num.to_string())
-            .collect();
-        let hide = if hidden.is_empty() { String::new() } else { format!("AND UnearnedType NOT IN({})", hidden.join(",")) };
-        let mut splits = self.db.select::<PaySplit>(&format!("WHERE PatNum IN ({}) AND UnearnedType!=0 AND ProcNum=0 {hide} ORDER BY DatePay", fam.join(",")), ())?;
-        if !c.unearned_types.is_empty() {
-            let types: Vec<i64> = c.unearned_types.split(',').filter(|x| !x.is_empty()).map(|x| x.trim().parse::<i64>().unwrap_or(0)).collect();
-            splits.retain(|s| types.contains(&s.unearned_type));
-        }
-        let total: f64 = splits.iter().map(|s| s.split_amt).sum();
-        if splits.is_empty() || total <= EPS {
-            return Ok(());
-        }
-        fail(format!(
-            "The repeating charge for {} uses unearned money, and the family has unearned money to allocate. Allocating it to repeating charges is not built yet in this program; uncheck Use Unearned or allocate the money in the main dental program.",
-            crate::format::patient_fl(&pat)
-        ))
     }
 
     /// RepeatCharges.AddProcForRepeatCharge (not NewCrop): the completed procedure, inserted as Procedures.Insert does.
@@ -697,20 +659,11 @@ impl Session {
         Ok(chrono::Local::now().naive_local() >= t + Duration::hours(24))
     }
 
-    /// RepeatCharges.RunRepeatingCharges (not at the distributor). The charges that would allocate unearned money are
-    /// refused before anything is written.
+    /// RepeatCharges.RunRepeatingCharges (not at the distributor).
     pub fn repeat_charges_run(&mut self, date_run: NaiveDateTime, do_aging: bool) -> Result<RepeatResult> {
         let charges = self.db.select::<RepeatCharge>("ORDER BY DateStart", ())?;
         let use_day = self.rc_pref("BillingUseBillingCycleDay")? == "1";
-        // What would post, worked out first so the refusals come before anything is written.
         let plan = self.rc_plan(&charges, date_run, use_day);
-        if let Ok((posts, _)) = &plan {
-            for (i, dates) in posts {
-                if !dates.is_empty() {
-                    self.rc_refuse_unearned(&charges[*i])?;
-                }
-            }
-        }
         self.rc_set_pref("RepeatingChargesBeginDateTime", &date_run.format("%Y-%m-%d %H:%M:%S").to_string())?;
         let mut result = RepeatResult::default();
         let r = self.rc_run_inner(&charges, plan, date_run, do_aging, &mut result);
@@ -838,6 +791,7 @@ impl Session {
                 self.ortho_link_if_needed(&mut linker, &mut p, true)?;
                 linkers.insert(c.pat_num, linker);
                 let claims = self.rc_claims(&c, &p)?;
+                self.repeat_charge_allocate(&c, &p, bd)?;
                 result.procedures_added += 1;
                 result.claims_added += claims;
                 if !added_pats.contains(&p.pat_num) {

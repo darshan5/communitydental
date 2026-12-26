@@ -114,6 +114,7 @@ pub mod bluebook;
 pub mod ins_hist;
 pub mod treat_plan;
 pub mod treat_plan_print;
+pub mod treat_plan_more;
 pub mod family;
 pub mod format;
 pub mod grid;
@@ -231,3 +232,4 @@ pub(crate) fn proc_edit_strip(note: &str) -> String {
     }
     out + rest
 }
+pub mod account_more2;

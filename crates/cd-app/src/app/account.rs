@@ -10,8 +10,6 @@ use cd_core::grid::Grid;
 use cd_core::Session;
 use eframe::egui::{self, vec2, Button, Color32, RichText, TextEdit};
 
-const NOT_BUILT: &str = "Not built yet in this program.";
-
 pub(super) struct AccountView {
     pub pat_num: i64,
     /// The whole family in one ledger ("Entire Family" chosen).
@@ -46,6 +44,9 @@ pub(super) struct AccountView {
     pub repeat: cd_core::repeat_charges::RepeatGrid,
     /// EasyHideRepeatCharges is off: the toolbar's Repeating Charge button shows.
     pub repeat_button: bool,
+    /// The Payment Plans grid (gridPayPlan), when 24.3 shows it, and Show Completed Pay Plans.
+    pub pay_plans: Option<cd_core::account_more2::PayPlanGrid>,
+    pub show_complete_plans: bool,
 }
 
 impl AccountView {
@@ -76,6 +77,8 @@ impl AccountView {
             ortho_win: None,
             repeat: Default::default(),
             repeat_button: false,
+            pay_plans: None,
+            show_complete_plans: false,
         };
         v.fill(s)?;
         // Opening the module is logged as 24.3 does when the patient changes.
@@ -102,6 +105,8 @@ impl AccountView {
         self.fill_ortho(s)?;
         self.repeat = s.repeat_grid(self.pat_num)?;
         self.repeat_button = s.db.pref("EasyHideRepeatCharges")?.as_deref() != Some("1");
+        self.show_complete_plans = s.show_completed_pay_plans()?;
+        self.pay_plans = s.pay_plan_grid(self.pat_num, self.intermingled, self.show_complete_plans)?;
         self.selected.clear();
         Ok(())
     }
@@ -174,6 +179,7 @@ impl Main {
                 v.fill(&mut self.session).map_err(|e| e.to_string())?;
             }
         }
+        let mut quick_text = self.acct_more.quick_text.take();
         let session = &mut self.session;
         let Some(v) = self.account.as_mut() else { return Ok(()) };
         let mut refill = false;
@@ -196,17 +202,25 @@ impl Main {
         let mut edit_plan: Option<i64> = None;
         let mut repeat_new = false;
         let mut repeat_open: Option<i64> = None;
+        let mut allocate = false;
+        let mut installment = false;
+        let mut plan_open: Option<(i64, i64)> = None;
+        let mut quick_click = false;
+        let mut quick_codes: Option<(String, bool)> = None;
         // Toolbar, as in 24.3.
         ui.horizontal(|ui| {
             payment = ui.add(Button::new("Payment").small()).on_hover_text("Make Payment").clicked();
             // The Payment button's drop-down (contextMenuPayment).
             ui.menu_button(RichText::new("v").small(), |ui| {
-                ui.add_enabled(false, Button::new("Allocate Unearned")).on_disabled_hover_text(NOT_BUILT);
+                if ui.button("Allocate Unearned").clicked() {
+                    allocate = true;
+                    ui.close();
+                }
                 if ui.button("Income Transfer").clicked() {
                     income_transfer = true;
                     ui.close();
                 }
-                ui.add_enabled(false, Button::new("Prepayment")).on_disabled_hover_text(NOT_BUILT);
+                // Prepayment (FormPrepaymentTool) shows only at the headquarters, as in 24.3.
             });
             adjustment = ui.add(Button::new("Adjustment").small()).on_hover_text("Add Adjustment").clicked();
             // The Adjustment button's drop-down (menuItemAddAdj, menuItemAddMultAdj).
@@ -238,7 +252,7 @@ impl Main {
                     ui.close();
                 }
             });
-            ui.add_enabled(false, Button::new("Installment Plan").small()).on_disabled_hover_text(NOT_BUILT);
+            installment = ui.add(Button::new("Installment Plan").small()).clicked();
             if v.repeat_button && ui.add(Button::new("Repeating Charge").small()).clicked() {
                 repeat_new = true;
             }
@@ -273,8 +287,11 @@ impl Main {
             })
             .response
             .on_hover_text("Other statements");
-            ui.add_enabled(false, Button::new("Quick Procs").small()).on_disabled_hover_text(NOT_BUILT);
+            let (c, picked, typed) = super::account_more2::quick_procs_toolbar(ui, session, &mut quick_text);
+            quick_click = c;
+            quick_codes = picked.map(|x| (x, false)).or(typed.map(|x| (x, true)));
         });
+        self.acct_more.quick_text = quick_text;
         ui.add_space(2.0);
         // The aging panel.
         let p = v.panel.clone();
@@ -318,7 +335,7 @@ impl Main {
         let info_w = if v.pat_info.is_some() { 182.0 + 10.0 } else { 0.0 };
         ui.horizontal_top(|ui| {
             // The ledger.
-            ui.allocate_ui(vec2(avail.x - side - 10.0 - info_w, avail.y), |ui| {
+            ui.allocate_ui_with_layout(vec2(avail.x - side - 10.0 - info_w, avail.y), egui::Layout::top_down(egui::Align::Min), |ui| {
                 ui.horizontal(|ui| {
                     ui.label("Date range");
                     let r1 = ui.add(TextEdit::singleline(&mut v.date_start).desired_width(80.0).hint_text("start"));
@@ -344,6 +361,23 @@ impl Main {
                             repeat_open = v.repeat.charges.get(i).map(|c| c.repeat_charge_num);
                         }
                     });
+                }
+                // The Payment Plans grid, with Show Completed Pay Plans.
+                if let Some(pp) = &v.pay_plans {
+                    let g = super::account_more2::pay_plan_grid(pp);
+                    let h = (24.0 + 20.0 * pp.rows.len() as f32).min(140.0);
+                    ui.allocate_ui(vec2(ui.available_width(), h + 24.0), |ui| {
+                        let r = widgets::grid(ui, "acct_payplans", &g, None);
+                        if let Some(i) = r.double_clicked {
+                            plan_open = Some((pp.rows[i].pay_plan_num, pp.rows[i].installment_plan_num));
+                        }
+                    });
+                }
+                if ui.checkbox(&mut v.show_complete_plans, "Show Completed Pay Plans").changed() {
+                    if let Err(e) = session.set_show_completed_pay_plans(v.show_complete_plans) {
+                        v.error = Some(e.0);
+                    }
+                    refill = true;
                 }
                 let r = widgets::grid_with(ui, "acct_main", &v.grid, |i| v.selected.contains(&i));
                 if let Some(i) = r.clicked {
@@ -509,6 +543,23 @@ impl Main {
         }
         if let Some(e) = v.error.take() {
             return Err(e);
+        }
+        if allocate {
+            let rows: Vec<(i64, i64, i64)> = v.selected.iter().map(|&i| (v.data.rows[i].proc_num, v.data.rows[i].pay_plan_charge_num, v.data.rows[i].adj_num)).collect();
+            return self.allocate_unearned(patient.pat_num, rows);
+        }
+        if installment {
+            return self.installment_new(patient.pat_num);
+        }
+        if let Some((pp, ip)) = plan_open {
+            return self.pay_plan_grid_open(pp, ip);
+        }
+        if quick_click {
+            self.quick_procs_clicked()?;
+            return Ok(());
+        }
+        if let Some((codes, typed)) = quick_codes {
+            return self.quick_procs_run(patient.pat_num, &codes, typed);
         }
         if repeat_new {
             self.tools_repeat_new(patient.pat_num);

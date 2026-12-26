@@ -7,6 +7,9 @@ use cd_model::*;
 use chrono::NaiveDate;
 use std::cmp::Ordering;
 
+mod allocate;
+pub use allocate::AllocTarget;
+
 const EPS: f64 = 0.0000001;
 
 fn gt0(x: f64) -> bool {
