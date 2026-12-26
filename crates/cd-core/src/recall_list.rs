@@ -223,6 +223,37 @@ impl Session {
     /// Recalls.GetRecallList (not ASAP, not for Web Sched).
     #[allow(clippy::too_many_arguments)]
     fn recall_list_table(&mut self, from: NaiveDate, to: NaiveDate, group: bool, prov: i64, clinic: Option<i64>, site: i64, sort: usize, show: usize, show_reminded: bool, types: &[i64]) -> Result<Vec<TableRow>> {
+        self.recall_list_table_for(from, to, group, prov, clinic, site, sort, show, show_reminded, types, None)
+    }
+
+    /// Recalls.GetRecallList with isAsap (the ASAP list's recalls tab), sorted by due date: the rows as the recall
+    /// list's display fields read them.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn recall_list_rows_asap(&mut self, from: NaiveDate, to: NaiveDate, group: bool, prov: i64, clinic: Option<i64>, site: i64, show: usize, codes: Option<(String, String)>) -> Result<Vec<AsapRecallRow>> {
+        let rows = self.recall_list_table_for(from, to, group, prov, clinic, site, 0, show, true, &[], Some(codes.unwrap_or_default()))?;
+        Ok(rows
+            .into_iter()
+            .map(|r| AsapRecallRow {
+                recall_num: r.recall_num,
+                pat_num: r.pat_num,
+                due_text: r.due_text,
+                patient_name: r.patient_name,
+                age: r.age,
+                recall_type: r.recall_type,
+                interval: r.interval,
+                reminders_text: r.reminders_text,
+                last_remind: r.last_remind,
+                contact: r.contact,
+                status_text: r.status_text,
+                note: r.note,
+                billing_type: r.billing_type,
+                web_sched_desc: r.web_sched_desc,
+            })
+            .collect())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn recall_list_table_for(&mut self, from: NaiveDate, to: NaiveDate, group: bool, prov: i64, clinic: Option<i64>, site: i64, sort: usize, show: usize, show_reminded: bool, types: &[i64], asap: Option<(String, String)>) -> Result<Vec<TableRow>> {
         let mut sql = "SELECT recall.RecallNum,recall.PatNum,recall.DateDue,recall.DatePrevious,recall.RecallInterval,recall.RecallStatus,recall.Note,\
             recall.DisableUntilBalance,recall.DisableUntilDate,recalltype.Description recalltype,recall.Priority,recall.RecallTypeNum, \
             patient.PatNum,patient.LName,patient.FName,patient.Preferred,patient.Birthdate,patient.HmPhone,patient.WkPhone,\
@@ -238,6 +269,19 @@ impl Session {
             LEFT JOIN insplan ON inssub.PlanNum=insplan.PlanNum \
             LEFT JOIN carrier ON insplan.CarrierNum=carrier.CarrierNum "
             .to_string();
+        if let Some((start, end)) = &asap {
+            if !start.is_empty() {
+                let e = |x: &str| x.replace('\\', "\\\\").replace('\'', "\\'");
+                sql += &format!(
+                    "INNER JOIN (SELECT DISTINCT(RecallTypeNum) recallTypeNum FROM recalltrigger \
+                    INNER JOIN procedurecode ON procedurecode.CodeNum=recalltrigger.CodeNum \
+                    WHERE procedurecode.ProcCode BETWEEN '{}' AND '{}') coderange ON coderange.RecallTypeNum=recalltype.RecallTypeNum ",
+                    e(start),
+                    e(end)
+                );
+            }
+            sql += &format!("WHERE recall.DateDue BETWEEN '{}' AND '{}' AND YEAR(recall.DateScheduled) < 1880 AND recall.Priority={} ", from.format("%Y-%m-%d"), to.format("%Y-%m-%d"), ApptPriority::ASAP.0);
+        } else {
         sql += &format!("WHERE recall.DateDue BETWEEN '{}' AND '{}' AND recall.IsDisabled=0 ", from.format("%Y-%m-%d"), to.format("%Y-%m-%d"));
         let mut cur: Vec<String> = self.db.pref("RecallTypesShowingInList")?.unwrap_or_default().split(',').filter(|s| !s.is_empty()).map(|s| s.to_string()).collect();
         if !types.is_empty() {
@@ -254,6 +298,7 @@ impl Session {
             sql += "AND NOT EXISTS(SELECT * FROM appointment WHERE appointment.PatNum=recall.PatNum AND appointment.AptDateTime>CURDATE() AND appointment.AptStatus=1) ";
         } else {
             sql += "AND recall.DateScheduled='0001-01-01' ";
+        }
         }
         sql += "AND patient.PatStatus=0 ";
         if prov > 0 {
@@ -771,6 +816,25 @@ fn age(b: NaiveDate, today: NaiveDate) -> i32 {
     } else {
         today.year() - b.year() - 1
     }
+}
+
+/// A row of GetRecallList for the ASAP list, as its grid reads it.
+#[derive(Clone, Debug, Default)]
+pub struct AsapRecallRow {
+    pub recall_num: i64,
+    pub pat_num: i64,
+    pub due_text: String,
+    pub patient_name: String,
+    pub age: i32,
+    pub recall_type: String,
+    pub interval: String,
+    pub reminders_text: String,
+    pub last_remind: String,
+    pub contact: String,
+    pub status_text: String,
+    pub note: String,
+    pub billing_type: String,
+    pub web_sched_desc: String,
 }
 
 /// A row of GetRecallList's table.

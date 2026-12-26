@@ -98,6 +98,11 @@ fn apply_attempt(user: &mut Userod, valid: bool, now: NaiveDateTime) {
     }
 }
 
+/// Authentication.CheckPassword: whether `typed` is the stored password.
+pub(crate) fn password_matches(stored: &str, typed: &str) -> bool {
+    check_password(stored, typed)
+}
+
 /// `stored` is "HashType$Salt$Hash", or an older bare MD5, or empty for no password.
 fn check_password(stored: &str, typed: &str) -> bool {
     if stored.is_empty() {

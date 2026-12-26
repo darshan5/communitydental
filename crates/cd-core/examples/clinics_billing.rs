@@ -57,6 +57,7 @@ fn main() {
                 "textDateEnd" => o.date_end = v,
                 "checkIntermingled" => o.intermingled = yn(&v),
                 "checkSinglePatient" => o.single_patient = yn(&v),
+                "checkSuperFam" => o.super_fam = yn(&v),
                 "textNote" => o.note = v,
                 x => panic!("unknown box {x}"),
             }

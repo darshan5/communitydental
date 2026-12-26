@@ -78,6 +78,17 @@ pub struct BillingCreated {
 }
 
 /// A guarantor (or patient) the list found (PatAging).
+/// What butEdit_Click opens.
+#[derive(Clone, Debug)]
+pub enum BillingEditPick {
+    /// One statement selected: the one-statement window.
+    One(Statement),
+    /// One left after Limited (Custom) statements were skipped (the warning shown first).
+    OneAfter(Statement, Option<String>),
+    /// Several: the list window, with a warning to show first.
+    Many(Vec<i64>, Option<String>),
+}
+
 #[derive(Clone, Debug, Default)]
 struct PatAging {
     pat_num: i64,
@@ -85,6 +96,8 @@ struct PatAging {
     billing_type: i64,
     bal_total: f64,
     ins_est: f64,
+    super_family: i64,
+    has_super_billing: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -752,10 +765,89 @@ impl Session {
             wh.join(" AND ")
         );
         let adv = self.pref_str("PayPlansBillInAdvanceDays")?.trim().parse::<i64>().unwrap_or(0);
+        let mut table = self.db.rows(&sql, ())?;
+        let original_rows = table.clone();
+        let is_super = o.super_fam;
+        if is_super && !table.is_empty() {
+            // The super family heads without balances whose members have them.
+            let mut supers: Vec<i64> = vec![];
+            for r in &table {
+                if r[7].as_i64() == 1 && r[6].as_i64() != 0 && !supers.contains(&r[6].as_i64()) {
+                    supers.push(r[6].as_i64());
+                }
+            }
+            let pats: Vec<i64> = table.iter().map(|r| r[0].as_i64()).collect();
+            let needed: Vec<String> = supers.iter().filter(|x| !pats.contains(x)).map(|x| x.to_string()).collect();
+            if !needed.is_empty() {
+                let heads = self.db.rows(
+                    &format!(
+                        "SELECT {gp}.PatNum,{gp}.FName,{gp}.MiddleI,{gp}.Preferred,{gp}.LName,{gp}.ClinicNum,guar.SuperFamily,guar.HasSuperBilling,guar.BillingType,\
+                         guar.Bal_0_30,guar.Bal_31_60,guar.Bal_61_90,guar.BalOver90,guar.BalTotal,guar.InsEst,guar.PayPlanDue,COALESCE(MAX(statement.DateSent),'0001-01-01') AS lastStatement \
+                         FROM patient guar LEFT JOIN statement ON {gp}.PatNum=statement.PatNum WHERE {gp}.PatNum IN({}) GROUP BY {gp}.PatNum ORDER BY {gp}.LName,{gp}.FName ",
+                        needed.join(",")
+                    ),
+                    (),
+                )?;
+                if !heads.is_empty() {
+                    // DataTable.Merge, then the view sorted by LName,FName (case ignored).
+                    table.extend(heads);
+                    table.sort_by(|a, b| (a[4].as_str().to_lowercase(), a[1].as_str().to_lowercase()).cmp(&(b[4].as_str().to_lowercase(), b[1].as_str().to_lowercase())));
+                }
+            }
+        }
+        // Each super family head with super billing (of the families listed), standing for its whole super family.
+        struct SuperHead {
+            pat_num: i64,
+            last: NaiveDate,
+            billing_type: i64,
+            clinic_num: i64,
+            bal_total: f64,
+            ins_est: f64,
+        }
+        let mut super_nums: Vec<i64> = vec![];
+        for r in &original_rows {
+            if r[6].as_i64() != 0 && !super_nums.contains(&r[6].as_i64()) {
+                super_nums.push(r[6].as_i64());
+            }
+        }
+        let mut heads: HashMap<i64, SuperHead> = HashMap::new();
+        if !super_nums.is_empty() {
+            let in_person = if o.ignore_in_person { format!("AND statement.Mode_!={} ", StatementMode::InPerson.0) } else { String::new() };
+            for r in self.db.rows(
+                &format!(
+                    "SELECT supe.PatNum,supe.LName,supe.FName,supe.MiddleI,supe.Preferred,supe.SuperFamily,supe.BillingType,supe.ClinicNum,\
+                     COALESCE(MAX(statement.DateSent),'0001-01-01') lastSuperStatement FROM patient supe LEFT JOIN statement ON supe.PatNum=statement.SuperFamily {in_person}\
+                     WHERE supe.PatNum=supe.SuperFamily AND supe.HasSuperBilling=1 GROUP BY supe.PatNum ORDER BY NULL"
+                ),
+                (),
+            )? {
+                if super_nums.contains(&r[0].as_i64()) {
+                    heads.insert(r[0].as_i64(), SuperHead { pat_num: r[0].as_i64(), last: dv(&r[8]).unwrap_or_else(min_date), billing_type: r[6].as_i64(), clinic_num: r[7].as_i64(), bal_total: 0.0, ins_est: 0.0 });
+                }
+            }
+        }
+        if !heads.is_empty() && is_super {
+            for r in &table {
+                if r[7].as_i64() != 1 || r[6].as_i64() == 0 {
+                    continue;
+                }
+                if let Some(h) = heads.get_mut(&r[6].as_i64()) {
+                    h.bal_total += r[13].as_f64();
+                    h.ins_est += r[14].as_f64();
+                }
+            }
+        }
         let mut out = vec![];
-        for r in self.db.rows(&sql, ())? {
+        for r in table {
             let pat = r[0].as_i64();
-            let last = dv(&r[16]).unwrap_or_else(min_date);
+            let (super_family, has_super) = (r[6].as_i64(), r[7].as_i64() == 1);
+            let mut last = min_date();
+            if has_super {
+                if let Some(h) = heads.get(&super_family) {
+                    last = h.last;
+                }
+            }
+            last = last.max(dv(&r[16]).unwrap_or_else(min_date));
             // CreateHelper only passes on the aging data of the clinics being billed.
             let info = data.get(&pat).filter(|i| clinics.is_empty() || clinics.contains(&i.clinic_num));
             // AgingData.GetDateLastTrans.
@@ -774,10 +866,17 @@ impl Session {
             }
             let pending = o.exclude_ins_pending && info.is_some_and(|i| i.has_pending_ins);
             let unsent = o.exclude_if_procs && info.is_some_and(|i| i.has_unsent_procs);
-            if last >= (last_statement + Duration::days(1)).max(max_date) || pending || unsent {
+            if last >= (last_statement + Duration::days(1)).max(max_date) || pending || unsent || (is_super && has_super && pat != super_family) {
                 continue;
             }
-            out.push(PatAging { pat_num: pat, clinic_num: r[5].as_i64(), billing_type: r[8].as_i64(), bal_total: r[13].as_f64(), ins_est: r[14].as_f64() });
+            // A super family head: the super family's sums under the head.
+            if is_super && has_super {
+                if let Some(h) = heads.get(&super_family) {
+                    out.push(PatAging { pat_num: h.pat_num, clinic_num: h.clinic_num, billing_type: h.billing_type, bal_total: h.bal_total, ins_est: h.ins_est, super_family, has_super_billing: true });
+                    continue;
+                }
+            }
+            out.push(PatAging { pat_num: pat, clinic_num: r[5].as_i64(), billing_type: r[8].as_i64(), bal_total: r[13].as_f64(), ins_est: r[14].as_f64(), super_family, has_super_billing: has_super });
         }
         Ok(out)
     }
@@ -800,9 +899,6 @@ impl Session {
         self.billing_checks()?;
         if !valid_double(&o.exclude_less_than) || !valid_date(&o.last_statement) || !valid_date(&o.date_start) || !valid_date(&o.date_end) {
             return fail("Please fix data entry errors first.");
-        }
-        if o.super_fam {
-            return fail("Super family statements are not built yet in this program.");
         }
         let body = self.pref_str("BillingEmailBodyText")?.to_lowercase();
         if ["[statementurl]", "[statementshorturl]", "[msgtopay]"].iter().any(|t| body.contains(t)) {
@@ -855,7 +951,33 @@ impl Session {
         };
         let today = self.today();
         let last_statement = if o.last_statement.trim().is_empty() { today } else { parse_short_date(&o.last_statement).unwrap() };
-        let list = self.aging_list(o, &data, last_statement, &clinic_list)?;
+        let mut list = self.aging_list(o, &data, last_statement, &clinic_list)?;
+        if o.super_fam {
+            // The super heads move to the end, last first (the form's backwards merge loop), each with the head's
+            // billing type; a guarantor whose head has no super billing gets a family statement.
+            let mut merged: Vec<PatAging> = vec![];
+            let mut i = list.len();
+            while i > 0 {
+                i -= 1;
+                if list[i].super_family == 0 || !list[i].has_super_billing {
+                    continue;
+                }
+                let head = self.db.select_one::<Patient>(list[i].super_family)?.unwrap_or_default();
+                if !head.has_super_billing {
+                    list[i].has_super_billing = false;
+                    continue;
+                }
+                let p = list.remove(i);
+                match merged.iter_mut().find(|m| m.pat_num == head.pat_num) {
+                    Some(m) => {
+                        m.bal_total += p.bal_total;
+                        m.ins_est += p.ins_est;
+                    }
+                    None => merged.push(PatAging { pat_num: head.pat_num, billing_type: head.billing_type, ..p }),
+                }
+            }
+            list.extend(merged);
+        }
         let mut msg = String::new();
         if on {
             let abbr = match clinic {
@@ -929,6 +1051,21 @@ impl Session {
                 })
                 .filter(|x| !x.is_super_family)
                 .next_back();
+            let dunning = if p.has_super_billing && p.pat_num == p.super_family && o.super_fam {
+                s.super_family = p.super_family;
+                dunnings
+                    .iter()
+                    .filter(|x| {
+                        (x.billing_type == 0 || x.billing_type == p.billing_type)
+                            && (x.clinic_num == p.clinic_num || x.clinic_num == -2)
+                            && age >= x.age_account as i64 - x.days_in_advance as i64
+                            && (x.ins_is_pending == YN::Unknown || x.ins_is_pending == ins)
+                    })
+                    .filter(|x| x.is_super_family)
+                    .next_back()
+            } else {
+                dunning
+            };
             if let Some(dn) = dunning {
                 if !s.note.is_empty() {
                     s.note += "\r\n\r\n";
@@ -979,10 +1116,25 @@ impl Session {
         let dont_subtract = self.pref_bool("BalancesDontSubtractIns")?;
         let mut out = vec![];
         for r in self.db.rows(&c, ())? {
-            if r[13].as_i64() != 0 {
-                return fail("Super family statements are not built yet in this program.");
-            }
-            let (bal, ins, pp) = (r[0].as_f64(), r[3].as_f64(), r[9].as_f64());
+            let (bal, ins, pp) = if r[13].as_i64() == 0 {
+                (r[0].as_f64(), r[3].as_f64(), r[9].as_f64())
+            } else {
+                // A super statement: the positive balances of the super family's guarantors with super billing.
+                let guars: Vec<Patient> = self
+                    .db
+                    .query::<Patient>(&format!("SELECT DISTINCT * FROM patient WHERE SuperFamily={} AND PatStatus!={} AND PatNum=Guarantor", r[13].as_i64(), PatientStatus::Deleted.0), ())?
+                    .into_iter()
+                    .filter(|g| g.has_super_billing)
+                    .collect();
+                let (guars, ins): (Vec<Patient>, f64) = if dont_subtract {
+                    (guars.into_iter().filter(|g| g.bal_total > 0.0).collect(), 0.0)
+                } else {
+                    let g: Vec<Patient> = guars.into_iter().filter(|g| g.bal_total - g.ins_est > 0.0).collect();
+                    let ins = g.iter().map(|x| x.ins_est).sum();
+                    (g, ins)
+                };
+                (guars.iter().map(|x| x.bal_total).sum(), ins, guars.iter().map(|x| x.pay_plan_due).sum())
+            };
             let last = dv(&r[5]).filter(|x| x.year() >= 1880);
             out.push(BillRow {
                 statement_num: r[12].as_i64(),
@@ -1044,8 +1196,8 @@ impl Session {
         if st.is_empty() {
             return fail("Please select one or more bills first.");
         }
-        if st.iter().any(|s| s.is_invoice || s.statement_type == "LimitedStatement" || s.limited_custom_family.0 != 0 || s.super_family != 0) {
-            return fail("Invoices, limited and super family statements are not built yet in this program.");
+        if st.len() == 1 && (st[0].is_invoice || st[0].statement_type == "LimitedStatement" || st[0].super_family != 0) {
+            return fail("Open this statement with billing_edit_pick: it uses the one-statement window.");
         }
         let same = |f: &dyn Fn(&Statement) -> String| -> bool { st.iter().all(|s| f(s) == f(&st[0])) };
         let one = st.len() == 1;
@@ -1096,11 +1248,56 @@ impl Session {
         Ok(e)
     }
 
+    /// butEdit_Click / a double-click: one statement opens the one-statement window (the Account's); several open
+    /// the list window, Limited (Custom) statements left out with 24.3's warning.
+    pub fn billing_edit_pick(&mut self, nums: &[i64]) -> Result<BillingEditPick> {
+        if nums.is_empty() {
+            return fail("Please select one or more bills first.");
+        }
+        let list = nums.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(",");
+        let mut st = self.db.select::<Statement>(&format!("WHERE StatementNum IN ({list})"), ())?;
+        if st.len() == 1 {
+            return Ok(BillingEditPick::One(st.remove(0)));
+        }
+        if st.is_empty() {
+            return fail("The statement has been deleted.");
+        }
+        let before = st.len();
+        st.retain(|s| s.limited_custom_family.0 == 0);
+        let skipped = before - st.len();
+        let mut warning = "Limited (Custom) Statements must be edited individually.".to_string();
+        if st.is_empty() {
+            return fail(warning);
+        }
+        let warning = if skipped > 0 {
+            warning += &format!("\r\n{skipped} item(s) skipped.");
+            Some(warning)
+        } else {
+            None
+        };
+        if st.len() == 1 {
+            return Ok(BillingEditPick::OneAfter(st.remove(0), warning));
+        }
+        Ok(BillingEditPick::Many(st.iter().map(|s| s.statement_num).collect(), warning))
+    }
+
+    /// Whether billing opens this statement in the one-statement window: invoices, limited and super statements.
+    pub fn billing_uses_one_window(st: &Statement) -> bool {
+        st.is_invoice || st.statement_type == "LimitedStatement" || st.limited_custom_family.0 != 0 || st.super_family != 0
+    }
+
     /// Sent unchecked on a sent statement (after "Warning.  This will immediately delete the archived copy of the
-    /// statement.  Continue anyway?").
+    /// statement.  Continue anyway?"): one statement's archived PDF is deleted at once and detached.
     pub fn statement_unsend(&mut self, e: &mut StatementEdit) -> Result<()> {
         if e.statements.len() == 1 && e.statements[0].doc_num != 0 {
-            return fail("Deleting a statement's archived copy is not built yet in this program.");
+            let st = e.statements[0].clone();
+            if let Some(d) = self.db.select_one::<Document>(st.doc_num)? {
+                let pat = self.db.select_one::<Patient>(st.pat_num)?.unwrap_or_default();
+                let v = self.images_view_for(&pat)?;
+                self.delete_documents(&v, std::slice::from_ref(&d))?;
+            }
+            self.db.execute("UPDATE statement SET DocNum=0 WHERE DocNum=?", (st.doc_num,))?;
+            e.statements[0].doc_num = 0;
         }
         e.is_sent = Some(false);
         Ok(())
@@ -1192,10 +1389,12 @@ impl Session {
     /// Delete in the statement window (after "Delete?").
     pub fn statement_delete(&mut self, e: &StatementEdit) -> Result<()> {
         if e.statements.iter().any(|s| s.doc_num != 0) {
-            return fail("Deleting a statement's archived copy is not built yet in this program.");
+            // Statements.DeleteStatements: each archived PDF deleted when the user may delete images of that date.
+            self.statements_delete(&e.statements, false)?;
+        } else {
+            let nums: Vec<i64> = e.statements.iter().map(|s| s.statement_num).collect();
+            self.delete_statements(&nums)?;
         }
-        let nums: Vec<i64> = e.statements.iter().map(|s| s.statement_num).collect();
-        self.delete_statements(&nums)?;
         self.billing_signal()
     }
 

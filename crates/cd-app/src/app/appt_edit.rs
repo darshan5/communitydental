@@ -11,7 +11,8 @@ const WIDTH: f32 = 1230.0;
 const HEIGHT: f32 = 698.0;
 const NOT_BUILT: &str = "Not built yet in this program.";
 
-mod more;
+pub(crate) mod more;
+pub(crate) mod fields;
 
 pub(super) struct ApptEditForm {
     /// The frequency conflicts asked (Question::FreqSave / FreqCancel).
@@ -47,6 +48,8 @@ pub(super) struct ApptEditForm {
     pending_type: Option<i64>,
     /// The Time Locked box as last seen (checkTimeLocked_Click recalculates the length).
     last_locked: bool,
+    /// The appointment field being edited (FrmApptFieldEdit / FrmApptFieldPickEdit).
+    field_edit: Option<fields::FieldEdit>,
 }
 
 /// FormApptBreak ("Broken Appt Options"): which broken procedure to chart and where the appointment goes.
@@ -99,7 +102,7 @@ impl ApptEditForm {
     fn with(edit: ApptEdit, changes: ApptChanges) -> ApptEditForm {
         let last_status = changes.status;
         let last_locked = changes.time_locked;
-        ApptEditForm { pin_clicked: false, freq_text: String::new(), edit, changes, show_auto_comm: true, audit: None, wants_commlog: false, wants_task: false, schedule_into: None, saved_new: None, question: None, info: None, breaking: None, last_status, subs: vec![], del_ask: None, more_info: vec![], pending_type: None, last_locked }
+        ApptEditForm { pin_clicked: false, freq_text: String::new(), edit, changes, show_auto_comm: true, audit: None, wants_commlog: false, wants_task: false, schedule_into: None, saved_new: None, question: None, info: None, breaking: None, last_status, subs: vec![], del_ask: None, more_info: vec![], pending_type: None, last_locked, field_edit: None }
     }
 
     fn is_new(&self) -> bool {
@@ -503,9 +506,15 @@ impl ApptEditForm {
                 place(ui, at(48.0, 2.0, 252.0, 289.0), |ui| {
                     widgets::grid(ui, "ae_patient", &self.edit.patient_grid, None);
                 });
+                let mut field_dbl = None;
                 place(ui, at(48.0, 293.0, 252.0, 403.0), |ui| {
-                    widgets::grid(ui, "ae_fields", &self.edit.fields_grid, None);
+                    field_dbl = widgets::grid(ui, "ae_fields", &self.edit.fields_grid, None).double_clicked;
                 });
+                if let Some(i) = field_dbl {
+                    if let Err(e) = self.open_field(session, i) {
+                        self.info = Some(e);
+                    }
+                }
                 self.fields_panel(ui, o + vec2(302.0, 2.0), session);
                 // Quick add list.
                 place(ui, at(540.0, 6.0, 145.0, 39.0), |ui| {
@@ -663,6 +672,13 @@ impl ApptEditForm {
             self.last_locked = self.changes.time_locked;
             if let Err(e) = self.recalc_pattern(session, false) {
                 result = Err(e);
+            }
+        }
+        if self.question.is_none() && self.info.is_none() && self.field_edit.is_some() {
+            match self.show_field_edit(ctx, session) {
+                Ok(true) => return (None, result),
+                Ok(false) => {}
+                Err(e) => result = Err(e),
             }
         }
         if self.question.is_none() && self.info.is_none() {

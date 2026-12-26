@@ -68,7 +68,9 @@ impl Main {
             if ui.add(Button::new("Print").small()).on_hover_text("Print Appointments").clicked() {
                 clicked = Some("Print");
             }
-            ui.add_enabled(false, Button::new("Lists").small()).on_disabled_hover_text(format!("Appointment Lists. {NOT_BUILT}"));
+            if ui.add(Button::new("Lists").small()).on_hover_text("Appointment Lists").clicked() {
+                clicked = Some("Lists");
+            }
             ui.separator();
             if ui.add_enabled(self.patient.is_some(), Button::new("Pat Appts").small()).on_hover_text("Patient Appointments").clicked() {
                 clicked = Some("PatAppts");
@@ -91,6 +93,10 @@ impl Main {
         let apt = self.schedule.selected_apt;
         match name {
             "Print" => self.appt_print_open(),
+            "Lists" => {
+                self.appt_lists_open();
+                Ok(())
+            }
             "PatAppts" => {
                 let Some(p) = &self.patient else { return Ok(()) };
                 let form = super::appts_other::OthersForm::open(&mut self.session, p.pat_num, None).map_err(|e| e.to_string())?;

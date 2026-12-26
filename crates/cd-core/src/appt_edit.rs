@@ -479,13 +479,8 @@ impl Session {
             is_new: false,
             notice: None,
             patient_grid: self.appt_patient_grid(&appt, &patient, &pref("EasyHidePublicHealth"))?,
-            fields_grid: {
-                let mut g = Grid::new("Appt Fields", &[("", 100.0), ("", 100.0)]);
-                for f in self.db.select::<ApptField>("WHERE AptNum = ? ORDER BY ApptFieldNum", (appt.apt_num,))? {
-                    g.add(cells([f.field_name, f.field_value]));
-                }
-                g
-            },
+            // Appointments.GetApptFields: every def not hidden here, with this appointment's value.
+            fields_grid: self.appt_fields_grid(appt.apt_num)?,
             comm_grid: self.appt_comm_grid(&appt, true)?,
             lab: self.lab_descript(&appt)?,
             status_enabled: appt.apt_status != ApptStatus::UnschedList,

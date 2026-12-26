@@ -72,6 +72,8 @@ pub(super) struct BillingState {
     pub(super) options: Option<(BillingOptions, BillingLists)>,
     pub(super) list: Option<BillListState>,
     pub(super) stmt: Option<StatementEdit>,
+    /// The one-statement window (FormStatementOptions with StatementCur) for an invoice, limited or super statement.
+    pub(super) one: Option<super::statement_options::StmtWindow>,
     ask: Option<Ask>,
     pub(super) error: Option<String>,
     pub(crate) notice: Option<String>,
@@ -322,6 +324,21 @@ impl Main {
             }
             if b.list.is_none() && b.options.is_none() && b.notice.is_none() {
                 self.billing = None;
+            }
+            return Ok(());
+        }
+        // The one-statement window, over the list: the list fills again when it closes.
+        if let Some(w) = &mut b.one {
+            if let super::statement_options::Closed::Done(msg) = w.show(ctx, s) {
+                b.one = None;
+                if let Some(l) = &mut b.list {
+                    if let Err(e) = l.fill(s, false) {
+                        b.error = Some(e);
+                    }
+                }
+                if let Some(m) = msg {
+                    b.notice = Some(m);
+                }
             }
             return Ok(());
         }
@@ -767,12 +784,10 @@ impl Main {
         }
         if let Some(i) = dbl {
             if let Some(r) = l.rows.get(i) {
-                match s.statement_open(&[r.statement_num], b.show_since_zero) {
-                    Ok(e) => b.stmt = Some(e),
-                    Err(e) => {
-                        b.notice = Some(e.0);
-                        let _ = l.fill(s, false);
-                    }
+                let num = r.statement_num;
+                if let Err(e) = open_picked(b_one(&mut b.one, &mut b.stmt), s, &[num], b.show_since_zero) {
+                    b.notice = Some(e);
+                    let _ = l.fill(s, false);
                 }
             }
         }
@@ -805,9 +820,10 @@ impl Main {
                 b.notice = Some("Please select one or more bills first.".into());
             } else {
                 let nums: Vec<i64> = l.selected.iter().filter_map(|i| l.rows.get(*i)).map(|r| r.statement_num).collect();
-                match s.statement_open(&nums, b.show_since_zero) {
-                    Ok(e) => b.stmt = Some(e),
-                    Err(e) => b.notice = Some(e.0),
+                match open_picked(b_one(&mut b.one, &mut b.stmt), s, &nums, b.show_since_zero) {
+                    Ok(Some(w)) => b.notice = Some(w),
+                    Ok(None) => {}
+                    Err(e) => b.notice = Some(e),
                 }
             }
         }
@@ -831,4 +847,35 @@ impl Main {
         let _ = Color32::DARK_RED;
         Ok(())
     }
+}
+
+fn b_one<'a>(one: &'a mut Option<super::statement_options::StmtWindow>, stmt: &'a mut Option<StatementEdit>) -> (&'a mut Option<super::statement_options::StmtWindow>, &'a mut Option<StatementEdit>) {
+    (one, stmt)
+}
+
+/// butEdit_Click / gridBill_CellDoubleClick: one statement opens FormStatementOptions with StatementCur (the
+/// one-statement window for invoices, limited and super statements), several the list window. The warning about
+/// skipped Limited (Custom) statements comes back to show.
+fn open_picked(
+    (one, stmt): (&mut Option<super::statement_options::StmtWindow>, &mut Option<StatementEdit>),
+    s: &mut cd_core::Session,
+    nums: &[i64],
+    since_zero: bool,
+) -> Result<Option<String>, String> {
+    let (st, warning) = match s.billing_edit_pick(nums).map_err(|e| e.0)? {
+        cd_core::billing::BillingEditPick::One(st) => (st, None),
+        cd_core::billing::BillingEditPick::OneAfter(st, w) => (st, w),
+        cd_core::billing::BillingEditPick::Many(list, w) => {
+            *stmt = Some(s.statement_open(&list, since_zero).map_err(|e| e.0)?);
+            return Ok(w);
+        }
+    };
+    if cd_core::Session::billing_uses_one_window(&st) {
+        let mut o = s.statement_options_open(st, false).map_err(|e| e.0)?;
+        o.since_zero = since_zero;
+        *one = Some(super::statement_options::StmtWindow::new(o));
+    } else {
+        *stmt = Some(s.statement_open(&[st.statement_num], since_zero).map_err(|e| e.0)?);
+    }
+    Ok(warning)
 }

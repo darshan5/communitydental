@@ -135,8 +135,20 @@ impl Main {
             self.lists_counties_open();
             ui.close();
         }
+        if ui.button("Lab Cases").clicked() {
+            self.lists_lab_cases_open();
+            ui.close();
+        }
+        if ui.button("Pharmacies").clicked() {
+            self.lists_pharmacies_open();
+            ui.close();
+        }
         if ui.button("Referrals").clicked() {
             self.referrals_list_open();
+            ui.close();
+        }
+        if ui.button("Sites").clicked() {
+            self.lists_sites_open();
             ui.close();
         }
         if ui.button("State Abbreviations").clicked() {

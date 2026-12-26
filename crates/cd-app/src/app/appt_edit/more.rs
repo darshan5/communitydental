@@ -347,137 +347,11 @@ impl ApptEditForm {
                     });
                 });
             }
-            Sub::LabEdit { e, ask_delete } => {
-                if *ask_delete {
-                    egui::Modal::new(egui::Id::unique("ae_lab_del")).show(ctx, |ui| {
-                        ui.label("Delete Lab Case?");
-                        ui.horizontal(|ui| {
-                            if ui.button("OK").clicked() {
-                                *ask_delete = false;
-                                match s.lab_case_delete(e.case.lab_case_num) {
-                                    Ok(()) => act = Act::LabEditDone(true),
-                                    Err(x) => err = Some(x.0),
-                                }
-                            }
-                            if ui.button("Cancel").clicked() {
-                                *ask_delete = false;
-                            }
-                        });
-                    });
-                } else {
-                    egui::Modal::new(egui::Id::unique("ae_lab_edit")).show(ctx, |ui| {
-                        ui.set_width(640.0);
-                        ui.label(RichText::new("Edit Lab Case").strong());
-                        egui::Grid::new("ae_lab_fields").num_columns(3).show(ui, |ui| {
-                            ui.label("Patient");
-                            ui.label(&e.patient);
-                            ui.end_row();
-                            ui.label("Lab");
-                            let mut picked = None;
-                            ui.vertical(|ui| {
-                                for (i, l) in e.labs.iter().enumerate() {
-                                    if ui.selectable_label(e.lab == Some(i), format!("{} {}", l.description, l.phone)).clicked() {
-                                        picked = Some(i);
-                                    }
-                                }
-                            });
-                            ui.end_row();
-                            if let Some(i) = picked {
-                                if let Err(x) = s.lab_case_pick_lab(e, i) {
-                                    err = Some(x.0);
-                                }
-                            }
-                            ui.label("Turnaround");
-                            let mut turn = None;
-                            ui.vertical(|ui| {
-                                for (i, t) in e.turnarounds.iter().enumerate() {
-                                    if ui.selectable_label(false, format!("{}, {}", t.description, t.days_actual)).clicked() {
-                                        turn = Some(i);
-                                    }
-                                }
-                            });
-                            ui.end_row();
-                            if let Some(i) = turn {
-                                if let Err(x) = s.lab_case_turnaround(e, i) {
-                                    err = Some(x.0);
-                                }
-                            }
-                            ui.label("Provider");
-                            let current = e.prov.and_then(|i| e.provs.get(i)).map(|p| p.abbr.clone()).unwrap_or_default();
-                            egui::ComboBox::from_id_salt("ae_lab_prov").selected_text(current).show_ui(ui, |ui| {
-                                for (i, p) in e.provs.iter().enumerate() {
-                                    if ui.selectable_label(e.prov == Some(i), &p.abbr).clicked() {
-                                        e.prov = Some(i);
-                                    }
-                                }
-                            });
-                            ui.end_row();
-                            ui.label("Appointment");
-                            ui.label(&e.appointment);
-                            if ui.button("Detach").clicked() {
-                                e.case.apt_num = 0;
-                                e.appointment.clear();
-                            }
-                            ui.end_row();
-                            ui.label("Planned Appt");
-                            ui.label(&e.planned);
-                            if ui.button("Detach").clicked() {
-                                e.case.planned_apt_num = 0;
-                                e.planned.clear();
-                            }
-                            ui.end_row();
-                            for (label, which) in [("Date Time Created", 0), ("Date Time Sent", 1), ("Date Time Received", 2), ("Quality Checked", 3)] {
-                                ui.label(label);
-                                let f = match which {
-                                    0 => &mut e.created,
-                                    1 => &mut e.sent,
-                                    2 => &mut e.recd,
-                                    _ => &mut e.checked,
-                                };
-                                ui.add(TextEdit::singleline(f).desired_width(180.0));
-                                if ui.button("Now").clicked() {
-                                    match s.lab_case_now() {
-                                        Ok(t) => *f = t,
-                                        Err(x) => err = Some(x.0),
-                                    }
-                                }
-                                ui.end_row();
-                            }
-                            ui.label("Date Time Due");
-                            ui.add(TextEdit::singleline(&mut e.due).desired_width(180.0));
-                            ui.label(cd_core::format::parse_date_time(&e.due).map(|d| d.format("%a").to_string()).unwrap_or_default());
-                            ui.end_row();
-                            ui.label("Lab Fee");
-                            ui.add(TextEdit::singleline(&mut e.fee).desired_width(100.0));
-                            ui.end_row();
-                            ui.label("Invoice Number");
-                            ui.add(TextEdit::singleline(&mut e.invoice).desired_width(180.0));
-                            ui.end_row();
-                            ui.label("Instructions");
-                            ui.add(TextEdit::multiline(&mut e.instructions).desired_width(360.0).desired_rows(4));
-                            ui.end_row();
-                        });
-                        ui.horizontal(|ui| {
-                            ui.add_enabled(false, egui::Button::new(if e.has_slip { "Edit Slip" } else { "New Slip" })).on_disabled_hover_text(super::NOT_BUILT);
-                            if ui.button("Delete").clicked() {
-                                *ask_delete = true;
-                            }
-                            if ui.button("Save").clicked() {
-                                match s.lab_case_save(e) {
-                                    Ok(()) => act = Act::LabEditDone(true),
-                                    Err(x) => err = Some(x.0),
-                                }
-                            }
-                            if ui.button("Cancel").clicked() {
-                                if let Err(x) = s.lab_case_cancel(e) {
-                                    err = Some(x.0);
-                                }
-                                act = Act::LabEditDone(false);
-                            }
-                        });
-                    });
-                }
-            }
+            Sub::LabEdit { e, ask_delete } => match lab_case_edit_window(ctx, s, e, ask_delete) {
+                Ok(Some(ok)) => act = Act::LabEditDone(ok),
+                Ok(None) => {}
+                Err(x) => err = Some(x),
+            },
         }
         if let Some(e) = err {
             return Err(e);
@@ -598,5 +472,145 @@ impl ApptEditForm {
     /// The InsPlan pickers work for finished visits and notes only (the others take the patient's current plans).
     pub(super) fn plans_pickable(&self) -> bool {
         self.edit.can_edit && matches!(self.edit.appt.apt_status, ApptStatus::Complete | ApptStatus::Broken | ApptStatus::PtNote | ApptStatus::PtNoteCompleted)
+    }
+}
+
+/// FormLabCaseEdit, shared by Edit Appointment and Lists > Lab Cases: Some(true) when saved or deleted, Some(false)
+/// when cancelled.
+pub(crate) fn lab_case_edit_window(ctx: &egui::Context, s: &mut Session, e: &mut LabCaseEdit, ask_delete: &mut bool) -> Result<Option<bool>, String> {
+    let mut done = None;
+    let mut err: Option<String> = None;
+    if *ask_delete {
+        egui::Modal::new(egui::Id::unique("ae_lab_del")).show(ctx, |ui| {
+            ui.label("Delete Lab Case?");
+            ui.horizontal(|ui| {
+                if ui.button("OK").clicked() {
+                    *ask_delete = false;
+                    match s.lab_case_delete(e.case.lab_case_num) {
+                        Ok(()) => done = Some(true),
+                        Err(x) => err = Some(x.0),
+                    }
+                }
+                if ui.button("Cancel").clicked() {
+                    *ask_delete = false;
+                }
+            });
+        });
+    } else {
+        egui::Modal::new(egui::Id::unique("ae_lab_edit")).show(ctx, |ui| {
+            ui.set_width(640.0);
+            ui.label(RichText::new("Edit Lab Case").strong());
+            egui::Grid::new("ae_lab_fields").num_columns(3).show(ui, |ui| {
+                ui.label("Patient");
+                ui.label(&e.patient);
+                ui.end_row();
+                ui.label("Lab");
+                let mut picked = None;
+                ui.vertical(|ui| {
+                    for (i, l) in e.labs.iter().enumerate() {
+                        if ui.selectable_label(e.lab == Some(i), format!("{} {}", l.description, l.phone)).clicked() {
+                            picked = Some(i);
+                        }
+                    }
+                });
+                ui.end_row();
+                if let Some(i) = picked {
+                    if let Err(x) = s.lab_case_pick_lab(e, i) {
+                        err = Some(x.0);
+                    }
+                }
+                ui.label("Turnaround");
+                let mut turn = None;
+                ui.vertical(|ui| {
+                    for (i, t) in e.turnarounds.iter().enumerate() {
+                        if ui.selectable_label(false, format!("{}, {}", t.description, t.days_actual)).clicked() {
+                            turn = Some(i);
+                        }
+                    }
+                });
+                ui.end_row();
+                if let Some(i) = turn {
+                    if let Err(x) = s.lab_case_turnaround(e, i) {
+                        err = Some(x.0);
+                    }
+                }
+                ui.label("Provider");
+                let current = e.prov.and_then(|i| e.provs.get(i)).map(|p| p.abbr.clone()).unwrap_or_default();
+                egui::ComboBox::from_id_salt("ae_lab_prov").selected_text(current).show_ui(ui, |ui| {
+                    for (i, p) in e.provs.iter().enumerate() {
+                        if ui.selectable_label(e.prov == Some(i), &p.abbr).clicked() {
+                            e.prov = Some(i);
+                        }
+                    }
+                });
+                ui.end_row();
+                ui.label("Appointment");
+                ui.label(&e.appointment);
+                if ui.button("Detach").clicked() {
+                    e.case.apt_num = 0;
+                    e.appointment.clear();
+                }
+                ui.end_row();
+                ui.label("Planned Appt");
+                ui.label(&e.planned);
+                if ui.button("Detach").clicked() {
+                    e.case.planned_apt_num = 0;
+                    e.planned.clear();
+                }
+                ui.end_row();
+                for (label, which) in [("Date Time Created", 0), ("Date Time Sent", 1), ("Date Time Received", 2), ("Quality Checked", 3)] {
+                    ui.label(label);
+                    let f = match which {
+                        0 => &mut e.created,
+                        1 => &mut e.sent,
+                        2 => &mut e.recd,
+                        _ => &mut e.checked,
+                    };
+                    ui.add(TextEdit::singleline(f).desired_width(180.0));
+                    if ui.button("Now").clicked() {
+                        match s.lab_case_now() {
+                            Ok(t) => *f = t,
+                            Err(x) => err = Some(x.0),
+                        }
+                    }
+                    ui.end_row();
+                }
+                ui.label("Date Time Due");
+                ui.add(TextEdit::singleline(&mut e.due).desired_width(180.0));
+                ui.label(cd_core::format::parse_date_time(&e.due).map(|d| d.format("%a").to_string()).unwrap_or_default());
+                ui.end_row();
+                ui.label("Lab Fee");
+                ui.add(TextEdit::singleline(&mut e.fee).desired_width(100.0));
+                ui.end_row();
+                ui.label("Invoice Number");
+                ui.add(TextEdit::singleline(&mut e.invoice).desired_width(180.0));
+                ui.end_row();
+                ui.label("Instructions");
+                ui.add(TextEdit::multiline(&mut e.instructions).desired_width(360.0).desired_rows(4));
+                ui.end_row();
+            });
+            ui.horizontal(|ui| {
+                ui.add_enabled(false, egui::Button::new(if e.has_slip { "Edit Slip" } else { "New Slip" })).on_disabled_hover_text(super::NOT_BUILT);
+                if ui.button("Delete").clicked() {
+                    *ask_delete = true;
+                }
+                if ui.button("Save").clicked() {
+                    match s.lab_case_save(e) {
+                        Ok(()) => done = Some(true),
+                        Err(x) => err = Some(x.0),
+                    }
+                }
+                if ui.button("Cancel").clicked() {
+                    if let Err(x) = s.lab_case_cancel(e) {
+                        err = Some(x.0);
+                    }
+                    done = Some(false);
+                }
+            });
+        });
+    }
+    match err {
+        Some(x) => Err(x),
+        None => Ok(done),
     }
 }

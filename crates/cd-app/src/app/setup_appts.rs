@@ -81,6 +81,10 @@ impl Main {
             return;
         }
         ui.menu_button("Appointments", |ui| {
+            if ui.button("Appointment Field Defs").clicked() {
+                self.appt_field_defs_open();
+                ui.close();
+            }
             if ui.button("Appointment Rules").clicked() {
                 self.appt_rules_open();
                 ui.close();

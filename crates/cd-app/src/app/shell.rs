@@ -116,6 +116,8 @@ pub(super) struct Main {
     pub sheets_fill: super::sheets_fill::State,
     pub referrals: super::referrals::State,
     pub lists_more: super::lists_more::State,
+    pub lists_more2: super::lists_more2::State,
+    pub appt_lists: super::appt_lists::State,
     pub tools: super::tools::State,
     pub acct_more: super::account_more2::State,
     pub discount_plans: super::discount_plans::State,
@@ -327,6 +329,8 @@ impl Main {
             sheets_fill: Default::default(),
             referrals: Default::default(),
             lists_more: Default::default(),
+            lists_more2: Default::default(),
+            appt_lists: Default::default(),
             tools: Default::default(),
             acct_more: Default::default(),
             discount_plans: Default::default(),
@@ -495,6 +499,8 @@ impl Main {
         result = result.and(self.mounts_show(ui.ctx()));
         result = result.and(self.referrals_show(ui.ctx()));
         result = result.and(self.lists_more_show(ui.ctx()));
+        result = result.and(self.lists_more2_show(ui.ctx()));
+        result = result.and(self.appt_lists_show(ui.ctx()));
         result = result.and(self.tools_show(ui.ctx()));
         result = result.and(self.show_acct_more(ui.ctx()));
         result = result.and(self.discount_plans_show(ui.ctx()));
@@ -540,6 +546,9 @@ impl Main {
             egui::MenuBar::new().ui(ui, |ui| {
                 log_off = ui.add_enabled(!busy, Button::new("Log Off")).on_disabled_hover_text(FINISH_FIRST).clicked();
                 ui.menu_button("File", |ui| {
+                    if !busy {
+                        self.file_user_menu(ui);
+                    }
                     if ui.add_enabled(!busy, Button::new("Exit")).on_disabled_hover_text(FINISH_FIRST).clicked() {
                         ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                     }

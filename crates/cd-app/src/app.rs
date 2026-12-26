@@ -80,6 +80,8 @@ mod clinics;
 mod bluebook;
 mod referrals;
 mod lists_more;
+mod appt_lists;
+mod lists_more2;
 mod tools;
 mod account_more2;
 mod discount_plans;
