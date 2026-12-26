@@ -129,6 +129,7 @@ pub(super) struct Main {
     pub sched_win: Option<Box<super::schedule::ScheduleState>>,
     pub accounting: Option<Box<super::accounting::AcctState>>,
     pub backup: Option<Box<super::backup::BackupState>>,
+    pub ins834: Option<Box<super::ins_import834::Ins834State>>,
     pub claim: Option<Box<super::claim::ClaimWindow>>,
     /// Making claims: the $0 procedure question and the NoBillIns notices before anything is written.
     pub claim_create: Option<super::claim::CreatePending>,
@@ -334,6 +335,7 @@ impl Main {
             sched_win: None,
             accounting: None,
             backup: None,
+            ins834: None,
             claim: None,
             claim_create: None,
             book_question: None,
@@ -452,6 +454,7 @@ impl Main {
         result = result.and(self.show_sched_win(ui.ctx()));
         result = result.and(self.show_accounting(ui.ctx()));
         result = result.and(self.show_backup(ui.ctx()));
+        result = result.and(self.show_ins834(ui.ctx()));
         result = result.and(self.show_time_manage(ui.ctx()));
         result = result.and(self.show_time_card(ui.ctx()));
         result = result.and(self.show_supplies(ui.ctx()));

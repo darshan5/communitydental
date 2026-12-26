@@ -15,7 +15,10 @@ use eframe::egui::{self, vec2, Button, RichText, TextEdit};
 pub(super) fn open(name: &str, s: &mut Session) -> Option<Result<Box<dyn ReportDialog>, String>> {
     let kind = RawReport::from_name(name)?;
     let r = (|| {
-        s.report_raw_open().map_err(|e| e.0)?;
+        // FQHC Dental Sealant Measure opens without the UserQuery check.
+        if kind != RawReport::SealantMeasure {
+            s.report_raw_open().map_err(|e| e.0)?;
+        }
         let d: Box<dyn ReportDialog> = match kind {
             RawReport::Patients => Box::new(PatientsDialog {
                 p: s.patients_raw_new().map_err(|e| e.0)?,
@@ -35,6 +38,18 @@ pub(super) fn open(name: &str, s: &mut Session) -> Option<Result<Box<dyn ReportD
                 let (from, to) = report_raw::screening_raw_dates(s.today());
                 Box::new(ScreeningDialog { from: cd_core::format::short_date(from), to: cd_core::format::short_date(to), result: None, notice: None })
             }
+            RawReport::Population => {
+                let (from, to) = report_raw::screening_raw_dates(s.today());
+                Box::new(PopulationDialog {
+                    from: cd_core::format::short_date(from),
+                    to: cd_core::format::short_date(to),
+                    types: s.population_raw_types().map_err(|e| e.0)?,
+                    chosen: vec![],
+                    result: None,
+                    notice: None,
+                })
+            }
+            RawReport::SealantMeasure => Box::new(SealantDialog { year: s.sealant_measure_year(), notice: None }),
             RawReport::PatientNotes => Box::new(NotesDialog {
                 phrase: String::new(),
                 result: None,
@@ -551,5 +566,129 @@ impl ReportDialog for ScreeningDialog {
     }
     fn closed(&mut self, s: &mut Session) {
         let _ = s.report_raw_closed(RawReport::Screening);
+    }
+}
+
+/// Public Health > Raw Population Data (FormRpPHRawPop): two dates and the broken appointment adjustment types,
+/// then the patients in the query window.
+struct PopulationDialog {
+    from: String,
+    to: String,
+    types: Vec<cd_model::Def>,
+    /// Rows of the type list chosen.
+    chosen: Vec<usize>,
+    result: Option<OldWindow>,
+    notice: Option<String>,
+}
+
+impl ReportDialog for PopulationDialog {
+    fn title(&self) -> String {
+        "Raw Population Data".into()
+    }
+    fn show(&mut self, ui: &mut egui::Ui, s: &mut Session, close: &mut bool) -> Option<Result<ReportOutput, String>> {
+        notice(ui, &mut self.notice);
+        if let Some(w) = &mut self.result {
+            ui.label("The result is open in the User Query window.");
+            if w.show(ui.ctx(), s, &mut self.notice) {
+                self.result = None;
+                *close = true;
+            }
+            return None;
+        }
+        ui.horizontal_top(|ui| {
+            egui::Grid::new("rpop_dates").num_columns(2).show(ui, |ui| {
+                ui.label("From");
+                ui.add(TextEdit::singleline(&mut self.from).desired_width(100.0));
+                ui.end_row();
+                ui.label("TO");
+                ui.add(TextEdit::singleline(&mut self.to).desired_width(100.0));
+                ui.end_row();
+            });
+            ui.add_space(16.0);
+            ui.vertical(|ui| {
+                ui.set_width(200.0);
+                ui.label("Adjustment types for broken appointments (hold down the control key to select multiple)");
+                egui::ScrollArea::vertical().id_salt("rpop_types").max_height(238.0).show(ui, |ui| {
+                    let multi = ui.input(|i| i.modifiers.command || i.modifiers.shift);
+                    for (i, t) in self.types.iter().enumerate() {
+                        let on = self.chosen.contains(&i);
+                        if ui.selectable_label(on, &t.item_name).clicked() {
+                            if multi {
+                                if on {
+                                    self.chosen.retain(|x| *x != i);
+                                } else {
+                                    self.chosen.push(i);
+                                }
+                            } else {
+                                self.chosen = vec![i];
+                            }
+                        }
+                    }
+                });
+            });
+        });
+        ui.separator();
+        ui.horizontal(|ui| {
+            if ui.add(Button::new("OK").min_size(vec2(80.0, 26.0))).clicked() {
+                let p = cd_core::format::parse_short_date;
+                match (p(&self.from), p(&self.to)) {
+                    (Some(a), Some(b)) => match report_raw::population_raw_run_sql(a, b, &self.types, &self.chosen) {
+                        Err(e) => self.notice = Some(e),
+                        Ok(sql) => match OldWindow::submit(s, &sql) {
+                            Ok(w) => self.result = Some(w),
+                            Err(e) => self.notice = Some(e),
+                        },
+                    },
+                    _ => self.notice = Some("Please fix data entry errors first.".into()),
+                }
+            }
+            if ui.add(Button::new("Cancel").min_size(vec2(80.0, 26.0))).clicked() {
+                *close = true;
+            }
+        });
+        None
+    }
+    fn closed(&mut self, s: &mut Session) {
+        let _ = s.report_raw_closed(RawReport::Population);
+    }
+}
+
+/// Public Health > FQHC Dental Sealant Measure (FormRpDentalSealantMeasure): a year, then the measure report.
+struct SealantDialog {
+    year: String,
+    notice: Option<String>,
+}
+
+impl ReportDialog for SealantDialog {
+    fn title(&self) -> String {
+        "UDS Report for FQHC Dental Sealant Measure".into()
+    }
+    fn show(&mut self, ui: &mut egui::Ui, s: &mut Session, close: &mut bool) -> Option<Result<ReportOutput, String>> {
+        notice(ui, &mut self.notice);
+        ui.horizontal(|ui| {
+            ui.label("Year");
+            ui.add(TextEdit::singleline(&mut self.year).desired_width(153.0));
+        });
+        ui.separator();
+        let mut out = None;
+        ui.horizontal(|ui| {
+            if ui.add(Button::new("OK").min_size(vec2(80.0, 26.0))).clicked() {
+                match s.sealant_measure_run(&self.year) {
+                    // The window closes after the report (DialogResult OK).
+                    Ok(o) => {
+                        *close = true;
+                        out = Some(Ok(o));
+                    }
+                    Err(e) => self.notice = Some(e.0),
+                }
+            }
+            if ui.add(Button::new("Cancel").min_size(vec2(80.0, 26.0))).clicked() {
+                *close = true;
+            }
+        });
+        out
+    }
+    fn closed(&mut self, s: &mut Session) {
+        let _ = s.report_raw_closed(RawReport::SealantMeasure);
     }
 }

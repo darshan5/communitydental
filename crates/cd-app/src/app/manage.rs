@@ -50,6 +50,7 @@ impl Main {
         let mut open_send = false;
         let mut open_email = false;
         let mut open_eras = false;
+        let mut open_ins834 = false;
         if !self.manage_ui.loaded {
             self.session.db.ensure_connected().map_err(|e| e.to_string())?;
             self.manage_ui.reload(&mut self.session, true);
@@ -80,6 +81,10 @@ impl Main {
                     open_send = ui.add(Button::new("Send Claims").min_size(vec2(130.0, 28.0))).on_hover_text("Claims waiting to be sent, and the history of claims sent").clicked();
                     open_email = ui.add(Button::new("Emails").min_size(vec2(130.0, 28.0))).on_hover_text("The email inbox and sent messages").clicked();
                     open_eras = ui.add(Button::new("ERAs").min_size(vec2(130.0, 28.0))).on_hover_text("Electronic EOBs (835s): import, view, detach, find claim matches").clicked();
+                    // Import Ins Plans shows only with public health on (EasyHidePublicHealth off).
+                    if self.session.db.pref("EasyHidePublicHealth").ok().flatten().as_deref() != Some("1") && ui.add(Button::new("Import Ins Plans").min_size(vec2(130.0, 28.0))).clicked() {
+                        open_ins834 = true;
+                    }
                     for (i, b) in BUTTONS.iter().enumerate() {
                         ui.add_enabled(false, Button::new(*b).min_size(vec2(130.0, 28.0))).on_disabled_hover_text("Not built yet.");
                         if i % 4 == 0 {
@@ -227,6 +232,9 @@ impl Main {
         }
         if open_eras {
             self.open_eras()?;
+        }
+        if open_ins834 {
+            self.open_ins834()?;
         }
         if open_batch {
             self.session.db.ensure_connected().map_err(|e| e.to_string())?;

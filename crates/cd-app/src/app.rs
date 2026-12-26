@@ -111,6 +111,7 @@ mod schedule;
 mod accounting;
 mod accounting_reports;
 mod backup;
+mod ins_import834;
 mod tooth_draw;
 mod treat_plan;
 mod shell;
@@ -433,3 +434,5 @@ mod report_print_test;
 mod email_html_merge_test;
 #[cfg(test)]
 mod email_html_tools_test;
+#[cfg(test)]
+mod public_health_test;

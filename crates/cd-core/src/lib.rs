@@ -75,6 +75,8 @@ pub mod setup_prefs;
 pub mod setup_display;
 pub mod patient_select;
 pub mod pt_info;
+pub mod public_health;
+pub mod ins_import834;
 pub mod ortho_chart;
 pub mod ortho_case;
 pub mod medical;

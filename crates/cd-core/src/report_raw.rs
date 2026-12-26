@@ -686,6 +686,51 @@ pub fn screening_raw_sql(from: NaiveDate, to: NaiveDate, medical: bool) -> Strin
     q
 }
 
+/// FormRpPHRawPop's query: the patients with a completed procedure from..to, or with an adjustment of one of the
+/// chosen types (the broken appointment types) in the range, with the first procedure date, its provider, county,
+/// school, grade, races and the number of those adjustments. `types` are the chosen adjustment types' DefNums, in
+/// the list's order. Built as 24.3 builds it, whitespace included.
+pub fn population_raw_sql(from: NaiveDate, to: NaiveDate, types: &[i64]) -> String {
+    let mut t = String::new();
+    for (i, n) in types.iter().enumerate() {
+        t += if i == 0 { "(" } else { "OR " };
+        t += &format!("AdjType='{n}' ");
+    }
+    t += ")";
+    let d = |x: NaiveDate| format!("'{}'", x.format("%Y-%m-%d"));
+    let mut q = "SELECT patient.PatNum,MIN(procedurelog.ProcDate) AS ProcDate,\r\n\t\t\t\tCONCAT(CONCAT(provider.LName,', '),provider.FName) as ProvName,\r\n\t\t\t\tpatient.County,county.CountyCode,\r\n\t\t\t\tsite.Description AS gradeschool,site.Note AS schoolCode,patient.GradeLevel,patient.Birthdate,".to_string();
+    q += "GROUP_CONCAT(DISTINCT patientrace.Race SEPARATOR ',')";
+    q += " Race,patient.Gender,patient.Urgency,patient.BillingType,\r\n\t\t\t\tpatient.PlannedIsDone,broken.NumberBroken\r\n\t\t\t\tFROM patient\r\n\t\t\t\tLEFT JOIN patientrace ON patient.PatNum=patientrace.PatNum\r\n\t\t\t\tLEFT JOIN procedurelog ON procedurelog.PatNum=patient.PatNum\r\n\t\t\t\tLEFT JOIN provider ON procedurelog.ProvNum=provider.ProvNum\r\n\t\t\t\tLEFT JOIN site ON patient.SiteNum=site.SiteNum\r\n\t\t\t\tLEFT JOIN county ON patient.County=county.CountyName\r\n\t\t\t\tLEFT JOIN (\r\n\t\t\t\t\t\tSELECT PatNum,COUNT(*) NumberBroken\r\n\t\t\t\t\t\tFROM adjustment WHERE ";
+    q += &t;
+    q += &format!("AND adjustment.AdjDate >= {} ", d(from));
+    q += &format!("AND adjustment.AdjDate <= {} ", d(to));
+    q += "GROUP BY adjustment.PatNum\r\n\t\t\t\t) broken ON broken.PatNum=patient.PatNum\r\n\t\t\t\tWHERE\t(procedurelog.ProcStatus='2'\r\n\t\t\t\tAND procedurelog.ProcDate >= ";
+    q += &format!("{} ", d(from));
+    q += &format!("AND procedurelog.ProcDate <= {} )", d(to));
+    q += "OR broken.NumberBroken>0 ";
+    q += "GROUP BY patient.PatNum\r\n\t\t\t\tORDER By procedurelog.ProcDate;";
+    q
+}
+
+/// FormRpPHRawPop's OK: its two checks, then the query (`chosen` are rows of the adjustment type list).
+pub fn population_raw_run_sql(from: NaiveDate, to: NaiveDate, types: &[Def], chosen: &[usize]) -> std::result::Result<String, String> {
+    if to < from {
+        return Err("End date cannot be before start date.".into());
+    }
+    if chosen.is_empty() {
+        return Err("At least one adjustment type must be selected.".into());
+    }
+    let mut rows = chosen.to_vec();
+    rows.sort_unstable();
+    rows.dedup();
+    Ok(population_raw_sql(from, to, &rows.iter().map(|i| types[*i].def_num).collect::<Vec<_>>()))
+}
+
+/// The query window's title for Raw Population Data ("RawPopulationData" and today as MMddyyyy).
+pub fn population_raw_title(today: NaiveDate) -> String {
+    format!("RawPopulationData{}", today.format("%m%d%Y"))
+}
+
 /// Which of these reports a Standard Reports name is.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum RawReport {
@@ -694,6 +739,10 @@ pub enum RawReport {
     Referrals,
     /// Public Health > Raw Screening Data (FormRpPHRawScreen).
     Screening,
+    /// Public Health > Raw Population Data (FormRpPHRawPop).
+    Population,
+    /// Public Health > FQHC Dental Sealant Measure (FormRpDentalSealantMeasure; no UserQuery check).
+    SealantMeasure,
 }
 
 impl RawReport {
@@ -703,6 +752,8 @@ impl RawReport {
             "ODPatientNotes" => Some(RawReport::PatientNotes),
             "ODReferralsRaw" => Some(RawReport::Referrals),
             "ODRawScreeningData" => Some(RawReport::Screening),
+            "ODRawPopulationData" => Some(RawReport::Population),
+            "ODDentalSealantMeasure" => Some(RawReport::SealantMeasure),
             _ => None,
         }
     }
@@ -713,6 +764,8 @@ impl RawReport {
             RawReport::PatientNotes => "Patient Notes report run.",
             RawReport::Referrals => "Referrals - Raw report run.",
             RawReport::Screening => "PH Raw Screening",
+            RawReport::Population => "PH Raw population",
+            RawReport::SealantMeasure => "FQHC Dental Sealant Measure report run.",
         }
     }
 }
@@ -721,6 +774,11 @@ impl Session {
     /// The menu's check (UserQuery needed; 24.3 shows its not-authorized message and opens nothing).
     pub fn report_raw_open(&mut self) -> Result<()> {
         self.require(EnumPermType::UserQuery)
+    }
+
+    /// FormRpPHRawPop_Load: the adjustment types (Defs.GetDefsForCategory(AdjTypes, true): not hidden, in order).
+    pub fn population_raw_types(&mut self) -> Result<Vec<Def>> {
+        Ok(self.db.select::<Def>("WHERE Category = ? AND IsHidden = 0 ORDER BY ItemOrder", (DefCat::AdjTypes.0,))?)
     }
 
     /// FormRpPatients' lists, in the caches' orders.

@@ -66,6 +66,8 @@ impl Drop for Guard {
 
 #[test]
 fn raw_reports_windows() {
+    // public_health_test also writes blank UserQuery log rows; take turns.
+    let _prefs_turn = crate::app::setup_prefs::prefs_test::TURN.lock().unwrap_or_else(|e| e.into_inner());
     let mut h = started();
     let g = Guard(
         one(&mut h, "SELECT IFNULL(MAX(SecurityLogNum),0) FROM securitylog"),
