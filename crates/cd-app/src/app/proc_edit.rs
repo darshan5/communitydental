@@ -36,6 +36,20 @@ pub(super) struct ProcEditWindow {
     pub append_sig: super::sig_box::SigBox,
     /// ProcEditRequireAutoCodes: opened for a procedure charted with a No (Cancel deletes it).
     pub auto_no: Option<AutoNoNext>,
+    /// The Medical tab's pickers (ICD codes, ordering provider, ordering referral), over the window.
+    pub med_pick: Option<MedPick>,
+    /// textOrderingProviderOverride (None: to be read again).
+    pub order_text: Option<String>,
+}
+
+/// The Medical tab's pick windows.
+pub(super) enum MedPick {
+    /// FormIcd9s / FormIcd10s in selection mode, for diagnosis box `slot`.
+    Icd { slot: usize, ten: bool, search: String, rows: Vec<(String, String)>, sel: Option<usize> },
+    /// FrmProviderPick with the window's providers.
+    Prov { rows: Vec<(i64, String)>, sel: Option<usize> },
+    /// FrmReferralSelect in doctor selection mode (doctors shown; patients and others not).
+    Referral { s: cd_core::referrals::ReferralSelect, sel: Option<usize>, msg: Option<String> },
 }
 
 /// What follows the Edit Procedure window of a No (ControlChart.ShowFormAutoCodeLessIntrusive).
@@ -60,7 +74,7 @@ impl ProcEditWindow {
         let fields = s.proc_edit_fields(&view);
         let locking_allowed = s.db.pref("ProcLockingIsAllowed")?.as_deref() == Some("1");
         let sig = super::sig_box::SigBox::shown(&view.sig_shown);
-        Ok(ProcEditWindow { view, fields, question: None, answered: vec![], from_set_complete: false, confirm_delete: false, message: None, error: None, new_from: None, reload_adjustments: false, picker: None, overpaid: None, append: None, locking_allowed, est_pick: None, est: None, sig, append_sig: Default::default(), auto_no: None })
+        Ok(ProcEditWindow { view, fields, question: None, answered: vec![], from_set_complete: false, confirm_delete: false, message: None, error: None, new_from: None, reload_adjustments: false, picker: None, overpaid: None, append: None, locking_allowed, est_pick: None, est: None, sig, append_sig: Default::default(), auto_no: None, med_pick: None, order_text: None })
     }
 
     /// A procedure just charted from the Enter Treatment panel, opened as a new one.
@@ -69,7 +83,7 @@ impl ProcEditWindow {
         let fields = s.proc_edit_fields(&view);
         let locking_allowed = s.db.pref("ProcLockingIsAllowed")?.as_deref() == Some("1");
         let sig = super::sig_box::SigBox::shown(&view.sig_shown);
-        Ok(ProcEditWindow { view, fields, question: None, answered: vec![], from_set_complete: false, confirm_delete: false, message: None, error: None, new_from: Some(tx), reload_adjustments: false, picker: None, overpaid: None, append: None, locking_allowed, est_pick: None, est: None, sig, append_sig: Default::default(), auto_no: None })
+        Ok(ProcEditWindow { view, fields, question: None, answered: vec![], from_set_complete: false, confirm_delete: false, message: None, error: None, new_from: Some(tx), reload_adjustments: false, picker: None, overpaid: None, append: None, locking_allowed, est_pick: None, est: None, sig, append_sig: Default::default(), auto_no: None, med_pick: None, order_text: None })
     }
 
     /// A procedure Edit Appointment's Add just inserted (still deleted in the database), opened as new with the status
@@ -79,7 +93,7 @@ impl ProcEditWindow {
         let fields = s.proc_edit_fields(&view);
         let locking_allowed = s.db.pref("ProcLockingIsAllowed")?.as_deref() == Some("1");
         let sig = super::sig_box::SigBox::shown(&view.sig_shown);
-        Ok(ProcEditWindow { view, fields, question: None, answered: vec![], from_set_complete: false, confirm_delete: false, message: None, error: None, new_from: None, reload_adjustments: false, picker: None, overpaid: None, append: None, locking_allowed, est_pick: None, est: None, sig, append_sig: Default::default(), auto_no: None })
+        Ok(ProcEditWindow { view, fields, question: None, answered: vec![], from_set_complete: false, confirm_delete: false, message: None, error: None, new_from: None, reload_adjustments: false, picker: None, overpaid: None, append: None, locking_allowed, est_pick: None, est: None, sig, append_sig: Default::default(), auto_no: None, med_pick: None, order_text: None })
     }
 
     /// Edit Procedure for a procedure charted with a No to its auto code question, with the panel's status.
@@ -92,7 +106,7 @@ impl ProcEditWindow {
         let fields = s.proc_edit_fields(&view);
         let locking_allowed = s.db.pref("ProcLockingIsAllowed")?.as_deref() == Some("1");
         let sig = super::sig_box::SigBox::shown(&view.sig_shown);
-        Ok(ProcEditWindow { view, fields, question: None, answered: vec![], from_set_complete: false, confirm_delete: false, message: None, error: None, new_from: None, reload_adjustments: false, picker: None, overpaid: None, append: None, locking_allowed, est_pick: None, est: None, sig, append_sig: Default::default(), auto_no: Some(next) })
+        Ok(ProcEditWindow { view, fields, question: None, answered: vec![], from_set_complete: false, confirm_delete: false, message: None, error: None, new_from: None, reload_adjustments: false, picker: None, overpaid: None, append: None, locking_allowed, est_pick: None, est: None, sig, append_sig: Default::default(), auto_no: Some(next), med_pick: None, order_text: None })
     }
 
     /// FormInsPlanSelectFam and FormClaimProc for Add Estimate, over the window; true while one shows.
@@ -474,6 +488,18 @@ impl ProcEditWindow {
             }
             return Ok(ProcEditDone::Open);
         }
+        if self.med_pick.is_some() {
+            self.show_med_pick(ctx, s);
+            return Ok(ProcEditDone::Open);
+        }
+        if self.order_text.is_none() {
+            let (po, ro) = self.fields.med.as_ref().map_or((0, 0), |m| (m.prov_order, m.referral_order));
+            self.order_text = Some(s.proc_order_text(po, ro).unwrap_or_default());
+        }
+        let order_text = self.order_text.clone().unwrap_or_default();
+        let mut time_now = false;
+        let mut med_open: Option<MedPick> = None;
+        let mut order_none = false;
         let mut save = false;
         let mut cancel = false;
         let mut delete = false;
@@ -511,8 +537,20 @@ impl ProcEditWindow {
                         ui.add_enabled(!locked, TextEdit::singleline(&mut f.date_tp).desired_width(90.0));
                         ui.end_row();
                         ui.label("Date");
-                        ui.add_enabled(!locked, TextEdit::singleline(&mut f.date).desired_width(90.0));
+                        // The date, then textTimeStart; with medical insurance textTimeEnd, Now and the minutes.
+                        ui.horizontal(|ui| {
+                            ui.add_enabled(!locked, TextEdit::singleline(&mut f.date).desired_width(90.0));
+                            ui.label("Time");
+                            ui.add(TextEdit::singleline(&mut f.time_start).desired_width(64.0).id_salt("pe_tstart"));
+                            if v.medical {
+                                ui.label("End");
+                                ui.add(TextEdit::singleline(&mut f.time_end).desired_width(64.0).id_salt("pe_tend"));
+                                time_now = ui.small_button("Now").clicked();
+                                ui.label(cd_core::proc_edit::final_minutes(&f.time_start, &f.time_end).map_or(String::new(), |m| format!("{m} min")));
+                            }
+                        });
                         ui.end_row();
+                        // textTimeStart; with medical insurance, textTimeEnd, Now and the minutes between them.
                         ui.label("Procedure");
                         ui.horizontal(|ui| {
                             ui.label(RichText::new(format!("{}  {}", v.code.proc_code, v.code.descript)).strong());
@@ -714,7 +752,15 @@ impl ProcEditWindow {
                                 let ver = if m.icd10 { 10 } else { 9 };
                                 for i in 0..4 {
                                     ui.label(format!("ICD-{ver} Diagnosis Code {}", i + 1));
-                                    ui.add(TextEdit::singleline(&mut m.diag[i]).desired_width(80.0).id_salt(("pe_dx", i)));
+                                    ui.horizontal(|ui| {
+                                        ui.add(TextEdit::singleline(&mut m.diag[i]).desired_width(80.0).id_salt(("pe_dx", i)));
+                                        if ui.small_button("...").clicked() {
+                                            med_open = Some(MedPick::Icd { slot: i, ten: m.icd10, search: String::new(), rows: vec![], sel: None });
+                                        }
+                                        if ui.small_button("X").clicked() {
+                                            m.diag[i].clear();
+                                        }
+                                    });
                                     if i % 2 == 1 {
                                         ui.end_row();
                                     }
@@ -753,6 +799,27 @@ impl ProcEditWindow {
                                 ui.label("Drug Qty");
                                 ui.add(TextEdit::singleline(&mut m.drug_qty).desired_width(60.0));
                                 ui.end_row();
+                                ui.label("");
+                                ui.checkbox(&mut m.emergency, "Emergency");
+                                ui.end_row();
+                            });
+                            // The ordering provider override: an internal provider or a doctor referral.
+                            ui.group(|ui| {
+                                ui.label("Ordering Provider Override");
+                                ui.add(TextEdit::singleline(&mut order_text.as_str()).desired_width(380.0));
+                                ui.horizontal(|ui| {
+                                    if ui.button("Internal").clicked() {
+                                        let rows: Vec<(i64, String)> = v.providers.iter().map(|p| (p.prov_num, format!("{} - {}", p.abbr, cd_core::proc_edit::provider_formal_name(p)))).collect();
+                                        let sel = rows.iter().position(|r| r.0 == m.prov_order);
+                                        med_open = Some(MedPick::Prov { rows, sel });
+                                    }
+                                    if ui.button("Referral").clicked() {
+                                        med_open = Some(MedPick::Referral { s: cd_core::referrals::ReferralSelect { filter: cd_core::referrals::SelectFilter { hidden: false, patients: false, doctors: true, other: false, preferred: false, search: String::new() }, list: vec![], grid: cd_core::grid::Grid::new("", &[]), count_text: String::new() }, sel: None, msg: None });
+                                    }
+                                    if ui.button("None").clicked() {
+                                        order_none = true;
+                                    }
+                                });
                             });
                         });
                     }
@@ -790,7 +857,7 @@ impl ProcEditWindow {
                             add_est = true;
                         }
                     });
-                    ui.weak("Topaz signature pads and ordering fields are not built yet.");
+                    ui.weak("Topaz signature pads are not built yet.");
                 });
             });
             });
@@ -824,6 +891,32 @@ impl ProcEditWindow {
                 });
             });
         });
+        if time_now {
+            // butNow: the start box when blank, else the end box.
+            let now = cd_core::proc_edit::short_time_of(s.db.now().map_err(|e| e.to_string())?.time().signed_duration_since(chrono::NaiveTime::MIN));
+            if self.fields.time_start.trim().is_empty() {
+                self.fields.time_start = now;
+            } else {
+                self.fields.time_end = now;
+            }
+        }
+        if order_none {
+            if let Some(m) = &mut self.fields.med {
+                m.prov_order = 0;
+                m.referral_order = 0;
+            }
+            self.order_text = None;
+        }
+        if let Some(mut p) = med_open {
+            if let MedPick::Referral { s: rs, .. } = &mut p {
+                // ShowPreferedReferrals sets the Preferred box on load.
+                rs.filter.preferred = s.db.pref("ShowPreferedReferrals").ok().flatten().as_deref() == Some("1");
+                if let Err(e) = s.referral_select_fill(rs) {
+                    self.error = Some(e.0);
+                }
+            }
+            self.med_pick = Some(p);
+        }
         if cancel {
             return Ok(ProcEditDone::Closed { changed: false });
         }
@@ -1012,3 +1105,156 @@ impl Main {
         Ok(())
     }
 }
+
+impl ProcEditWindow {
+    /// The Medical tab's pick windows.
+    fn show_med_pick(&mut self, ctx: &egui::Context, s: &mut Session) {
+        let Some(pick) = &mut self.med_pick else { return };
+        let (mut ok, mut cancel) = (false, false);
+        match pick {
+            MedPick::Icd { ten, search, rows, sel, .. } => {
+                let title = if *ten { "ICD-10 Codes" } else { "ICD-9 Codes" };
+                let mut find = false;
+                egui::Modal::new(egui::Id::unique("pe_icd")).show(ctx, |ui| {
+                    ui.set_min_width(620.0);
+                    ui.label(RichText::new(title).strong());
+                    ui.horizontal(|ui| {
+                        ui.label("Code or Description");
+                        let r = ui.add(TextEdit::singleline(search).desired_width(220.0));
+                        find = ui.button("Search").clicked() || (r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
+                    });
+                    egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+                        for (i, (code, desc)) in rows.iter().enumerate() {
+                            let text = if *ten { format!("{code}    {desc}") } else { format!("{code} - {desc}") };
+                            let r = ui.selectable_label(*sel == Some(i), text);
+                            if r.clicked() {
+                                *sel = Some(i);
+                            }
+                            if r.double_clicked() {
+                                *sel = Some(i);
+                                ok = true;
+                            }
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ok |= ui.add_enabled(sel.is_some(), Button::new("OK")).clicked();
+                        cancel = ui.button("Cancel").clicked();
+                    });
+                });
+                if find {
+                    let r = if *ten { s.icd10_search(search) } else { s.icd9_search(search) };
+                    match r {
+                        Ok(r) => {
+                            *rows = r;
+                            *sel = None;
+                        }
+                        Err(e) => self.error = Some(e.0),
+                    }
+                }
+            }
+            MedPick::Prov { rows, sel } => {
+                egui::Modal::new(egui::Id::unique("pe_ordprov")).show(ctx, |ui| {
+                    ui.label(RichText::new("Select Provider").strong());
+                    egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+                        for (i, (_, name)) in rows.iter().enumerate() {
+                            let r = ui.selectable_label(*sel == Some(i), name);
+                            if r.clicked() {
+                                *sel = Some(i);
+                            }
+                            if r.double_clicked() {
+                                *sel = Some(i);
+                                ok = true;
+                            }
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ok |= ui.add_enabled(sel.is_some(), Button::new("OK")).clicked();
+                        cancel = ui.button("Cancel").clicked();
+                    });
+                });
+            }
+            MedPick::Referral { s: rs, sel, msg } => {
+                let mut refill = false;
+                egui::Modal::new(egui::Id::unique("pe_ordref")).show(ctx, |ui| {
+                    ui.set_min_width(700.0);
+                    ui.label(RichText::new("Select Referral").strong());
+                    ui.horizontal(|ui| {
+                        ui.label("Search");
+                        refill |= ui.add(TextEdit::singleline(&mut rs.filter.search).desired_width(180.0)).changed();
+                        refill |= ui.checkbox(&mut rs.filter.hidden, "Show Hidden").changed();
+                        refill |= ui.checkbox(&mut rs.filter.patients, "Patients").changed();
+                        refill |= ui.checkbox(&mut rs.filter.doctors, "Doctors").changed();
+                        refill |= ui.checkbox(&mut rs.filter.other, "Other").changed();
+                        refill |= ui.checkbox(&mut rs.filter.preferred, "Preferred Only").changed();
+                    });
+                    let (rect, _) = ui.allocate_exact_size(vec2(680.0, 320.0), egui::Sense::hover());
+                    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::top_down(egui::Align::Min)));
+                    let r = widgets::grid(&mut child, "pe_ordref_grid", &rs.grid, *sel);
+                    if let Some(i) = r.clicked {
+                        *sel = Some(i);
+                    }
+                    if let Some(i) = r.double_clicked {
+                        *sel = Some(i);
+                        ok = true;
+                    }
+                    ui.label(&rs.count_text);
+                    if let Some(m) = msg.as_ref() {
+                        ui.colored_label(Color32::DARK_RED, m);
+                    }
+                    ui.horizontal(|ui| {
+                        ok |= ui.add_enabled(sel.is_some(), Button::new("OK")).clicked();
+                        cancel = ui.button("Cancel").clicked();
+                    });
+                });
+                if refill {
+                    if let Err(e) = s.referral_select_fill(rs) {
+                        *msg = Some(e.0);
+                    }
+                    *sel = None;
+                }
+                if ok {
+                    // FrmReferralSelect's OK in doctor selection mode.
+                    if let Some(r) = sel.and_then(|i| rs.list.get(i)) {
+                        if !r.is_doctor {
+                            *msg = Some("Please select a doctor referral.".into());
+                            ok = false;
+                        }
+                    }
+                }
+            }
+        }
+        if cancel {
+            self.med_pick = None;
+            return;
+        }
+        if !ok {
+            return;
+        }
+        let pick = self.med_pick.take().unwrap();
+        let Some(m) = &mut self.fields.med else { return };
+        match pick {
+            MedPick::Icd { slot, rows, sel, .. } => {
+                if let Some((code, _)) = sel.and_then(|i| rows.get(i)) {
+                    m.diag[slot] = code.clone();
+                }
+            }
+            MedPick::Prov { rows, sel } => {
+                if let Some((num, _)) = sel.and_then(|i| rows.get(i)) {
+                    m.prov_order = *num;
+                    m.referral_order = 0;
+                }
+            }
+            MedPick::Referral { s: rs, sel, .. } => {
+                if let Some(r) = sel.and_then(|i| rs.list.get(i)) {
+                    m.referral_order = r.referral_num;
+                    m.prov_order = 0;
+                }
+            }
+        }
+        self.order_text = None;
+    }
+}
+
+#[cfg(test)]
+#[path = "chart_more2_test.rs"]
+mod chart_more2_test;

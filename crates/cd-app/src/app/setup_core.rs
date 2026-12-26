@@ -91,6 +91,13 @@ impl Main {
         }
         if ui.button("Definitions").clicked() {
             ui.close();
+            self.setup_core_defs_open();
+        }
+    }
+
+    /// Setup > Definitions (also from the Setup Wizard).
+    pub(super) fn setup_core_defs_open(&mut self) {
+        {
             match self.session.defs_open() {
                 Ok(()) => {
                     let cats = categories();

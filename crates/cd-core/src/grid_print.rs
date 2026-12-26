@@ -39,6 +39,9 @@ pub struct GridPrint {
     /// A line drawn after the last row on the last page in Arial 10 bold, its right end this far right of the
     /// headings' center ("Total: $..." and "Total Referrals: ...").
     pub total_line: Option<(String, i32)>,
+    /// Text drawn on a heading line with its right end at x=800 (Arial 10 bold), by heading line index: the ortho
+    /// chart's date and page number.
+    pub right_texts: Vec<(usize, String)>,
 }
 
 /// GridOD.ComputeColumns for a grid without a horizontal scroll bar: the last column takes what the other columns
@@ -97,6 +100,11 @@ impl GridPrint {
             let h = print_height("Arial", *size, *bold, 1);
             let x = center as f32 - w / 2.0;
             draw_text(&mut ops, Mode::Print, text, "Arial", *size, *bold, [0, 0, 0], (p(x), p(y as f32), p(w + 20.0), p(h as f32 + 4.0)), Align::Left);
+            for (_, rt) in self.right_texts.iter().filter(|(k, _)| *k == i) {
+                let rw = measure::gdi_advances(rt, "Arial", 10.0, true).iter().sum::<f32>() * 100.0 / 72.0;
+                let rh = print_height("Arial", 10.0, true, 1);
+                draw_text(&mut ops, Mode::Print, rt, "Arial", 10.0, true, [0, 0, 0], (p(800.0 - rw), p(y as f32), p(rw + 20.0), p(rh as f32 + 4.0)), Align::Left);
+            }
             y += self.steps.get(i).copied().unwrap_or(h);
         }
         if !self.headings.is_empty() {

@@ -33,6 +33,12 @@ pub struct Win {
     pub prev: Option<usize>,
     /// The Change User log-on (user name, password) while it shows.
     pub change_user: Option<(String, String)>,
+    /// gridMain.SelectedCell.X: the grid column last clicked or typed in (the date is 0).
+    pub sel_col: Option<usize>,
+    /// FrmAutoNoteCompose for Auto Note: the cell (grid row, column) the completed note is added to.
+    pub compose: Option<(usize, usize, super::auto_note_compose::ComposeWin)>,
+    /// The ortho case information grid (FillOrtho), when OrthoCaseInfoInOrthoChart is on.
+    pub case_info: Vec<(String, String)>,
 }
 
 /// FrmOrthoChartAddDate.
@@ -240,7 +246,8 @@ impl Main {
                     let user_text = w.user.user_name.clone();
                     let mut sig = SigBox::default();
                     sig.clear();
-                    self.ortho_chart.win = Some(Win { w, v, edits: HashMap::new(), sel, polled: Instant::now(), sig, sig_shown_points: String::new(), sig_enabled: false, user_text, prev: None, change_user: None });
+                    let case_info = if w.show_case_info { self.session.ortho_case_info(w.pat.pat_num).unwrap_or_default() } else { vec![] };
+                    self.ortho_chart.win = Some(Win { w, v, edits: HashMap::new(), sel, polled: Instant::now(), sig, sig_shown_points: String::new(), sig_enabled: false, user_text, prev: None, change_user: None, sel_col: None, compose: None, case_info });
                 }
                 Err(e) => self.ortho_chart.notice = Some(e.0),
             },
@@ -367,6 +374,10 @@ impl Main {
             return Ok(());
         }
         let mut open_setup = false;
+        if st.win.as_ref().is_some_and(|w| w.compose.is_some()) {
+            show_compose(ctx, st, s)?;
+            return Ok(());
+        }
         if st.win.is_some() {
             show_chart(ctx, st, s, &mut chart_closed, &mut open_setup)?;
         }
@@ -414,6 +425,8 @@ fn show_chart(ctx: &egui::Context, st: &mut State, s: &mut Session, closed: &mut
     let mut commit: Option<(usize, usize, String, bool)> = None;
     let mut msg: Option<String> = None;
     let mut st_pat_field: Option<(String, i64, i64)> = None;
+    let mut sel_col: Option<usize> = None;
+    let (mut auto_note, mut print) = (false, false);
     let title = wn.w.tabs[0].tab_name.clone();
     egui::Window::new(title).id(egui::Id::unique("oc_win")).open(&mut open).collapsible(false).default_size([1080.0, 640.0]).max_size(ctx.content_rect().size() - vec2(40.0, 60.0)).show(ctx, |ui| {
         ui.horizontal(|ui| {
@@ -455,6 +468,7 @@ fn show_chart(ctx: &egui::Context, st: &mut State, s: &mut Session, closed: &mut
                             let date = ui.add_sized([135.0, 20.0], egui::Button::selectable(wn.sel == Some(r), &row.cells[0].text));
                             if date.clicked() {
                                 pick = Some(r);
+                                sel_col = Some(0);
                             }
                             for (ci, col) in wn.v.cols.iter().enumerate() {
                                 let c = ci + 1;
@@ -473,6 +487,7 @@ fn show_chart(ctx: &egui::Context, st: &mut State, s: &mut Session, closed: &mut
                                     });
                                     if let Some(p) = chosen {
                                         pick = Some(r);
+                                        sel_col = Some(c);
                                         commit = Some((r, c, p, true));
                                     }
                                 } else if col.editable && unlocked {
@@ -480,6 +495,7 @@ fn show_chart(ctx: &egui::Context, st: &mut State, s: &mut Session, closed: &mut
                                     let resp = ui.add(TextEdit::multiline(buf).desired_width(width).desired_rows(1));
                                     if resp.gained_focus() || resp.clicked() {
                                         pick = Some(r);
+                                        sel_col = Some(c);
                                     }
                                     if resp.lost_focus() && *buf != cur {
                                         commit = Some((r, c, buf.clone(), false));
@@ -492,6 +508,7 @@ fn show_chart(ctx: &egui::Context, st: &mut State, s: &mut Session, closed: &mut
                                     }
                                     if ui.add_sized([width, 20.0], egui::Label::new(t).wrap().sense(egui::Sense::click())).clicked() {
                                         pick = Some(r);
+                                        sel_col = Some(c);
                                     }
                                 }
                             }
@@ -503,12 +520,12 @@ fn show_chart(ctx: &egui::Context, st: &mut State, s: &mut Session, closed: &mut
                 ui.horizontal(|ui| {
                     add = btn(ui, "Add Row", unlocked);
                     if btn(ui, "Auto Note", unlocked) {
-                        msg = Some("Auto notes in the ortho chart are not built yet in this program.".into());
+                        auto_note = true;
                     }
                     del = btn(ui, "Delete", unlocked);
                     audit = btn(ui, "Audit Trail", true);
                     if btn(ui, "Print", true) {
-                        msg = Some("Printing the ortho chart is not built yet in this program.".into());
+                        print = true;
                     }
                 });
                 if wn.w.show_sig_box {
@@ -541,7 +558,21 @@ fn show_chart(ctx: &egui::Context, st: &mut State, s: &mut Session, closed: &mut
                     }
                 }
                 if wn.w.show_case_info {
-                    ui.weak("The ortho case information grid is not built yet in this program.");
+                    // gridOrtho: two columns without headings, the labels right-aligned.
+                    ui.add_space(6.0);
+                    egui::Frame::group(ui.style()).show(ui, |ui| {
+                        ui.set_width(340.0);
+                        egui::Grid::new("oc_case").num_columns(2).striped(true).show(ui, |ui| {
+                            for (k, val) in &wn.case_info {
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    ui.set_min_width(150.0);
+                                    ui.label(k);
+                                });
+                                ui.label(val);
+                                ui.end_row();
+                            }
+                        });
+                    });
                 }
             });
         });
@@ -553,8 +584,35 @@ fn show_chart(ctx: &egui::Context, st: &mut State, s: &mut Session, closed: &mut
             });
         });
     });
+    if let Some(c) = sel_col {
+        wn.sel_col = Some(c);
+    }
     if let Some(r) = pick {
         pick_row(s, wn, r)?;
+    }
+    if auto_note {
+        // butUseAutoNote_Click.
+        let col = if wn.sel.is_some() { wn.sel_col } else { None };
+        match cd_core::ortho_chart::more::auto_note_refusal(&wn.w, &wn.v, col) {
+            Some(m) => msg = Some(m.into()),
+            None => {
+                let cw = super::auto_note_compose::ComposeWin::new(Default::default());
+                wn.compose = Some((wn.sel.unwrap(), col.unwrap(), cw));
+            }
+        }
+    }
+    if print {
+        // butPrint_Click: PrinterL.SetPrinter(Default) with the "Ortho chart printed" log entry.
+        let pat = wn.w.pat.pat_num;
+        let res = s.ortho_print_doc(&wn.w, &wn.v).map_err(|e| e.0).and_then(|doc| {
+            super::printing::check()?;
+            let target = s.print_target(0, &super::printing::installed()).map_err(|e| e.0)?;
+            let mut write_log = || s.print_log(pat, "Ortho chart printed").map_err(|e| e.0);
+            super::printing::print(&doc, "Ortho Chart", 1, &target, super::printing::Paper::default(), &mut write_log).map(|_| ())
+        });
+        if let Err(e) = res {
+            msg = Some(e);
+        }
     }
     if sig_cleared {
         // signatureBoxWrapper_ClearSignatureClicked: the row's signature goes.
@@ -1117,6 +1175,56 @@ fn show_tabs(ctx: &egui::Context, st: &mut State, s: &mut Session) -> Outcome<()
         }
     } else if cancel || !open {
         st.tabs = None;
+    }
+    Ok(())
+}
+
+/// FrmAutoNoteCompose over the ortho chart: OK adds the completed note to the selected cell (its text plus the note),
+/// which clears a signed row's signature as a typed change does.
+fn show_compose(ctx: &egui::Context, st: &mut State, s: &mut Session) -> Outcome<()> {
+    let wn = st.win.as_mut().unwrap();
+    let Some((r, c, cw)) = wn.compose.as_mut() else { return Ok(()) };
+    let (r, c) = (*r, *c);
+    if !cw.started {
+        cw.started = true;
+        match s.auto_note_compose_open("") {
+            Ok(x) => cw.c = x,
+            Err(e) => {
+                wn.compose = None;
+                st.notice = Some(e.0);
+                return Ok(());
+            }
+        }
+    }
+    let done = match super::auto_note_compose::show(ctx, cw) {
+        super::auto_note_compose::Closed::Open => return Ok(()),
+        super::auto_note_compose::Closed::Saved(t) => Some(t),
+        super::auto_note_compose::Closed::Cancelled => None,
+    };
+    let _ = s.auto_note_compose_close(&cw.c);
+    wn.compose = None;
+    let Some(note) = done else { return Ok(()) };
+    if note.is_empty() || r >= wn.v.grid.rows.len() {
+        return Ok(());
+    }
+    let cur = wn.edits.get(&(r, c)).cloned().unwrap_or_else(|| wn.v.grid.rows[r].cells.get(c).map(|x| x.text.clone()).unwrap_or_default());
+    let text = cur + &note;
+    let v = wn.v.clone();
+    if let Some(m) = s.ortho_set_cell(&mut wn.w, &v, r, c, &text).map_err(|e| e.0)? {
+        st.notice = Some(m);
+        return Ok(());
+    }
+    wn.w.has_changed = true;
+    wn.edits.remove(&(r, c));
+    let sel = wn.sel;
+    let prev = wn.prev;
+    refresh_keep(s, wn)?;
+    wn.sel = sel;
+    wn.prev = prev;
+    if wn.w.show_sig_box {
+        wn.sig.clear();
+        save_sig(s, wn, r)?;
+        show_sig(s, wn, r, false)?;
     }
     Ok(())
 }

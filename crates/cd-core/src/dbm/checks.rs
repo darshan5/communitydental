@@ -526,7 +526,7 @@ pub fn run(s: &mut Session, name: &str, verbose: bool, mode: DbmMode) -> Result<
             }
         }
         "ClaimProcDeleteWithInvalidClaimNum" => {
-            let where_ = "WHERE claimproc.ClaimNum!=0 AND NOT EXISTS(SELECT * FROM claim WHERE claim.ClaimNum=claimproc.ClaimNum) AND claimproc.InsPayAmt=0 AND claimproc.WriteOff=0";
+            let where_ = &super::pat_sql("WHERE claimproc.ClaimNum!=0 AND NOT EXISTS(SELECT * FROM claim WHERE claim.ClaimNum=claimproc.ClaimNum) AND claimproc.InsPayAmt=0 AND claimproc.WriteOff=0", "claimproc.PatNum");
             match mode {
                 DbmMode::Check => {
                     let n = longs(s, &format!("SELECT ClaimProcNum FROM claimproc {where_}"))?.len();

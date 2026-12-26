@@ -121,7 +121,7 @@ const MISC_TOOLS: &[(&str, bool)] = &[
     ("Close Payment Plans", true),
     ("Clear Duplicate Blockouts", true),
     ("Create A to Z Folders", true),
-    ("Database Maintenance Pat", false),
+    ("Database Maintenance Pat", true),
     ("Merge Billing Types", true),
     ("Merge Discount Plans", true),
     ("Merge Image Categories", true),
@@ -151,7 +151,9 @@ impl Main {
                 let r = ui.add_enabled(!busy && *built, Button::new(*name));
                 let r = if *built { r } else { r.on_disabled_hover_text("Not built yet in this program.") };
                 if r.clicked() {
-                    if super::tools_more2::MISC.contains(name) {
+                    if *name == "Database Maintenance Pat" {
+                        self.pat_dbm_open();
+                    } else if super::tools_more2::MISC.contains(name) {
                         self.tools_more2_open(name);
                     } else if super::note_tools::MISC_BUILT.contains(name) {
                         self.note_tools_misc_open(name);

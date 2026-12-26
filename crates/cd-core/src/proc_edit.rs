@@ -8,7 +8,7 @@ use crate::format::{currency, parse_short_date, short_date};
 use crate::ins_hist::History;
 use crate::{fail, security_log, Result, Session};
 use cd_model::*;
-use chrono::{Datelike, NaiveDate};
+use chrono::{Datelike, NaiveDate, TimeDelta};
 
 fn not_built<T>(what: &str) -> Result<T> {
     fail(format!("{what} is not built yet in this program. Use the original program for this procedure."))
@@ -85,6 +85,12 @@ pub struct ProcMedFields {
     /// EnumProcDrugUnit.
     pub drug_unit: i64,
     pub drug_qty: String,
+    /// The ordering provider override (_provNumSelectedOrder) or the ordering referral (_referralOrdering); at most
+    /// one is set.
+    pub prov_order: i64,
+    pub referral_order: i64,
+    /// checkIsEmergency (ProcUrgency.Emergency).
+    pub emergency: bool,
 }
 
 /// Set Complete's OK/Cancel question when the appointment is gone (the window asks it, then calls Set Complete again).
@@ -136,6 +142,9 @@ pub struct ProcFields {
     pub prosth: usize,
     pub date_original_prosth: String,
     pub is_date_prosth_est: bool,
+    /// textTimeStart, and textTimeEnd (shown with ShowFeatureMedicalInsurance).
+    pub time_start: String,
+    pub time_end: String,
     /// The Medical tab's boxes, when it shows.
     pub med: Option<ProcMedFields>,
 }
@@ -434,18 +443,9 @@ impl Session {
             },
             date_original_prosth: d(p.date_original_prosth),
             is_date_prosth_est: p.is_date_prosth_est,
-            med: v.medical.then(|| ProcMedFields {
-                medical_code: p.medical_code.clone(),
-                icd10: p.icd_version != 9,
-                diag: [p.diagnostic_code.clone(), p.diagnostic_code2.clone(), p.diagnostic_code3.clone(), p.diagnostic_code4.clone()],
-                princ_diag: p.is_princ_diag,
-                code_mod: [p.code_mod1.clone(), p.code_mod2.clone(), p.code_mod3.clone(), p.code_mod4.clone()],
-                unit_qty: p.unit_qty.to_string(),
-                unit_type: p.unit_qty_type.0,
-                rev_code: p.rev_code.clone(),
-                drug_unit: p.drug_unit.0,
-                drug_qty: if p.drug_qty != 0.0 { crate::x837::net_g_f32(p.drug_qty) } else { String::new() },
-            }),
+            time_start: short_time_of(p.proc_time),
+            time_end: if v.medical { short_time_of(p.proc_time_end) } else { String::new() },
+            med: v.medical.then(|| med_from(p)),
         }
     }
 
@@ -618,14 +618,19 @@ impl Session {
         if f.note.contains(&"\r\n".repeat(50)) || f.note.contains(&"\n".repeat(50)) {
             return fail("The notes contain 50 or more consecutive blank lines. Probably unintentional and must be fixed.");
         }
+        // Procedures.AreTimesValid.
+        if v.medical {
+            if !validate_time(&f.time_start) {
+                return fail("Start time is invalid.");
+            }
+            if !validate_time(&f.time_end) {
+                return fail("End time is invalid.");
+            }
+        } else if !f.time_start.is_empty() && dt_parse_time(&f.time_start).is_none() {
+            return fail("Start time is invalid.");
+        }
         // The Medical tab's boxes hold the procedure's values when the tab is not shown (24.3 checks them all the same).
-        let shown = f.med.clone().unwrap_or_else(|| ProcMedFields {
-            medical_code: v.proc.medical_code.clone(),
-            unit_qty: v.proc.unit_qty.to_string(),
-            drug_unit: v.proc.drug_unit.0,
-            drug_qty: if v.proc.drug_qty != 0.0 { crate::x837::net_g_f32(v.proc.drug_qty) } else { String::new() },
-            ..Default::default()
-        });
+        let shown = f.med.clone().unwrap_or_else(|| med_from(&v.proc));
         // IsQuantityValid (PIn.Int: unreadable is 0).
         if shown.unit_qty.trim().parse::<i32>().unwrap_or(0) < 1 {
             return fail("Qty not valid.  Typical value is 1.");
@@ -725,8 +730,10 @@ impl Session {
         p.discount = discount.unwrap();
         p.prov_num = f.prov_num;
         p.clinic_num = f.clinic_num;
-        // Procedures.UpdateProcedureFields: the Medical tab's boxes.
-        if let Some(m) = &f.med {
+        // Procedures.UpdateProcedureFields: the Medical tab's boxes (as loaded when the tab is not shown).
+        let loaded = med_from(&v.proc);
+        {
+            let m = f.med.as_ref().unwrap_or(&loaded);
             p.medical_code = m.medical_code.clone();
             p.icd_version = if m.icd10 { 10 } else { 9 };
             let codes: Vec<String> = m.diag.iter().filter(|x| !x.is_empty()).cloned().collect();
@@ -744,6 +751,10 @@ impl Session {
             p.rev_code = m.rev_code.clone();
             p.drug_unit = EnumProcDrugUnit(m.drug_unit);
             p.drug_qty = m.drug_qty.trim().parse().unwrap_or(0.0);
+            p.prov_order_override = m.prov_order;
+            // SetOrderingReferral(null) when the referral could not be read: neither is kept.
+            p.ordering_referral_num = if m.prov_order == 0 && m.referral_order != 0 && self.db.select_one::<Referral>(m.referral_order)?.is_some() { m.referral_order } else { 0 };
+            p.urgency = if m.emergency { ProcUrgency::Emergency } else { ProcUrgency::Normal };
         }
         // ClaimProcs.TrySetProvFromProc: estimates follow the procedure's provider unless set apart.
         let all = self.pref_is("ProcProvChangesClaimProcWithClaim", "1")?;
@@ -814,6 +825,13 @@ impl Session {
             p.date_tp = parse_short_date(&f.date_tp).unwrap_or(cd_model::table::MIN_DATE);
         }
         p.proc_date = date;
+        // PIn.DateT of the start box; with medical insurance, ParseTime of both boxes.
+        let hm = |t: TimeDelta| TimeDelta::minutes(t.num_minutes());
+        p.proc_time = hm(dt_parse_time(&f.time_start).unwrap_or_default());
+        if v.medical {
+            p.proc_time = hm(parse_time_mil(&f.time_start));
+            p.proc_time_end = hm(parse_time_mil(&f.time_end));
+        }
         for c in v.claim_procs.iter_mut() {
             if c.date_cp != date && date.year() > 1880 {
                 let before = c.clone();
@@ -1755,10 +1773,6 @@ impl Session {
                 return not_built("Completed procedures with automatic sales tax");
             }
         }
-        // The Chart's patient data then holds another patient's plan procedures too (not ported); a patient's own plan is fine.
-        if !self.db.select::<PayPlan>("WHERE Guarantor = ? AND PatNum <> ?", (pat_num, pat_num))?.is_empty() {
-            return not_built("Changing procedure status for a payment plan guarantor (its plans' procedures in the estimates)");
-        }
         let cpoe = self.user_cpoe()?;
         let data = self.ins_data(pat_num)?;
         let today = self.today();
@@ -2010,5 +2024,157 @@ impl Session {
         }
         self.proc_edit_rows(v)?;
         Ok(None)
+    }
+}
+
+/// TimeSpan to the start/end boxes: ToShortTimeString, blank for midnight ("12:00 AM").
+pub fn short_time_of(t: TimeDelta) -> String {
+    let m = t.num_minutes().rem_euclid(24 * 60);
+    if m == 0 {
+        return String::new();
+    }
+    let (h, mm) = (m / 60, m % 60);
+    let h12 = if h % 12 == 0 { 12 } else { h % 12 };
+    format!("{h12}:{mm:02} {}", if h < 12 { "AM" } else { "PM" })
+}
+
+/// DateTime.Parse of a typed time (PIn.DateT): the time of day, None when it does not parse.
+pub fn dt_parse_time(t: &str) -> Option<TimeDelta> {
+    crate::setup_appts::views::parse_time(t)
+}
+
+/// int.Parse of exactly these characters (leading/trailing white space allowed, as NumberStyles.Integer).
+fn int_parse(s: &str) -> Option<i64> {
+    let t = s.trim();
+    if t.is_empty() {
+        return None;
+    }
+    let body = t.strip_prefix(['+', '-']).unwrap_or(t);
+    if body.is_empty() || !body.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    t.parse().ok()
+}
+
+/// The military-time reading ValidateTime and ParseTime share: the first four characters (padded to four) as HHMM.
+fn military(time: &str) -> Option<(i64, i64)> {
+    let m: String = if time.chars().count() < 4 { format!("{time:0>4}") } else { time.to_string() };
+    let ch: Vec<char> = m.chars().collect();
+    let hour = int_parse(&ch[0..2].iter().collect::<String>())?;
+    let minute = int_parse(&ch[2..4].iter().collect::<String>())?;
+    Some((hour, minute))
+}
+
+/// Procedures.ValidateTime: blank, HHMM (hours to 23, minutes to 59) or a time DateTime.Parse reads.
+pub fn validate_time(time: &str) -> bool {
+    if time.is_empty() {
+        return true;
+    }
+    if let Some((h, m)) = military(time) {
+        return h <= 23 && m <= 59;
+    }
+    dt_parse_time(time).is_some()
+}
+
+/// Procedures.ParseTime: HHMM, else DateTime.Parse; midnight (MinValue) when neither reads.
+pub fn parse_time_mil(time: &str) -> TimeDelta {
+    if time.is_empty() {
+        return TimeDelta::zero();
+    }
+    if let Some((h, m)) = military(time) {
+        // new DateTime(1,1,1,hour,minute,0) throws past 23:59 (then DateTime.Parse is tried).
+        if (0..=23).contains(&h) && (0..=59).contains(&m) {
+            return TimeDelta::minutes(h * 60 + m);
+        }
+    }
+    dt_parse_time(time).unwrap_or_default()
+}
+
+/// UpdateFinalMin: the minutes from start to end (HHMM numbers or typed times), None when a box is blank or unreadable.
+pub fn final_minutes(start: &str, end: &str) -> Option<i64> {
+    if start.is_empty() || end.is_empty() {
+        return None;
+    }
+    let read = |t: &str| -> Option<i64> {
+        if let Some(n) = int_parse(t) {
+            return Some(n);
+        }
+        let d = dt_parse_time(t)?;
+        let m = d.num_minutes();
+        Some((m / 60) * 100 + m % 60)
+    };
+    let (a, b) = (read(start)?, read(end)?);
+    Some(((b / 100) * 60 + b % 100) - ((a / 100) * 60 + a % 100))
+}
+
+/// Provider.GetFormalName: "First M. Last, Suffix" (a one-letter middle initial gets a period).
+pub fn provider_formal_name(p: &Provider) -> String {
+    let mut s = format!("{} {}", p.f_name, p.mi);
+    if p.mi.chars().count() == 1 {
+        s.push('.');
+    }
+    if !p.mi.is_empty() {
+        s.push(' ');
+    }
+    s += &p.l_name;
+    if !p.suffix.is_empty() {
+        s += &format!(", {}", p.suffix);
+    }
+    s
+}
+
+impl Session {
+    /// textOrderingProviderOverride: the ordering provider (SetOrderingProvider) or referral (SetOrderingReferral) and
+    /// its NPI ("Missing" when blank); blank for neither or a referral that cannot be read.
+    pub fn proc_order_text(&mut self, prov_order: i64, referral_order: i64) -> Result<String> {
+        let npi = |n: &str| if n.trim().is_empty() { "Missing".to_string() } else { n.to_string() };
+        if prov_order != 0 {
+            let p = self.db.select_one::<Provider>(prov_order)?.unwrap_or_default();
+            return Ok(format!("{}  NPI: {}", provider_formal_name(&p), npi(&p.national_prov_id)));
+        }
+        if referral_order != 0 {
+            if let Some(r) = self.db.select_one::<Referral>(referral_order)? {
+                return Ok(format!("{}  NPI: {}", crate::referrals::referral_name_fl(&r), npi(&r.national_prov_id)));
+            }
+        }
+        Ok(String::new())
+    }
+
+    /// FormIcd9s' list (ICD9s.GetByCodeOrDescription, codes left blank dropped): code and description.
+    pub fn icd9_search(&mut self, text: &str) -> Result<Vec<(String, String)>> {
+        let like = format!("%{text}%");
+        let rows = self.db.rows("SELECT ICD9Code, Description FROM icd9 WHERE ICD9Code LIKE ? OR Description LIKE ?", (like.clone(), like))?;
+        Ok(rows.iter().map(|r| (r[0].as_str().to_string(), r[1].as_str().to_string())).filter(|(c, _)| !c.is_empty()).collect())
+    }
+
+    /// FormIcd10s' grid (Icd10s.GetBySearchText): every space-separated word in the code or the description.
+    pub fn icd10_search(&mut self, text: &str) -> Result<Vec<(String, String)>> {
+        let mut sql = "SELECT Icd10Code, Description FROM icd10 ".to_string();
+        for (i, w) in text.split(' ').enumerate() {
+            let w = crate::appt_lists2::esc(w);
+            sql += if i == 0 { "WHERE " } else { "AND " };
+            sql += &format!("(Icd10Code LIKE '%{w}%' OR Description LIKE '%{w}%') ");
+        }
+        let rows = self.db.rows(&sql, ())?;
+        Ok(rows.iter().map(|r| (r[0].as_str().to_string(), r[1].as_str().to_string())).collect())
+    }
+}
+
+/// The Medical tab's boxes as FillControlsOnStartup loads them from the procedure.
+fn med_from(p: &Procedure) -> ProcMedFields {
+    ProcMedFields {
+        medical_code: p.medical_code.clone(),
+        icd10: p.icd_version != 9,
+        diag: [p.diagnostic_code.clone(), p.diagnostic_code2.clone(), p.diagnostic_code3.clone(), p.diagnostic_code4.clone()],
+        princ_diag: p.is_princ_diag,
+        code_mod: [p.code_mod1.clone(), p.code_mod2.clone(), p.code_mod3.clone(), p.code_mod4.clone()],
+        unit_qty: p.unit_qty.to_string(),
+        unit_type: p.unit_qty_type.0,
+        rev_code: p.rev_code.clone(),
+        drug_unit: p.drug_unit.0,
+        drug_qty: if p.drug_qty != 0.0 { crate::x837::net_g_f32(p.drug_qty) } else { String::new() },
+        prov_order: p.prov_order_override,
+        referral_order: if p.prov_order_override != 0 { 0 } else { p.ordering_referral_num },
+        emergency: p.urgency == ProcUrgency::Emergency,
     }
 }

@@ -118,6 +118,22 @@ fn main() {
                         _ => m.drug_qty = val,
                     }
                 }
+                "tstart" => f.time_start = val.replace('_', " "),
+                "tend" => f.time_end = val.replace('_', " "),
+                "ordprov" | "ordref" | "emerg" => {
+                    let m = f.med.as_mut().expect("the Medical tab is not shown");
+                    match k {
+                        "ordprov" => {
+                            m.prov_order = val.parse().unwrap();
+                            m.referral_order = 0;
+                        }
+                        "ordref" => {
+                            m.referral_order = val.parse().unwrap();
+                            m.prov_order = 0;
+                        }
+                        _ => m.emergency = val == "1",
+                    }
+                }
                 "lock" => lock = true,
                 "nobill" => {
                     if let Err(e) = s.proc_edit_no_bill_ins(&mut v, val == "1") {

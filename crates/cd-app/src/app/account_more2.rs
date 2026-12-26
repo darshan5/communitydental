@@ -161,6 +161,8 @@ impl Main {
                         sig,
                         append_sig: Default::default(),
                         auto_no: None,
+                        med_pick: None,
+                        order_text: None,
                     };
                     self.proc_edit = Some(Box::new(w));
                     self.acct_more.quick_window = Some((proc_num, code));

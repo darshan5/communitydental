@@ -29,7 +29,7 @@ pub(super) struct EditWin {
     pub(super) picking_specialty: bool,
 }
 
-pub(super) struct FeaturesWin {
+pub(in crate::app) struct FeaturesWin {
     pub(super) f: ShowFeatures,
     /// The clinic box's password prompt and its text.
     pub(super) password: Option<String>,

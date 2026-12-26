@@ -174,9 +174,6 @@ impl Main {
                 } else if v.locked {
                     ui.colored_label(Color32::DARK_RED, "Locked");
                 }
-                if v.signed {
-                    ui.weak("Rx and exam sheets from a group note are not built yet in this program.");
-                }
                 if let Some(e) = &w.error {
                     ui.colored_label(Color32::DARK_RED, e);
                 }

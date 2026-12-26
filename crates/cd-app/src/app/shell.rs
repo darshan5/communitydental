@@ -124,6 +124,7 @@ pub(super) struct Main {
     pub tools_more: super::tools_more::State,
     pub note_tools: super::note_tools::State,
     pub tools_more2: super::tools_more2::State,
+    pub school: super::school_tools::State,
     pub acct_more: super::account_more2::State,
     pub discount_plans: super::discount_plans::State,
     pub medical: super::medical::State,
@@ -342,6 +343,7 @@ impl Main {
             tools_more: Default::default(),
             note_tools: Default::default(),
             tools_more2: Default::default(),
+            school: Default::default(),
             acct_more: Default::default(),
             discount_plans: Default::default(),
             medical: Default::default(),
@@ -517,6 +519,7 @@ impl Main {
         result = result.and(self.tools_more_show(ui.ctx()));
         result = result.and(self.note_tools_show(ui.ctx()));
         result = result.and(self.tools_more2_show(ui.ctx()));
+        result = result.and(self.school_show(ui.ctx()));
         result = result.and(self.show_acct_more(ui.ctx()));
         result = result.and(self.discount_plans_show(ui.ctx()));
         result = result.and(self.medical_show(ui.ctx()));
@@ -660,7 +663,9 @@ impl Main {
                     self.tools_more_misc_menu(ui, busy);
                     ui.separator();
                     self.tools_menu_top(ui, busy);
+                    self.school_cert_menu(ui, busy);
                     self.tools_more_dbm_menu(ui, busy);
+                    self.school_eval_menu(ui, busy);
                     self.kiosk_menu(ui, busy);
                     self.tools_menu_mid(ui, busy);
                     self.tools_more2_ortho_menu(ui, busy);
@@ -671,6 +676,7 @@ impl Main {
                         ui.close();
                     }
                     self.tools_menu_bottom(ui, busy);
+                    self.school_wizard_menu(ui, busy);
                 });
                 ui.menu_button("Help", |ui| {
                     if ui.button("About").clicked() {
@@ -1928,6 +1934,8 @@ pub enum PickFor {
     MergeInto,
     /// Merge Patients' patient to merge from.
     MergeFrom,
+    /// Database Maintenance Pat's patient.
+    DbmPat,
     /// The saved treatment plan's responsible party.
     TpRespParty,
 }
@@ -1944,6 +1952,7 @@ impl Main {
             PickFor::MergeInto => self.tools_more_pat_picked(pat_num, true),
             PickFor::MergeFrom => self.tools_more_pat_picked(pat_num, false),
             PickFor::TpRespParty => self.tp_party_picked(pat_num),
+            PickFor::DbmPat => self.pat_dbm_picked(pat_num),
         }
     }
 }

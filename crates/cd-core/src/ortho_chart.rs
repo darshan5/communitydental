@@ -14,6 +14,7 @@ use cd_model::*;
 use chrono::{Local, NaiveDate, NaiveDateTime, Timelike};
 
 pub mod setup;
+pub mod more;
 pub mod sig;
 
 /// The computer name 24.3 logs (Environment.MachineName).

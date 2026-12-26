@@ -383,7 +383,7 @@ pub fn run(s: &mut Session, name: &str, verbose: bool, mode: DbmMode) -> Result<
             }
         }
         "ClaimDeleteWithNoClaimProcs" => {
-            let w = "WHERE NOT EXISTS(SELECT * FROM claimproc WHERE claim.ClaimNum=claimproc.ClaimNum AND IsOverPay=0)";
+            let w = &super::pat_sql("WHERE NOT EXISTS(SELECT * FROM claimproc WHERE claim.ClaimNum=claimproc.ClaimNum AND IsOverPay=0)", "PatNum");
             match mode {
                 DbmMode::Check => {
                     let n = count(s, &format!("SELECT COUNT(*) FROM claim {w}"))?;
@@ -675,7 +675,7 @@ pub fn run(s: &mut Session, name: &str, verbose: bool, mode: DbmMode) -> Result<
             }
         }
         "ClaimProcWithInvalidClaimNum" => {
-            let w = "WHERE claimproc.ClaimNum!=0 AND NOT EXISTS(SELECT * FROM claim WHERE claim.ClaimNum=claimproc.ClaimNum) AND (claimproc.InsPayAmt!=0 OR claimproc.WriteOff!=0)";
+            let w = &super::pat_sql("WHERE claimproc.ClaimNum!=0 AND NOT EXISTS(SELECT * FROM claim WHERE claim.ClaimNum=claimproc.ClaimNum) AND (claimproc.InsPayAmt!=0 OR claimproc.WriteOff!=0)", "claimproc.PatNum");
             match mode {
                 DbmMode::Check => {
                     let n = count(s, &format!("SELECT COUNT(*) FROM claimproc {w}"))?;

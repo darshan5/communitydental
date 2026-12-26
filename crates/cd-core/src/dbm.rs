@@ -39,6 +39,58 @@ pub enum DbmMode {
 /// The Results text of a check that isn't ported yet.
 pub const NOT_BUILT: &str = "This check is not built yet in this program.\r\n";
 
+thread_local! {
+    /// The patient a patient-specific run is for (Database Maintenance Pat); 0 for all patients.
+    static PAT: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
+}
+
+/// The patient of the current patient-specific run, or 0.
+pub(crate) fn pat() -> i64 {
+    PAT.with(|p| p.get())
+}
+
+/// The query limited to the run's patient (`AND col=pat`), put before a top-level GROUP BY / ORDER BY / HAVING;
+/// unchanged when the run is for all patients.
+pub(crate) fn pat_sql(sql: &str, col: &str) -> String {
+    let p = pat();
+    if p <= 0 {
+        return sql.to_string();
+    }
+    let clause = format!(" AND {col}={p} ");
+    let up = sql.to_uppercase();
+    let b = up.as_bytes();
+    let mut depth = 0i32;
+    for i in 0..b.len() {
+        match b[i] {
+            b'(' => depth += 1,
+            b')' => depth -= 1,
+            _ if depth == 0 => {
+                for kw in ["GROUP BY", "ORDER BY", "HAVING"] {
+                    if up[i..].starts_with(kw) && (i == 0 || b[i - 1].is_ascii_whitespace()) {
+                        return format!("{}{}{}", &sql[..i], clause.trim_start(), &sql[i..]);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    format!("{}{}", sql.trim_end(), clause.trim_end())
+}
+
+/// The checks a patient-specific run supports (the rest answer NOT_BUILT there).
+pub const PAT_BUILT: &[&str] = &[
+    "ClaimDeleteWithNoClaimProcs",
+    "ClaimProcDeleteWithInvalidClaimNum",
+    "ClaimProcStatusNotMatchClaim",
+    "ClaimProcWithInvalidClaimNum",
+    "ClaimProcWithInvalidClaimPaymentNum",
+    "PaySplitUnearnedAttachedToCompletedProcedures",
+    "PaySplitWithInvalidPayNum",
+    "ProcedurelogCodeNumInvalid",
+    "ProcedurelogFixInvalidToothranges",
+    "ToothChartInvalidDrawingSegments",
+];
+
 /// Cache.GetAllCachedInvalidTypes: every cached table's signal type, in the enum's order.
 const CACHED_TYPES: &[InvalidType] = &[
     InvalidType::ProcCodes,
@@ -372,6 +424,41 @@ impl Session {
         Ok(r)
     }
 
+    /// FormDatabaseMaintenancePat's run of one method for the patient (patient methods only); for Fix the row's
+    /// last run date too.
+    pub fn dbm_run_pat(&mut self, name: &str, verbose: bool, mode: DbmMode, pat_num: i64) -> Result<String> {
+        if !is_built(name) || !PAT_BUILT.contains(&name) {
+            return Ok(NOT_BUILT.into());
+        }
+        PAT.with(|p| p.set(pat_num));
+        let r = checks::run(self, name, verbose, mode);
+        PAT.with(|p| p.set(0));
+        let r = r?;
+        if mode == DbmMode::Fix {
+            self.db.execute("UPDATE databasemaintenance SET DateLastRun=NOW() WHERE MethodName=?", (name.to_string(),))?;
+        }
+        Ok(r)
+    }
+
+    /// FormDatabaseMaintenancePat_Load: the patient methods (GetMethodsForDisplay with only patient methods), their
+    /// missing rows added, and the lists.
+    pub fn dbm_pat_open(&mut self, clinic_num: i64) -> Result<DbmLists> {
+        let methods: Vec<&'static DbmMethod> = self.dbm_methods(clinic_num)?.into_iter().filter(|m| m.has_pat_num).collect();
+        let have: Vec<String> = self.db.select::<DatabaseMaintenance>("", ())?.into_iter().map(|r| r.method_name).collect();
+        for m in &methods {
+            if !have.iter().any(|h| h == m.name) {
+                let mut r = DatabaseMaintenance { method_name: m.name.into(), ..Default::default() };
+                self.db.insert(&mut r)?;
+            }
+        }
+        self.dbm_lists(&methods)
+    }
+
+    /// FormDatabaseMaintenancePat's SaveLogToFile.
+    pub fn dbm_pat_save_log(&mut self, text: &str) -> Result<()> {
+        self.dbm_save_log_titled("Database Maintenance for Patient - Results: \r\n", text)
+    }
+
     /// FormDatabaseMaintenance_FormClosing after a Fix: a refresh signal for every cached table (DataValid.SetInvalid).
     pub fn dbm_close_signals(&mut self) -> Result<()> {
         for t in CACHED_TYPES {
@@ -389,8 +476,12 @@ impl Session {
 
     /// SaveLogToFile: the run's log appended to today's file in the A to Z DBMLogs folder (only for A to Z storage).
     pub fn dbm_save_log(&mut self, text: &str) -> Result<()> {
+        self.dbm_save_log_titled("Database Maintenance - Results: \r\n", text)
+    }
+
+    fn dbm_save_log_titled(&mut self, title: &str, text: &str) -> Result<()> {
         let Storage::LocalAtoZ(Some(path)) = self.image_storage()? else { return Ok(()) };
-        let text = format!("Database Maintenance - Results: \r\n{text}");
+        let text = format!("{title}{text}");
         let host = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "~INVALID~".into());
         let now = chrono::Local::now().naive_local();
         let mut s = format!("{} - Computer Name: {host}{}\r\n", now.format("%-m/%-d/%Y %-I:%M:%S %p"), "-".repeat(45));

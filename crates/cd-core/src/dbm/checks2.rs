@@ -192,7 +192,10 @@ pub fn run(s: &mut Session, name: &str, verbose: bool, mode: DbmMode) -> Result<
         return Ok(log);
     }
     if let Some(m) = KEYED.iter().find(|m| m.name == name) {
-        let rows = s.db.rows_text(m.select)?;
+        // ClaimProcWithInvalidClaimPaymentNum takes the patient of a patient-specific run.
+        let pat_col = if name == "ClaimProcWithInvalidClaimPaymentNum" { "claimproc.PatNum" } else { "" };
+        let sel = if pat_col.is_empty() { m.select.to_string() } else { super::pat_sql(m.select, pat_col) };
+        let rows = s.db.rows_text(&sel)?;
         if m.early_empty && rows.is_empty() && !verbose {
             return Ok(log);
         }
@@ -204,6 +207,7 @@ pub fn run(s: &mut Session, name: &str, verbose: bool, mode: DbmMode) -> Result<
             }
             DbmMode::Fix => {
                 let fix = prefs_in(s, m.fix)?;
+                let fix = if pat_col.is_empty() { fix } else { super::pat_sql(&fix, pat_col) };
                 let text = prefs_in(s, m.log.2)?;
                 let keys_in = rows.iter().map(|r| r[0].as_i64().to_string()).collect::<Vec<_>>().join(",");
                 let affected = if !fix.contains("{keys}") {
@@ -939,7 +943,7 @@ pub fn run(s: &mut Session, name: &str, verbose: bool, mode: DbmMode) -> Result<
             if name == "PatientNoClinicSet" && !crate::clinics::enabled(&mut s.db)? {
                 return Ok(log);
             }
-            let rows = s.db.rows_text(match name {
+            let sql = match name {
                 "ClaimProcStatusNotMatchClaim" => "SELECT claim.PatNum,claim.DateService,claimproc.ProcDate,claimproc.CodeSent,claimproc.FeeBilled FROM claimproc,claim WHERE claimproc.ClaimNum=claim.ClaimNum AND claim.ClaimStatus='R' AND IsOverpay=0 AND claimproc.Status=0 ",
                 "PatientPriProvHidden" => "SELECT provider.ProvNum,provider.Abbr FROM provider INNER JOIN patient ON patient.PriProv=provider.ProvNum WHERE provider.IsHidden=1 GROUP BY provider.ProvNum",
                 "ClaimProcPreauthNotMatchClaim" => "SELECT claim.PatNum,claim.DateService,claimproc.ProcDate,claimproc.CodeSent,claimproc.FeeBilled FROM claimproc,claim WHERE claimproc.ClaimNum=claim.ClaimNum AND claim.ClaimType='PreAuth' AND claimproc.Status!=2",
@@ -949,7 +953,9 @@ pub fn run(s: &mut Session, name: &str, verbose: bool, mode: DbmMode) -> Result<
                 "AppointmentCompleteWithTpAttached" => "SELECT DISTINCT appointment.PatNum, CONCAT(LName,', ',FName) AS PatName, AptDateTime FROM appointment INNER JOIN patient ON patient.PatNum=appointment.PatNum INNER JOIN procedurelog ON procedurelog.AptNum=appointment.AptNum WHERE AptStatus=2 AND procedurelog.ProcStatus=1 ORDER BY PatName",
                 "PatientNoClinicSet" => "SELECT PatNum,LName,FName FROM patient WHERE ClinicNum=0 AND PatStatus!=4",
                 _ => "SELECT patient.PatNum,patient.LName,patient.FName,COUNT(*) FROM patplan INNER JOIN patient ON patient.PatNum=patplan.PatNum GROUP BY patplan.PatNum,patplan.Ordinal HAVING COUNT(*)>1",
-            })?;
+            };
+            let sql = if name == "ClaimProcStatusNotMatchClaim" { super::pat_sql(sql, "claimproc.PatNum") } else { sql.to_string() };
+            let rows = s.db.rows_text(&sql)?;
             if rows.is_empty() && !verbose {
                 return Ok(log);
             }

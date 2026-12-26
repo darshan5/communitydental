@@ -371,7 +371,7 @@ pub fn run(s: &mut Session, name: &str, verbose: bool, mode: DbmMode) -> Result<
             }
         }
         "PaySplitUnearnedAttachedToCompletedProcedures" => {
-            let procs = longs(s, "SELECT paysplit.ProcNum,SUM(paysplit.SplitAmt) SumUnearned FROM paysplit INNER JOIN procedurelog ON paysplit.ProcNum=procedurelog.ProcNum WHERE paysplit.UnearnedType > 0 AND paysplit.ProcNum > 0 AND procedurelog.ProcStatus=2 GROUP BY paysplit.ProcNum HAVING SumUnearned > 0")?;
+            let procs = longs(s, &super::pat_sql("SELECT paysplit.ProcNum,SUM(paysplit.SplitAmt) SumUnearned FROM paysplit INNER JOIN procedurelog ON paysplit.ProcNum=procedurelog.ProcNum WHERE paysplit.UnearnedType > 0 AND paysplit.ProcNum > 0 AND procedurelog.ProcStatus=2 GROUP BY paysplit.ProcNum HAVING SumUnearned > 0", "paysplit.PatNum"))?;
             let splits = if procs.is_empty() { vec![] } else { longs(s, &format!("SELECT SplitNum FROM paysplit WHERE paysplit.UnearnedType > 0 AND paysplit.ProcNum IN({})", join(&procs)))? };
             match mode {
                 DbmMode::Check => {
@@ -393,7 +393,7 @@ pub fn run(s: &mut Session, name: &str, verbose: bool, mode: DbmMode) -> Result<
             }
         }
         "PaySplitWithInvalidPayNum" => {
-            let pays = longs(s, "SELECT paysplit.PayNum FROM paysplit WHERE NOT EXISTS(SELECT * FROM payment WHERE paysplit.PayNum=payment.PayNum) GROUP BY paysplit.PayNum")?;
+            let pays = longs(s, &super::pat_sql("SELECT paysplit.PayNum FROM paysplit WHERE NOT EXISTS(SELECT * FROM payment WHERE paysplit.PayNum=payment.PayNum) GROUP BY paysplit.PayNum", "paysplit.PatNum"))?;
             let rows = if pays.is_empty() { vec![] } else { s.db.rows_text(&format!("SELECT PayNum,PatNum,DatePay,DateEntry,SUM(SplitAmt) SplitAmt_,COUNT(*) Count_ FROM paysplit WHERE PayNum IN({}) GROUP BY PayNum", join(&pays)))? };
             let found: i64 = rows.iter().map(|r| r[5].as_i64()).sum();
             match mode {
@@ -433,7 +433,7 @@ pub fn run(s: &mut Session, name: &str, verbose: bool, mode: DbmMode) -> Result<
                         fixed += r[5].as_i64();
                     }
                     if zero {
-                        let t = s.db.rows_text("SELECT PatNum,DatePay,DateEntry,SUM(SplitAmt) SplitAmt_,COUNT(*) Count_ FROM paysplit WHERE PayNum=0 GROUP BY PatNum,DatePay")?;
+                        let t = s.db.rows_text(&super::pat_sql("SELECT PatNum,DatePay,DateEntry,SUM(SplitAmt) SplitAmt_,COUNT(*) Count_ FROM paysplit WHERE PayNum=0 GROUP BY PatNum,DatePay", "PatNum"))?;
                         for r in &t {
                             let mut p = Payment {
                                 pay_type: first_type(&types)?,
@@ -529,7 +529,7 @@ pub fn run(s: &mut Session, name: &str, verbose: bool, mode: DbmMode) -> Result<
             }
         }
         "ProcedurelogCodeNumInvalid" => {
-            let sel = "SELECT ProcNum FROM procedurelog WHERE NOT EXISTS(SELECT * FROM procedurecode WHERE procedurecode.CodeNum=procedurelog.CodeNum)";
+            let sel = &super::pat_sql("SELECT ProcNum FROM procedurelog WHERE NOT EXISTS(SELECT * FROM procedurecode WHERE procedurecode.CodeNum=procedurelog.CodeNum)", "patNum");
             match mode {
                 DbmMode::Check => {
                     let n = longs(s, sel)?.len();
@@ -548,7 +548,7 @@ pub fn run(s: &mut Session, name: &str, verbose: bool, mode: DbmMode) -> Result<
                             c.code_num
                         }
                     };
-                    let n = exec(s, &format!("UPDATE procedurelog SET CodeNum={bad} WHERE NOT EXISTS (SELECT * FROM procedurecode WHERE procedurecode.CodeNum=procedurelog.CodeNum)"))?;
+                    let n = exec(s, &super::pat_sql(&format!("UPDATE procedurelog SET CodeNum={bad} WHERE NOT EXISTS (SELECT * FROM procedurecode WHERE procedurecode.CodeNum=procedurelog.CodeNum)"), "patNum"))?;
                     let logs: Vec<Log> = procs.iter().map(|k| dlog(*k, DbmLogFKeyType::Procedure, DbmLogActionType::Update, "Procedure fixed with invalid CodeNum from ProcedurelogCodeNumInvalid.")).collect();
                     if n > 0 || verbose {
                         insert_logs(s, name, &logs)?;
@@ -560,13 +560,13 @@ pub fn run(s: &mut Session, name: &str, verbose: bool, mode: DbmMode) -> Result<
         }
         "ProcedurelogFixInvalidToothranges" => match mode {
             DbmMode::Check => {
-                let n = count(s, "SELECT COUNT(*) FROM procedurelog WHERE ToothRange REGEXP '[A-Z]{2}|[0-9]{3}'")?;
+                let n = count(s, &super::pat_sql("SELECT COUNT(*) FROM procedurelog WHERE ToothRange REGEXP '[A-Z]{2}|[0-9]{3}'", "PatNum"))?;
                 if n > 0 || verbose {
                     log += &format!("Procedures found with invalid ToothRange: {n}\r\n");
                 }
             }
             DbmMode::Fix => {
-                let rows = s.db.rows_text("SELECT PatNum,ProcNum,ToothRange FROM procedurelog WHERE ToothRange REGEXP '[A-Z]{2}|[0-9]{3}'")?;
+                let rows = s.db.rows_text(&super::pat_sql("SELECT PatNum,ProcNum,ToothRange FROM procedurelog WHERE ToothRange REGEXP '[A-Z]{2}|[0-9]{3}'", "PatNum"))?;
                 let mut logs = vec![];
                 let mut fixed = 0;
                 for r in &rows {
@@ -1047,7 +1047,7 @@ pub fn run(s: &mut Session, name: &str, verbose: bool, mode: DbmMode) -> Result<
             }
         }
         "ToothChartInvalidDrawingSegments" => {
-            let nums = longs(s, "SELECT ToothInitialNum FROM toothinitial WHERE (DrawingSegment LIKE '%,;%' OR DrawingSegment LIKE '%;,%' OR DrawingSegment LIKE ',%' OR DrawingSegment LIKE '%,') ")?;
+            let nums = longs(s, &super::pat_sql("SELECT ToothInitialNum FROM toothinitial WHERE (DrawingSegment LIKE '%,;%' OR DrawingSegment LIKE '%;,%' OR DrawingSegment LIKE ',%' OR DrawingSegment LIKE '%,') ", "PatNum"))?;
             match mode {
                 DbmMode::Check => {
                     if !nums.is_empty() || verbose {
