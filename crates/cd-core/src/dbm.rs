@@ -6,6 +6,9 @@ mod checks;
 mod check_tables;
 mod checks2;
 mod checks3;
+mod checks4;
+mod checks5;
+mod checks6;
 pub mod list;
 
 use crate::grid::{cells, Grid};
@@ -36,9 +39,87 @@ pub enum DbmMode {
 /// The Results text of a check that isn't ported yet.
 pub const NOT_BUILT: &str = "This check is not built yet in this program.\r\n";
 
+/// Cache.GetAllCachedInvalidTypes: every cached table's signal type, in the enum's order.
+const CACHED_TYPES: &[InvalidType] = &[
+    InvalidType::ProcCodes,
+    InvalidType::Prefs,
+    InvalidType::Views,
+    InvalidType::AutoCodes,
+    InvalidType::Carriers,
+    InvalidType::ClearHouses,
+    InvalidType::Computers,
+    InvalidType::InsCats,
+    InvalidType::Employees,
+    InvalidType::Defs,
+    InvalidType::Email,
+    InvalidType::Letters,
+    InvalidType::QuickPaste,
+    InvalidType::Security,
+    InvalidType::Programs,
+    InvalidType::ToolButsAndMounts,
+    InvalidType::Providers,
+    InvalidType::ClaimForms,
+    InvalidType::ZipCodes,
+    InvalidType::LetterMerge,
+    InvalidType::DentalSchools,
+    InvalidType::Operatories,
+    InvalidType::Sites,
+    InvalidType::Pharmacies,
+    InvalidType::Sheets,
+    InvalidType::RecallTypes,
+    InvalidType::FeeScheds,
+    InvalidType::DisplayFields,
+    InvalidType::PatFields,
+    InvalidType::AccountingAutoPays,
+    InvalidType::ProcButtons,
+    InvalidType::Diseases,
+    InvalidType::Languages,
+    InvalidType::AutoNotes,
+    InvalidType::ElectIDs,
+    InvalidType::Employers,
+    InvalidType::ProviderIdents,
+    InvalidType::InsFilingCodes,
+    InvalidType::ReplicationServers,
+    InvalidType::Automation,
+    InvalidType::TimeCardRules,
+    InvalidType::Vaccines,
+    InvalidType::HL7Defs,
+    InvalidType::DictCustoms,
+    InvalidType::Wiki,
+    InvalidType::Sops,
+    InvalidType::EhrCodes,
+    InvalidType::AppointmentTypes,
+    InvalidType::Medications,
+    InvalidType::ProviderErxs,
+    InvalidType::StateAbbrs,
+    InvalidType::RequiredFields,
+    InvalidType::Ebills,
+    InvalidType::UserClinics,
+    InvalidType::OrthoChartTabs,
+    InvalidType::SigMessages,
+    InvalidType::ClinicPrefs,
+    InvalidType::SmsBlockPhones,
+    InvalidType::ClinicErxs,
+    InvalidType::DisplayReports,
+    InvalidType::UserQueries,
+    InvalidType::SmsPhones,
+    InvalidType::Referral,
+    InvalidType::ProcMultiVisits,
+    InvalidType::ProviderClinicLink,
+    InvalidType::PhoneEmpDefaults,
+    InvalidType::UserOdPrefs,
+    InvalidType::JobTeams,
+    InvalidType::LimitedBetaFeature,
+    InvalidType::ERoutingDef,
+    InvalidType::FlowActionDef,
+    InvalidType::FlowDefLink,
+    InvalidType::CodeGroups,
+    InvalidType::WebChatAiAssistants,
+];
+
 /// Whether the method's Check / Fix / Break Down is ported.
 pub fn is_built(name: &str) -> bool {
-    checks::BUILT.contains(&name) || checks2::BUILT.contains(&name)
+    checks::BUILT.contains(&name) || checks2::BUILT.contains(&name) || checks4::BUILT.contains(&name) || checks5::BUILT.contains(&name) || checks6::BUILT.contains(&name)
 }
 
 /// The method by name.
@@ -289,6 +370,21 @@ impl Session {
             self.db.execute("UPDATE databasemaintenance SET DateLastRun=NOW() WHERE MethodName=?", (name.to_string(),))?;
         }
         Ok(r)
+    }
+
+    /// FormDatabaseMaintenance_FormClosing after a Fix: a refresh signal for every cached table (DataValid.SetInvalid).
+    pub fn dbm_close_signals(&mut self) -> Result<()> {
+        for t in CACHED_TYPES {
+            let mut sig = Signalod { i_type: *t, ..Default::default() };
+            if *t == InvalidType::UserOdPrefs {
+                sig.f_key = self.user.user_num;
+                sig.f_key_type = "UserOd".into();
+            } else {
+                sig.f_key_type = "Undefined".into();
+            }
+            self.db.insert(&mut sig)?;
+        }
+        Ok(())
     }
 
     /// SaveLogToFile: the run's log appended to today's file in the A to Z DBMLogs folder (only for A to Z storage).

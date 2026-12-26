@@ -123,6 +123,7 @@ pub(super) struct Main {
     pub tools: super::tools::State,
     pub tools_more: super::tools_more::State,
     pub note_tools: super::note_tools::State,
+    pub tools_more2: super::tools_more2::State,
     pub acct_more: super::account_more2::State,
     pub discount_plans: super::discount_plans::State,
     pub medical: super::medical::State,
@@ -340,6 +341,7 @@ impl Main {
             tools: Default::default(),
             tools_more: Default::default(),
             note_tools: Default::default(),
+            tools_more2: Default::default(),
             acct_more: Default::default(),
             discount_plans: Default::default(),
             medical: Default::default(),
@@ -514,6 +516,7 @@ impl Main {
         result = result.and(self.tools_show(ui.ctx()));
         result = result.and(self.tools_more_show(ui.ctx()));
         result = result.and(self.note_tools_show(ui.ctx()));
+        result = result.and(self.tools_more2_show(ui.ctx()));
         result = result.and(self.show_acct_more(ui.ctx()));
         result = result.and(self.discount_plans_show(ui.ctx()));
         result = result.and(self.medical_show(ui.ctx()));
@@ -660,6 +663,7 @@ impl Main {
                     self.tools_more_dbm_menu(ui, busy);
                     self.kiosk_menu(ui, busy);
                     self.tools_menu_mid(ui, busy);
+                    self.tools_more2_ortho_menu(ui, busy);
                     // The public health items hide with EasyHidePublicHealth.
                     let hide = self.session.db.pref("EasyHidePublicHealth").ok().flatten().is_some_and(|v| v == "1");
                     if !hide && ui.add_enabled(!busy, Button::new("Public Health Screening")).clicked() {

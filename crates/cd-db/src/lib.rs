@@ -124,6 +124,19 @@ impl Db {
         Ok(self.conn.affected_rows())
     }
 
+    /// Runs a statement and gives the rows it matched, as the original program's connector counts them (found rows):
+    /// an UPDATE that leaves a matched row as it was still counts it.
+    pub fn execute_matched(&mut self, sql: &str) -> Result<u64> {
+        self.conn.exec_drop(sql, ())?;
+        let info = self.conn.info_str();
+        if let Some(rest) = info.strip_prefix("Rows matched: ") {
+            if let Some(n) = rest.split_whitespace().next().and_then(|n| n.parse().ok()) {
+                return Ok(n);
+            }
+        }
+        Ok(self.conn.affected_rows())
+    }
+
     /// Rows of one table. `rest` is what follows "FROM table".
     pub fn select<T: Table>(&mut self, rest: &str, params: impl Into<Params>) -> Result<Vec<T>> {
         self.query(&format!("SELECT {0}.* FROM {0} {rest}", T::NAME), params)

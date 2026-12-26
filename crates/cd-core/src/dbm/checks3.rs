@@ -548,7 +548,7 @@ pub fn run(s: &mut Session, name: &str, verbose: bool, mode: DbmMode) -> Result<
                 DbmMode::Breakdown => {}
             }
         }
-        _ => return Ok(super::NOT_BUILT.into()),
+        _ => return super::checks4::run(s, name, verbose, mode),
     }
     Ok(log)
 }

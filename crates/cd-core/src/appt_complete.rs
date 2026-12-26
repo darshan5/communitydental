@@ -401,6 +401,11 @@ impl Session {
         Ok(())
     }
 
+    /// ProcedureCodes.GetOrthoBandingCodeNums, for the other windows.
+    pub(crate) fn ortho_banding_code_nums_pub(&mut self) -> Result<Vec<i64>> {
+        self.ortho_banding_code_nums()
+    }
+
     /// ProcedureCodes.GetOrthoBandingCodeNums: OrthoPlacementProcsList, or every code starting with D8.
     fn ortho_banding_code_nums(&mut self) -> Result<Vec<i64>> {
         let list = self.db.pref("OrthoPlacementProcsList")?.unwrap_or_default();
@@ -598,7 +603,7 @@ pub(crate) fn prov_from_appt(appt: &Appointment, code: &ProcedureCode) -> i64 {
 }
 
 /// CodeBase.DateSpan: whole years, then whole months, then days (rounded up) between two dates.
-fn date_span(a: chrono::NaiveDate, b: chrono::NaiveDate) -> (i32, i32, i32) {
+pub(crate) fn date_span(a: chrono::NaiveDate, b: chrono::NaiveDate) -> (i32, i32, i32) {
     let (before, after) = if a <= b { (a, b) } else { (b, a) };
     let add_years = |d: chrono::NaiveDate, y: i32| d.checked_add_months(chrono::Months::new(12 * y as u32)).unwrap_or(d);
     let add_months = |d: chrono::NaiveDate, m: i32| d.checked_add_months(chrono::Months::new(m as u32)).unwrap_or(d);

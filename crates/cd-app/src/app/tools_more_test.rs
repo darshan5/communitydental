@@ -128,7 +128,8 @@ fn database_maintenance_and_merges() {
         let w = main(&mut h).tools_more.dbm.as_ref().unwrap();
         assert!(w.run.is_none());
         assert_eq!(w.res_checks[a], "Done.  No maintenance needed.");
-        assert_eq!(w.res_checks[b], cd_core::dbm::NOT_BUILT);
+        // Every check is ported now; this one reports cdtest's orphaned claim (if any) in its own words.
+        assert!(w.res_checks[b].is_empty() || w.res_checks[b].starts_with("Claims found with no claimprocs: "), "{}", w.res_checks[b]);
     }
     // Explain with one method selected.
     let e = idx(&mut h, "UserodDuplicateUser");

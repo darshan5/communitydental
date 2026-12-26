@@ -102,6 +102,8 @@ pub(super) struct DbmWin {
     pub update_in_progress: String,
     pub skip_check_table: bool,
     pub tools: Vec<(&'static str, &'static str)>,
+    /// A Fix ran: every cached table gets a refresh signal when the window closes.
+    pub cache_invalid: bool,
 }
 
 #[derive(Default)]
@@ -127,12 +129,12 @@ const MISC_TOOLS: &[(&str, bool)] = &[
     ("Merge Patients", true),
     ("Merge Providers", true),
     ("Merge Referrals", true),
-    ("Move Subscribers", false),
-    ("Patient Status Setter", false),
+    ("Move Subscribers", true),
+    ("Patient Status Setter", true),
     ("Procedure Lock Tool", true),
     ("Service Manager", false),
     ("Shutdown All Workstations", false),
-    ("Telephone Numbers", false),
+    ("Telephone Numbers", true),
     ("Test Latency", false),
 ];
 
@@ -149,7 +151,9 @@ impl Main {
                 let r = ui.add_enabled(!busy && *built, Button::new(*name));
                 let r = if *built { r } else { r.on_disabled_hover_text("Not built yet in this program.") };
                 if r.clicked() {
-                    if super::note_tools::MISC_BUILT.contains(name) {
+                    if super::tools_more2::MISC.contains(name) {
+                        self.tools_more2_open(name);
+                    } else if super::note_tools::MISC_BUILT.contains(name) {
                         self.note_tools_misc_open(name);
                     } else {
                         self.tools_more_open(name);
@@ -220,6 +224,7 @@ impl Main {
                         update_in_progress: s.db.pref("UpdateInProgressOnComputerName")?.unwrap_or_default(),
                         skip_check_table: matches!(s.db.pref("DatabaseMaintenanceSkipCheckTable")?.unwrap_or_default().as_str(), "1" | "true"),
                         tools: dbm::tools_rows(medical, admin, opt_off, rc),
+                        cache_invalid: false,
                     });
                 }
                 _ => {}
@@ -868,6 +873,9 @@ fn dbm_window(ctx: &egui::Context, st: &mut State, s: &mut Session) {
         Some("check") | Some("fix") | Some("checkold") | Some("fixold") => {
             let old = matches!(act, Some("checkold") | Some("fixold"));
             let mode = if matches!(act, Some("fix") | Some("fixold")) { DbmMode::Fix } else { DbmMode::Check };
+            if mode == DbmMode::Fix {
+                w.cache_invalid = true;
+            }
             match s.dbm_run_question() {
                 Ok(Some((ok_cancel, q))) => {
                     w.pending_run = Some((old, mode));
@@ -901,6 +909,11 @@ fn dbm_window(ctx: &egui::Context, st: &mut State, s: &mut Session) {
     if !open && !running {
         let user = s.user.clone();
         let _ = cd_core::security_log::write(&mut s.db, &user, EnumPermType::Setup, 0, "Database Maintenance", 0);
+        if w.cache_invalid {
+            if let Err(e) = s.dbm_close_signals() {
+                st.msgs.push_back(e.0);
+            }
+        }
         st.dbm = None;
     }
 }

@@ -776,6 +776,18 @@ impl Session {
         self.employer_num(name)
     }
 
+    /// InsPlans.Update with the old plan: the changed columns and their edit log entries.
+    pub(crate) fn ins_plan_update_logged(&mut self, new: &InsPlan, old: &InsPlan) -> Result<()> {
+        self.db.update(new, old)?;
+        let descript = format!("{} - {}", new.group_num, new.group_name);
+        for ((field, nv), (_, ov)) in plan_fields(new).iter().zip(&plan_fields(old)) {
+            if nv != ov {
+                self.ins_edit_log(field, ov, nv, InsEditLogType::InsPlan, new.plan_num, 0, &descript)?;
+            }
+        }
+        Ok(())
+    }
+
     /// InsEditLogs.MakeLogEntry with its values, for the other windows that add plans.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn ins_edit_log_pub(&mut self, field: &str, old: &str, new: &str, log_type: InsEditLogType, f_key: i64, parent: i64, descript: &str) -> Result<()> {

@@ -1235,6 +1235,11 @@ impl Session {
 
     /// HistAppointments.CreateHistoryEntry: a copy of the appointment as it now is, with who changed it.
     pub(crate) fn history_entry(&mut self, appt: &Appointment, action: HistAppointmentAction) -> Result<()> {
+        self.history_entry_num(appt, action).map(|_| ())
+    }
+
+    /// HistAppointments.CreateHistoryEntry, returning the new row's key.
+    pub(crate) fn history_entry_num(&mut self, appt: &Appointment, action: HistAppointmentAction) -> Result<i64> {
         let mut h = HistAppointment::default();
         // HistAppointment.SetAppt copies every field the two tables share.
         for (i, col) in <HistAppointment as cd_model::table::Table>::COLS.iter().enumerate() {
@@ -1245,8 +1250,7 @@ impl Session {
         h.hist_user_num = self.user.user_num;
         h.hist_appt_action = action;
         // ApptSource is the user's eService type, which ordinary users do not have.
-        self.db.insert(&mut h)?;
-        Ok(())
+        Ok(self.db.insert(&mut h)?)
     }
 }
 

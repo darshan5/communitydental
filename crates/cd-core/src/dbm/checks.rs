@@ -170,8 +170,9 @@ pub(super) fn longs(s: &mut Session, sql: &str) -> Result<Vec<i64>> {
     Ok(s.db.rows_text(sql)?.iter().map(|r| r[0].as_i64()).collect())
 }
 
+/// Db.NonQ: the rows the statement matched (24.3's connector reports found rows, not changed rows).
 pub(super) fn exec(s: &mut Session, sql: &str) -> Result<i64> {
-    Ok(s.db.execute(sql, ())? as i64)
+    Ok(s.db.execute_matched(sql)? as i64)
 }
 
 pub(super) fn signal(s: &mut Session, t: InvalidType) -> Result<()> {

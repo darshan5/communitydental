@@ -39,6 +39,13 @@ pub struct InsData {
     pub(crate) has_ortho_cases: bool,
 }
 
+impl InsData {
+    /// ComputeEstimates' isForOrtho: estimates are added for a completed procedure even when older than today.
+    pub(crate) fn set_for_ortho(&mut self) {
+        self.prefs.claim_procs_allowed_to_backdate = true;
+    }
+}
+
 /// The settings estimates read.
 #[derive(Default)]
 pub(crate) struct EstimatePrefs {

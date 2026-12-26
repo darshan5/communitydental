@@ -555,7 +555,7 @@ impl Session {
     }
 
     /// Carriers.GetByNameAndPhone: the first carrier (by name) with this name and phone, else a new one with its entry.
-    fn carrier_by_name_and_phone(&mut self, name: &str, phone: &str) -> Result<Carrier> {
+    pub(crate) fn carrier_by_name_and_phone(&mut self, name: &str, phone: &str) -> Result<Carrier> {
         if let Some(c) = self.db.select::<Carrier>("WHERE CarrierName = ? AND Phone = ? ORDER BY CarrierName", (name.to_string(), phone.to_string()))?.into_iter().find(|c| c.carrier_name == name && c.phone == phone) {
             return Ok(c);
         }
