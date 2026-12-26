@@ -1,0 +1,66 @@
+name: Release (Windows x64)
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build
+        run: cargo build --release -p cd-app --locked
+
+      - name: Version
+        id: ver
+        shell: bash
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then v="${GITHUB_REF#refs/tags/v}"; else v="0.0.0-dev"; fi
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+
+      - name: Installer
+        shell: pwsh
+        run: |
+          if (-not (Get-Command iscc -ErrorAction SilentlyContinue)) { choco install innosetup -y --no-progress }
+          $iscc = (Get-Command iscc -ErrorAction SilentlyContinue).Source
+          if (-not $iscc) { $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" }
+          & $iscc "/DAppVersion=${{ steps.ver.outputs.version }}" installer\communitydental.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Portable zip
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force portable | Out-Null
+          Copy-Item target\release\community-dental.exe, LICENSE, LICENSE-GPL-2.0.txt, LICENSE-GPL-3.0.txt, NOTICE, README.md, REMAINING.md portable\
+          Compress-Archive -Path portable\* -DestinationPath dist\CommunityDental-portable-x64.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: community-dental-windows-x64
+          path: dist/*
+
+      - name: Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: Community Dental ${{ steps.ver.outputs.version }}
+          body: |
+            Windows x64 build of Community Dental, a Rust drop-in replacement for Open Dental 24.3 (same database, can run side by side).
+
+            **Development has stopped; this is the final release.** See REMAINING.md for what is not built. Tested only on copies of the demo database: back up your database and try it on a copy first. No warranty (AGPL-3.0-or-later). Not a product of Open Dental Software, Inc.
+
+            - `CommunityDental-Setup-x64.exe`: installer
+            - `CommunityDental-portable-x64.zip`: the program without installing
+          files: |
+            dist/CommunityDental-Setup-x64.exe
+            dist/CommunityDental-portable-x64.zip
