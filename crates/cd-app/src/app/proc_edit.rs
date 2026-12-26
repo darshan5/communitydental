@@ -72,6 +72,16 @@ impl ProcEditWindow {
         Ok(ProcEditWindow { view, fields, question: None, answered: vec![], from_set_complete: false, confirm_delete: false, message: None, error: None, new_from: Some(tx), reload_adjustments: false, picker: None, overpaid: None, append: None, locking_allowed, est_pick: None, est: None, sig, append_sig: Default::default(), auto_no: None })
     }
 
+    /// A procedure Edit Appointment's Add just inserted (still deleted in the database), opened as new with the status
+    /// Save gives it.
+    pub fn open_new_with_status(s: &mut Session, proc_num: i64, status: cd_model::ProcStat) -> cd_core::Result<ProcEditWindow> {
+        let view = s.proc_edit_open_as(proc_num, true, Some(status))?;
+        let fields = s.proc_edit_fields(&view);
+        let locking_allowed = s.db.pref("ProcLockingIsAllowed")?.as_deref() == Some("1");
+        let sig = super::sig_box::SigBox::shown(&view.sig_shown);
+        Ok(ProcEditWindow { view, fields, question: None, answered: vec![], from_set_complete: false, confirm_delete: false, message: None, error: None, new_from: None, reload_adjustments: false, picker: None, overpaid: None, append: None, locking_allowed, est_pick: None, est: None, sig, append_sig: Default::default(), auto_no: None })
+    }
+
     /// Edit Procedure for a procedure charted with a No to its auto code question, with the panel's status.
     pub fn open_auto_no(s: &mut Session, proc_num: i64, next: AutoNoNext) -> cd_core::Result<ProcEditWindow> {
         let status = match &next {

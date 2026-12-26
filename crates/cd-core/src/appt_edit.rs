@@ -680,25 +680,34 @@ impl Session {
         Ok(g)
     }
 
-    /// FormApptEdit.GetLabCaseDescript.
+    /// FormApptEdit.GetLabCaseDescript, for the appointment's lab cases (LabCases.GetForApt): each lab and its state;
+    /// a checked or received case ends the text there.
     fn lab_descript(&mut self, appt: &Appointment) -> Result<String> {
+        if appt.apt_num == 0 {
+            return Ok(String::new());
+        }
         let column = if appt.apt_status == ApptStatus::Planned { "PlannedAptNum" } else { "AptNum" };
-        let Some(lab) = self.db.select::<LabCase>(&format!("WHERE {column} = ?"), (appt.apt_num,))?.pop() else { return Ok(String::new()) };
-        let name = self.db.select_one::<Laboratory>(lab.laboratory_num)?.map(|l| l.description).unwrap_or_default();
-        let mut s = name;
-        if lab.date_time_checked.year() > 1880 {
-            s += ", Quality Checked";
-        } else if lab.date_time_recd.year() > 1880 {
-            s += ", Received";
-        } else if lab.date_time_sent.year() > 1880 {
-            s += ", Sent";
-            if lab.date_time_due.year() > 1880 {
-                s += &format!(", Due: {} {}", lab.date_time_due.format("%a"), short_date(lab.date_time_due.date()));
+        let cases = self.db.select::<LabCase>(&format!("WHERE {column} = ?"), (appt.apt_num,))?;
+        let mut s = String::new();
+        for lab in cases {
+            if !s.is_empty() {
+                s += "\r\n";
             }
-        } else {
-            s += ", Not Sent";
+            match self.db.select_one::<Laboratory>(lab.laboratory_num)? {
+                Some(l) => s += &l.description,
+                None => s += "ERROR retrieving laboratory.",
+            }
+            if lab.date_time_checked.year() > 1880 {
+                s += ", Quality Checked";
+                return Ok(s);
+            }
+            if lab.date_time_recd.year() > 1880 {
+                s += ", Received";
+                return Ok(s);
+            }
+            s += if lab.date_time_sent.year() > 1880 { ", Sent" } else { ", Not Sent" };
             if lab.date_time_due.year() > 1880 {
-                s += &format!(", Due: {} {}", lab.date_time_due.format("%a"), short_date(lab.date_time_due.date()));
+                s += &format!(", Due: {} {} {}", lab.date_time_due.format("%a"), short_date_raw(lab.date_time_due.date()), short_time(lab.date_time_due));
             }
         }
         Ok(s)
@@ -890,6 +899,13 @@ impl Session {
         }
         let mut appt = old.clone();
         appt.pattern = c.pattern.clone();
+        // The slider keeps the secondary pattern as long as the pattern (ControlApptProvSlider), cut or padded with '/'.
+        let len = appt.pattern.chars().count();
+        let mut sec: String = appt.pattern_secondary.chars().take(len).collect();
+        while sec.chars().count() < len {
+            sec.push('/');
+        }
+        appt.pattern_secondary = sec;
         appt.priority = if c.asap { ApptPriority::ASAP } else { ApptPriority::Normal };
         appt.unsched_status = c.unsched_status;
         appt.confirmed = c.confirmed;
@@ -1234,6 +1250,9 @@ pub fn parse_short_time(text: &str) -> Option<NaiveTime> {
 fn _unused(t: NaiveDateTime) -> u32 {
     t.hour()
 }
+
+mod more;
+pub use more::{DeleteProcsAsk, LabCaseEdit, PlanPickRow};
 
 #[cfg(test)]
 mod tests {

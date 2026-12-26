@@ -1,4 +1,4 @@
-//! Tools menu windows and the Account's repeating charges on cdtest, with fixtures of our own (patients 9740-9742 named
+//! Tools menu windows and the Account's repeating charges on cdtest, with fixtures of our own (patients 9740-9743 named
 //! Zztoolkit, the billing type Zztoolkit): Edit Repeat Charge (code picker, Save, the audit entries, Manual, Delete),
 //! Tools > Repeating Charges posting, Billing/Finance Charges' run and undo, Late Charges with a sent statement, and the
 //! Audit Trail window. Everything the test adds is removed afterwards and the preferences it changes are put back, also
@@ -11,7 +11,7 @@ use eframe::egui::accesskit::Role;
 use egui_kittest::{kittest::Queryable, Harness};
 
 type Ui = Harness<'static, App>;
-const PATS: &str = "9740,9741,9742";
+const PATS: &str = "9740,9741,9743";
 const PREFS: &[&str] = &[
     "RepeatingChargesBeginDateTime",
     "RepeatingChargesLastDateTime",
@@ -94,14 +94,14 @@ impl Guard {
             "INSERT INTO patient SELECT * FROM kp".into(),
             "UPDATE kp SET PatNum=9741,Guarantor=9741,FName='Bob'".into(),
             "INSERT INTO patient SELECT * FROM kp".into(),
-            "UPDATE kp SET PatNum=9742,Guarantor=9742,FName='Cal'".into(),
+            "UPDATE kp SET PatNum=9743,Guarantor=9743,FName='Cal'".into(),
             "INSERT INTO patient SELECT * FROM kp".into(),
             // 9741: an old completed procedure and a statement sent 20 days ago with it, for finance and late charges.
             "INSERT INTO procedurelog (PatNum,ProcDate,ProcFee,ProcStatus,ProvNum,CodeNum,DateTP,UnitQty,BillingNote) VALUES (9741,CURDATE()-INTERVAL 120 DAY,200,2,1,25,CURDATE()-INTERVAL 120 DAY,1,'zztoolkit')".into(),
             "INSERT INTO statement (PatNum,DateSent,DateRangeFrom,DateRangeTo,Note,NoteBold,Mode_,HidePayment,SinglePatient,Intermingled,IsSent,DocNum,IsReceipt,IsInvoice,IsInvoiceCopy,EmailSubject,EmailBody,SuperFamily,IsBalValid,InsEst,BalTotal,StatementType,ShortGUID,StatementShortURL,StatementURL,SmsSendStatus,LimitedCustomFamily) VALUES (9741,CURDATE()-INTERVAL 20 DAY,'0001-01-01','2200-01-01','','',0,0,0,0,1,0,0,0,0,'','',0,1,0,200,0,'','','',0,0)".into(),
             "INSERT INTO statementprod (StatementNum,FKey,ProdType,LateChargeAdjNum,DocNum) SELECT s.StatementNum,p.ProcNum,0,0,0 FROM statement s JOIN procedurelog p ON p.PatNum=s.PatNum WHERE s.PatNum=9741".into(),
-            // 9742: a monthly repeating charge from 11/6 of this year to post.
-            "INSERT INTO repeatcharge (PatNum,ProcCode,ChargeAmt,DateStart,DateStop,Note,CopyNoteToProc,CreatesClaim,IsEnabled,UsePrepay,Npi,ErxAccountId,ProviderName,ChargeAmtAlt,UnearnedTypes,Frequency) VALUES (9742,'T1356',25,CURDATE()-INTERVAL 10 DAY,'0001-01-01','zz',1,0,1,0,'','','',-1,'',0)".into(),
+            // 9743: a monthly repeating charge from 11/6 of this year to post.
+            "INSERT INTO repeatcharge (PatNum,ProcCode,ChargeAmt,DateStart,DateStop,Note,CopyNoteToProc,CreatesClaim,IsEnabled,UsePrepay,Npi,ErxAccountId,ProviderName,ChargeAmtAlt,UnearnedTypes,Frequency) VALUES (9743,'T1356',25,CURDATE()-INTERVAL 10 DAY,'0001-01-01','zz',1,0,1,0,'','','',-1,'',0)".into(),
         ] {
             d.execute(&sql, ()).unwrap();
         }
@@ -209,14 +209,14 @@ fn tools_windows() {
     assert_eq!(one(&mut h, "SELECT COUNT(*) FROM repeatcharge WHERE PatNum=9740"), "0");
     assert_eq!(one(&mut h, "SELECT COUNT(*) FROM securitylog WHERE PatNum=9740 AND PermType=198"), "1");
 
-    // ---- Tools > Repeating Charges: 9742's charge posts once; a second run posts nothing.
+    // ---- Tools > Repeating Charges: 9743's charge posts once; a second run posts nothing.
     main(&mut h).tools_repeat_tool_open();
     h.run_steps(3);
     assert!(h.query_all_by_label("Update Repeating Charges").next().is_some());
     main(&mut h).tools.repeat_tool.as_mut().unwrap().run_aging = false;
     press(&mut h, "OK");
     assert_eq!(msgs(&mut h), vec!["1 procedures added.\r\n0 claims added.".to_string()]);
-    assert_eq!(one(&mut h, "SELECT COUNT(*),SUM(ProcFee),MAX(BillingNote) FROM procedurelog WHERE PatNum=9742"), "1|25|zz");
+    assert_eq!(one(&mut h, "SELECT COUNT(*),SUM(ProcFee),MAX(BillingNote) FROM procedurelog WHERE PatNum=9743"), "1|25|zz");
     main(&mut h).tools_repeat_tool_open();
     main(&mut h).tools.repeat_tool.as_mut().unwrap().run_aging = false;
     press(&mut h, "OK");

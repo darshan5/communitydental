@@ -11,6 +11,8 @@ const WIDTH: f32 = 1230.0;
 const HEIGHT: f32 = 698.0;
 const NOT_BUILT: &str = "Not built yet in this program.";
 
+mod more;
+
 pub(super) struct ApptEditForm {
     /// The frequency conflicts asked (Question::FreqSave / FreqCancel).
     freq_text: String,
@@ -35,6 +37,16 @@ pub(super) struct ApptEditForm {
     breaking: Option<BreakDialog>,
     /// The status as last seen, to notice the user choosing Broken.
     last_status: ApptStatus,
+    /// Pickers and windows open over this one (the last on top).
+    subs: Vec<more::Sub>,
+    /// Delete's question, while asked.
+    del_ask: Option<cd_core::appt_edit::DeleteProcsAsk>,
+    /// Messages shown one after another after `info`.
+    more_info: Vec<String>,
+    /// An appointment type just chosen in the box, for AptTypeHelper.
+    pending_type: Option<i64>,
+    /// The Time Locked box as last seen (checkTimeLocked_Click recalculates the length).
+    last_locked: bool,
 }
 
 /// FormApptBreak ("Broken Appt Options"): which broken procedure to chart and where the appointment goes.
@@ -62,6 +74,10 @@ enum Question {
     FreqSave(i64),
     /// The same on Cancel of an existing scheduled appointment.
     FreqCancel,
+    /// Delete (procedures): OK/Cancel, its text in del_ask.
+    DeleteProcs,
+    /// AptTypeHelper's OK/Cancel before the type's procedures are attached.
+    TypeWarning(i64),
 }
 
 pub(super) enum Closed {
@@ -82,7 +98,8 @@ impl ApptEditForm {
 
     fn with(edit: ApptEdit, changes: ApptChanges) -> ApptEditForm {
         let last_status = changes.status;
-        ApptEditForm { pin_clicked: false, freq_text: String::new(), edit, changes, show_auto_comm: true, audit: None, wants_commlog: false, wants_task: false, schedule_into: None, saved_new: None, question: None, info: None, breaking: None, last_status }
+        let last_locked = changes.time_locked;
+        ApptEditForm { pin_clicked: false, freq_text: String::new(), edit, changes, show_auto_comm: true, audit: None, wants_commlog: false, wants_task: false, schedule_into: None, saved_new: None, question: None, info: None, breaking: None, last_status, subs: vec![], del_ask: None, more_info: vec![], pending_type: None, last_locked }
     }
 
     fn is_new(&self) -> bool {
@@ -325,7 +342,7 @@ impl ApptEditForm {
                 ok = ui.button("OK").clicked();
             });
             if ok {
-                self.info = None;
+                self.info = if self.more_info.is_empty() { None } else { Some(self.more_info.remove(0)) };
             }
             return (None, Ok(()));
         }
@@ -346,6 +363,8 @@ impl ApptEditForm {
                 (ask.text().replace("\r\n", "\n"), yes, no)
             }
             Question::FreqSave(_) | Question::FreqCancel => (self.freq_text.replace("\r\n", "\n"), "Yes", "No"),
+            Question::DeleteProcs => (self.del_ask.as_ref().map(|a| a.question.replace("\r\n", "\n")).unwrap_or_default(), "OK", "Cancel"),
+            Question::TypeWarning(_) => (Self::type_warning_text().to_string(), "OK", "Cancel"),
         };
         let mut answer = None;
         egui::Modal::new(egui::Id::unique("ae_question")).show(ctx, |ui| {
@@ -412,6 +431,13 @@ impl ApptEditForm {
                     Err(e) => (None, Err(e.to_string())),
                 }
             }
+            (Question::DeleteProcs, true) => (None, self.delete_procs_go(session)),
+            (Question::DeleteProcs, false) => {
+                self.del_ask = None;
+                (None, Ok(()))
+            }
+            (Question::TypeWarning(n), true) => (None, self.appt_type_go(session, n)),
+            (Question::TypeWarning(_), false) => (None, Ok(())),
             (Question::FreqCancel, true) => done(self.cancel_checked(session, true)),
             (Question::FreqCancel, false) => (None, Ok(())),
             // The delete without "Delete appointment?", as 24.3's isSkipDeletePrompt.
@@ -480,7 +506,7 @@ impl ApptEditForm {
                 place(ui, at(48.0, 293.0, 252.0, 403.0), |ui| {
                     widgets::grid(ui, "ae_fields", &self.edit.fields_grid, None);
                 });
-                self.fields_panel(ui, o + vec2(302.0, 2.0));
+                self.fields_panel(ui, o + vec2(302.0, 2.0), session);
                 // Quick add list.
                 place(ui, at(540.0, 6.0, 145.0, 39.0), |ui| {
                     ui.add(egui::Label::new(RichText::new("Single click on items in the list below to add them to this appointment.").small()).wrap());
@@ -489,25 +515,40 @@ impl ApptEditForm {
                     egui::Frame::new().stroke(Stroke::new(1.0, widgets::BORDER)).fill(Color32::WHITE).inner_margin(2).show(ui, |ui| {
                         ui.set_min_size(vec2(144.0, 349.0));
                         egui::ScrollArea::vertical().id_salt("ae_quick").show(ui, |ui| {
-                            for d in &self.edit.quick_add {
-                                ui.add_enabled(false, egui::Label::new(&d.item_name)).on_disabled_hover_text(NOT_BUILT);
+                            let mut clicked = None;
+                            for (i, d) in self.edit.quick_add.iter().enumerate() {
+                                if ui.add_enabled(self.edit.can_edit, egui::Label::new(&d.item_name).sense(Sense::click())).clicked() {
+                                    clicked = Some(i);
+                                }
+                            }
+                            if let Some(i) = clicked {
+                                if let Err(e) = self.quick_add(session, i) {
+                                    result = Err(e);
+                                }
                             }
                         });
                     });
                 });
                 // Procedures.
                 let can_edit = self.edit.can_edit;
-                for (x, label) in [(691.0, "Delete"), (767.0, "Add")] {
-                    ui.add_enabled_ui(false, |ui| ui.put(at(x, 2.0, 75.0, 24.0), Button::new(label))).inner.on_disabled_hover_text(NOT_BUILT);
-                }
-                if ui.put(at(843.0, 2.0, 75.0, 24.0), Button::new("Attach All")).clicked() && can_edit {
-                    let free: Vec<i64> = self.edit.procs.iter().filter(|p| p.apt_num == 0 || p.apt_num == self.edit.appt.apt_num).map(|p| p.proc_num).collect();
-                    for n in free {
-                        if !self.changes.attached.contains(&n) {
-                            self.changes.attached.push(n);
-                        }
+                if ui.add_enabled_ui(can_edit, |ui| ui.put(at(691.0, 2.0, 75.0, 24.0), Button::new("Delete"))).inner.clicked() {
+                    if let Err(e) = self.delete_procs(session) {
+                        result = Err(e);
                     }
                 }
+                if ui.add_enabled_ui(can_edit, |ui| ui.put(at(767.0, 2.0, 75.0, 24.0), Button::new("Add"))).inner.clicked() {
+                    if let Err(e) = self.add_proc(session) {
+                        result = Err(e);
+                    }
+                }
+                if ui.put(at(843.0, 2.0, 75.0, 24.0), Button::new("Attach All")).clicked() && can_edit {
+                    let r = session.appt_attach_all(&self.edit, &mut self.changes).map_err(|e| e.to_string()).and_then(|_| self.recalc_pattern(session, false));
+                    if let Err(e) = r {
+                        result = Err(e);
+                    }
+                }
+                let mut recalc = false;
+                let mut locked_msg: Option<String> = None;
                 place(ui, at(691.0, 28.0, 538.0, 375.0), |ui| {
                     let mut grid = self.edit.proc_grid.clone();
                     for row in &mut grid.rows {
@@ -520,14 +561,34 @@ impl ApptEditForm {
                     // As in the original, a click selects or unselects a procedure: selected ones are attached on Save.
                     if let Some(i) = r.clicked.or(r.double_clicked).filter(|_| can_edit) {
                         let num = grid.rows[i].key;
+                        match session.appt_proc_locked(&self.edit, num) {
+                            Ok(Some(msg)) => {
+                                locked_msg = Some(msg);
+                                return;
+                            }
+                            Ok(None) => {}
+                            Err(e) => {
+                                locked_msg = Some(e.0);
+                                return;
+                            }
+                        }
                         match self.changes.attached.iter().position(|n| *n == num) {
                             Some(k) => {
                                 self.changes.attached.remove(k);
                             }
                             None => self.changes.attached.push(num),
                         }
+                        recalc = true;
                     }
                 });
+                if let Some(m) = locked_msg {
+                    self.info = Some(m);
+                }
+                if recalc {
+                    if let Err(e) = self.recalc_pattern(session, false) {
+                        result = Err(e);
+                    }
+                }
                 // Commlogs.
                 let mut auto = self.show_auto_comm;
                 if ui.put(at(692.0, 406.0, 200.0, 17.0), egui::Checkbox::new(&mut auto, "Show Automated Commlogs")).changed() {
@@ -593,6 +654,24 @@ impl ApptEditForm {
         });
         // As in the original, the window closes only by its own buttons, never by a click beside it.
         let _ = modal;
+        if let Some(n) = self.pending_type.take() {
+            if let Err(e) = self.appt_type_chosen(session, n) {
+                result = Err(e);
+            }
+        }
+        if self.changes.time_locked != self.last_locked {
+            self.last_locked = self.changes.time_locked;
+            if let Err(e) = self.recalc_pattern(session, false) {
+                result = Err(e);
+            }
+        }
+        if self.question.is_none() && self.info.is_none() {
+            match self.show_subs(ctx, session) {
+                Ok(true) => return (None, result),
+                Ok(false) => {}
+                Err(e) => result = Err(e),
+            }
+        }
         if self.changes.status != self.last_status {
             self.last_status = self.changes.status;
             self.changes.broken_code = 0;
@@ -642,13 +721,15 @@ impl ApptEditForm {
     }
 
     /// The panel of fields (panel1), at its original positions.
-    fn fields_panel(&mut self, ui: &mut Ui, o: egui::Pos2) {
+    fn fields_panel(&mut self, ui: &mut Ui, o: egui::Pos2, session: &mut Session) {
         let at = |x: f32, y: f32, w: f32, h: f32| Rect::from_min_size(o + vec2(x, y), vec2(w, h));
         let label = |ui: &mut Ui, x: f32, y: f32, w: f32, text: &str| {
             ui.put(at(x, y, w, 16.0), egui::Label::new(RichText::new(text).small()).halign(egui::Align::Max));
         };
+        let plans_pickable = self.plans_pickable();
         let e = &self.edit;
         let c = &mut self.changes;
+        let pending_type = &mut self.pending_type;
         let enabled = e.can_edit;
         if !e.statuses.is_empty() {
             label(ui, 17.0, 6.0, 86.0, "Status");
@@ -675,10 +756,10 @@ impl ApptEditForm {
         });
         label(ui, -3.0, 128.0, 106.0, "Provider");
         prov_combo(ui, at(105.0, 126.0, 106.0, 21.0), "ae_prov", e, &mut c.prov_num, false, enabled);
-        small_button_on(ui, at(213.0, 127.0, 18.0, 20.0), "...", false).on_disabled_hover_text(NOT_BUILT);
+        let pick_dent = small_button_on(ui, at(213.0, 127.0, 18.0, 20.0), "...", enabled).clicked();
         label(ui, -3.0, 149.0, 106.0, "Hygienist");
         prov_combo(ui, at(105.0, 147.0, 106.0, 21.0), "ae_hyg", e, &mut c.prov_hyg, true, enabled);
-        small_button_on(ui, at(213.0, 148.0, 18.0, 20.0), "...", false).on_disabled_hover_text(NOT_BUILT);
+        let pick_hyg = small_button_on(ui, at(213.0, 148.0, 18.0, 20.0), "...", enabled).clicked();
         place(ui, at(-3.0, 170.0, 121.0, 16.0), |ui| {
             ui.add_enabled(enabled, egui::Checkbox::new(&mut c.is_hygiene, "Is Hygiene"));
         });
@@ -720,18 +801,16 @@ impl ApptEditForm {
         place(ui, at(105.0, 248.0, 126.0, 21.0), |ui| {
             ui.add_enabled_ui(enabled, |ui| {
                 let current = e.appt_types.iter().find(|t| t.appointment_type_num == c.appt_type).map_or("none".to_string(), |t| t.appointment_type_name.clone());
-                let before = c.appt_type;
+                let mut chosen = c.appt_type;
                 ComboBox::from_id_salt("ae_type").width(120.0).selected_text(current).show_ui(ui, |ui| {
-                    ui.selectable_value(&mut c.appt_type, 0, "none");
+                    ui.selectable_value(&mut chosen, 0, "none");
                     for t in &e.appt_types {
-                        ui.selectable_value(&mut c.appt_type, t.appointment_type_num, &t.appointment_type_name);
+                        ui.selectable_value(&mut chosen, t.appointment_type_num, &t.appointment_type_name);
                     }
                 });
-                // AptTypeHelper: a type other than none, on an appointment that isn't a patient note, takes the type's colour.
-                if c.appt_type != before && c.appt_type != 0 && !matches!(e.appt.apt_status, ApptStatus::PtNote | ApptStatus::PtNoteCompleted) {
-                    if let Some(t) = e.appt_types.iter().find(|t| t.appointment_type_num == c.appt_type) {
-                        c.color_override = t.appointment_type_color;
-                    }
+                // AptTypeHelper runs after the panel (its question may keep the type as it was).
+                if chosen != c.appt_type {
+                    *pending_type = Some(chosen);
                 }
             });
         });
@@ -744,19 +823,37 @@ impl ApptEditForm {
             label(ui, -3.0, y + 2.0, 106.0, text);
             ui.put(at(105.0, y, 126.0, 20.0), TextEdit::singleline(field).interactive(enabled));
         }
-        small_button_on(ui, at(6.0, 354.0, 46.0, 20.0), "Lab", false).on_disabled_hover_text(NOT_BUILT);
+        let lab = small_button_on(ui, at(6.0, 354.0, 46.0, 20.0), "Lab", true).clicked();
         ui.put(at(54.0, 354.0, 177.0, 34.0), TextEdit::multiline(&mut e.lab.clone()).interactive(false));
         label(ui, -3.0, 392.0, 55.0, "InsPlan 1");
         ui.put(at(54.0, 390.0, 158.0, 20.0), TextEdit::singleline(&mut e.ins_plan1.clone()).interactive(false));
-        small_button_on(ui, at(213.0, 390.0, 18.0, 20.0), "...", false).on_disabled_hover_text(NOT_BUILT);
+        let plan1 = small_button_on(ui, at(213.0, 390.0, 18.0, 20.0), "...", plans_pickable).clicked();
         label(ui, -3.0, 413.0, 55.0, "InsPlan 2");
         ui.put(at(54.0, 411.0, 158.0, 20.0), TextEdit::singleline(&mut e.ins_plan2.clone()).interactive(false));
-        small_button_on(ui, at(213.0, 411.0, 18.0, 20.0), "...", false).on_disabled_hover_text(NOT_BUILT);
+        let plan2 = small_button_on(ui, at(213.0, 411.0, 18.0, 20.0), "...", plans_pickable).clicked();
         if !e.hide_dental_schools {
             small_button_on(ui, at(6.0, 432.0, 46.0, 20.0), "Req", false).on_disabled_hover_text(NOT_BUILT);
         }
         if e.show_ehr {
             small_button_on(ui, at(6.0, 484.0, 46.0, 20.0), "Obs", false).on_disabled_hover_text(NOT_BUILT);
+        }
+        if pick_dent {
+            self.pick_provider(false);
+        }
+        if pick_hyg {
+            self.pick_provider(true);
+        }
+        let r = if lab {
+            self.open_lab(session)
+        } else if plan1 {
+            self.pick_plan(session, false)
+        } else if plan2 {
+            self.pick_plan(session, true)
+        } else {
+            Ok(())
+        };
+        if let Err(e) = r {
+            self.info = Some(e);
         }
     }
 

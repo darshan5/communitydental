@@ -178,7 +178,7 @@ impl Session {
     }
 
     /// Appointments.CalculatePattern from the appointment's procedures.
-    fn pattern_for(&mut self, prov: i64, hyg: i64, procs: &[Procedure]) -> Result<String> {
+    pub(crate) fn pattern_for(&mut self, prov: i64, hyg: i64, procs: &[Procedure]) -> Result<String> {
         let mut parts = vec![];
         for p in procs {
             let code = self.db.select_one::<ProcedureCode>(p.code_num)?.unwrap_or_default();

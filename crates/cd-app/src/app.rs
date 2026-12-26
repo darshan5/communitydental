@@ -400,6 +400,8 @@ mod claim_pay_more_test;
 #[cfg(test)]
 mod appt_more_test;
 #[cfg(test)]
+mod appt_edit_more_test;
+#[cfg(test)]
 mod appt_complete_more_test;
 #[cfg(test)]
 mod appt_rules_test;

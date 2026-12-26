@@ -205,6 +205,37 @@ const PALMER: [&str; 52] = [
     "LL4", "LL5", "LL6", "LL7", "LL8", "URE", "URD", "URC", "URB", "URA", "ULA", "ULB", "ULC", "ULD", "ULE", "LRE", "LRD", "LRC", "LRB", "LRA", "LLA", "LLB", "LLC", "LLD", "LLE",
 ];
 
+/// Tooth.IsValidEntry: a tooth number as typed in the office's numbering (0 Universal, 1 FDI, 2 Haderup, 3 Palmer).
+pub fn is_valid_entry(label: &str, nomenclature: i64) -> bool {
+    match nomenclature {
+        0 => crate::chart_entry::is_valid_tooth(label),
+        1 => {
+            let b = label.as_bytes();
+            if b.len() == 2 && b.iter().all(|c| c.is_ascii_digit()) {
+                let (x, y) = (b[0] - b'0', b[1] - b'0');
+                if (1..=4).contains(&x) && (1..=8).contains(&y) || (5..=8).contains(&x) && (1..=5).contains(&y) {
+                    return true;
+                }
+            }
+            label == "99"
+        }
+        2 => !label.is_empty() && HADERUP.contains(&label),
+        _ => !label.is_empty() && PALMER.contains(&label),
+    }
+}
+
+/// Tooth.Parse: a valid entry in the office's numbering as the database keeps it (Universal).
+pub fn parse_entry(label: &str, nomenclature: i64) -> String {
+    let i = match nomenclature {
+        0 => return label.to_string(),
+        1 if label == "99" => return "51".into(),
+        1 => FDI.iter().position(|x| *x == label),
+        2 => HADERUP.iter().position(|x| *x == label),
+        _ => PALMER.iter().position(|x| *x == label),
+    };
+    UNIVERSAL[i.unwrap_or(0)].to_string()
+}
+
 /// Tooth.Display: a tooth number in the office's numbering (0 Universal, 1 FDI, 2 Haderup, 3 Palmer). Unknown teeth
 /// show "-", except FDI's supernumerary 51, which is "99".
 pub fn display(id: &str, nomenclature: i64) -> String {
