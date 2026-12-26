@@ -163,6 +163,7 @@ WHERE procedurelog.ProcStatus = 2 AND procedurelog.PatNum IN ({f}) AND (procedur
             None => "All Providers".to_string(),
             Some(p) => self.report_providers()?.into_iter().filter(|x| p.contains(&x.prov_num)).map(|x| x.abbr).collect::<Vec<_>>().join(", "),
         });
+        rep.print.sub_names = ["Practice Title", "UnearnedTypes", if o.provs.is_none() { "Provs" } else { "ProvNames" }, "Clinics"].iter().map(|x| x.to_string()).collect();
         Ok(())
     }
 
@@ -298,7 +299,12 @@ WHERE procedurelog.ProcStatus = 2 AND procedurelog.PatNum IN ({f}) AND (procedur
         let mut rep = Report::new("Unearned Allocation Report");
         self.unearned_subtitles(&mut rep, o)?;
         Self::unearned_clinic_sub(&mut rep, o, ", ");
+        rep.print.name = "Unearned Allocation Report".into();
+        rep.print.landscape = true;
         let mut qo = Query::new("Unearned Allocation Report");
+        let mut st = crate::report_daily::QStyle::default();
+        st.bold = ["Guarantor", "FamBal", "FamUnearned", "FamRemAmt", "Prov"].iter().filter(|c| sp || **c != "Prov").map(|x| x.to_string()).collect();
+        qo.style = Some(st);
         qo.col("Guarantor", 150.0, Kind::Str).col("FamBal", 100.0, Kind::Str).col("FamUnearned", 100.0, Kind::Str).col("FamRemAmt", 100.0, Kind::Str);
         if sp {
             qo.col("Prov", 50.0, Kind::Str);
@@ -357,6 +363,7 @@ INNER JOIN patient ON patient.PatNum = paysplit.PatNum "
         let mut rep = Report::new("Net Unearned Income");
         self.unearned_subtitles(&mut rep, o)?;
         Self::unearned_clinic_sub(&mut rep, o, ", ");
+        rep.print.name = "Net Unearned Income Report".into();
         let mut qo = Query::new("");
         qo.col("Patient", 170.0, Kind::Str).col("Guarantor", 170.0, Kind::Str).col("Unearned Amt", 100.0, Kind::Num).col("Fam Bal", 100.0, Kind::Str);
         qo.rows = rows;
@@ -396,6 +403,7 @@ WHERE paysplit.DatePay >= {} AND paysplit.DatePay <= {} ",
         q += "ORDER BY results.DatePay,Patient,results.SplitNum";
         let rows = self.rm_rows(&q)?;
         let mut rep = Report::new("Line Item Unearned Income Activity");
+        rep.named("Line Item Unearned Income Report", &["Practice Title", "Date", "Clinics"]);
         rep.sub(self.rm_pref("PracticeTitle")?);
         rep.sub(format!("{} - {}", fmt_d(o.date_from), fmt_d(o.date_to)));
         Self::unearned_clinic_sub(&mut rep, o, ",");
@@ -447,6 +455,7 @@ LEFT JOIN definition ON definition.DefNum=splits.UnearnedType ";
         q += "GROUP BY guar.PatNum HAVING ABS(Amount) > 0.005 ORDER BY guar.LName, guar.FName, guar.MiddleI, Amount";
         let rows = self.rm_rows(&q)?;
         let mut rep = Report::new("Unearned Accounts");
+        rep.named("Unearned Accounts Report", &["Practice Title", "Clinics"]);
         rep.sub(self.rm_pref("PracticeTitle")?);
         Self::unearned_clinic_sub(&mut rep, o, ",");
         let mut qo = Query::new("");

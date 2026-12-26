@@ -408,6 +408,12 @@ impl Session {
             title: "Custom Aging of Accounts Receivable".into(),
             subtitles: vec![practice, format!("As of {}", short_date_raw(date)), format!("For: {}", inc.join(", ")), balance.into(), bills, provs, if o.all_clin { "All Clinics".into() } else { o.clin_sel.iter().map(|i| o.clinics[*i].abbr.clone()).collect::<Vec<_>>().join(", ") }],
             queries: vec![q],
+            print: crate::report_daily::PrintOpts {
+                name: "Custom Aging of Accounts Receivable".into(),
+                title_name: "Custom Aging Report".into(),
+                sub_names: ["PracTitle", "AsOf", "AgeInc", match o.age { 30 => "Over30", 60 => "Over60", 90 => "Over90", _ => "Balance" }, "BillingTypes", "Providers", "Clinics"].iter().map(|x| x.to_string()).collect(),
+                ..Default::default()
+            },
         }
         .render())
     }

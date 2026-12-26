@@ -135,6 +135,33 @@ pub enum ColKind {
     Date,
     /// Parsed as a number (blank or not a number as 0) and shown with "n"; totaled under the column.
     Num,
+    /// PIn.Long(...).ToString(): a whole number, left aligned, not totaled.
+    Int,
+}
+
+impl ColKind {
+    /// FieldValueType's name and the default StringFormat AddColumn gives it, for the layout dump.
+    fn names(&self) -> (&'static str, &'static str) {
+        match self {
+            ColKind::Str => ("String", ""),
+            ColKind::Date => ("Date", "d"),
+            ColKind::Num => ("Number", "n"),
+            ColKind::Int => ("Integer", ""),
+        }
+    }
+}
+
+/// AddGroupSummaryField: a label (MiddleRight, ending where the column's heading starts) and the summed value
+/// (MiddleLeft, at the heading), both moved down by the offset; printed under the last part of a split query only.
+/// The value is given already summed over the query groups (FormReportComplex.GetGroupSummaryValue) and formatted.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GroupSummary {
+    pub label: TextObj,
+    pub text: TextObj,
+    pub offset_x: i32,
+    pub offset_y: i32,
+    /// The DataField summed (may be a column of the data table not shown).
+    pub data_field: String,
 }
 
 /// A column: its heading (GroupHeader), its cells' box (Detail, the height is unused) and its kind. A number column
@@ -152,6 +179,12 @@ pub struct Column {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Query {
     pub title: TextObj,
+    /// AddInitialHeader: the query's own title above the first part of a split query, two points larger.
+    pub initial_title: Option<TextObj>,
+    pub summaries: Vec<GroupSummary>,
+    /// IsLastSplit: the group summaries print under this part (every query that is not split, and the last part of
+    /// one that is).
+    pub last_split: bool,
     pub columns: Vec<Column>,
     pub rows: Vec<Vec<String>>,
     pub centered: bool,
@@ -172,11 +205,47 @@ impl Query {
         let ufont = Font { underline: true, ..font.clone() };
         Query {
             title: TextObj::new("Group Title", (0, 0), ((w / 96.0 * 100.0 + 2.0) as i32, (h / 96.0 * 100.0 + 2.0) as i32), title, &ufont, MIDDLE_LEFT),
+            initial_title: None,
+            summaries: vec![],
+            last_split: true,
             columns: vec![],
             rows: vec![],
             centered,
             width: 0,
         }
+    }
+
+    /// AddInitialHeader(title, font): the title in its font two points larger, above the group title.
+    pub fn add_initial_header(&mut self, title: &str) {
+        let f = &self.title.font;
+        let font = Font { name: f.name.clone(), size: f.size + 2.0, bold: f.bold, underline: true };
+        let (w, h) = measure_string(title, &font, 0);
+        self.initial_title = Some(TextObj::new("Initial Group Title", (0, 0), ((w / 96.0 * 100.0 + 2.0) as i32, (h / 96.0 * 100.0 + 2.0) as i32), title, &font, MIDDLE_LEFT));
+    }
+
+    /// GetGroupTitle().StaticText = text (SubmitQueries naming a split part): setting the text measures the box
+    /// again (ReportObject.CalculateNewSize).
+    pub fn set_title(&mut self, text: &str) {
+        let (w, h) = measure_string(text, &self.title.font, 0);
+        self.title.w = (w / 96.0 * 100.0 + 2.0) as i32;
+        self.title.h = (h / 96.0 * 100.0 + 2.0) as i32;
+        self.title.text = text.into();
+    }
+
+    /// AddGroupSummaryField(label, column, dataField, Sum, groups, Black, font, offsetX, offsetY) with its value as
+    /// shown (ToString("c") when no StringFormat is given).
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_group_summary(&mut self, label: &str, column: &str, data_field: &str, value: &str, font: &Font, offset_x: i32, offset_y: i32) {
+        let head = self.columns.iter().find(|c| c.data_field == column).map(|c| (c.header.x, c.header.y)).unwrap_or((0, 0));
+        let (w, h) = measure_string(label, font, 0);
+        let size = ((w / 96.0 * 100.0 + 2.0) as i32, (h / 96.0 * 100.0 + 2.0) as i32);
+        self.summaries.push(GroupSummary {
+            label: TextObj::new(&format!("{column}GroupSummaryLabel"), (head.0 - size.0, 0), size, label, font, Align(VAlign::Middle, HAlign::Far)),
+            text: TextObj::new(&format!("{column}GroupSummaryText"), head, (0, 0), value, font, MIDDLE_LEFT),
+            offset_x,
+            offset_y,
+            data_field: data_field.into(),
+        });
     }
 
     /// QueryObject.AddColumn.
@@ -219,6 +288,14 @@ impl Query {
         self.col_mut(data_field).detail.align = align;
     }
 
+    /// GetColumnDetail(field).Font = font: the box's height measured again from its (empty) text, as
+    /// ReportObject.CalculateNewSize does for a Detail object.
+    pub fn set_detail_font(&mut self, data_field: &str, font: &Font) {
+        let d = &mut self.col_mut(data_field).detail;
+        d.font = font.clone();
+        d.h = (measure_string(&d.text, font, 0).1 / 96.0 * 100.0 + 2.0) as i32;
+    }
+
     /// GetDisplayString: a cell as shown.
     pub fn display(&self, row: usize, col: usize) -> String {
         let raw = self.rows[row].get(col).map(String::as_str).unwrap_or("");
@@ -229,6 +306,7 @@ impl Query {
                 _ => String::new(),
             },
             ColKind::Num => n2(parse_double(raw)),
+            ColKind::Int => raw.trim().parse::<i64>().unwrap_or(0).to_string(),
         }
     }
 
@@ -260,9 +338,15 @@ impl Query {
         self.columns.iter().map(|c| c.header.h).max().unwrap_or(0)
     }
 
-    /// The tallest total's height plus the gap: what the last row needs under it.
+    /// The group summary labels (each with its offset), the tallest total and the gap: what the last row needs
+    /// under it.
     fn footer_needed(&self) -> i32 {
-        self.columns.iter().filter_map(|c| c.footer_h).max().unwrap_or(0) + GROUP_FOOTER_BUFFER
+        let labels: i32 = self.summaries.iter().map(|s| s.label.h + s.offset_y).sum();
+        labels + self.columns.iter().filter_map(|c| c.footer_h).max().unwrap_or(0) + GROUP_FOOTER_BUFFER
+    }
+
+    fn title_objs(&self) -> Vec<&TextObj> {
+        self.initial_title.iter().chain(std::iter::once(&self.title)).collect()
     }
 }
 
@@ -301,6 +385,8 @@ pub struct Report {
     pub page_footer_h: i32,
     /// AddPageNum: "Page n" at the left of the page footer in this box.
     pub page_num: Option<TextObj>,
+    /// Where PageNum sits among the page footer's objects (it is listed before the texts added after it).
+    pub page_num_at: usize,
     /// AddGridLines: light gray boxes around each cell.
     pub grid_lines: bool,
     /// ReportName (the Printing log entry's text and the Export file name).
@@ -310,7 +396,7 @@ pub struct Report {
 impl Report {
     /// new ReportComplex(hasGridLines: false, isLandscape).
     pub fn new(landscape: bool) -> Report {
-        Report { landscape, header: vec![], header_h: 0, footer: vec![], footer_h: 0, queries: vec![], page_footer: vec![], page_footer_h: 0, page_num: None, grid_lines: false, name: String::new() }
+        Report { landscape, header: vec![], header_h: 0, footer: vec![], footer_h: 0, queries: vec![], page_footer: vec![], page_footer_h: 0, page_num: None, page_num_at: 0, grid_lines: false, name: String::new() }
     }
 
     fn center_x(&self, w: i32) -> i32 {
@@ -351,6 +437,7 @@ impl Report {
             self.page_footer_h = h;
         }
         self.page_num = Some(TextObj::new("PageNum", (0, 0), (150, h), "", font, MIDDLE_LEFT));
+        self.page_num_at = self.page_footer.len();
     }
 
     /// AddFooterText: the page width less 50 each side, under the report footer's last object.
@@ -366,7 +453,7 @@ impl Report {
     pub fn add_page_footer_text(&mut self, name: &str, text: &str, font: &Font, padding: i32, align: Align) {
         let w = if self.landscape { 1100 - 100 } else { 850 - 100 };
         let h = (measure_string(text, font, 0).1 / 96.0 * 100.0 + 2.0) as i32;
-        let y = self.page_footer.iter().map(|o| o.y + o.h).max().unwrap_or(0).max(0);
+        let y = self.page_footer.iter().chain(self.page_num.iter()).map(|o| o.y + o.h).max().unwrap_or(0).max(0);
         self.page_footer.push(TextObj::new(name, (50, y + padding), (w, h), text, font, align));
         self.page_footer_h += h + padding;
     }
@@ -459,17 +546,26 @@ impl Report {
             // Group title.
             if st.rem > 0 && st.rows_printed < n {
                 let h = 'title: {
-                    if q.title.h + q.header_height() + rh[0] > st.rem {
+                    let titles = q.title_objs();
+                    if titles.iter().map(|o| o.h).sum::<i32>() + q.header_height() + rh[0] > st.rem {
                         st.rem = 0;
                         break 'title 0;
                     }
-                    if q.title.h > st.rem {
-                        st.rem = 0;
-                        break 'title 0;
+                    let mut th = 0;
+                    for o in titles {
+                        if o.h > st.rem {
+                            st.rem = 0;
+                            break 'title 0;
+                        }
+                        // The initial title only above the part's first rows.
+                        if st.rows_printed > 0 && o.name == "Initial Group Title" {
+                            continue;
+                        }
+                        draw_obj(ops, log, o, (x + o.x) as f32, (y + th + o.y) as f32, o.w as f32, o.h as f32, TOP_CENTER);
+                        th += o.h;
                     }
-                    draw_obj(ops, log, &q.title, (x + q.title.x) as f32, (y + q.title.y) as f32, q.title.w as f32, q.title.h as f32, TOP_CENTER);
-                    st.rem -= q.title.h;
-                    q.title.h
+                    st.rem -= th;
+                    th
                 };
                 y += h;
                 height += h;
@@ -533,9 +629,10 @@ impl Report {
                 }
                 height += h;
             }
-            // Totals.
+            // Totals, then the group summaries.
             if st.rem > 0 && st.rows_printed < n {
                 let mut add = 0;
+                let mut yy = y;
                 for (k, c) in q.columns.iter().enumerate() {
                     if c.kind != ColKind::Num {
                         continue;
@@ -546,6 +643,31 @@ impl Report {
                     let o = TextObj::new(&format!("{}Footer", c.data_field), (c.detail.x, 0), (c.detail.w, th as i32), &text, &font, TOP_RIGHT);
                     draw_obj(ops, log, &o, (x + o.x + 1) as f32, (y + 1) as f32, o.w as f32, th - 1.0, TOP_RIGHT);
                     add = th as i32;
+                }
+                let mut cut = false;
+                for s in &q.summaries {
+                    // Each object must fit (the value's box is empty until it is filled in).
+                    if s.label.h > st.rem {
+                        cut = true;
+                        break;
+                    }
+                    if !q.last_split {
+                        continue;
+                    }
+                    let l = &s.label;
+                    draw_obj(ops, log, l, (x + l.x + s.offset_x) as f32, (yy + l.y + s.offset_y) as f32, l.w as f32, l.h as f32, l.align);
+                    let (mw, mh) = measure_string(&s.text.text, &s.text.font, 0);
+                    let head_w = q.columns.iter().find(|c| c.header.x == s.text.x).map_or(0, |c| c.header.w);
+                    let tw = ((mw * 100.0 / 96.0) as i32 + 2).max(head_w);
+                    let th = (mh * 100.0 / 96.0) as i32 + 2;
+                    let t = &s.text;
+                    draw_obj(ops, log, t, (x + t.x + s.offset_x) as f32, (yy + t.y + s.offset_y) as f32, tw as f32, th as f32, t.align);
+                    add += th;
+                    yy += th + s.offset_y;
+                }
+                if cut {
+                    st.rem = 0;
+                    break;
                 }
                 add += GROUP_FOOTER_BUFFER;
                 st.rem -= add;
@@ -604,6 +726,72 @@ impl Report {
                 out.push(format!("T|{}|{l}", i + 1));
             }
         }
+        out.join("\n")
+    }
+}
+
+impl Report {
+    /// The layout as the reference program prints the report a FormRp* window built (RptDailyRef with
+    /// RPT_LAYOUT): landscape, name, sections, every object with its font, each query's objects with their
+    /// FieldValueType and StringFormat, the row heights and the page count.
+    pub fn layout_dump(&self, wrap: bool) -> String {
+        fn font(f: &Font) -> String {
+            format!("{} {}{}", f.name, f.size, if f.bold { " B" } else { "" })
+        }
+        let obj = |sect: &str, o: &TextObj| format!("O|{sect}|{}|{},{}|{}x{}|{}|{}|{}", o.name, o.x, o.y, o.w, o.h, o.align.name(), o.text.replace("\r\n", "\\n").replace('\n', "\\n"), font(&o.font));
+        let mut out = vec![format!("L|{}", self.landscape as i32), format!("N|{}", self.name)];
+        out.push(format!("S|ReportHeader|{}", self.header_h));
+        out.push(format!("S|ReportFooter|{}", self.footer_h));
+        if self.page_footer_h > 0 {
+            out.push(format!("S|PageFooter|{}", self.page_footer_h));
+        }
+        for o in &self.header {
+            out.push(obj("ReportHeader", o));
+        }
+        for o in &self.footer {
+            out.push(obj("ReportFooter", o));
+        }
+        for (i, o) in self.page_footer.iter().enumerate() {
+            if i == self.page_num_at {
+                if let Some(p) = &self.page_num {
+                    out.push(obj("PageFooter", p));
+                }
+            }
+            out.push(obj("PageFooter", o));
+        }
+        if self.page_num_at >= self.page_footer.len() {
+            if let Some(p) = &self.page_num {
+                out.push(obj("PageFooter", p));
+            }
+        }
+        for q in &self.queries {
+            out.push(format!("Q|{}|{}", q.width, q.rows.len()));
+            for o in q.title_objs() {
+                out.push(format!("{}|Date|", obj("GroupTitle", o)));
+            }
+            for c in &q.columns {
+                out.push(format!("{}|Date|", obj("GroupHeader", &c.header)));
+            }
+            for c in &q.columns {
+                let (k, f) = c.kind.names();
+                out.push(format!("{}|{k}|{f}", obj("Detail", &c.detail)));
+            }
+            for c in &q.columns {
+                if let Some(h) = c.footer_h {
+                    let f = Font::new(&c.detail.font.name, c.detail.font.size, true);
+                    // The name as it is, the summed field's text with its line breaks shown.
+                    let df = c.data_field.replace("\r\n", "\\n").replace('\n', "\\n");
+                    out.push(format!("O|GroupFooter|{}Footer|{},0|{}x{}|TopRight|{df}|{}|Number|n", c.data_field, c.detail.x, c.detail.w, h, font(&f)));
+                }
+            }
+            for s in &q.summaries {
+                out.push(format!("{}|Date|", obj("GroupFooter", &s.label)));
+                let t = TextObj { text: String::new(), ..s.text.clone() };
+                out.push(format!("{}|Number|", obj("GroupFooter", &t)));
+            }
+            out.push(format!("H|{}", q.row_heights(wrap).iter().map(|h| h.to_string()).collect::<Vec<_>>().join(",")));
+        }
+        out.push(format!("P|{}", self.print(wrap).len()));
         out.join("\n")
     }
 }
@@ -693,6 +881,47 @@ pub fn draw_string(ops: &mut Vec<Op>, text: &str, font: &Font, (x, y, w, h): (f3
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn split_parts_print_their_initial_title_and_summaries() {
+        let f = Font::tahoma(9.0, false);
+        let fb = Font::tahoma(9.0, true);
+        let sub = Font::tahoma(10.0, true);
+        let mut r = Report::new(false);
+        r.add_title("Title", "Daily Payments", &Font::tahoma(17.0, true));
+        for (i, (name, last)) in [("Check", false), ("Cash", true)].into_iter().enumerate() {
+            let mut q = Query::with_font("Patient Payments", true, &sub);
+            if i == 0 {
+                q.add_initial_header("Patient Payments");
+            }
+            q.set_title(name);
+            q.add_column("Date", 90, ColKind::Date, &f);
+            q.add_column("Amount", 90, ColKind::Num, &f);
+            q.add_column("Count", 50, ColKind::Int, &f);
+            q.rows = vec![vec!["12/1/2026".into(), "10".into(), "3.0".into()]];
+            q.last_split = last;
+            q.add_group_summary("Total Patient Payments:", "Amount", "amt", "$20.00", &fb, 0, 20);
+            r.add_query(q);
+        }
+        r.add_page_num(&f);
+        r.add_page_footer_text("PageFooter", "*bulk check", &f, 0, MIDDLE_LEFT);
+        let q = &r.queries[0];
+        let it = q.initial_title.as_ref().unwrap();
+        assert_eq!((it.font.size, it.text.as_str()), (12.0, "Patient Payments"), "two points larger");
+        assert_eq!(q.title.text, "Check");
+        assert_eq!(q.summaries[0].label.x, q.columns[1].header.x - q.summaries[0].label.w, "the label ends where Amount starts");
+        assert_eq!(q.display(0, 2), "0", "an Integer column shows PIn.Long's value");
+        // The page footer text sits under the page number.
+        assert_eq!((r.page_footer[0].y, r.page_footer_h), (r.page_num.as_ref().unwrap().h, 2 * r.page_num.as_ref().unwrap().h));
+        let d = r.dump(false);
+        assert_eq!(d.matches("|Total Patient Payments:").count(), 1, "the summary only under the last part: {d}");
+        assert!(d.contains("|$20.00") && d.contains("|Patient Payments") && d.contains("|*bulk check"), "{d}");
+        let l = r.layout_dump(false);
+        assert!(l.starts_with("L|0\nN|"), "{l}");
+        assert!(l.contains("O|GroupTitle|Initial Group Title|0,0|") && l.contains("|Tahoma 12 B|Date|"), "{l}");
+        assert!(l.contains("O|GroupFooter|AmountGroupSummaryLabel|") && l.contains("O|Detail|CountDetail|180,0|50x15|TopLeft||Tahoma 9|Integer|"), "{l}");
+        assert!(l.find("O|PageFooter|PageNum").unwrap() < l.find("O|PageFooter|PageFooter").unwrap(), "the page number listed first");
+    }
 
     #[test]
     fn numbers_and_dates_as_shown() {

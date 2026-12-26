@@ -175,6 +175,7 @@ AND procedurelog.ProcDate BETWEEN {} AND {} INNER JOIN procedurecode ON procedur
             out.push(r);
         }
         let mut rep = Report::new("Procedures Not Billed to Insurance");
+        rep.named("Procedures Not Billed to Insurance", &["Practice Name", "Report Dates", "Clinics"]);
         rep.sub(self.rm_pref("PracticeTitle")?);
         let fmt = |d: NaiveDate| if d.year() < 2 { "1/1/0001".to_string() } else { fmt_d(d) };
         // The range picker's To date carries 23:59:59, so it never equals From and both dates always show.

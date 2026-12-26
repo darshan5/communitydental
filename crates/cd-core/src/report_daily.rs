@@ -8,6 +8,7 @@ use cd_model::table::Val;
 use cd_model::*;
 use chrono::{Datelike, NaiveDate};
 use std::collections::HashMap;
+use crate::report_complex::{ColKind, Font, MIDDLE_LEFT};
 
 pub mod prod_inc;
 pub mod grids;
@@ -60,14 +61,95 @@ pub struct Query {
     /// (label, data field, groups summed, format "" = "c").
     pub summaries: Vec<(String, String, Vec<i32>, String)>,
     pub negative_summary: bool,
+    /// How it prints (24.3's AddQuery font, AddColumn font, each summary's font and offset); None for the defaults.
+    pub style: Option<QStyle>,
 }
 
-/// A ReportComplex: title, sub-titles and queries.
+/// A query's printing as its FormRp* window adds it: the title font (AddQuery's font, Tahoma 9 when none is
+/// given), the columns' font, and for each group summary (by position) its column, font and Y offset.
+#[derive(Clone, Debug)]
+pub struct QStyle {
+    pub title_font: Font,
+    pub col_font: Font,
+    /// (column, font, offset X, offset Y).
+    pub summaries: Vec<(String, Font, i32, i32)>,
+    /// isCentered (AddQuery's; true unless given).
+    pub centered: bool,
+    /// GetColumnDetail(column).ContentAlignment set after AddColumn.
+    pub aligns: Vec<(String, crate::report_complex::Align)>,
+    /// GetColumnHeader(column).ContentAlignment set after AddColumn.
+    pub head_aligns: Vec<(String, crate::report_complex::Align)>,
+    /// Columns whose cells are bold (GetColumnDetail(column).Font made bold).
+    pub bold: Vec<String>,
+}
+
+impl Default for QStyle {
+    fn default() -> QStyle {
+        QStyle { title_font: Font::tahoma(9.0, false), col_font: Font::tahoma(9.0, false), summaries: vec![], aligns: vec![], head_aligns: vec![], bold: vec![], centered: true }
+    }
+}
+
+impl QStyle {
+    /// The split queries' style: AddQuery(..., fontSubTitle), columns Tahoma 9.
+    pub fn sub_title() -> QStyle {
+        QStyle { title_font: Font::tahoma(10.0, true), ..Default::default() }
+    }
+    /// A group summary under `column` in Tahoma 9 bold, moved down `offset`.
+    pub fn sum(mut self, column: &str, offset: i32) -> QStyle {
+        self.summaries.push((column.into(), Font::tahoma(9.0, true), 0, offset));
+        self
+    }
+    /// A group summary under `column` in Tahoma 9 bold, moved right `x` and down `y`.
+    pub fn sum_at(mut self, column: &str, x: i32, y: i32) -> QStyle {
+        self.summaries.push((column.into(), Font::tahoma(9.0, true), x, y));
+        self
+    }
+    /// The columns in Tahoma `size` (bold).
+    pub fn cols(mut self, size: f32, bold: bool) -> QStyle {
+        self.col_font = Font::tahoma(size, bold);
+        self
+    }
+    /// AddQuery(..., isCentered: false).
+    pub fn left(mut self) -> QStyle {
+        self.centered = false;
+        self
+    }
+    /// A column's heading and cells aligned so (GetColumnHeader/GetColumnDetail(column).ContentAlignment).
+    pub fn align_both(mut self, column: &str, a: crate::report_complex::Align) -> QStyle {
+        self.head_aligns.push((column.into(), a));
+        self.aligns.push((column.into(), a));
+        self
+    }
+    /// A column's cells MiddleRight.
+    pub fn middle_right(mut self, column: &str) -> QStyle {
+        self.aligns.push((column.into(), crate::report_complex::MIDDLE_RIGHT));
+        self
+    }
+}
+
+/// A ReportComplex: title, sub-titles and queries, and how 24.3's window prints it.
 #[derive(Clone, Debug, Default)]
 pub struct Layout {
     pub title: String,
     pub subtitles: Vec<String>,
     pub queries: Vec<Query>,
+    pub print: PrintOpts,
+}
+
+/// What a FormRp* window sets on its ReportComplex besides the queries: ReportName (the title when blank), the
+/// sub-titles' object names, landscape, no grid lines, and the page footer texts (Tahoma 9, MiddleLeft, after
+/// AddPageNum).
+#[derive(Clone, Debug, Default)]
+pub struct PrintOpts {
+    pub name: String,
+    /// The title object's name ("Title" when blank).
+    pub title_name: String,
+    pub sub_names: Vec<String>,
+    pub landscape: bool,
+    pub no_grid: bool,
+    /// No AddPageNum.
+    pub no_page_num: bool,
+    pub page_footer: Vec<String>,
 }
 
 /// .NET Framework's double.ToString("n"): 15 significant digits, halves away from zero, groups of three.
@@ -257,12 +339,17 @@ impl Layout {
         let mut out = ReportOutput { title: self.title.clone(), subtitles: self.subtitles.clone(), ..Default::default() };
         // The parts kept, with the query they came from and whether each is its query's last part.
         let mut parts: Vec<(usize, String, Vec<Vec<Val>>, bool)> = vec![];
+        // For printing, by part: the initial title and the split name.
+        let mut heads: Vec<(Option<String>, Option<String>)> = vec![];
         for (qi, q) in self.queries.iter().enumerate() {
             if q.rows.is_empty() {
                 continue;
             }
             match &q.split {
-                None => parts.push((qi, q.title.clone(), q.rows.clone(), true)),
+                None => {
+                    parts.push((qi, q.title.clone(), q.rows.clone(), true));
+                    heads.push((None, None));
+                }
                 Some((colname, kind)) => {
                     let ci = q.col_index(colname).unwrap_or(0);
                     let mut groups: Vec<(String, Vec<Vec<Val>>)> = vec![];
@@ -284,6 +371,8 @@ impl Layout {
                             Split::Value => cell_text(first),
                             Split::Date => cell_date(first).map(short_date_raw).unwrap_or_default(),
                         };
+                        let initial = gi == 0 && (!q.title.is_empty() || key.is_empty());
+                        heads.push((initial.then(|| q.title.clone()), Some(name.clone())));
                         // The first part keeps the query's own title above it (AddInitialHeader) when there is one, or
                         // when the first split value is blank (then even an empty title).
                         let title = if gi == 0 && (!q.title.is_empty() || key.is_empty()) { format!("{}\n{name}", q.title) } else { name };
@@ -293,7 +382,34 @@ impl Layout {
             }
         }
         let mut summaries: Vec<String> = vec![];
-        for (qi, title, rows, is_last) in &parts {
+        // FormReportComplex.GetGroupSummaryValue: every kept part of every query in the groups.
+        let sum_of = |field: &str, groups: &[i32], fmt: &str| -> String {
+            let mut v = 0.0;
+            for (qj, _, rows2, _) in &parts {
+                let q2 = &self.queries[*qj];
+                if !groups.contains(&q2.group) {
+                    continue;
+                }
+                let Some(ci) = q2.col_index(field) else { continue };
+                for r in rows2 {
+                    if q2.negative_summary {
+                        v -= cell_f64(&r[ci]);
+                    } else {
+                        v += cell_f64(&r[ci]);
+                    }
+                }
+            }
+            if fmt.is_empty() { money(v) } else { num_fmt(v, 2) }
+        };
+        let mut rep = crate::report_complex::Report::new(self.print.landscape);
+        rep.name = if self.print.name.is_empty() { self.title.clone() } else { self.print.name.clone() };
+        rep.grid_lines = !self.print.no_grid;
+        rep.add_title(if self.print.title_name.is_empty() { "Title" } else { &self.print.title_name }, &self.title, &Font::tahoma(17.0, true));
+        for (i, st) in self.subtitles.iter().enumerate() {
+            let nm = self.print.sub_names.get(i).cloned().unwrap_or_else(|| format!("SubTitle{i}"));
+            rep.add_subtitle(&nm, st, &Font::tahoma(10.0, true), 0);
+        }
+        for (pi, (qi, title, rows, is_last)) in parts.iter().enumerate() {
             let q = &self.queries[*qi];
             let mut t = ReportTable { title: title.clone(), ..Default::default() };
             t.columns = q.cols.iter().map(|c| if c.kind == Kind::Num { col_r(&c.name, c.width) } else { col(&c.name, c.width) }).collect();
@@ -309,33 +425,63 @@ impl Layout {
                         .collect(),
                 );
             }
+            // The part as 24.3 prints it.
+            let style = q.style.clone().unwrap_or_default();
+            let mut pq = crate::report_complex::Query::with_font(&q.title, style.centered, &style.title_font);
+            let (initial, split) = &heads[pi];
+            if let Some(it) = initial {
+                pq.add_initial_header(it);
+            }
+            if let Some(name) = split {
+                pq.set_title(name);
+            }
+            for c in &q.cols {
+                let k = match c.kind {
+                    Kind::Str => ColKind::Str,
+                    Kind::Date => ColKind::Date,
+                    Kind::Num => ColKind::Num,
+                    Kind::Int => ColKind::Int,
+                };
+                pq.add_column(&c.name, c.width.round() as i32, k, &style.col_font);
+            }
+            for (c, a) in &style.aligns {
+                pq.set_detail_align(c, *a);
+            }
+            for (c, a) in &style.head_aligns {
+                pq.set_header_align(c, *a);
+            }
+            for c in &style.bold {
+                pq.set_detail_font(c, &Font::new(&style.col_font.name, style.col_font.size, true));
+            }
+            pq.rows = t.rows.clone();
+            pq.last_split = *is_last;
+            for (k, (label, field, groups, fmt)) in q.summaries.iter().enumerate() {
+                let (column, font, ox, oy) = style.summaries.get(k).cloned().unwrap_or_else(|| (q.cols.last().map(|c| c.name.clone()).unwrap_or_default(), Font::tahoma(8.0, true), 0, 0));
+                pq.add_group_summary(label, &column, field, &sum_of(field, groups, fmt), &font, ox, oy);
+            }
+            rep.add_query(pq);
             out.tables.push(t);
             if *is_last {
                 for (label, field, groups, fmt) in &q.summaries {
-                    // Every kept part of every query in the groups (FormReportComplex.GetGroupSummaryValue).
-                    let mut v = 0.0;
-                    for (qj, _, rows2, _) in &parts {
-                        let q2 = &self.queries[*qj];
-                        if !groups.contains(&q2.group) {
-                            continue;
-                        }
-                        let Some(ci) = q2.col_index(field) else { continue };
-                        for r in rows2 {
-                            if q2.negative_summary {
-                                v -= cell_f64(&r[ci]);
-                            } else {
-                                v += cell_f64(&r[ci]);
-                            }
-                        }
-                    }
-                    let text = if fmt.is_empty() { money(v) } else { num_fmt(v, 2) };
-                    summaries.push(format!("{label}\t{text}"));
+                    summaries.push(format!("{label}\t{}", sum_of(field, groups, fmt)));
                 }
             }
         }
+        if !self.print.no_page_num {
+            rep.add_page_num(&Font::tahoma(9.0, false));
+        }
+        for (i, f) in self.print.page_footer.iter().enumerate() {
+            rep.add_page_footer_text(if i == 0 { "PageFooter" } else { "PageFooter2" }, f, &Font::tahoma(9.0, false), 0, MIDDLE_LEFT);
+        }
         out.footer = summaries;
+        out.layout = Some(rep);
         out
     }
+}
+
+/// FormRpProcSheet's sub-title names.
+fn proc_subs() -> Vec<String> {
+    ["Practice Title", "Dates of Report", "Providers", "Clinics"].iter().map(|x| x.to_string()).collect()
 }
 
 /// Options shared by the daily sheets: the dates and the provider and clinic choices.
@@ -542,7 +688,8 @@ impl Session {
         let layout = Layout {
             title: "Daily Adjustments".into(),
             subtitles,
-            queries: vec![Query { title: format!("Date: {today}"), names, rows, cols, ..Default::default() }],
+            queries: vec![Query { title: format!("Date: {today}"), names, rows, cols, style: Some(QStyle::default().middle_right("Amount")), ..Default::default() }],
+            print: PrintOpts { name: "Daily Adjustments".into(), sub_names: vec!["PracticeTitle".into(), "Date SubTitle".into(), "Provider SubTitle".into(), "Clinic SubTitle".into()], ..Default::default() },
         };
         self.daily_log("Adjustments report run.")?;
         Ok(layout.render())
@@ -633,9 +780,10 @@ impl Session {
             names.insert(4, "Clinic".into());
             cols.insert(4, qc("Clinic", 80.0, Kind::Str));
         }
-        let mut query = Query { title: format!("Date: {today}"), names, rows, cols, ..Default::default() };
+        let mut query = Query { title: format!("Date: {today}"), names, rows, cols, style: Some(QStyle::default().middle_right("Write-off")), ..Default::default() };
         if o.by == 2 {
             query.summaries.push(("Write-off (Write-off Estimate + Write-off Adjustment)".into(), "$writeoff".into(), vec![0], String::new()));
+            query.style = Some(QStyle::default().middle_right("Write-off").sum("Provider", 50));
         }
         let layout = Layout {
             title: "Daily Write-offs".into(),
@@ -647,6 +795,7 @@ impl Session {
                 v
             },
             queries: vec![query],
+            print: PrintOpts { name: "Daily Write-offs".into(), sub_names: vec!["PracticeTitle".into(), "Date SubTitle".into(), "Providers".into(), "Clinics".into()], ..Default::default() },
         };
         self.daily_log("Daily Writeoffs report run.")?;
         Ok(layout.render())
@@ -726,6 +875,7 @@ impl Session {
                 title: "Daily Procedures".into(),
                 subtitles,
                 queries: vec![Query { title: format!("Date: {today}"), names: names.iter().map(|s| s.to_string()).collect(), rows, cols, ..Default::default() }],
+                print: PrintOpts { name: "Daily Procedures".into(), sub_names: proc_subs(), ..Default::default() },
             }
         } else {
             let mut q = "SELECT procs.ItemName,procs.ProcCode,procs.Descript,COUNT(*),FORMAT(ROUND(AVG(procs.fee),2),2) $AvgFee,SUM(procs.fee) AS $TotFee FROM ( \
@@ -758,8 +908,10 @@ impl Session {
                     names: ["ItemName", "ProcCode", "Descript", "COUNT(*)", "$AvgFee", "$TotFee"].iter().map(|s| s.to_string()).collect(),
                     rows,
                     cols: vec![qc("Category", 150.0, Kind::Str), qc("Code", 130.0, Kind::Str), qc("Description", 140.0, Kind::Str), qc("Quantity", 60.0, Kind::Int), qc("Average Fee", 110.0, Kind::Str), qc("Total Fees", 110.0, Kind::Num)],
+                    style: Some(QStyle::default().middle_right("Quantity").middle_right("Average Fee")),
                     ..Default::default()
                 }],
+                print: PrintOpts { name: "Procedures By Procedure Code".into(), sub_names: proc_subs(), ..Default::default() },
             }
         };
         self.daily_log("Daily Procedures report run.")?;
@@ -1124,7 +1276,22 @@ impl Session {
         if on {
             subtitles.push(dopt.clinics.subtitle_unless_restricted("All Clinics (includes hidden)"));
         }
-        let layout = Layout { title: "Daily Payments".into(), subtitles, queries };
+        // Each query: AddQuery(..., fontSubTitle), the summaries under Amount in Tahoma 9 bold, 20 down for the
+        // payments and 4 for the fees.
+        for q in &mut queries {
+            let mut st = QStyle::sub_title();
+            for (_, field, _, _) in &q.summaries {
+                st = st.sum("Amount", if field == "amt" { 20 } else { 4 });
+            }
+            q.style = Some(st);
+        }
+        let print = PrintOpts {
+            name: "Daily Payments".into(),
+            sub_names: vec!["PracTitle".into(), "Providers".into(), "Clinics".into()],
+            page_footer: vec!["*Part of a bulk check, which can be located by going to the listed patient's account".into()],
+            ..Default::default()
+        };
+        let layout = Layout { title: "Daily Payments".into(), subtitles, queries, print };
         self.daily_log("Daily Payments report run.")?;
         Ok(layout.render())
     }

@@ -208,14 +208,14 @@ impl Session {
         for (n, w) in [("UCR Production", 90.0), ("Est Write-off", 80.0), ("Prod Adj", 80.0), ("Change in Write-off", 110.0), ("Net Prod(NPR)", 80.0), ("Pat Inc Alloc", 80.0), ("Pat Inc Unalloc", 80.0), ("Ins Income", 80.0), ("Ins Not Final", 80.0), ("Net Income", 80.0)] {
             cols.push(qc(n, w, Kind::Num));
         }
-        let query = Query { title: String::new(), names, rows, cols, group: 1, split: None, summaries: vec![], negative_summary: false };
+        let query = Query { title: String::new(), names, rows, cols, group: 1, split: None, summaries: vec![], negative_summary: false, style: None };
         let practice = self.db.pref("PracticeTitle")?.unwrap_or_default();
         let provs_sub = if o.all_provs { "All Providers".to_string() } else { o.prov_sel.iter().map(|i| o.provs[*i].abbr.clone()).collect::<Vec<_>>().join(", ") };
         let mut subtitles = vec![practice, format!("{} - {}", short_date_raw(o.from), short_date_raw(o.to)), provs_sub];
         if o.clinics.enabled {
             subtitles.push(o.clinics.subtitle("All Clinics (includes hidden)"));
         }
-        Ok(Layout { title: "Provider Payroll Production and Income".into(), subtitles, queries: vec![query] }.render())
+        Ok(Layout { title: "Provider Payroll Production and Income".into(), subtitles, queries: vec![query], print: Default::default() }.render())
     }
 
     /// RpProdInc.GetProviderPayrollDataSet (no clinic filter: clinics are all included): production, write-off

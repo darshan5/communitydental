@@ -38,6 +38,9 @@ pub struct ReportOutput {
     pub subtitles: Vec<String>,
     pub tables: Vec<ReportTable>,
     pub footer: Vec<String>,
+    /// How 24.3's window lays the report out for printing (its ReportComplex), when the report builds one; the
+    /// tables above are laid out generically otherwise.
+    pub layout: Option<crate::report_complex::Report>,
 }
 
 impl ReportOutput {

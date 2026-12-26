@@ -360,13 +360,13 @@ impl Session {
         let mut queries = vec![];
         if breakdown && o.clinics.rows().len() > 1 {
             // A table per clinic, then the totals of all of them with the summaries.
-            queries.push(Query { title: String::new(), names: clinic_names, rows: clinic_rows, cols: cols.clone(), group: 1, split: Some(("Clinic".into(), crate::report_daily::Split::Value)), summaries: vec![], negative_summary: false });
+            queries.push(Query { title: String::new(), names: clinic_names, rows: clinic_rows, cols: cols.clone(), group: 1, split: Some(("Clinic".into(), crate::report_daily::Split::Value)), summaries: vec![], negative_summary: false, style: None });
             let summaries = summaries.into_iter().map(|(a, b, _, d)| (a, b, vec![2], d)).collect();
-            queries.push(Query { title: "Totals".into(), names, rows, cols, group: 2, split: None, summaries, negative_summary: false });
+            queries.push(Query { title: "Totals".into(), names, rows, cols, group: 2, split: None, summaries, negative_summary: false, style: None });
         } else if breakdown {
-            queries.push(Query { title: String::new(), names: clinic_names, rows: clinic_rows, cols, group: 1, split: Some(("Clinic".into(), crate::report_daily::Split::Value)), summaries, negative_summary: false });
+            queries.push(Query { title: String::new(), names: clinic_names, rows: clinic_rows, cols, group: 1, split: Some(("Clinic".into(), crate::report_daily::Split::Value)), summaries, negative_summary: false, style: None });
         } else {
-            queries.push(Query { title: String::new(), names, rows, cols, group: 1, split: None, summaries, negative_summary: false });
+            queries.push(Query { title: String::new(), names, rows, cols, group: 1, split: None, summaries, negative_summary: false, style: None });
         }
         let provs_sub = if o.all_provs { "All Providers".to_string() } else { o.prov_sel.iter().map(|i| o.provs[*i].abbr.clone()).collect::<Vec<_>>().join(", ") };
         let practice = self.db.pref("PracticeTitle")?.unwrap_or_default();
@@ -376,7 +376,23 @@ impl Session {
         if o.clinics.enabled {
             subtitles.push(o.clinics.subtitle("All Clinics (includes hidden)"));
         }
-        Ok(Layout { title: title.into(), subtitles, queries }.render())
+        // Columns in Tahoma 8 (Monthly) or 9 (Annual); the summaries in Tahoma 9 bold, 75 right, under Write-off (Monthly
+        // without the estimates) or Tot Prod, the production 30 down and the incomes 4.
+        let align = if monthly && !both { "Write-off" } else { "Tot Prod" };
+        for q in &mut queries {
+            let mut st = crate::report_daily::QStyle::default().cols(if monthly { 8.0 } else { 9.0 }, false);
+            for (k, _) in q.summaries.iter().enumerate() {
+                st = st.sum_at(align, 75, if k == 0 { 30 } else { 4 });
+            }
+            q.style = Some(st);
+        }
+        let print = crate::report_daily::PrintOpts {
+            name: if monthly { "MonthlyP&I" } else { "AnnualP&I" }.into(),
+            sub_names: ["PracName", "Date", "Providers", "Clinics"].iter().map(|x| x.to_string()).collect(),
+            landscape: both || unearned,
+            ..Default::default()
+        };
+        Ok(Layout { title: title.into(), subtitles, queries, print }.render())
     }
 }
 
@@ -494,12 +510,12 @@ impl Session {
         let split = Some(("Clinic".to_string(), crate::report_daily::Split::Value));
         let mut queries = vec![];
         if breakdown {
-            queries.push(Query { title: String::new(), names: clinic_names, rows: clinic_rows, cols: cols.clone(), group: 1, split, summaries: vec![], negative_summary: false });
+            queries.push(Query { title: String::new(), names: clinic_names, rows: clinic_rows, cols: cols.clone(), group: 1, split, summaries: vec![], negative_summary: false, style: None });
             if o.clinics.rows().len() > 1 {
-                queries.push(Query { title: "Totals".into(), names, rows, cols, group: 2, split: None, summaries: vec![], negative_summary: false });
+                queries.push(Query { title: "Totals".into(), names, rows, cols, group: 2, split: None, summaries: vec![], negative_summary: false, style: None });
             }
         } else {
-            queries.push(Query { title: String::new(), names, rows, cols, group: 1, split: None, summaries: vec![], negative_summary: false });
+            queries.push(Query { title: String::new(), names, rows, cols, group: 1, split: None, summaries: vec![], negative_summary: false, style: None });
         }
         let provs_sub = if o.all_provs { "All Providers".to_string() } else { o.prov_sel.iter().map(|i| o.provs[*i].abbr.clone()).collect::<Vec<_>>().join(", ") };
         let practice = self.db.pref("PracticeTitle")?.unwrap_or_default();
@@ -508,7 +524,13 @@ impl Session {
         if o.clinics.enabled {
             subtitles.push(o.clinics.subtitle("All Clinics (includes hidden)"));
         }
-        Ok(Layout { title: "Provider Production and Income".into(), subtitles, queries }.render())
+        let print = crate::report_daily::PrintOpts {
+            name: "Provider P&I".into(),
+            sub_names: ["PracName", "Date", "Providers", "Clinics"].iter().map(|x| x.to_string()).collect(),
+            landscape: both || unearned,
+            ..Default::default()
+        };
+        Ok(Layout { title: "Provider Production and Income".into(), subtitles, queries, print }.render())
     }
 }
 

@@ -69,6 +69,11 @@ impl Session {
 
     /// FormQuery.MakeReadable. A conversion that throws leaves the cell as it came (its try/catch).
     pub fn old_make_readable(&mut self, r: &QueryResult, lk: &mut Lookups, query: &str) -> Result<OldGrid> {
+        self.old_make_readable_ext(r, lk, query, true)
+    }
+
+    /// FormQuery.MakeReadable with doConvertPatNum (false: patient number columns are left as numbers).
+    pub fn old_make_readable_ext(&mut self, r: &QueryResult, lk: &mut Lookups, query: &str, convert_patnum: bool) -> Result<OldGrid> {
         let today = lk.today;
         let mut right = vec![false; r.columns.len()];
         let mut rows = r.rows.clone();
@@ -131,6 +136,7 @@ impl Session {
                         "proccat" => plong(&s).map(|n| lk.def_name(11, n)),
                         "unschedstatus" | "recallstatus" => plong(&s).map(|n| lk.def_name(13, n)),
                         "billingtype" => plong(&s).map(|n| lk.def_name(4, n)),
+                        x if PAT_COLS.contains(&x) && !convert_patnum => None,
                         x if PAT_COLS.contains(&x) => {
                             if lk.patients.is_none() {
                                 let rows = self.db.rows_text("SELECT patnum,lname,fname,middlei,preferred FROM patient")?;

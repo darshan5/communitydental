@@ -51,7 +51,7 @@ impl Drop for Guard {
         let Ok(mut d) = Db::connect(&settings()) else { return };
         let _ = d.execute(
             &format!(
-                "DELETE l, h FROM securitylog l LEFT JOIN securityloghash h ON h.SecurityLogNum = l.SecurityLogNum WHERE l.SecurityLogNum > {} AND l.PatNum = 0 AND l.LogDateTime >= '{}' AND l.LogText IN ('Report printed Daily Payments', 'User: Admin has logged on.')",
+                "DELETE l, h FROM securitylog l LEFT JOIN securityloghash h ON h.SecurityLogNum = l.SecurityLogNum WHERE l.SecurityLogNum > {} AND l.PatNum = 0 AND l.LogDateTime >= '{}' AND l.LogText IN ('Report printed Daily Payments', 'User: Admin has logged on.', 'Daily Payments report run.')",
                 self.max_log, self.started
             ),
             (),
@@ -73,6 +73,7 @@ fn report() -> ReportOutput {
             totals: Some(vec![String::new(), String::new(), String::new(), "1,200.00".into()]),
         }],
         footer: vec!["Total Patient Payments:\t$1,200.00".into()],
+        layout: None,
     }
 }
 
@@ -165,4 +166,43 @@ fn a_report_previews_pages_exports_and_prints() {
     press(&mut h, "Close");
     let st = main(&mut h).reports.as_ref().unwrap();
     assert!(st.output.is_none() && st.preview.is_none(), "the preview closed");
+}
+
+/// Daily Payments as 24.3's window lays it out (FormRpPaySheet): the payments split by payment type under the
+/// "Insurance Payments" title, the group summaries under the last part of each query, the bulk check note at the
+/// foot of every page, and Print logged with the report's own name.
+#[test]
+fn daily_payments_prints_in_its_own_layout() {
+    let _prefs = crate::app::setup_prefs::prefs_test::TURN.lock().unwrap_or_else(|e| e.into_inner());
+    let _sheets = crate::app::setup_sheets::sheets_test::TURN.lock().unwrap_or_else(|e| e.into_inner());
+    let _turn = TEST_TURN.lock().unwrap_or_else(|e| e.into_inner());
+    *HOOK.lock().unwrap() = Some(vec![]);
+    let mut d = Db::connect(&settings()).unwrap();
+    let max_log = d.rows("SELECT IFNULL(MAX(SecurityLogNum),0) FROM securitylog", ()).unwrap()[0][0].as_i64();
+    let started_at = d.rows("SELECT DATE_FORMAT(NOW(),'%Y-%m-%d %H:%i:%s')", ()).unwrap()[0][0].as_str().to_string();
+    let _g = Guard { max_log, started: started_at };
+    let out = {
+        let mut s = cd_core::auth::log_on(cd_core::open(&settings()).unwrap(), "Admin", "").map_err(|e| e.1).unwrap();
+        let mut o = s.pay_sheet_open().unwrap();
+        o.daily.from = "1/1/2020".into();
+        o.daily.to = "12/31/2027".into();
+        s.pay_sheet_run(&o).unwrap()
+    };
+    let layout = out.layout.clone().expect("Daily Payments builds its own layout");
+    assert_eq!(layout.name, "Daily Payments");
+    assert!(layout.queries.iter().any(|q| q.initial_title.as_ref().is_some_and(|t| t.text == "Insurance Payments")), "the split's initial title");
+    assert!(layout.queries.iter().filter(|q| q.last_split).any(|q| q.summaries.iter().any(|s| s.label.text == "Total All Payments:")));
+    let mut h = started();
+    main(&mut h).open_reports().unwrap();
+    main(&mut h).reports.as_mut().unwrap().output = Some(out);
+    h.run_steps(4);
+    let texts: Vec<String> = preview(&mut h).doc.pages.iter().flat_map(|p| p.ops.iter()).filter_map(|o| if let Op::Text(t) = o { Some(t.text.clone()) } else { None }).collect();
+    for t in ["Daily Payments", "Insurance Payments", "Total Insurance Payments:", "Total All Payments:", "*Part of a bulk check, which can be located by going to the listed patient's account", "Page 1"] {
+        assert!(texts.iter().any(|x| x == t), "the preview shows {t}: {texts:?}");
+    }
+    press(&mut h, "Print");
+    let jobs = HOOK.lock().unwrap().clone().unwrap();
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].title, "Report printed Daily Payments");
+    press(&mut h, "Close");
 }

@@ -476,7 +476,8 @@ impl Session {
             }
         }
         let has_rows = !rows.is_empty();
-        let mut queries = vec![Query { title: format!("Date: {today}"), names, rows, cols, group: 1, split: Some(("ClinicSplit".into(), Split::Value)), ..Default::default() }];
+        let font8 = || Some(super::QStyle::default().cols(8.0, false));
+        let mut queries = vec![Query { title: format!("Date: {today}"), names, rows, cols, group: 1, split: Some(("ClinicSplit".into(), Split::Value)), style: font8(), ..Default::default() }];
         if clin_info && list_clinics.len() > 1 {
             let mut names: Vec<String> = vec!["Clinic".into(), "Production".into(), "Adjust".into()];
             let mut cols = vec![qc("Clinic", 410.0, Kind::Str), qc("Production", 75.0, Kind::Num), qc("Adjust", 75.0, Kind::Num)];
@@ -491,7 +492,7 @@ impl Session {
             names.extend(["Pt Income".into(), "Ins Income".into()]);
             cols.push(qc("Pt Income", 75.0, Kind::Num));
             cols.push(qc("Ins Income", 75.0, Kind::Num));
-            queries.push(Query { title: "Clinic Totals".into(), names, rows: clinic_totals, cols, group: 2, ..Default::default() });
+            queries.push(Query { title: "Clinic Totals".into(), names, rows: clinic_totals, cols, group: 2, style: font8(), ..Default::default() });
         }
         if has_rows {
             let label = if both { "Total Production (Production + Adjustments - Write-off Ests - Write-off Adjs)" } else { "Total Production (Production + Adjustments - Write-offs)" };
@@ -501,6 +502,7 @@ impl Session {
                 rows: vec![vec![Val::Str(format!("{label} {}", money(total_prod)))], vec![Val::Str(format!("Total Income (Pt Income + Ins Income): {}", money(total_inc)))]],
                 cols: vec![qc("", 785.0, Kind::Str)],
                 group: 2,
+                style: Some(super::QStyle::default().cols(8.0, true).left()),
                 ..Default::default()
             });
         }
@@ -511,7 +513,8 @@ impl Session {
         if o.clinics.enabled {
             subtitles.push(o.clinics.subtitle("All Clinics (includes hidden)"));
         }
-        Ok(Layout { title: "Daily Production and Income".into(), subtitles, queries }.render())
+        let print = super::PrintOpts { name: "DailyP&I".into(), sub_names: ["PracName", "Date", "Providers", "Clinics"].iter().map(|x| x.to_string()).collect(), landscape, ..Default::default() };
+        Ok(Layout { title: "Daily Production and Income".into(), subtitles, queries, print }.render())
     }
 }
 

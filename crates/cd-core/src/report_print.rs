@@ -32,8 +32,17 @@ fn kind(t: &ReportTable, i: usize) -> ColKind {
     }
 }
 
-/// The ReportComplex for a report, named `name` (the Printing log entry and the Export file name).
+/// The ReportComplex for a report: the one the report built as its 24.3 window does when it has one (its own
+/// ReportName kept), otherwise its tables laid out generically and named `name` (the Printing log entry and the
+/// Export file name).
 pub fn report_from_output(out: &ReportOutput, name: &str) -> Report {
+    if let Some(r) = &out.layout {
+        let mut r = r.clone();
+        if r.name.is_empty() {
+            r.name = name.to_string();
+        }
+        return r;
+    }
     let font = Font::tahoma(9.0, false);
     let font_title = Font::tahoma(17.0, true);
     let font_sub = Font::tahoma(10.0, true);
@@ -148,6 +157,7 @@ mod tests {
                 totals: Some(vec!["Total".into(), String::new(), format!("{}.00", rows * 10)]),
             }],
             footer: vec!["Total Payments: $10.00".into()],
+            layout: None,
         }
     }
 

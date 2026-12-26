@@ -179,6 +179,7 @@ WHERE claimproc.Status IN (1,4,5,7) AND claimproc.ProcDate BETWEEN DATE({a}) AND
         q += "HAVING ROUND($sumfee,3) < ROUND($PaidAndWriteoff,3) ORDER BY patient.LName,patient.FName,procedurelog.ProcDate";
         let rows = self.rm_rows(&q)?;
         let mut rep = Report::new("Insurance Overpaid");
+        rep.named("Insurance Overpaid", &["Practice Name", "Clinics"]);
         rep.sub(self.rm_pref("PracticeTitle")?);
         if o.clinics.enabled {
             rep.sub(o.clinics.subtitle("All Clinics"));

@@ -267,6 +267,14 @@ fn main() {
         x => Err(cd_core::Error(format!("unknown report {x}"))),
     };
     match r {
+        Ok(o) if std::env::var("RPT_LAYOUT").as_deref() == Ok("true") => {
+            // The printed layout, as RptDailyRef prints 24.3's with RPT_LAYOUT.
+            let wrap = s.db.pref("ReportsWrapColumns").unwrap().as_deref() == Some("1");
+            match &o.layout {
+                Some(l) => println!("{}", l.layout_dump(wrap)),
+                None => println!("NOLAYOUT"),
+            }
+        }
         Ok(o) => dump(&o),
         Err(e) => println!("MSG {e}"),
     }

@@ -113,7 +113,7 @@ impl Session {
         // ReportComplex leaves out queries with no rows, and the group summary when its queries have none.
         let footer = if liabilities.is_empty() && equity.is_empty() { vec![] } else { vec![format!("Total (Equity+Liabilities):\t{}", c0(total))] };
         let tables = [("Assets", &assets), ("Liabilities", &liabilities), ("Equity", &equity)].into_iter().filter(|(_, r)| !r.is_empty()).map(|(t, r)| table(t, r)).collect();
-        Ok(ReportOutput { title: "Balance Sheet".into(), subtitles: vec![practice, short_date_raw(as_of)], tables, footer })
+        Ok(ReportOutput { title: "Balance Sheet".into(), subtitles: vec![practice, short_date_raw(as_of)], tables, footer, layout: None })
     }
 
     /// FormRpAccountingProfitLoss's report for a date range.
@@ -143,7 +143,7 @@ impl Session {
         let net: f64 = income.iter().map(|r| r.1).sum::<f64>() - expense.iter().map(|r| r.1).sum::<f64>();
         let footer = if income.is_empty() && expense.is_empty() { vec![] } else { vec![format!("Net Income:\t{}", c2(net))] };
         let tables = [("Income", &income), ("Expense", &expense)].into_iter().filter(|(_, r)| !r.is_empty()).map(|(t, r)| table(t, r)).collect();
-        Ok(ReportOutput { title: "Profit & Loss Statement".into(), subtitles: vec![practice, format!("{} - {}", short_date_raw(from), short_date_raw(to))], tables, footer })
+        Ok(ReportOutput { title: "Profit & Loss Statement".into(), subtitles: vec![practice, format!("{} - {}", short_date_raw(from), short_date_raw(to))], tables, footer, layout: None })
     }
 
     /// Accounts.GetRE_PreviousYears: income less expenses before January 1 of the date's year.
@@ -225,6 +225,6 @@ impl Session {
         }
         let cols = vec![col("Date", 75.0), col("Memo", 175.0), col("Splits", 175.0), col("Check", 45.0), col("Debit", 70.0), col("Credit", 70.0), col("Balance", 70.0)];
         let tables = groups.into_iter().map(|(title, rows)| ReportTable { title, columns: cols.clone(), rows, totals: None }).collect();
-        Ok(ReportOutput { title: "Detail of General Ledger".into(), subtitles: vec![practice, format!("{} - {}", short_date_raw(start), short_date_raw(end))], tables, footer: vec![] })
+        Ok(ReportOutput { title: "Detail of General Ledger".into(), subtitles: vec![practice, format!("{} - {}", short_date_raw(start), short_date_raw(end))], tables, footer: vec![], layout: None })
     }
 }

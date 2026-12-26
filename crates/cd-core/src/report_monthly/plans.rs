@@ -176,6 +176,22 @@ ON procedurelog.ProcNum=sumins.ProcNum AND payplanlink.LinkType=2 GROUP BY paypl
             qo.col("Fam Balance", 100.0, Kind::Str);
             qo.suppress = vec![qo.cols.len() - 1];
         }
+        // Printing: Ins centered, the amounts (and the family balance) right aligned, headings as their cells.
+        let style = |cols: &[(String, f32, Kind)]| {
+            let mut st = crate::report_daily::QStyle::default();
+            for c in cols {
+                if c.0 == "Ins" {
+                    st = st.align_both("Ins", crate::report_complex::MIDDLE_CENTER);
+                } else if c.2 == Kind::Num || c.0 == "Fam Balance" {
+                    st = st.align_both(&c.0, crate::report_complex::MIDDLE_RIGHT);
+                }
+            }
+            Some(st)
+        };
+        rep.print.landscape = true;
+        rep.print.no_page_num = true;
+        rep.named("PaymentPlans", &["PracticeTitle", "Date SubTitle"]);
+        qo.style = style(&qo.cols);
         if !on {
             qo.rows = rows;
             rep.queries.push(qo);
@@ -190,6 +206,7 @@ ON procedurelog.ProcNum=sumins.ProcNum AND payplanlink.LinkType=2 GROUP BY paypl
             let mut part = Query::new(name.clone());
             part.cols = qo.cols.clone();
             part.suppress = qo.suppress.clone();
+            part.style = qo.style.clone();
             let mut sums = [0f64; 6];
             let mut fam_cents: i64 = 0;
             while i < rows.len() && row_clinic[i] == name {
@@ -233,6 +250,7 @@ ON procedurelog.ProcNum=sumins.ProcNum AND payplanlink.LinkType=2 GROUP BY paypl
             qt.suppress = vec![qt.cols.len() - 1];
         }
         qt.rows = totals;
+        qt.style = style(&qt.cols);
         rep.queries.push(qt);
         Ok(rep.output())
     }

@@ -337,12 +337,12 @@ impl Session {
             }
             let mut cnames = names.clone();
             cnames.push("Clinic".into());
-            queries.push(Query { title: String::new(), names: cnames, rows, cols: cols.clone(), group: 1, split: Some(("Clinic".into(), crate::report_daily::Split::Value)), summaries: vec![], negative_summary: false });
+            queries.push(Query { title: String::new(), names: cnames, rows, cols: cols.clone(), group: 1, split: Some(("Clinic".into(), crate::report_daily::Split::Value)), summaries: vec![], negative_summary: false, style: None });
             if groups == 2 {
-                queries.push(Query { title: "Totals".into(), names, rows: out_rows, cols, group: 2, split: None, summaries: vec![], negative_summary: false });
+                queries.push(Query { title: "Totals".into(), names, rows: out_rows, cols, group: 2, split: None, summaries: vec![], negative_summary: false, style: None });
             }
         } else {
-            queries.push(Query { title: String::new(), names, rows: out_rows, cols, group: 1, split: None, summaries: vec![], negative_summary: false });
+            queries.push(Query { title: String::new(), names, rows: out_rows, cols, group: 1, split: None, summaries: vec![], negative_summary: false, style: None });
         }
         if let Some(last) = queries.last_mut() {
             last.summaries = vec![(label, "Tot Prod".into(), vec![groups], String::new())];
@@ -353,7 +353,7 @@ impl Session {
         if clin_on {
             subtitles.push(if has_all_clinics { "All Clinics (includes hidden)".to_string() } else { list_clinics.iter().map(|c| c.abbr.clone()).collect::<Vec<_>>().join(", ") });
         }
-        Ok(Layout { title: "Monthly Production Goal".into(), subtitles, queries }.render())
+        Ok(Layout { title: "Monthly Production Goal".into(), subtitles, queries, print: Default::default() }.render())
     }
 
     /// The check before RunProdGoal: a provider scheduled at two clinics at overlapping times stops the report

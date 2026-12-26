@@ -228,6 +228,8 @@ guarAging.InsWoEst,guarAging.InsPayEst,guarAging.BalTotal-guarAging.InsPayEst-gu
             }
         });
         rep.sub(o.clinics.subtitle());
+        rep.print.title_name = "Aging Report".into();
+        rep.named("AGING OF ACCOUNTS RECEIVABLE REPORT", &["PracTitle", "AsOf", ["Balance", "Over30", "Over60", "Over90"][o.age as usize], if o.bill_types.is_none() { "AllBillingTypes" } else { "" }, "Providers", "Clinics"]);
         // The write-off column is left out when write-offs are aged and every family's is zero.
         let mut wo_included = true;
         if o.wo_aged && rows.iter().all(|r| r[6].f().abs() <= 0.005) {
@@ -469,6 +471,9 @@ OR ABS(guarAging.InsPayEst_90) > 0.005 OR ABS(guarAging.InsPayEst_Total) > 0.005
             Some(v) => self.report_providers()?.iter().filter(|p| v.contains(&p.prov_num)).map(|p| p.abbr.clone()).collect::<Vec<_>>().join(", "),
         });
         rep.sub(o.clinics.subtitle());
+        rep.print.title_name = "InsAging".into();
+        rep.print.landscape = true;
+        rep.named("Insurance Aging Report", &["PracTitle", "AsOf", ["Balance", "Over30", "Over60", "Over90"][o.age as usize], if o.bill_types.is_none() { "AllBillingTypes" } else { "" }, "Providers", "Clinics"]);
         let mut q = Query::new(format!("Date {}", fmt_d(self.today())));
         q.col(if o.group_by_fam { "Guarantor" } else { "Patient" }, 150.0, Kind::Str);
         if detailed {

@@ -138,7 +138,7 @@ impl Session {
             qc("Adjustment", 80.0, Kind::Num),
             qc("NPR", 80.0, Kind::Num),
         ];
-        let query = Query { title: String::new(), names, rows, cols, group: 1, split: None, summaries: vec![], negative_summary: false };
+        let query = Query { title: String::new(), names, rows, cols, group: 1, split: None, summaries: vec![], negative_summary: false, style: None };
         let practice = self.db.pref("PracticeTitle")?.unwrap_or_default();
         let date = if o.today_only { short_date_raw(today) } else { format!("{} - {}", short_date_raw(from), short_date_raw(to)) };
         let provs_sub = if o.all_provs { "All Providers".to_string() } else { o.prov_sel.iter().map(|i| o.provs[*i].abbr.clone()).collect::<Vec<_>>().join(", ") };
@@ -146,6 +146,6 @@ impl Session {
         if o.clinics.enabled {
             subtitles.push(o.clinics.subtitle("All Clinics (includes hidden)"));
         }
-        Ok(Layout { title: "Provider Payroll Transactional Report".into(), subtitles, queries: vec![query] }.render())
+        Ok(Layout { title: "Provider Payroll Transactional Report".into(), subtitles, queries: vec![query], print: Default::default() }.render())
     }
 }

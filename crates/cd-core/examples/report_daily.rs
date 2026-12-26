@@ -340,6 +340,14 @@ fn main() {
                     _ => {}
                 }
             }
+            if std::env::var("RPT_LAYOUT").as_deref() == Ok("true") {
+                // Print: the report of the rows shown, laid out as 24.3's butPrint_Click.
+                let rows = s.custom_aging_run(&o).unwrap();
+                let out = s.custom_aging_report(&o, &rows).unwrap();
+                let wrap = s.db.pref("ReportsWrapColumns").unwrap().as_deref() == Some("1");
+                println!("{}", out.layout.unwrap().layout_dump(wrap));
+                return;
+            }
             println!("C|Patient|0-30 Days|31-60 Days|61-90 Days|> 90 Days|Total");
             match s.custom_aging_run(&o) {
                 Ok(rows) => {
@@ -406,6 +414,14 @@ fn main() {
             println!("C|{}", t.columns.iter().map(|c| c.heading.clone()).collect::<Vec<_>>().join("|"));
             for r in &t.rows {
                 println!("R|{}", r.iter().map(|c| c.replace("\r\n", "~").replace('\n', "~")).collect::<Vec<_>>().join("|"));
+            }
+        }
+        Ok(out) if std::env::var("RPT_LAYOUT").as_deref() == Ok("true") => {
+            // The printed layout, as RptDailyRef prints 24.3's with RPT_LAYOUT.
+            let wrap = s.db.pref("ReportsWrapColumns").unwrap().as_deref() == Some("1");
+            match &out.layout {
+                Some(l) => println!("{}", l.layout_dump(wrap)),
+                None => println!("NOLAYOUT"),
             }
         }
         Ok(out) => dump(&out),
