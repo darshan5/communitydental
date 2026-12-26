@@ -429,7 +429,7 @@ impl Session {
                 return fail("Not allowed to send a procedure to the same insurance company twice.");
             }
         }
-        let clinics_on = self.db.pref("EasyNoClinics")?.as_deref() == Some("0");
+        let clinics_on = crate::clinics::enabled(&mut self.db)?;
         let hide_public = self.db.pref("EasyHidePublicHealth")?.as_deref() == Some("1");
         let first = list[0].clone();
         for p in &list[1..] {
@@ -2625,7 +2625,7 @@ impl Session {
 
     /// SetRequiredFields: whether a required field (its conditions met) is blank or unchosen.
     fn check_missing_required(&mut self, c: &CheckView, f: &CheckFields) -> Result<bool> {
-        let clinics = self.db.pref("EasyNoClinics")?.as_deref() == Some("0");
+        let clinics = crate::clinics::enabled(&mut self.db)?;
         let shown = c.deposit_visible();
         let mut missing = false;
         for (field, conds) in &c.required {
@@ -3091,7 +3091,7 @@ impl Session {
             }
             list.push(p);
         }
-        let clinics_on = self.db.pref("EasyNoClinics")?.as_deref() == Some("0");
+        let clinics_on = crate::clinics::enabled(&mut self.db)?;
         let hide_public = self.db.pref("EasyHidePublicHealth")?.as_deref() == Some("1");
         let mut clinic = -1;
         let mut place = PlaceOfService::Office;

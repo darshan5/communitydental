@@ -29,7 +29,7 @@ impl Session {
         if self.db.pref("ChildDaycare")?.as_deref() == Some("1") {
             return not_built("The time clock with child daycare");
         }
-        if self.db.pref("EasyNoClinics")?.as_deref() == Some("0") {
+        if crate::clinics::enabled(&mut self.db)? {
             return not_built("The time clock with clinics");
         }
         Ok(())

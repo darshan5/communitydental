@@ -159,7 +159,7 @@ impl Session {
         let def = self.tp_sheet_def()?;
         let (mut f, pat) = self.sheet_new(&PickDef { sheet: def }, tp.plan.pat_num, vec![], 0)?;
         let plan = &tp.plan;
-        let clinics = self.db.pref("EasyNoClinics")?.as_deref() != Some("1");
+        let clinics = crate::clinics::enabled(&mut self.db)?;
         let heading = {
             let (desc, phone) = if pat.clinic_num == 0 || !clinics {
                 (self.db.pref("PracticeTitle")?.unwrap_or_default(), self.db.pref("PracticePhone")?.unwrap_or_default())

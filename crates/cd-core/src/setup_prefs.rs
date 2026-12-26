@@ -543,7 +543,7 @@ impl Session {
         for r in self.db.rows("SELECT PrefName, ValueString FROM preference", ())? {
             w.cache.insert(r[0].as_str(), r[1].as_str());
         }
-        w.clinics = w.raw("EasyNoClinics") == "0";
+        w.clinics = crate::clinics::enabled(&mut self.db)?;
         for n in SYNCED {
             let v = w.raw(n).to_string();
             w.synced.insert((*n).into(), v);

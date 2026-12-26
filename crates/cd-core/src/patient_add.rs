@@ -205,7 +205,7 @@ impl Session {
     }
 
     pub(crate) fn clinics_on(&mut self) -> Result<bool> {
-        Ok(!self.pa_on("EasyNoClinics")?)
+        crate::clinics::enabled(&mut self.db)
     }
 
     /// ClinicPrefs.GetPrefValue: the clinic's own value, else the practice's.

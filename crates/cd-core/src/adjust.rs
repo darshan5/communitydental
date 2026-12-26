@@ -271,7 +271,7 @@ impl Session {
         let neg = self.adj_types("-")?;
         let sel_pos = pos.iter().position(|d| d.def_num == adj.adj_type);
         let sel_neg = neg.iter().position(|d| d.def_num == adj.adj_type);
-        let clinics_on = self.db.pref("EasyNoClinics")?.as_deref() == Some("0");
+        let clinics_on = crate::clinics::enabled(&mut self.db)?;
         let providers = self.providers_for_clinic(adj.clinic_num, clinics_on)?;
         let clinics = if clinics_on { Some(self.db.select::<Clinic>("WHERE IsHidden = 0 ORDER BY ItemOrder", ())?) } else { None };
         Ok(AdjustView {

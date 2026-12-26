@@ -32,10 +32,20 @@ pub fn set_current_both(clinic_num: i64) {
     CURRENT_T.store(clinic_num, Ordering::Relaxed);
 }
 
-/// PrefC.HasClinicsEnabled: !EasyNoClinics.
-pub fn enabled(db: &mut Db) -> Result<bool> {
+/// The EasyNoClinics setting alone (the Show Features box), for the few places 24.3 reads PrefName.EasyNoClinics
+/// directly: the main window's Clinics menu items, so Setup > Clinics shows before the first clinic exists.
+pub fn setting_on(db: &mut Db) -> Result<bool> {
     let v = db.pref("EasyNoClinics")?.unwrap_or_default();
     Ok(!matches!(v.trim(), "1" | "true" | "True"))
+}
+
+/// PrefC.HasClinicsEnabled: the setting on and at least one clinic in the short (not hidden) list, as 24.3's
+/// `!GetBool(EasyNoClinics) && Clinics.GetCount(true)>0` (and Prefs.HasClinicsEnabledNoCache) counts it.
+pub fn enabled(db: &mut Db) -> Result<bool> {
+    if !setting_on(db)? {
+        return Ok(false);
+    }
+    Ok(db.rows("SELECT COUNT(*) FROM clinic WHERE IsHidden = 0", ())?[0][0].as_i64() > 0)
 }
 
 /// The clinic cache: every clinic, by Abbr when ClinicListIsAlphabetical is on, else by ItemOrder (read as 24.3 reads it).

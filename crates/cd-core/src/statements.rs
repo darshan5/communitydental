@@ -133,7 +133,7 @@ impl Session {
         let pref = |s: &mut Session, n: &str| -> Result<String> { Ok(s.db.pref(n)?.unwrap_or_default()) };
         let use_chart = pref(self, "StatementAccountsUseChartNumber")? == "1";
         let show_return = pref(self, "StatementShowReturnAddress")? == "1";
-        let clinics_on = pref(self, "EasyNoClinics")? != "1";
+        let clinics_on = crate::clinics::enabled(&mut self.db)?;
         let clinic = if clinics_on && guar.clinic_num != 0 { self.db.select_one::<Clinic>(guar.clinic_num)? } else { None };
         let practice = [
             pref(self, "PracticeTitle")?,

@@ -5,7 +5,7 @@ use cd_db::Db;
 
 /// PrefC.HasClinicsEnabled.
 pub fn on(db: &mut Db) -> Result<bool> {
-    Ok(db.pref("EasyNoClinics")?.as_deref() == Some("0"))
+    crate::clinics::enabled(db)
 }
 
 /// ControlAccount's new payment (and FormPayment's IsNew default): 0 without clinics; with clinics by

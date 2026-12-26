@@ -448,6 +448,7 @@ impl FieldsWindow {
 impl Session {
     pub fn display_fields_ctx(&mut self) -> Result<FieldsCtx> {
         let prefs: HashMap<String, String> = self.db.select::<Pref>("", ())?.into_iter().map(|p| (p.pref_name, p.value_string)).collect();
+        let clinics_enabled = crate::clinics::enabled(&mut self.db)?;
         let b = |n: &str| prefs.get(n).is_some_and(|v| v == "1");
         let ecw = self
             .db
@@ -465,7 +466,7 @@ impl Session {
             dock_phone: b("DockPhonePanelShow"),
             hide_hospitals: b("EasyHideHospitals"),
             ehr: b("ShowFeatureEhr"),
-            clinics: !b("EasyNoClinics"),
+            clinics: clinics_enabled,
             medical: b("PracticeIsMedicalOnly"),
             ecw_tight_or_full: ecw,
             pat_fields,

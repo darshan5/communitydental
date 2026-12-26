@@ -83,7 +83,7 @@ impl Session {
     pub fn era_auto_open(&mut self) -> Result<EraAutoOpts> {
         let today = self.today();
         let show_status = self.db.pref("EraShowStatusAndClinic")?.as_deref() == Some("1");
-        let clinics_on = self.db.pref("EasyNoClinics")?.as_deref() != Some("1");
+        let clinics_on = crate::clinics::enabled(&mut self.db)?;
         let user = self.user.clone();
         crate::security_log::write(&mut self.db, &user, EnumPermType::InsPayCreate, 0, "Window 'ERA's Automatically Processed' opened.", 0)?;
         Ok(EraAutoOpts {

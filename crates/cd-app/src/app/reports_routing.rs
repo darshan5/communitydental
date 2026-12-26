@@ -27,7 +27,7 @@ pub(super) fn open(s: &mut Session, shown: NaiveDate) -> Result<Box<dyn ReportDi
         let d = s.daily_prov_long_desc(&p).map_err(|e| e.0)?;
         provs.push((p.prov_num, d));
     }
-    let clinics_on = s.db.pref("EasyNoClinics").map_err(|e| e.to_string())?.as_deref() != Some("1");
+    let clinics_on = cd_core::clinics::enabled(&mut s.db).map_err(|e| e.0)?;
     let clinics = if clinics_on {
         // Clinics.GetForUserod with "Unassigned" first.
         let mut v = vec![(0, "Unassigned".to_string())];

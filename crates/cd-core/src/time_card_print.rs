@@ -101,7 +101,7 @@ impl crate::Session {
     /// The time card Manage window's Print All and Print Selected (PrintTimeCard): one page per employee, in the
     /// grid's order, each the employee's time card for the pay period cut to its first page.
     pub fn time_cards_print_doc(&mut self, employees: &[i64], period: usize) -> crate::Result<Doc> {
-        let clinics = self.db.pref("EasyNoClinics")?.as_deref() == Some("0");
+        let clinics = crate::clinics::enabled(&mut self.db)?;
         let mut doc = Doc { pages: vec![] };
         for &e in employees {
             let v = self.time_card_open_at(e, period)?;

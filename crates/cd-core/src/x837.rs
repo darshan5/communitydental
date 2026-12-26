@@ -797,7 +797,7 @@ impl Session {
         }
         let order = if prefs.get("EasyHideDentalSchools").map(|s| s.as_str()) == Some("1") { "ORDER BY ItemOrder" } else { "" };
         let providers = self.db.select::<Provider>(order, ())?;
-        let clinics_on = prefs.get("EasyNoClinics").map(|s| s.as_str()) == Some("0");
+        let clinics_on = crate::clinics::enabled(&mut self.db)?;
         Ok(Lookups {
             providers,
             referrals: self.db.select::<Referral>("ORDER BY LName", ())?,
@@ -829,7 +829,7 @@ impl Session {
 
     /// Clearinghouses.OverrideFields(hq, clinicNum): the HQ clearinghouse with the clinic's own non-blank fields.
     pub fn clearinghouse_override(&mut self, hq: &Clearinghouse, clinic_num: i64) -> Result<Clearinghouse> {
-        let clinics_on = self.db.pref("EasyNoClinics")?.as_deref() == Some("0");
+        let clinics_on = crate::clinics::enabled(&mut self.db)?;
         let clinic_num = if clinics_on { clinic_num } else { 0 };
         let mut r = hq.clone();
         if clinic_num == 0 {

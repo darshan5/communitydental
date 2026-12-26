@@ -593,7 +593,7 @@ impl Session {
         if !e.is_patient {
             e.cur.specialty = e.specialty.and_then(|i| e.specialties.get(i)).map(|x| x.0).unwrap_or(0);
         }
-        let clinics_on = self.db.pref("EasyNoClinics")?.as_deref() == Some("0");
+        let clinics_on = crate::clinics::enabled(&mut self.db)?;
         if e.is_new {
             let key = format!("{}{}", e.cur.l_name, e.cur.f_name);
             let taken = self.db.select::<Referral>("", ())?.iter().any(|x| format!("{}{}", x.l_name, x.f_name) == key);

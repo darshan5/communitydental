@@ -308,7 +308,7 @@ impl Session {
             return fail("You must setup blockout types first in Setup-Definitions.");
         }
         let type_index = types.iter().position(|d| d.def_num == b.sched.blockout_type).unwrap_or(0);
-        let clinics = self.db.pref("EasyNoClinics")?.as_deref() == Some("0");
+        let clinics = crate::clinics::enabled(&mut self.db)?;
         let saved_ops = self.blockout_ops(b.sched.schedule_num)?;
         let mut op_list = vec![];
         let mut op_selected = vec![];

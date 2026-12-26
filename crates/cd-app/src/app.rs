@@ -403,6 +403,8 @@ mod reports_raw_test;
 #[cfg(test)]
 mod reports_clinics_test;
 #[cfg(test)]
+mod clinics_zero_test;
+#[cfg(test)]
 mod acct_more_test;
 #[cfg(test)]
 mod pay_more_test;

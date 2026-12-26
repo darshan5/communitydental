@@ -424,7 +424,7 @@ pub fn show_manager(ctx: &egui::Context, st: &mut State, s: &mut Session) {
     if m.refreshed.elapsed() >= Duration::from_secs(3) && m.ask.is_none() {
         refill(s, m);
     }
-    let clinics = s.db.pref("EasyNoClinics").ok().flatten().as_deref() == Some("0");
+    let clinics = cd_core::clinics::enabled(&mut s.db).unwrap_or(false);
     let mut open = true;
     let mut act: Option<&str> = None;
     egui::Window::new("Kiosk Manager").id(egui::Id::unique("sf_kiosk_manager")).open(&mut open).default_width(720.0).show(ctx, |ui| {

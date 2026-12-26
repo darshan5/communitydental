@@ -687,7 +687,7 @@ impl Session {
             suggested.push(s);
         }
         if amt.abs() > EPS {
-            let clinics_on = self.db.pref("EasyNoClinics")?.as_deref() == Some("0");
+            let clinics_on = crate::clinics::enabled(&mut self.db)?;
             let unearned = self.db.pref("PrepaymentUnearnedType")?.and_then(|v| v.parse().ok()).unwrap_or(0);
             suggested.push(PaySplit { split_amt: amt, date_pay: pay_date, pat_num, prov_num: 0, unearned_type: unearned, clinic_num: if clinics_on { clinic_num } else { 0 }, pay_num, ..Default::default() });
         }
@@ -2011,7 +2011,7 @@ impl Session {
         }
         let patient = self.db.select_one::<Patient>(pat_num)?.ok_or_else(|| crate::Error("The patient no longer exists.".into()))?;
         let today = self.today();
-        let clinics_on = self.db.pref("EasyNoClinics")?.as_deref() == Some("0");
+        let clinics_on = crate::clinics::enabled(&mut self.db)?;
         let mut p = Payment {
             pay_date: today,
             pat_num,
@@ -2072,7 +2072,7 @@ impl Session {
     pub fn payment_transfer_rows(&mut self, f: &PaymentForm, show_all: bool) -> Result<Vec<(Vec<usize>, Vec<String>)>> {
         use crate::income_transfer::AeKind;
         let today = self.today();
-        let clinics_on = self.db.pref("EasyNoClinics")?.as_deref() == Some("0");
+        let clinics_on = crate::clinics::enabled(&mut self.db)?;
         let shown: Vec<usize> = (0..f.transfer_entries.len())
             .filter(|&i| {
                 let e = &f.transfer_entries[i];

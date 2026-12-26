@@ -455,7 +455,7 @@ impl Session {
         let pref = |s: &mut Session, n: &str| -> Result<String> { Ok(s.db.pref(n)?.unwrap_or_default()) };
         let langs_pref = pref(self, "LanguagesUsedByPatients")?;
         let hide_hosp = pref(self, "EasyHideHospitals")? == "1";
-        let clinics_on = pref(self, "EasyNoClinics")? != "1";
+        let clinics_on = crate::clinics::enabled(&mut self.db)?;
         let ehr = pref(self, "ShowFeatureEhr")? == "1";
         let hide_medicaid = pref(self, "EasyHideMedicaid")? == "1";
         let mut names: Vec<&str> = vec![];

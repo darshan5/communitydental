@@ -62,7 +62,7 @@ impl Session {
             }
             out.push(p);
         }
-        let clinics_on = self.db.pref("EasyNoClinics")?.as_deref() == Some("0");
+        let clinics_on = crate::clinics::enabled(&mut self.db)?;
         let (d, c, pv) = (out[0].proc_date, out[0].clinic_num, out[0].prov_num);
         for p in &out {
             if p.proc_date != d {
@@ -93,7 +93,7 @@ impl Session {
     /// menuItemGroupSelected_Click up to the window: the group note charted with its items.
     pub fn group_note_create(&mut self, pat_num: i64, proc_nums: &[i64]) -> Result<GroupNote> {
         let procs = self.group_note_procs(proc_nums)?;
-        let clinics_on = self.db.pref("EasyNoClinics")?.as_deref() == Some("0");
+        let clinics_on = crate::clinics::enabled(&mut self.db)?;
         let Some(code) = self.db.select::<ProcedureCode>("WHERE ProcCode = '~GRP~'", ())?.pop() else { return fail("The group note procedure code (~GRP~) is missing.") };
         let now = self.db.now()?;
         let mut g = Procedure {

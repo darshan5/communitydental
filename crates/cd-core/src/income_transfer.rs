@@ -1183,7 +1183,7 @@ impl Session {
         }
         let pat = self.db.select_one::<Patient>(pat_num)?.unwrap_or_default();
         let mut clinic = 0;
-        if self.db.pref("EasyNoClinics")?.as_deref() == Some("0") {
+        if crate::clinics::enabled(&mut self.db)? {
             // Clinics.ClinicNum.
             let selected = crate::clinics::current();
             clinic = selected;
@@ -1496,7 +1496,7 @@ impl Session {
         if self.require_dated(EnumPermType::PaymentCreate, today, 0, -1.0).is_ok() {
             self.transfer_claims_pay_as_total(pat_num, &family, "Automatic transfer of claims pay as total from income transfer.")?;
         }
-        let clinics_on = self.db.pref("EasyNoClinics")?.as_deref() == Some("0");
+        let clinics_on = crate::clinics::enabled(&mut self.db)?;
         let mut m = TransferManager { pat_num, family, as_of: self.today(), show_breakdown: false, entries: vec![], transfers: vec![], can_transfer: false, can_fifo: false, clinics_on };
         self.transfer_manager_refresh(&mut m)?;
         Ok(m)

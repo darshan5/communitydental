@@ -501,7 +501,7 @@ impl PaymentWindow {
                         if self.form.transfer {
                             ui.label("Grouped by Provider");
                         } else {
-                            let clinics = s.db.pref("EasyNoClinics").ok().flatten().as_deref() == Some("0");
+                            let clinics = cd_core::clinics::enabled(&mut s.db).unwrap_or(false);
                             let names = ["None", "Provider", "Clinic and Provider"];
                             let before = self.group_by;
                             ui.add_enabled_ui(!self.tp_tab, |ui| {

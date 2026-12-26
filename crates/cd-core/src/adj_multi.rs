@@ -192,7 +192,7 @@ impl Session {
         }
         let pat = self.db.select_one::<Patient>(pat_num)?.ok_or_else(|| Error("The patient no longer exists.".into()))?;
         let rigorous: i64 = self.db.pref("RigorousAdjustments")?.and_then(|v| v.parse().ok()).unwrap_or(0);
-        let clinics_on = self.db.pref("EasyNoClinics")?.as_deref() == Some("0");
+        let clinics_on = crate::clinics::enabled(&mut self.db)?;
         let pos = self.adj_types_allowed("+")?;
         let neg = self.adj_types_allowed("-")?;
         let mut providers = vec![(0, "Inherit".to_string())];

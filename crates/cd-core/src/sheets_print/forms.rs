@@ -18,7 +18,7 @@ impl Session {
     }
 
     fn sp_clinics_enabled(&mut self) -> Result<bool> {
-        Ok(self.sp_pref("EasyNoClinics")? != "1")
+        crate::clinics::enabled(&mut self.db)
     }
 
     /// SheetDefs.GetCustomForType ordered as the cache keeps them (Description, then key).

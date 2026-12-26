@@ -696,7 +696,7 @@ impl Session {
             .into_iter()
             .map(|d| (d.def_num, d.item_name))
             .collect();
-        let clinics_enabled = !self.ps_pref("EasyNoClinics")?;
+        let clinics_enabled = crate::clinics::enabled(&mut self.db)?;
         let clinics = if clinics_enabled {
             // comboClinic's list: the user's clinics (hidden ones kept for Show Archived).
             let user = self.user.clone();
@@ -746,7 +746,7 @@ impl Session {
     /// PatSelected: with clinics on, a patient of a clinic the user is not allowed is refused unless the user may search
     /// everyone or the patient has an appointment in one of the user's clinics.
     pub fn patient_select_allowed(&mut self, pat: &Patient) -> Result<bool> {
-        if self.ps_pref("EasyNoClinics")? {
+        if !crate::clinics::enabled(&mut self.db)? {
             return Ok(true);
         }
         if self.has_permission(EnumPermType::UnrestrictedSearch)? {

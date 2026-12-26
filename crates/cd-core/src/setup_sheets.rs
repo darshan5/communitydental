@@ -390,7 +390,7 @@ impl Session {
     }
 
     fn sheets_has_clinics(&mut self) -> Result<bool> {
-        Ok(self.db.pref("EasyNoClinics")?.as_deref() != Some("1"))
+        Ok(crate::clinics::enabled(&mut self.db)?)
     }
 
     fn sheets_clinic_abbr(&mut self, clinic_num: i64) -> Result<String> {

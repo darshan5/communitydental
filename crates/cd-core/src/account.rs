@@ -1231,7 +1231,7 @@ impl Session {
                 fields.push((n.to_string(), n.to_string(), w));
             }
         }
-        if self.db.pref("EasyNoClinics")?.as_deref() != Some("0") {
+        if !crate::clinics::enabled(&mut self.db)? {
             fields.retain(|f| !f.0.to_lowercase().contains("clinic"));
         }
         Ok(fields)

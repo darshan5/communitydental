@@ -332,7 +332,7 @@ impl Session {
         let patient = self.db.select_one::<Patient>(plan.pat_num)?.unwrap_or_default();
         let charges = if is_new { vec![] } else { self.db.select::<PayPlanCharge>("WHERE PayPlanNum = ? ORDER BY ChargeDate, PayPlanChargeNum", (plan.pay_plan_num,))? };
         let categories = self.db.select::<Def>("WHERE Category = ? AND IsHidden = 0 ORDER BY ItemOrder", (DefCat::PayPlanCategories.0,))?;
-        let clinics_on = self.db.pref("EasyNoClinics")?.as_deref() == Some("0");
+        let clinics_on = crate::clinics::enabled(&mut self.db)?;
         let clinic_num = if !clinics_on {
             0
         } else if is_new {

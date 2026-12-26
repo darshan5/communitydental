@@ -762,7 +762,7 @@ impl Main {
 /// FormTimeCard's Print: the pages on the default printer, with the Printing log entry.
 pub(super) fn print_time_card(s: &mut cd_core::Session, v: &TimeCardView) -> Result<(), String> {
     super::printing::check()?;
-    let clinics = s.db.pref("EasyNoClinics").ok().flatten().as_deref() == Some("0");
+    let clinics = cd_core::clinics::enabled(&mut s.db).unwrap_or(false);
     let doc = cd_core::time_card_print::time_card_print_doc(v, clinics);
     let title = cd_core::time_card_print::time_card_print_title(v);
     let target = s.print_target(0, &super::printing::installed()).map_err(|e| e.0)?;

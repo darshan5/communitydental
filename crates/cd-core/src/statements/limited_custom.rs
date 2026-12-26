@@ -387,7 +387,7 @@ impl Session {
         });
         let data = self.statement_super_data(&st, false, true, Some(list))?;
         let nom: i64 = self.db.pref("UseInternationalToothNumbers")?.and_then(|v| v.parse().ok()).unwrap_or(0);
-        let clinics_on = self.db.pref("EasyNoClinics")?.as_deref() == Some("0");
+        let clinics_on = crate::clinics::enabled(&mut self.db)?;
         let mut guar_names: Vec<(i64, String)> = vec![];
         let mut picks = vec![];
         for r in data.accounts.iter().flat_map(|(_, rs)| rs.iter()) {

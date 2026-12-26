@@ -66,7 +66,8 @@ fn grid_box(ui: &mut egui::Ui, id: &str, g: &Grid, size: egui::Vec2, is_sel: imp
 impl Main {
     /// Setup menu items: Clinics (only with clinics on, as 24.3 shows it) and Show Features.
     pub(super) fn clinics_setup_menu(&mut self, ui: &mut egui::Ui) {
-        let on = cd_core::clinics::enabled(&mut self.session.db).unwrap_or(false);
+        // 24.3 hides these menu items by the setting alone (PrefC.GetBool(EasyNoClinics)), so the first clinic can be added.
+        let on = cd_core::clinics::setting_on(&mut self.session.db).unwrap_or(false);
         if on && ui.button("Clinics").clicked() {
             ui.close();
             self.clinics_open();
@@ -90,7 +91,7 @@ impl Main {
     /// The main window's Clinics menu (clinics on): Headquarters and the user's clinics, the current one checked; a
     /// picker when there are 30 or more.
     pub(super) fn clinics_main_menu(&mut self, ui: &mut egui::Ui) {
-        if !cd_core::clinics::enabled(&mut self.session.db).unwrap_or(false) {
+        if !cd_core::clinics::setting_on(&mut self.session.db).unwrap_or(false) {
             return;
         }
         let Ok(menu) = self.session.clinic_menu() else { return };
