@@ -875,6 +875,9 @@ impl Main {
                 if let Err(e) = self.chart_pt_info_after() {
                     self.info = Some(e);
                 }
+                if let Err(e) = self.chart_tabs_after() {
+                    self.info = Some(e);
+                }
                 if let Some(m) = self.chart.as_mut().and_then(|c| c.not_built_note.take()) {
                     self.info = Some(m);
                 }

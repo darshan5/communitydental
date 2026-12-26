@@ -70,6 +70,8 @@ pub(super) struct Chart {
     pub pt_info: cd_core::grid::Grid,
     pub pt_info_click: Option<(String, i64)>,
     pub pt_info_waiting: bool,
+    /// The other tabs beside the tooth chart (Missing Teeth, Movements, Primary, Planned Appts, Show).
+    pub tabs: super::chart_tabs::TabsState,
 }
 
 /// The Enter Treatment panel.
@@ -192,6 +194,7 @@ impl Chart {
             pt_info: Default::default(),
             pt_info_click: None,
             pt_info_waiting: false,
+            tabs: Default::default(),
         };
         c.pt_info = session.chart_pt_info(c.patient.pat_num, &c.rows)?;
         let shown: Vec<cd_core::prog_notes::ProgRow> = c.rows.iter().filter(|r| c.show.keeps(r, c.patient.pat_num)).cloned().collect();
@@ -210,6 +213,7 @@ impl Chart {
         self.tooth_state = Some(session.tooth_chart_state(self.patient.pat_num, &shown)?);
         self.tooth_rev += 1;
         self.pt_info = session.chart_pt_info(self.patient.pat_num, &self.rows)?;
+        self.tabs.loaded_for = 0;
         Ok(())
     }
 
@@ -339,8 +343,8 @@ impl Chart {
                 self.show_tooth_chart(ui);
                 let entry = ui
                     .vertical(|ui| {
-                        ui.set_width(300.0);
-                        self.show_entry(ui, session)
+                        ui.set_width(if matches!(self.tabs.tab, super::chart_tabs::Tab::Planned) { 520.0 } else { 440.0 });
+                        self.show_tabs(ui, session)
                     })
                     .inner;
                 // The patient information grid beside them (gridPtInfo).
@@ -504,6 +508,14 @@ impl Chart {
                                 ui.close();
                             }
                         }
+                        ui.separator();
+                        for (t, req) in [("Print Progress Notes", super::chart_tabs::PrintReq::Notes), ("Print Day for Hospital", super::chart_tabs::PrintReq::Day(i)), ("Print Routing Slip", super::chart_tabs::PrintReq::Routing(i))] {
+                            if ui.button(t).clicked() {
+                                self.tabs.print = Some(req);
+                                ui.close();
+                            }
+                        }
+                        ui.separator();
                         if ui.button("Group Note").clicked() {
                             let mut idx: Vec<usize> = self.picked.iter().copied().collect();
                             if let Some(s) = self.selected {
@@ -708,13 +720,11 @@ impl Chart {
     }
 
     /// The Enter Treatment tab: teeth, surfaces, the new procedures' status, and a typed code.
-    fn show_entry(&mut self, ui: &mut egui::Ui, session: &mut Session) -> Outcome<()> {
+    pub(super) fn show_entry(&mut self, ui: &mut egui::Ui, session: &mut Session) -> Outcome<()> {
         use cd_core::chart_entry::{surf_from_buttons, EnterTx, SURF_BUTTONS};
         use cd_model::ProcStat;
         let e = &mut self.entry;
-        ui.add_space(4.0);
-        ui.strong("Enter Treatment");
-        ui.add_space(4.0);
+        ui.add_space(2.0);
         ui.label(if e.teeth.is_empty() { "Teeth: click them on the chart".to_string() } else { format!("Teeth: {}", e.teeth.join(",")) });
         ui.horizontal(|ui| {
             for (i, label) in SURF_BUTTONS.iter().enumerate() {

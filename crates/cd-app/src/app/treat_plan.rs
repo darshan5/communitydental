@@ -950,6 +950,10 @@ impl Main {
         if let Some(t) = self.treat_plan.as_mut() {
             t.reload(&mut self.session).map_err(|e| e.to_string())?;
         }
+        // The Chart's Planned Appts tab's New goes through here too.
+        if let Some(c) = self.chart.as_mut().filter(|c| c.patient.pat_num == pat) {
+            c.refresh(&mut self.session).map_err(|e| e.to_string())?;
+        }
         Ok(())
     }
 }

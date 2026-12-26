@@ -14,6 +14,7 @@ mod appt_print;
 mod appts;
 mod appts_other;
 mod chart;
+mod chart_tabs;
 mod family;
 mod family_tools;
 mod payment;
@@ -397,6 +398,8 @@ mod tp_print_test;
 mod book_print_test;
 #[cfg(test)]
 mod chart_more_test;
+#[cfg(test)]
+mod chart_tabs_test;
 #[cfg(test)]
 mod clinics_setup_test;
 #[cfg(test)]

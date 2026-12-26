@@ -804,12 +804,15 @@ pub struct ProgShow {
     pub tasks: bool,
     pub email: bool,
     pub sheets: bool,
+    /// The Show tab's date range (_dateTimeShowStart/_dateTimeShowEnd; None: no limit).
+    pub date_start: Option<chrono::NaiveDate>,
+    pub date_end: Option<chrono::NaiveDate>,
 }
 
 impl Default for ProgShow {
     /// The default chart view (statuses TP, C, EC, R and Cn; every object type; notes).
     fn default() -> ProgShow {
-        ProgShow { tp: true, completed: true, existing: true, referred: true, conditions: true, appointments: true, commlog: true, commlog_auto: true, family: true, lab_cases: true, notes: true, rx: true, tasks: true, email: true, sheets: true }
+        ProgShow { tp: true, completed: true, existing: true, referred: true, conditions: true, appointments: true, commlog: true, commlog_auto: true, family: true, lab_cases: true, notes: true, rx: true, tasks: true, email: true, sheets: true, date_start: None, date_end: None }
     }
 }
 
@@ -837,6 +840,21 @@ impl ProgShow {
 
     /// DoesGridProgRowPassFilter and ProcStatDesired (no tooth filter, no dates).
     pub fn keeps(&self, r: &ProgRow, pat_num: i64) -> bool {
+        if !self.keeps_type(r, pat_num) {
+            return false;
+        }
+        // ShouldDisplayRow's date range, after the row's own checks.
+        let d = r.proc_date.date();
+        if self.date_start.is_some_and(|s| s.year() > 1880 && d < s) {
+            return false;
+        }
+        if self.date_end.is_some_and(|e| e.year() > 1880 && d > e) {
+            return false;
+        }
+        true
+    }
+
+    fn keeps_type(&self, r: &ProgRow, pat_num: i64) -> bool {
         if r.proc_num != 0 {
             return match r.proc_status {
                 Some(ProcStat::TP) => self.tp,

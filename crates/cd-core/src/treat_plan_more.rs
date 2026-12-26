@@ -30,7 +30,12 @@ impl Session {
         if procs.iter().any(|p| p.planned_apt_num > 0) {
             return fail("The selected procedure(s) are already attached to Planned Appointment(s). Procedure(s) must be detached from Planned Appointment(s) before a new Planned Appointment can be created");
         }
-        // AppointmentL.CreatePlannedAppt.
+        self.create_planned_appt(pat_num, item_order, &procs)
+    }
+
+    /// AppointmentL.CreatePlannedAppt up to the Edit Appointment window: the checks, then the planned appointment
+    /// inserted with its pattern and order (also the Chart's Planned Appts tab's New, with no procedures).
+    pub fn create_planned_appt(&mut self, pat_num: i64, item_order: i64, procs: &[Procedure]) -> Result<i64> {
         let Some(pat) = self.db.select_one::<Patient>(pat_num)? else { return fail("Error creating planned appointment.  No patient is currently selected.") };
         self.require(EnumPermType::AppointmentCreate)?;
         if self.db.select::<PatRestriction>("WHERE PatNum = ? AND PatRestrictType = ?", (pat_num, PatRestrict::ApptSchedule.0))?.first().is_some() {
@@ -49,7 +54,7 @@ impl Session {
             apt_date_time: today.and_hms_opt(0, 0, 0).unwrap(),
             ..Default::default()
         };
-        a.pattern = self.pattern_for(a.prov_num, a.prov_hyg, &procs)?;
+        a.pattern = self.pattern_for(a.prov_num, a.prov_hyg, procs)?;
         a.time_locked = self.db.pref("AppointmentTimeIsLocked")?.as_deref() == Some("1");
         a.item_order_planned = item_order as i32;
         // Appointments.Insert (InsertIncludeAptNum): every appointment gets a confirmation state and a provider.
