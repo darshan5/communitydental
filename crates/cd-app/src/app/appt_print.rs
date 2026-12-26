@@ -26,7 +26,9 @@ enum Act {
 impl Main {
     /// toolBarPrint_Click: at least one operatory showing, then the setup window.
     pub(super) fn appt_print_open(&mut self) -> Outcome<()> {
-        if self.schedule.day.as_ref().is_none_or(|d| d.columns.is_empty()) {
+        // No operatories, or (in week view) no days showing.
+        let no_days = self.schedule.week && self.schedule.week_data.as_ref().is_none_or(|w| w.days.is_empty());
+        if no_days || self.schedule.day.as_ref().is_none_or(|d| d.columns.is_empty()) {
             return Err("There must be at least one operatory showing in order to Print Appointments.".into());
         }
         let setup = self.session.appt_print_setup_open().map_err(|e| e.0)?;
@@ -35,6 +37,7 @@ impl Main {
     }
 
     pub(super) fn show_appt_print(&mut self, ctx: &egui::Context) -> Outcome<()> {
+        let weekly = self.schedule.week;
         let Some(w) = &mut self.schedule.print else { return Ok(()) };
         let mut act = None;
         let mut open = true;
@@ -65,7 +68,8 @@ impl Main {
                 ui.radio_value(&mut w.setup.color, appt_print::LESS_COLOR, "Less Color");
                 ui.radio_value(&mut w.setup.color, appt_print::GRAYSCALE, "Grayscale");
             });
-            ui.group(|ui| {
+            // groupBoxPrintRouting: disabled in week view.
+            ui.add_enabled_ui(!weekly, |ui| ui.group(|ui| {
                 ui.label("Print Routing Slips");
                 ui.horizontal(|ui| {
                     if ui.button("All for Day").clicked() {
@@ -75,7 +79,7 @@ impl Main {
                         act = Some(Act::CurrentView);
                     }
                 });
-            });
+            }));
             if let Some(n) = &w.notice {
                 ui.label(RichText::new(n).color(super::RED));
             }
@@ -169,7 +173,10 @@ impl Main {
         let Some(w) = self.schedule.print.take() else { return Ok(()) };
         let Some(day) = self.schedule.day.clone() else { return Ok(()) };
         let o = w.setup.opts();
-        let doc = appt_print::layout(&day, &o);
+        let doc = match self.schedule.week_data.as_ref().filter(|_| self.schedule.week) {
+            Some(week) => appt_print::layout_week(week, &o),
+            None => appt_print::layout(&day, &o),
+        };
         let title = Session::appt_print_title(day.date);
         if preview {
             let bytes = cd_core::sheets_print::pdf::write(&doc, "Appointments");

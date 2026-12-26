@@ -1,7 +1,8 @@
 //! The Images module: the categories with their documents and mounts, the picture (rotated, flipped, cropped and
 //! with its brightness/contrast as the document row keeps them) or a mount's items, and the toolbar: Import, Paste,
 //! Copy, Export, Delete, Info, Open, Rotate, Flip, Crop, the windowing slider; files dropped on the window are
-//! imported into the selected category. Scanning, sensors, video, signing, printing and mount acquiring are greyed.
+//! imported into the selected category; Print (the picture or mount on a page). Scanning, sensors, video, signing and
+//! mount acquiring are greyed. DICOM files are shown through their windowing.
 use super::shell::Main;
 use super::Outcome;
 use cd_core::images::{DocInfo, ImagesView, Storage, Turn, IMAGE_TYPES};
@@ -29,6 +30,8 @@ struct Shown {
     doc: Document,
     raw: Option<image::DynamicImage>,
     texture: Option<TextureHandle>,
+    /// A DICOM file's 16-bit data, windowed again when the brightness/contrast changes.
+    dicom: Option<cd_core::dicom::BitmapDicom>,
 }
 
 pub(super) struct ImagesState {
@@ -50,7 +53,9 @@ pub(super) struct ImagesState {
     /// The document copied inside this program (24.3 copies its number, so a paste into a mount keeps its settings).
     copied: Option<i64>,
     /// The mount item an image is being dragged from.
-    mount_drag: Option<usize>,
+    mount_drag: Option<(usize, egui::Pos2)>,
+    /// Each mount item's picture size as read (for the Adjust drag's crop).
+    mount_sizes: Vec<(i32, i32)>,
 }
 
 /// The category new items go to (for the mount windows).
@@ -83,7 +88,8 @@ pub(super) fn render(raw: &image::DynamicImage, d: &Document) -> ColorImage {
     }
     let mut rgba = img.to_rgba8();
     let (lo, hi) = (d.windowing_min.clamp(0, 255), if d.windowing_max <= 0 { 255 } else { d.windowing_max.clamp(1, 255) });
-    if lo != 0 || hi != 255 {
+    // A DICOM picture was windowed when it was read.
+    if (lo != 0 || hi != 255) && !cd_core::dicom::is_dicom_name(&d.file_name) {
         let span = (hi - lo).max(1) as f32;
         for p in rgba.pixels_mut() {
             for c in 0..3 {
@@ -106,15 +112,20 @@ impl Main {
                     st.sel = None;
                     return Ok(());
                 };
+                let mut dicom = None;
                 let raw = if cd_core::images::has_image_extension(&d.file_name) {
                     let bytes = self.session.image_bytes(&st.v, &d).map_err(|e| e.0)?;
                     image::load_from_memory(&bytes).ok()
+                } else if cd_core::dicom::is_dicom_name(&d.file_name) {
+                    let bytes = self.session.image_bytes(&st.v, &d).map_err(|e| e.0)?;
+                    dicom = cd_core::dicom::read(&bytes);
+                    dicom.as_ref().map(|b| image::DynamicImage::ImageRgba8(cd_core::dicom::apply_windowing(b, d.windowing_min, d.windowing_max)))
                 } else {
                     None
                 };
                 let texture = raw.as_ref().map(|r| ctx.load_texture(format!("img{}", d.doc_num), render(r, &d), egui::TextureOptions::LINEAR));
                 st.win = (d.windowing_min, if d.windowing_max == 0 { 255 } else { d.windowing_max });
-                st.shown = Some(Shown { doc: d, raw, texture });
+                st.shown = Some(Shown { doc: d, raw, texture, dicom });
             }
             Some(Sel::Mount(n)) => {
                 let Some(m) = self.session.db.select_one::<Mount>(n).map_err(|e| e.to_string())? else {
@@ -123,14 +134,20 @@ impl Main {
                 };
                 let items = self.session.mount_documents(n).map_err(|e| e.0)?;
                 let mut tex = vec![];
+                st.mount_sizes.clear();
                 for (it, d) in &items {
+                    let mut size = (0, 0);
                     let t = match d {
-                        Some(d) if cd_core::images::has_image_extension(&d.file_name) => {
+                        Some(d) if cd_core::images::has_image_extension(&d.file_name) || cd_core::dicom::is_dicom_name(&d.file_name) => {
                             let bytes = self.session.image_bytes(&st.v, d).map_err(|e| e.0)?;
-                            image::load_from_memory(&bytes).ok().map(|r| ctx.load_texture(format!("mi{}", it.mount_item_num), render(&r, d), egui::TextureOptions::LINEAR))
+                            cd_core::mounts::decode_document(d, &bytes).map(|r| {
+                                size = (r.width() as i32, r.height() as i32);
+                                ctx.load_texture(format!("mi{}", it.mount_item_num), render(&image::DynamicImage::ImageRgba8(r), d), egui::TextureOptions::LINEAR)
+                            })
                         }
                         _ => None,
                     };
+                    st.mount_sizes.push(size);
                     tex.push(t);
                 }
                 st.mount = Some((m, items, tex));
@@ -164,7 +181,7 @@ impl Main {
             self.session.db.ensure_connected().map_err(|e| e.to_string())?;
             let last = self.images.as_ref().map_or(0, |s| s.last_logged);
             let v = self.session.images_open(patient.pat_num, last != patient.pat_num).map_err(|e| e.0)?;
-            self.images = Some(Box::new(ImagesState { v, sel: None, shown: None, mount: None, mount_item: None, info: None, ask: None, notice: None, crop_mode: false, crop_start: None, win: (0, 255), last_logged: patient.pat_num, mount_req: None, copied: None, mount_drag: None }));
+            self.images = Some(Box::new(ImagesState { v, sel: None, shown: None, mount: None, mount_item: None, info: None, ask: None, notice: None, crop_mode: false, crop_start: None, win: (0, 255), last_logged: patient.pat_num, mount_req: None, copied: None, mount_drag: None, mount_sizes: vec![] }));
         }
         let mut reload = false;
         let mut result: Outcome<()> = Ok(());
@@ -368,7 +385,9 @@ impl Main {
                     for b in ["Scan Doc", "Scan Multi", "Scan Photo", "Scan Xray", "Video", "Sign"] {
                         ui.add_enabled(false, Button::new(b)).on_disabled_hover_text(off);
                     }
-                    ui.add_enabled(false, Button::new("Print")).on_disabled_hover_text("Printing images is not built yet in this program.");
+                    if ui.add_enabled(st.shown.is_some() || st.mount.is_some(), Button::new("Print")).on_hover_text("Print the image or mount").clicked() {
+                        act = Some("print");
+                    }
                     if matches!(st.v.storage, Some(Storage::LocalAtoZ(None))) {
                         ui.colored_label(Color32::DARK_RED, "The A to Z folder was not found.");
                     }
@@ -446,6 +465,9 @@ impl Main {
                                 if a.drag_stopped() || b.drag_stopped() || ((a.changed() || b.changed()) && !(a.dragged() || b.dragged())) {
                                     match s.image_windowing(&st.v, sh.doc.doc_num, st.win.0, st.win.1) {
                                         Ok(d) => {
+                                            if let Some(b) = &sh.dicom {
+                                                sh.raw = Some(image::DynamicImage::ImageRgba8(cd_core::dicom::apply_windowing(b, d.windowing_min, d.windowing_max)));
+                                            }
                                             if let Some(r) = &sh.raw {
                                                 sh.texture = Some(ctx.load_texture(format!("img{}", d.doc_num), render(r, &d), egui::TextureOptions::LINEAR));
                                             }
@@ -504,7 +526,9 @@ impl Main {
                                 st.mount_item = Some(i);
                             }
                             if resp.drag_started() && items[i].1.is_some() {
-                                st.mount_drag = Some(i);
+                                if let Some(p) = resp.interact_pointer_pos() {
+                                    st.mount_drag = Some((i, p));
+                                }
                             }
                             if resp.double_clicked() && items[i].1.is_some() {
                                 if let Some(d) = &items[i].1 {
@@ -516,13 +540,16 @@ impl Main {
                             }
                         }
                         // Dropping a dragged image on another item: they swap, or it moves (Adj).
-                        if let Some(from) = st.mount_drag {
+                        if let Some((from, start)) = st.mount_drag {
                             if ui.input(|i| i.pointer.any_released()) {
                                 st.mount_drag = None;
                                 if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
                                     let to = items.iter().position(|(it, _)| it.item_order > 0 && Rect::from_min_size(rect.min + vec2(it.xpos as f32, it.ypos as f32) * scale, vec2(it.width as f32, it.height as f32) * scale).contains(pos));
                                     if let Some(to) = to.filter(|&t| t != from) {
-                                        match s.mount_drag_image(m.mount_num, from, to) {
+                                        // The drag in mount units, and the picture's size for the crop worked out again.
+                                        let (dx, dy) = (((pos.x - start.x) / scale).round() as i32, ((pos.y - start.y) / scale).round() as i32);
+                                        let (bw, bh) = st.mount_sizes.get(from).copied().unwrap_or((0, 0));
+                                        match s.mount_adjust_drag(m, from, to, dx, dy, bw, bh) {
                                             Ok(()) => {
                                                 st.mount_item = Some(to);
                                                 reload = true;
@@ -617,6 +644,33 @@ impl Main {
                             let mn = m.mount_num;
                             s.mount_paste_document(&mut st.v, mn, idx, st.copied.unwrap(), cat)?;
                             reload = true;
+                        }
+                        "print" => {
+                            // ToolBarPrint_Click: a PDF goes to its own program (24.3 previews it); otherwise the page.
+                            let what = if let Some((m, _, _)) = &st.mount {
+                                cd_core::mounts::PrintWhat::Mount(m.mount_num, st.mount_item)
+                            } else if let Some(sh) = &st.shown {
+                                if sh.doc.file_name.to_lowercase().ends_with(".pdf") {
+                                    let path = cd_core::Session::image_path(&st.v, &sh.doc);
+                                    if path.is_empty() {
+                                        return Err(cd_core::Error("This PDF is kept in the database; use Open to print it.".into()));
+                                    }
+                                    super::printing::open_file(&path).map_err(cd_core::Error)?;
+                                    return Ok(());
+                                }
+                                cd_core::mounts::PrintWhat::Doc(sh.doc.doc_num)
+                            } else {
+                                return Err(cd_core::Error("Cannot print. No document currently selected.".into()));
+                            };
+                            let (doc, text) = s.image_print_doc(&st.v, what)?;
+                            super::printing::check().map_err(cd_core::Error)?;
+                            let target = s.print_target(0, &super::printing::installed())?;
+                            let pat = st.v.patient.pat_num;
+                            {
+                                let mut log = || s.print_log(0, "Image printed.").map_err(|e| e.0);
+                                super::printing::print(&doc, "Image printed.", 1, &target, super::printing::Paper::default(), &mut log).map_err(cd_core::Error)?;
+                            }
+                            s.print_log(pat, &text)?;
                         }
                         "mount" => {
                             s.require(cd_model::EnumPermType::ImageCreate)?;

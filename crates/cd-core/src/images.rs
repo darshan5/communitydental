@@ -2,8 +2,8 @@
 //! documents and mounts by category (Documents.GetTreeListTableForPatient), files found in the patient's folder
 //! added (AddMissingFilesToDatabase), importing files and pasted pictures, the document window (FrmDocInfo), moving
 //! to another category, rotate, flip, crop and brightness/contrast as 24.3 stores them in the document row, export,
-//! and deleting documents and mounts with 24.3's checks and audit entries. Cloud A to Z storage, scanning, sensors,
-//! DICOM and the web parts are not built.
+//! and deleting documents and mounts with 24.3's checks and audit entries. Cloud A to Z storage, scanning, sensors
+//! and the web parts are not built; DICOM files are read through dicom.rs.
 use crate::format::short_date_raw;
 use crate::{fail, security_log, Error, Result, Session};
 use cd_model::*;
@@ -355,9 +355,15 @@ impl Session {
                 }
             }
             let pre: i64 = prefix.trim_matches('_').parse().unwrap_or(0);
-            if name.to_lowercase().ends_with(".dcm") {
-                return fail("DICOM files are not built yet in this program.");
-            }
+            let dicom_win = if name.to_lowercase().ends_with(".dcm") {
+                // DICOM pictures come with their own windowing, worked out from the file.
+                let bytes = std::fs::read(combine(&[&v.pat_folder, &name])).map_err(|e| Error(e.to_string()))?;
+                let Some(mut b) = crate::dicom::read(&bytes) else { return fail(format!("Unable to read the DICOM file {name}.")) };
+                crate::dicom::calculate_windowing_on_import(&mut b);
+                Some((b.windowing_min, b.windowing_max))
+            } else {
+                None
+            };
             let mut d = Document {
                 doc_category: if cats.contains(&pre) { pre } else { first },
                 date_created: crate::tasks_edit::client_now(),
@@ -366,6 +372,12 @@ impl Session {
                 pat_num: v.patient.pat_num,
                 ..Default::default()
             };
+            if let Some((lo, hi)) = dicom_win {
+                d.img_type = ImageType::Radiograph;
+                d.print_heading = true;
+                d.windowing_min = lo;
+                d.windowing_max = hi;
+            }
             let p = v.patient.clone();
             self.document_insert(&mut d, &p)?;
             added += 1;
@@ -447,7 +459,12 @@ impl Session {
                 };
             }
         } else if d.file_name.to_lowercase().ends_with(".dcm") {
-            return fail("DICOM files are not built yet in this program.");
+            d.img_type = ImageType::Radiograph;
+            let Some(mut b) = crate::dicom::read(&bytes) else { return fail(format!("Unable to read the DICOM file {path}.")) };
+            crate::dicom::calculate_windowing_on_import(&mut b);
+            d.print_heading = true;
+            d.windowing_min = b.windowing_min;
+            d.windowing_max = b.windowing_max;
         } else {
             d.img_type = ImageType::Document;
         }
@@ -813,7 +830,8 @@ impl Session {
 
     /// The items of a mount in order, each with its document if one has been taken.
     pub fn mount_documents(&mut self, mount_num: i64) -> Result<Vec<(MountItem, Option<Document>)>> {
-        let items = self.db.select::<MountItem>("WHERE MountNum = ? ORDER BY ItemOrder", (mount_num,))?;
+        // MountItems.GetItemsForMount as 24.3 sends it (plain text), so items with the same order come back as there.
+        let items = self.db.query_text::<MountItem>(&format!("SELECT * FROM mountitem WHERE MountNum='{mount_num}' ORDER BY ItemOrder"))?;
         let mut out = vec![];
         for it in items {
             let d = self.db.select::<Document>("WHERE MountItemNum = ?", (it.mount_item_num,))?.pop();

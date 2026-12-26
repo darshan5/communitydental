@@ -1,5 +1,5 @@
 //! Mounts: Setup > Mounts (the list, the def window with its layout drawing, Generate, the item window) and the Images
-//! module's mount windows (choosing a mount to create, the mount's info window, a text item's window).
+//! module's mount windows (choosing a mount to create, the mount's info window and its Layout, a text item's window).
 use super::images::Sel;
 use super::shell::Main;
 use super::Outcome;
@@ -47,10 +47,12 @@ pub(super) struct State {
     gen: Option<(Generate, bool)>,
     item_def: Option<(usize, ItemBoxes)>,
     pick: Option<(Vec<(MountDef, Vec<MountItemDef>)>, usize)>,
-    mount_edit: Option<MountEdit>,
+    pub(super) mount_edit: Option<MountEdit>,
     item_edit: Option<(MountItem, ItemBoxes)>,
     ask: Option<Ask>,
-    notice: Option<String>,
+    pub(super) notice: Option<String>,
+    /// The mount's own layout window (mount_layout.rs), from Layout in the mount's info window.
+    pub(super) layout: Option<super::mount_layout::LayoutWin>,
 }
 
 /// An ARGB number as 24.3 stores colors.
@@ -171,6 +173,7 @@ impl Main {
         self.mount_item_def_window(ctx);
         let mut result = self.mount_pick_window(ctx);
         result = result.and(self.mount_edit_window(ctx));
+        result = result.and(self.mount_layout_window(ctx));
         result.and(self.mount_item_edit_window(ctx))
     }
 
@@ -679,9 +682,11 @@ impl Main {
     }
 
     fn mount_edit_window(&mut self, ctx: &egui::Context) -> Outcome<()> {
+        let busy = self.mounts.layout.is_some();
         let Some(e) = &mut self.mounts.mount_edit else { return Ok(()) };
         let mut open = true;
         let (mut save, mut cancel) = (false, false);
+        let mut layout = false;
         let provs = self.session.db.select::<cd_model::Provider>("WHERE IsHidden=0 ORDER BY ItemOrder", ()).unwrap_or_default();
         egui::Window::new("Mount Info").id(egui::Id::new("mt_mount_edit")).open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
             ui.horizontal_top(|ui| {
@@ -739,12 +744,24 @@ impl Main {
                     ui.end_row();
                 });
             });
-            ui.add_enabled(false, Button::new("Layout")).on_disabled_hover_text("Editing a mount's own layout is not built yet in this program.");
+            if ui.button("Layout").on_hover_text("Edit the positions and sizes of this mount's items").clicked() {
+                layout = true;
+            }
             ui.horizontal(|ui| {
                 save = ui.button(RichText::new("Save").strong()).clicked();
                 cancel = ui.button("Cancel").clicked();
             });
         });
+        if layout && !busy {
+            let n = e.mount.mount_num;
+            if let Err(err) = self.mount_layout_open(n) {
+                self.mounts.notice = Some(err.0);
+            }
+            return Ok(());
+        }
+        if busy {
+            return Ok(());
+        }
         if save {
             let e2 = e.clone();
             match self.session.mount_edit_save(&e2) {

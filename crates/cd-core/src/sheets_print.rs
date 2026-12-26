@@ -757,7 +757,7 @@ impl Session {
 
     /// The patient image fields' files (SheetDrawingJob's PatImage path): a document's file in the patient's A to Z
     /// folder, with the document (its crop, turn, flip and brightness/contrast are applied when drawn). With images in
-    /// the database 24.3 finds no file and draws nothing; mounts aren't drawn here.
+    /// the database 24.3 finds no file and draws nothing. Mounts are drawn by [`Session::mount_bitmap`].
     pub fn sheet_pat_image_paths(&mut self, fields: &[SheetField]) -> Vec<(i64, String, Document)> {
         let atoz = match self.image_storage() {
             Ok(crate::images::Storage::LocalAtoZ(Some(p))) => p,
@@ -779,11 +779,31 @@ impl Session {
     pub fn sheet_layout(&mut self, f: &Filled, mode: Mode) -> Doc {
         let base = self.sheet_image_loader();
         let paths = self.sheet_pat_image_paths(&f.fields);
+        // "MountNum:" values: the mount drawn into one picture (MountHelper.GetBitmapOfMountFromDb).
+        let mut mounts: Vec<(String, Arc<image::RgbaImage>)> = vec![];
+        for x in f.fields.iter().filter(|x| x.field_type == SheetFieldType::PatImage) {
+            if let Some(n) = x.field_value.trim().strip_prefix("MountNum:").and_then(|n| n.parse::<i64>().ok()) {
+                if let Ok(Some(img)) = self.mount_bitmap(n) {
+                    mounts.push((x.field_value.clone(), Arc::new(img)));
+                }
+            }
+        }
         let loader = move |x: &SheetField| -> Option<Arc<image::RgbaImage>> {
             if x.field_type == SheetFieldType::PatImage {
+                if let Some((_, img)) = mounts.iter().find(|(v, _)| *v == x.field_value) {
+                    return Some(img.clone());
+                }
                 let n: i64 = x.field_value.trim().parse().ok()?;
                 let (_, path, doc) = paths.iter().find(|(d, _, _)| *d == n)?;
-                // ApplyDocumentSettingsToImage with all the document's settings.
+                // ApplyDocumentSettingsToImage with all the document's settings (a DICOM file through its windowing).
+                if crate::dicom::is_dicom_name(&doc.file_name) {
+                    let bytes = std::fs::read(path).ok()?;
+                    let raw = crate::mounts::decode_document(doc, &bytes)?;
+                    let mut d = doc.clone();
+                    d.windowing_min = 0;
+                    d.windowing_max = 0;
+                    return Some(Arc::new(crate::images::apply_document_settings(&d, &raw)));
+                }
                 return image::open(path).ok().map(|i| Arc::new(crate::images::apply_document_settings(doc, &i.to_rgba8())));
             }
             base(x)

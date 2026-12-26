@@ -176,17 +176,24 @@ const FONT: &str = "Microsoft Sans Serif";
 
 /// PrintPage's sizes and the pages in print order (rows of hours, each across the operatories).
 pub fn pages(day: &Day, o: &PrintOpts) -> (Metrics, Vec<PagePart>) {
+    pages_for(day, o, false)
+}
+
+/// PrintPage's sizes and pages, for the day view or the week view (no provider bars, always one page across).
+fn pages_for(day: &Day, o: &PrintOpts, weekly: bool) -> (Metrics, Vec<PagePart>) {
     let (page_w, page_h) = if o.landscape { (1100.0, 850.0) } else { (850.0, 1100.0) };
     let (mx, my) = (30.0, 65.0);
     let (mw, mh) = (page_w - 30.0 - 30.0, page_h - 65.0 - 40.0);
-    let widths_provs = WIDTH_PROV * day.prov_bars.len() as f32;
+    let widths_provs = if weekly { 0.0 } else { WIDTH_PROV * day.prov_bars.len() as f32 };
     let width_main_one = mw - WIDTH_TIME * 2.0 - widths_provs;
     let cols = o.cols.max(1);
     let width_col = width_main_one / cols as f32;
     let height_line = measure::font_height(FONT, o.font_size as f32, false) as f32;
     let rows_per_hr = 60.0 / day.increment.max(1) as f32 * day.rows_per_incr.max(1) as f32;
-    // ComputeHeightProvOpHeader: taller headers when an operatory's name is wider than its column.
-    let header_h = if day.columns.iter().any(|c| text_width(&c.name, FONT, 8.0, false) / 0.72 * 100.0 / 96.0 > width_col) { 27.0 } else { 16.0 };
+    // ComputeHeightProvOpHeader: taller headers when an operatory's name is wider than its column (when printing the
+    // week, ComputeColWidth makes that column the whole page's width over the operatories).
+    let width_op = if weekly { width_main_one / day.columns.len().max(1) as f32 } else { width_col };
+    let header_h = if day.columns.iter().any(|c| text_width(&c.name, FONT, 8.0, false) / 0.72 * 100.0 / 96.0 > width_op) { 27.0 } else { 16.0 };
     let m = Metrics { page_w, page_h, margin_x: mx, margin_y: my, margin_w: mw, margin_h: mh, width_time: WIDTH_TIME, width_prov: WIDTH_PROV, widths_provs, width_col, height_line, rows_per_hr, header_h };
     let start_hour = o.start_hour as i32;
     let mut stop_hour = o.stop_hour as i32;
@@ -200,6 +207,10 @@ pub fn pages(day: &Day, o: &PrintOpts) -> (Metrics, Vec<PagePart>) {
     let hours_per_page = d_hours.trunc().max(1.0) as i32;
     let pages_tall = (((stop_hour - start_hour) as f64 / hours_per_page as f64).max(1.0)).ceil() as usize;
     let mut total = pages_across * pages_tall;
+    let pages_across = if weekly { 1 } else { pages_across };
+    if weekly {
+        total = pages_tall;
+    }
     if d_hours < 1.0 && d_hours >= 0.5 {
         d_hours = 0.5;
     } else if d_hours < 0.5 && d_hours >= 0.25 {
@@ -226,6 +237,7 @@ pub fn pages(day: &Day, o: &PrintOpts) -> (Metrics, Vec<PagePart>) {
         }
         let col_start = col * cols as usize;
         let col_stop = (col_start + cols as usize).min(ops);
+        let (col_start, col_stop) = if weekly { (0, ops) } else { (col_start, col_stop) };
         out.push(PagePart { hour_begin, hour_end, col_start, col_stop });
         col += 1;
         if printed + 1 == pages_across * (row + 1) {
@@ -308,6 +320,11 @@ impl Pen<'_> {
     fn hatch(&mut self, x: f32, y: f32, w: f32, h: f32, fore: Rgb, back: Rgb, step: f32, up: bool) {
         let Some((x, y, w, h)) = self.inside(x, y, w, h) else { return };
         self.fill(x, y, w, h, back);
+        self.hatch_lines(x, y, w, h, fore, step, up);
+    }
+    /// The hatch's diagonal lines alone (a second direction makes HatchStyle.DiagonalCross).
+    fn hatch_lines(&mut self, x: f32, y: f32, w: f32, h: f32, fore: Rgb, step: f32, up: bool) {
+        let Some((x, y, w, h)) = self.inside(x, y, w, h) else { return };
         let mut t = -h;
         while t < w {
             // A line from the bottom (or top) edge rising to the right, cut to the box.
@@ -749,6 +766,9 @@ pub fn layout(day: &Day, o: &PrintOpts) -> Doc {
     }
     doc
 }
+
+mod week;
+pub use week::layout_week;
 
 fn weekday(d: NaiveDate) -> &'static str {
     ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"][d.weekday().num_days_from_monday() as usize]

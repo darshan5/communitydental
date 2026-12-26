@@ -416,10 +416,14 @@ impl Session {
             }
         }
         if f.tasks {
-            let fam: Vec<i64> = {
+            let mut fam: Vec<i64> = {
                 let g = self.db.select_one::<Patient>(pat_num)?.map_or(pat_num, |p| p.guarantor);
                 self.db.select::<Patient>("WHERE Guarantor = ?", (g,))?.iter().map(|p| p.pat_num).collect()
             };
+            if fam.is_empty() {
+                // The family always holds the patient; a patient row gone mid-read must not give "IN ()".
+                fam.push(pat_num);
+            }
             let fam_list = fam.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(",");
             let sql = format!(
                 "SELECT task.TaskNum,task.TaskListNum,task.DateTask,task.Descript,task.TaskStatus,task.DateTimeEntry,task.UserNum,task.ObjectType,fampat.FName,fampat.PatNum \
@@ -567,7 +571,9 @@ impl Session {
             let mut pat_where = format!("sheet.PatNum={pat_num}");
             if clones_on {
                 let clones = self.clone_pat_nums_all(pat_num)?;
-                pat_where += &format!(" OR PatNum IN({})", clones.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(","));
+                if !clones.is_empty() {
+                    pat_where += &format!(" OR PatNum IN({})", clones.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(","));
+                }
                 for c in clones {
                     if let Some(p) = self.db.select_one::<Patient>(c)? {
                         clone_names.insert(c, p.f_name);

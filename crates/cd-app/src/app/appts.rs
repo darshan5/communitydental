@@ -7,6 +7,9 @@ use cd_model::{ApptStatus, ApptViewAlignment, ApptViewStackBehavior};
 use chrono::{Local, NaiveDate, Timelike};
 use eframe::egui::{self, pos2, vec2, RichText, Align2, Color32, ComboBox, FontId, Painter, Pos2, Rect, ScrollArea, Sense, Shape, Stroke, StrokeKind};
 
+#[path = "appts_week.rs"]
+mod week;
+
 pub(super) struct Schedule {
     pub date: NaiveDate,
     pub day: Option<Day>,
@@ -27,11 +30,16 @@ pub(super) struct Schedule {
     pub block_menu: Option<((i64, chrono::NaiveDateTime), cd_core::blockouts::BlockoutMenu)>,
     /// The Print Setup window (toolbar Print).
     pub print: Option<super::appt_print::PrintWin>,
+    /// The week view (toggleDayWeek), and the week it shows.
+    pub week: bool,
+    pub week_data: Option<cd_core::schedule::Week>,
+    /// The week the week view was last scrolled to its start time for.
+    pub week_scrolled: Option<NaiveDate>,
 }
 
 impl Schedule {
     pub fn new() -> Schedule {
-        Schedule { date: Local::now().date_naive(), day: None, view: None, drawn: vec![], selected_apt: 0, scrolled: None, pinboard: vec![], pin_selected: None, blockout: None, blockout_clip: None, block_menu: None, print: None }
+        Schedule { date: Local::now().date_naive(), day: None, view: None, drawn: vec![], selected_apt: 0, scrolled: None, pinboard: vec![], pin_selected: None, blockout: None, blockout_clip: None, block_menu: None, print: None, week: false, week_data: None, week_scrolled: None }
     }
 }
 
@@ -52,6 +60,10 @@ pub(super) enum Picked {
     Menu(i64, MenuAction),
     /// A choice from the Blockout menu (right-click on an empty slot): the operatory, the time clicked.
     Block(i64, chrono::NaiveDateTime, super::blockouts::BlockAct),
+    /// Week view: a day's header clicked opens that day in the day view.
+    Header(NaiveDate),
+    /// Week view: a click on a day makes it the selected date.
+    Day(NaiveDate),
 }
 
 /// The appointment right-click menu (menuApt in 24.3) as far as it is built.
@@ -99,7 +111,17 @@ impl Main {
         let mut refresh = false;
         let mut date = self.schedule.date;
         let mut view = self.schedule.view;
-        ui.horizontal(|ui| {
+        let mut week = self.schedule.week;
+        let week_range = self.schedule.week_data.as_ref().map(|w| (w.start, w.end));
+        ui.horizontal_wrapped(|ui| {
+            // toggleDayWeek.
+            if ui.selectable_label(!week, "Day").on_hover_text("Show one day").clicked() {
+                week = false;
+            }
+            if ui.selectable_label(week, "Week").on_hover_text("Show the week").clicked() {
+                week = true;
+            }
+            ui.separator();
             if ui.button("Previous day").clicked() {
                 date = date.pred_opt().unwrap_or(date);
             }
@@ -109,8 +131,29 @@ impl Main {
             if ui.button("Next day").clicked() {
                 date = date.succ_opt().unwrap_or(date);
             }
+            // butBackWeek / butFwdWeek: seven days either way.
+            if ui.button("Previous week").clicked() {
+                date -= chrono::TimeDelta::days(7);
+            }
+            if ui.button("Next week").clicked() {
+                date += chrono::TimeDelta::days(7);
+            }
+            // butBackMonth / butFwdMonth: AddMonths, the day kept or the month's last.
+            if ui.button("Previous month").clicked() {
+                date = date.checked_sub_months(chrono::Months::new(1)).unwrap_or(date);
+            }
+            if ui.button("Next month").clicked() {
+                date = date.checked_add_months(chrono::Months::new(1)).unwrap_or(date);
+            }
             refresh = ui.button("Refresh").clicked();
-            ui.heading(date.format("%A, %B %-d, %Y").to_string());
+            match week_range.filter(|_| week) {
+                Some((start, end)) if start <= date && date <= end => {
+                    ui.heading(format!("{} - {}", start.format("%A, %B %-d, %Y"), end.format("%A, %B %-d, %Y")));
+                }
+                _ => {
+                    ui.heading(date.format("%A, %B %-d, %Y").to_string());
+                }
+            }
             ui.separator();
             if let Some(day) = &self.schedule.day {
                 // As in the original: "none" first, then the views; the first twelve named after their function keys.
@@ -139,8 +182,12 @@ impl Main {
             }
         }
         let changed_view = view != self.schedule.view;
+        let changed_mode = week != self.schedule.week;
         self.schedule.date = date;
         self.schedule.view = view;
+        self.schedule.week = week;
+        // A refresh, another view, or the book marked stale (day cleared): the week too.
+        let stale = refresh || changed_view || self.schedule.day.is_none();
         if refresh || changed_view || self.schedule.day.as_ref().is_none_or(|d| d.date != date) {
             let loaded = self.session.db.ensure_connected().map_err(cd_core::Error::from).and_then(|_| self.session.schedule(date, view));
             match loaded {
@@ -148,6 +195,18 @@ impl Main {
                 Err(e) => {
                     // An empty day stops it trying again every frame; Refresh tries again.
                     self.schedule.day = Some(Day { date, increment: 10, rows_per_incr: 1, ..Default::default() });
+                    return Err(e.to_string());
+                }
+            }
+        }
+        if !week {
+            self.schedule.week_data = None;
+        } else if changed_mode || stale || self.schedule.week_data.as_ref().is_none_or(|w| date < w.start || date > w.end) {
+            // ModuleSelected in week view: the whole week again (the day above is also kept, for the toolbar).
+            match self.session.schedule_week(date, view) {
+                Ok(w) => self.schedule.week_data = Some(w),
+                Err(e) => {
+                    self.schedule.week_data = Some(cd_core::schedule::Week { start: date, end: date, days: vec![] });
                     return Err(e.to_string());
                 }
             }
@@ -167,10 +226,22 @@ impl Main {
         }
         let block_menu = self.schedule.block_menu.clone();
         let Some(day) = &self.schedule.day else { return Ok(()) };
-        if day.hidden > 0 {
-            ui.colored_label(RED, format!("{} appointment(s) are in operatories this view does not show.", day.hidden));
+        let week_data = self.schedule.week_data.as_ref().filter(|_| self.schedule.week);
+        let hidden = week_data.map_or(day.hidden, |w| w.days.iter().map(|d| d.hidden).sum());
+        if hidden > 0 {
+            ui.colored_label(RED, format!("{} appointment(s) are in operatories this view does not show.", hidden));
         }
-        let scroll_to = (self.schedule.scrolled != Some(day.date)).then(|| y_of(day, day.scroll_start));
+        let scroll_to = match week_data {
+            Some(w) => {
+                let to = (self.schedule.week_scrolled != Some(w.start)).then(|| y_of(day, day.scroll_start));
+                self.schedule.week_scrolled = Some(w.start);
+                to
+            }
+            None => {
+                self.schedule.week_scrolled = None;
+                (self.schedule.scrolled != Some(day.date)).then(|| y_of(day, day.scroll_start))
+            }
+        };
         self.schedule.scrolled = Some(day.date);
         let mut pin_clear = false;
         let mut pin_pick: Option<usize> = None;
@@ -179,7 +250,12 @@ impl Main {
         let (picked, drawn) = ui
             .horizontal_top(|ui| {
                 let book_w = (ui.available_width() - 190.0).max(300.0);
-                let out = ui.allocate_ui_with_layout(vec2(book_w, ui.available_height()), egui::Layout::top_down(egui::Align::Min), |ui| draw_day(ui, day, self.schedule.selected_apt, scroll_to, ortho_item.as_deref(), &block_menu)).inner;
+                let out = ui
+                    .allocate_ui_with_layout(vec2(book_w, ui.available_height()), egui::Layout::top_down(egui::Align::Min), |ui| match week_data {
+                        Some(w) => week::draw_week(ui, w, self.schedule.selected_apt, scroll_to, ortho_item.as_deref(), &block_menu),
+                        None => draw_day(ui, day, self.schedule.selected_apt, scroll_to, ortho_item.as_deref(), &block_menu),
+                    })
+                    .inner;
                 ui.vertical(|ui| {
                     ui.set_width(180.0);
                     ui.label(RichText::new("Pinboard").strong());
@@ -246,6 +322,17 @@ impl Main {
                 self.menu_action(apt_num, action)
             }
             Some(Picked::Block(op, at, act)) => self.blockout_action(op, at, act),
+            Some(Picked::Header(date)) => {
+                // Clicking a day's header in week view: that day, in the day view.
+                self.schedule.date = date;
+                self.schedule.week = false;
+                self.schedule.week_data = None;
+                Ok(())
+            }
+            Some(Picked::Day(date)) => {
+                self.schedule.date = date;
+                Ok(())
+            }
             Some(Picked::Resize(apt_num, minutes)) => {
                 self.session.db.ensure_connected().map_err(|e| e.to_string())?;
                 self.session.appt_resize(apt_num, minutes).map_err(|e| e.to_string())?;
@@ -483,80 +570,8 @@ fn draw_day(ui: &mut egui::Ui, day: &Day, selected: i64, scroll_to: Option<f32>,
             let menu_apt: Option<(i64, i64)> = ui.data(|d| d.get_temp(menu_id)).flatten();
             let menu_slot: Option<(i64, chrono::NaiveDateTime)> = ui.data(|d| d.get_temp(slot_id)).flatten();
             response.context_menu(|ui| {
-                let Some((apt_num, _)) = menu_apt else {
-                    // The Blockout menu, with 24.3's enabled items.
-                    let Some((op, at)) = menu_slot else {
-                        ui.label("Right-click an operatory.");
-                        return;
-                    };
-                    let m = block_menu.as_ref().filter(|m| m.0 == (op, at)).map(|m| m.1.clone()).unwrap_or_default();
-                    use super::blockouts::BlockAct as A;
-                    for (label, on, act) in [
-                        ("Edit Blockout", m.edit, A::Edit),
-                        ("Cut Blockout", m.cut, A::Cut),
-                        ("Copy Blockout", m.copy, A::Copy),
-                        ("Paste Blockout", m.paste, A::Paste),
-                        ("Delete Blockout", m.delete, A::Delete),
-                        ("Add Blockout", true, A::Add),
-                    ] {
-                        if ui.add_enabled(on, egui::Button::new(label)).clicked() {
-                            picked = Some(Picked::Block(op, at, act));
-                            ui.close();
-                        }
-                    }
-                    let clinics_on = m.clinics;
-                    if ui.button("Blockout Cut-Copy-Paste").clicked() {
-                        picked = Some(Picked::Block(op, at, A::CutCopyPaste));
-                        ui.close();
-                    }
-                    let clears: Vec<(&str, A)> = if clinics_on {
-                        vec![("Clear All Blockouts for Day, Op only", A::ClearOp), ("Clear All Blockouts for Day, Clinic only", A::ClearClinic)]
-                    } else {
-                        vec![("Clear All Blockouts for Day", A::ClearDay), ("Clear All Blockouts for Day, Op only", A::ClearOp)]
-                    };
-                    for (label, act) in clears {
-                        if ui.add_enabled(m.clear, egui::Button::new(label)).clicked() {
-                            picked = Some(Picked::Block(op, at, act));
-                            ui.close();
-                        }
-                    }
-                    ui.separator();
-                    if ui.button("Edit Blockout Types").clicked() {
-                        picked = Some(Picked::Block(op, at, A::Types));
-                        ui.close();
-                    }
-                    if m.multiple {
-                        ui.label(RichText::new("There are multiple blockouts in this slot.  You should try to delete or move one of them.").italics());
-                    }
-                    return;
-                };
-                for (label, action) in [
-                    ("Copy to Pinboard", MenuAction::CopyToPinboard),
-                    ("Send to Unscheduled List", MenuAction::Unsched),
-                    ("Break Appointment", MenuAction::Break),
-                    ("Set Complete", MenuAction::Complete),
-                    ("Delete", MenuAction::Delete),
-                    ("Patient Appointments", MenuAction::PatAppts),
-                ] {
-                    if ui.button(label).clicked() {
-                        picked = Some(Picked::Menu(apt_num, action));
-                        ui.close();
-                    }
-                }
-                ui.separator();
-                for label in ["Mark as ASAP", "Copy Appointment Structure", "Print Label", "Print Card"] {
-                    ui.add_enabled(false, egui::Button::new(label)).on_disabled_hover_text("Not built yet in this program.");
-                }
-                if ui.button("Routing Slip").clicked() {
-                    picked = Some(Picked::Menu(apt_num, MenuAction::RoutingSlip));
-                    ui.close();
-                }
-                ui.add_enabled(false, egui::Button::new("Show eClipboard QR")).on_disabled_hover_text("Not built yet in this program.");
-                if let Some(caption) = ortho_item {
-                    if ui.button(caption).clicked() {
-                        picked = Some(Picked::Menu(apt_num, MenuAction::OrthoChart));
-                        ui.close();
-                    }
+                if let Some(p) = book_menu(ui, menu_apt, menu_slot, block_menu, ortho_item) {
+                    picked = Some(p);
                 }
             });
             if picked.is_some() {
@@ -586,6 +601,87 @@ fn draw_day(ui: &mut egui::Ui, day: &Day, selected: i64, scroll_to: Option<f32>,
         });
     });
     (picked, drawn)
+}
+
+/// The book's right-click menu: the appointment menu over an appointment, else the Blockout menu for the slot.
+pub(super) fn book_menu(ui: &mut egui::Ui, menu_apt: Option<(i64, i64)>, menu_slot: Option<(i64, chrono::NaiveDateTime)>, block_menu: &Option<((i64, chrono::NaiveDateTime), cd_core::blockouts::BlockoutMenu)>, ortho_item: Option<&str>) -> Option<Picked> {
+    let mut picked = None;
+    let Some((apt_num, _)) = menu_apt else {
+        // The Blockout menu, with 24.3's enabled items.
+        let Some((op, at)) = menu_slot else {
+            ui.label("Right-click an operatory.");
+            return picked;
+        };
+        let m = block_menu.as_ref().filter(|m| m.0 == (op, at)).map(|m| m.1.clone()).unwrap_or_default();
+        use super::blockouts::BlockAct as A;
+        for (label, on, act) in [
+            ("Edit Blockout", m.edit, A::Edit),
+            ("Cut Blockout", m.cut, A::Cut),
+            ("Copy Blockout", m.copy, A::Copy),
+            ("Paste Blockout", m.paste, A::Paste),
+            ("Delete Blockout", m.delete, A::Delete),
+            ("Add Blockout", true, A::Add),
+        ] {
+            if ui.add_enabled(on, egui::Button::new(label)).clicked() {
+                picked = Some(Picked::Block(op, at, act));
+                ui.close();
+            }
+        }
+        let clinics_on = m.clinics;
+        if ui.button("Blockout Cut-Copy-Paste").clicked() {
+            picked = Some(Picked::Block(op, at, A::CutCopyPaste));
+            ui.close();
+        }
+        let clears: Vec<(&str, A)> = if clinics_on {
+            vec![("Clear All Blockouts for Day, Op only", A::ClearOp), ("Clear All Blockouts for Day, Clinic only", A::ClearClinic)]
+        } else {
+            vec![("Clear All Blockouts for Day", A::ClearDay), ("Clear All Blockouts for Day, Op only", A::ClearOp)]
+        };
+        for (label, act) in clears {
+            if ui.add_enabled(m.clear, egui::Button::new(label)).clicked() {
+                picked = Some(Picked::Block(op, at, act));
+                ui.close();
+            }
+        }
+        ui.separator();
+        if ui.button("Edit Blockout Types").clicked() {
+            picked = Some(Picked::Block(op, at, A::Types));
+            ui.close();
+        }
+        if m.multiple {
+            ui.label(RichText::new("There are multiple blockouts in this slot.  You should try to delete or move one of them.").italics());
+        }
+        return picked;
+    };
+    for (label, action) in [
+        ("Copy to Pinboard", MenuAction::CopyToPinboard),
+        ("Send to Unscheduled List", MenuAction::Unsched),
+        ("Break Appointment", MenuAction::Break),
+        ("Set Complete", MenuAction::Complete),
+        ("Delete", MenuAction::Delete),
+        ("Patient Appointments", MenuAction::PatAppts),
+    ] {
+        if ui.button(label).clicked() {
+            picked = Some(Picked::Menu(apt_num, action));
+            ui.close();
+        }
+    }
+    ui.separator();
+    for label in ["Mark as ASAP", "Copy Appointment Structure", "Print Label", "Print Card"] {
+        ui.add_enabled(false, egui::Button::new(label)).on_disabled_hover_text("Not built yet in this program.");
+    }
+    if ui.button("Routing Slip").clicked() {
+        picked = Some(Picked::Menu(apt_num, MenuAction::RoutingSlip));
+        ui.close();
+    }
+    ui.add_enabled(false, egui::Button::new("Show eClipboard QR")).on_disabled_hover_text("Not built yet in this program.");
+    if let Some(caption) = ortho_item {
+        if ui.button(caption).clicked() {
+            picked = Some(Picked::Menu(apt_num, MenuAction::OrthoChart));
+            ui.close();
+        }
+    }
+    picked
 }
 
 /// Light lines at every increment, and black lines on the hours.

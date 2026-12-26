@@ -110,6 +110,7 @@ pub mod repeat_charges;
 pub mod tools_charges;
 pub mod audit_trail;
 pub mod images;
+pub mod dicom;
 pub mod mounts;
 pub mod tasks;
 pub mod tasks_edit;

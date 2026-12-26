@@ -6,6 +6,9 @@ use cd_model::*;
 use chrono::{Datelike, Local, NaiveDate, NaiveDateTime, NaiveTime, TimeDelta, Timelike};
 use std::collections::HashMap;
 
+mod week;
+pub use week::{week_start, Week};
+
 /// Appointment lengths are stored as a pattern, one character for every five minutes ('X' provider, '/' assistant).
 pub const PATTERN_MINUTES: i64 = 5;
 

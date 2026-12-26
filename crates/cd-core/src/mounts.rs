@@ -1,7 +1,12 @@
 //! Mounts: Setup > Mounts (FormMountDefs, FormMountDefEdit with its layout drawing, FormMountDefGenerate,
 //! FormMountItemDefEdit) and mounts in the Images module (Mounts.CreateMountFromDef from Mount / Acquire,
 //! FrmMountEdit, FrmMountItemEdit, a copied document pasted into an empty item, Unmount and the unmounted area's
-//! remount, dragging an image onto another item). Acquiring from devices is not built.
+//! remount, dragging an image onto another item), a mount's own layout and the Adjust drag (see more.rs). Acquiring
+//! from devices is not built.
+mod more;
+mod print;
+pub use more::*;
+pub use print::*;
 use crate::images::{parse_tooth_range, ImagesView};
 use crate::{fail, security_log, Result, Session};
 use cd_model::*;

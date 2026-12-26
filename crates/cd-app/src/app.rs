@@ -56,6 +56,7 @@ mod perio;
 mod reports;
 mod report_preview;
 mod images;
+mod mount_layout;
 mod mounts;
 mod setup_core;
 mod setup_ins;
@@ -423,6 +424,8 @@ mod appt_more_test;
 mod appt_edit_more_test;
 #[cfg(test)]
 mod appt_more3_test;
+#[cfg(test)]
+mod appt_week_test;
 #[cfg(test)]
 mod appt_complete_more_test;
 #[cfg(test)]
