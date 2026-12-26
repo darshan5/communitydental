@@ -504,7 +504,7 @@ impl Session {
     }
 
     /// Ledgers.ComputeAging(0, today): every family's aging through the famaging table.
-    fn compute_aging_all(&mut self, as_of: NaiveDate) -> Result<()> {
+    pub(crate) fn compute_aging_all(&mut self, as_of: NaiveDate) -> Result<()> {
         let sql = self.aging_query_all(as_of)?;
         let rows = self.db.rows(&sql, ())?;
         self.db.execute("TRUNCATE TABLE famaging", ())?;

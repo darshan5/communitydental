@@ -94,7 +94,7 @@ fn relat_for_ordinal(data: &InsData, ordinal: i64) -> Relat {
 }
 
 /// Patients.ReplacePatient for the claim identifier prefix (the tags 24.3's default prefixes use).
-fn replace_patient(template: &str, p: &Patient) -> String {
+pub(crate) fn replace_patient(template: &str, p: &Patient) -> String {
     template.replace("[PatNum]", &p.pat_num.to_string()).replace("[FName]", &p.f_name).replace("[LName]", &p.l_name)
 }
 

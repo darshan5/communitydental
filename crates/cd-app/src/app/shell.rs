@@ -116,6 +116,7 @@ pub(super) struct Main {
     pub sheets_fill: super::sheets_fill::State,
     pub referrals: super::referrals::State,
     pub lists_more: super::lists_more::State,
+    pub tools: super::tools::State,
     pub discount_plans: super::discount_plans::State,
     pub medical: super::medical::State,
     pub ortho_chart: super::ortho_chart::State,
@@ -322,6 +323,7 @@ impl Main {
             sheets_fill: Default::default(),
             referrals: Default::default(),
             lists_more: Default::default(),
+            tools: Default::default(),
             discount_plans: Default::default(),
             medical: Default::default(),
             ortho_chart: Default::default(),
@@ -488,6 +490,7 @@ impl Main {
         result = result.and(self.mounts_show(ui.ctx()));
         result = result.and(self.referrals_show(ui.ctx()));
         result = result.and(self.lists_more_show(ui.ctx()));
+        result = result.and(self.tools_show(ui.ctx()));
         result = result.and(self.discount_plans_show(ui.ctx()));
         result = result.and(self.medical_show(ui.ctx()));
         result = result.and(self.ortho_chart_show(ui.ctx()));
@@ -608,13 +611,16 @@ impl Main {
                     self.clinics_main_menu(ui);
                 }
                 ui.menu_button("Tools", |ui| {
+                    self.tools_menu_top(ui, busy);
                     self.kiosk_menu(ui, busy);
+                    self.tools_menu_mid(ui, busy);
                     // The public health items hide with EasyHidePublicHealth.
                     let hide = self.session.db.pref("EasyHidePublicHealth").ok().flatten().is_some_and(|v| v == "1");
                     if !hide && ui.add_enabled(!busy, Button::new("Public Health Screening")).clicked() {
                         self.screening_open();
                         ui.close();
                     }
+                    self.tools_menu_bottom(ui, busy);
                 });
                 ui.menu_button("Help", |ui| {
                     if ui.button("About").clicked() {
@@ -1854,6 +1860,8 @@ pub enum PickFor {
     EraClaimPatient,
     /// The screening group's Add Pat.
     ScreenPat,
+    /// The audit trail's Find.
+    AuditPat,
 }
 
 impl Main {
@@ -1864,6 +1872,7 @@ impl Main {
             PickFor::PayPlanGuarantor => self.pay_plan_guarantor_picked(pat_num),
             PickFor::EraClaimPatient => self.era_claim_patient_picked(pat_num),
             PickFor::ScreenPat => self.screening_pat_picked(pat_num),
+            PickFor::AuditPat => self.tools_audit_pat_picked(pat_num),
         }
     }
 }

@@ -56,6 +56,57 @@ impl Session {
         Ok(aging_query_string(as_of, &fam, &prefs))
     }
 
+    /// Ledgers.ComputeAging(listGuarantorNums, asOfDate): one family as compute_aging does; several through the
+    /// famaging table (truncated, with its entry) for those families only.
+    pub(crate) fn compute_aging_guars(&mut self, guars: &[i64], as_of: NaiveDate) -> Result<()> {
+        if guars.is_empty() {
+            return Ok(());
+        }
+        let prefs = self.aging_prefs()?;
+        let mut fam: Vec<String> = vec![];
+        for g in guars {
+            fam.extend(self.family_pat_nums(*g)?.iter().map(|n| n.to_string()));
+        }
+        let sql = aging_query_string(as_of, &fam.join(","), &prefs);
+        if guars.len() == 1 {
+            let row = self.db.rows(&sql, ())?.into_iter().next();
+            let v = |i: usize| row.as_ref().map_or(0.0, |r| r[i].as_f64());
+            let set = |x: f64| format!("CASE WHEN p.Guarantor!=p.PatNum THEN 0 ELSE {} END", money(x));
+            let command = format!(
+                "UPDATE patient p SET p.BalOver90 ={},p.Bal_61_90 ={},p.Bal_31_60 ={},p.Bal_0_30  ={},p.BalTotal  ={},p.InsEst    ={},p.PayPlanDue={} WHERE p.Guarantor={}",
+                set(v(1)),
+                set(v(2)),
+                set(v(3)),
+                set(v(4)),
+                set(v(5)),
+                set(v(6)),
+                set(v(7)),
+                guars[0]
+            );
+            self.db.execute(&command, ())?;
+            return Ok(());
+        }
+        let rows = self.db.rows(&(sql + " HAVING BalOver90!=0 OR Bal_61_90!=0 OR Bal_31_60!=0 OR Bal_0_30!=0 OR BalTotal!=0 OR PayPlanDue!=0 OR InsEst!=0"), ())?;
+        self.db.execute("TRUNCATE TABLE famaging", ())?;
+        let user = self.user.clone();
+        crate::security_log::write(&mut self.db, &user, cd_model::EnumPermType::FamAgingTruncate, 0, "Family aging table truncated", 0)?;
+        let v = |x: f64| format!("{}", cd_db::dotnet_round(x, 2));
+        for chunk in rows.chunks(2000) {
+            let vals: Vec<String> = chunk.iter().map(|r| format!("({},{},{},{},{},{},{},{})", r[0].as_i64(), v(r[4].as_f64()), v(r[3].as_f64()), v(r[2].as_f64()), v(r[1].as_f64()), v(r[6].as_f64()), v(r[5].as_f64()), v(r[7].as_f64()))).collect();
+            self.db.execute(&format!("INSERT INTO famaging (PatNum,Bal_0_30,Bal_31_60,Bal_61_90,BalOver90,InsEst,BalTotal,PayPlanDue) VALUES {}", vals.join(",")), ())?;
+        }
+        let list = guars.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(",");
+        self.db.execute(
+            &format!(
+                "UPDATE patient p LEFT JOIN famaging f ON p.PatNum=f.PatNum SET p.BalOver90 = COALESCE(f.BalOver90,0),p.Bal_61_90 = COALESCE(f.Bal_61_90,0),\
+                 p.Bal_31_60 = COALESCE(f.Bal_31_60,0),p.Bal_0_30 = COALESCE(f.Bal_0_30,0),p.BalTotal = COALESCE(f.BalTotal,0),p.InsEst = COALESCE(f.InsEst,0),p.PayPlanDue = COALESCE(f.PayPlanDue,0) WHERE p.Guarantor IN ({list})"
+            ),
+            (),
+        )?;
+        self.db.execute("TRUNCATE TABLE famaging", ())?;
+        Ok(())
+    }
+
     /// Ledgers.GetAgingQueryString for every family (with the HAVING the all-families ComputeAging adds).
     pub(crate) fn aging_query_all(&mut self, as_of: NaiveDate) -> Result<String> {
         let prefs = self.aging_prefs()?;

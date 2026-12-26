@@ -42,6 +42,10 @@ pub(super) struct AccountView {
     pub ortho_hide: bool,
     pub ortho_sel: Option<usize>,
     pub ortho_win: Option<Box<super::ortho_case::OrthoCaseWindow>>,
+    /// The Repeat Charges grid (gridRepeat), shown when the patient has repeating charges.
+    pub repeat: cd_core::repeat_charges::RepeatGrid,
+    /// EasyHideRepeatCharges is off: the toolbar's Repeating Charge button shows.
+    pub repeat_button: bool,
 }
 
 impl AccountView {
@@ -70,6 +74,8 @@ impl AccountView {
             ortho_hide: false,
             ortho_sel: None,
             ortho_win: None,
+            repeat: Default::default(),
+            repeat_button: false,
         };
         v.fill(s)?;
         // Opening the module is logged as 24.3 does when the patient changes.
@@ -94,6 +100,8 @@ impl AccountView {
         self.fin_saved = self.fin.clone();
         self.pat_info = s.account_pt_info(self.pat_num)?;
         self.fill_ortho(s)?;
+        self.repeat = s.repeat_grid(self.pat_num)?;
+        self.repeat_button = s.db.pref("EasyHideRepeatCharges")?.as_deref() != Some("1");
         self.selected.clear();
         Ok(())
     }
@@ -186,6 +194,8 @@ impl Main {
         let mut new_ins_plan = false;
         let mut new_dyn_plan = false;
         let mut edit_plan: Option<i64> = None;
+        let mut repeat_new = false;
+        let mut repeat_open: Option<i64> = None;
         // Toolbar, as in 24.3.
         ui.horizontal(|ui| {
             payment = ui.add(Button::new("Payment").small()).on_hover_text("Make Payment").clicked();
@@ -228,8 +238,9 @@ impl Main {
                     ui.close();
                 }
             });
-            for name in ["Installment Plan", "Repeating Charge"] {
-                ui.add_enabled(false, Button::new(name).small()).on_disabled_hover_text(NOT_BUILT);
+            ui.add_enabled(false, Button::new("Installment Plan").small()).on_disabled_hover_text(NOT_BUILT);
+            if v.repeat_button && ui.add(Button::new("Repeating Charge").small()).clicked() {
+                repeat_new = true;
             }
             // The Statement button prints a statement for the family; its drop-down holds the other kinds.
             statement = ui.add(Button::new("Statement").small()).on_hover_text("Print a statement for this family").clicked();
@@ -320,6 +331,20 @@ impl Main {
                         refill = true;
                     }
                 });
+                // The Repeat Charges grid over the ledger, when the patient has repeating charges.
+                if !v.repeat.rows.is_empty() {
+                    let mut g = Grid::new(&v.repeat.title, &[("Description", 150.0), ("Amount", 60.0), ("Start Date", 70.0), ("Stop Date", 70.0), ("Enabled", 55.0), ("Note", 355.0)]);
+                    for r in &v.repeat.rows {
+                        g.add(cd_core::grid::cells(r.iter().cloned()));
+                    }
+                    let h = (24.0 + 20.0 * v.repeat.rows.len() as f32).min(140.0);
+                    ui.allocate_ui(vec2(ui.available_width(), h + 24.0), |ui| {
+                        let r = widgets::grid(ui, "acct_repeat", &g, None);
+                        if let Some(i) = r.double_clicked {
+                            repeat_open = v.repeat.charges.get(i).map(|c| c.repeat_charge_num);
+                        }
+                    });
+                }
                 let r = widgets::grid_with(ui, "acct_main", &v.grid, |i| v.selected.contains(&i));
                 if let Some(i) = r.clicked {
                     let ctrl = ui.input(|x| x.modifiers.command);
@@ -484,6 +509,14 @@ impl Main {
         }
         if let Some(e) = v.error.take() {
             return Err(e);
+        }
+        if repeat_new {
+            self.tools_repeat_new(patient.pat_num);
+            return Ok(());
+        }
+        if let Some(n) = repeat_open {
+            self.tools_repeat_open(n);
+            return Ok(());
         }
         if let Some(n) = edit_stmt {
             // gridAccount_CellDoubleClick on a statement.

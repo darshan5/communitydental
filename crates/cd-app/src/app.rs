@@ -80,6 +80,7 @@ mod clinics;
 mod bluebook;
 mod referrals;
 mod lists_more;
+mod tools;
 mod discount_plans;
 mod medical;
 mod ortho_chart;
